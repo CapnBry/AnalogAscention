@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention.
+// rxfile: run ardsp (v3) over a raw stream recording (the receiver's /tmp/analogascention-rec hook, see aa_engine.c);
+// write fields as PGM (line-doubled) and print stats.
+//   rxfile REC.bin OUTPREFIX [max_fields_to_write] [skip_fields]
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "ardsp.h"
+#ifdef RX_NO_STD                                   // (built against an older ardsp.c, without the standard setting)
+#define ardsp_set_standard(d_, m_) ((void)(d_), (void)(m_))
+#endif
+
+static const char *prefix; static int maxw, written, skip; static ardsp_t *gd;
+
+static void on_field(void *u, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t no) {
+    (void)u; (void)parity; (void)pal; (void)line_us;
+    if (written >= maxw || (int)no <= skip) return;
+    char name[512];
+    if (getenv("RX_COLOR")) {                          // colour PPM (BT.601), line-doubled
+        const uint8_t *ch = ardsp_field_chroma(gd);
+        snprintf(name, sizeof name, "%s_f%03llu.ppm", prefix, (unsigned long long)no);
+        FILE *f = fopen(name, "wb"); if (!f) return;
+        fprintf(f, "P6\n%d %d\n255\n", ARDSP_COLS, lines * 2);
+        static uint8_t row[ARDSP_COLS * 3];
+        for (int y = 0; y < lines; y++) {
+            const uint8_t *Y = luma + y * ARDSP_COLS, *C = ch + (y & ~1) * ARDSP_COLS;
+            for (int x = 0; x < ARDSP_COLS; x++) {
+                float yy = Y[x], cb = C[x & ~1] - 128.0f, cr = C[x | 1] - 128.0f;
+                int R = (int)(yy + 1.402f * cr), G = (int)(yy - 0.344f * cb - 0.714f * cr), B = (int)(yy + 1.772f * cb);
+                row[3 * x] = (uint8_t)(R < 0 ? 0 : R > 255 ? 255 : R); row[3 * x + 1] = (uint8_t)(G < 0 ? 0 : G > 255 ? 255 : G); row[3 * x + 2] = (uint8_t)(B < 0 ? 0 : B > 255 ? 255 : B);
+            }
+            fwrite(row, 1, sizeof row, f); fwrite(row, 1, sizeof row, f);
+        }
+        fclose(f); written++; return;
+    }
+    snprintf(name, sizeof name, "%s_f%03llu.pgm", prefix, (unsigned long long)no);
+    FILE *f = fopen(name, "wb"); if (!f) return;
+    fprintf(f, "P5\n%d %d\n255\n", ARDSP_COLS, lines * 2);
+    for (int r = 0; r < lines; r++) { fwrite(luma + r * ARDSP_COLS, 1, ARDSP_COLS, f); fwrite(luma + r * ARDSP_COLS, 1, ARDSP_COLS, f); }
+    fclose(f);
+    written++;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) { fprintf(stderr, "usage: rxfile REC.bin OUTPREFIX [max_fields] [skip_fields]\n"); return 2; }
+    prefix = argv[2]; maxw = argc > 3 ? atoi(argv[3]) : 8; skip = argc > 4 ? atoi(argv[4]) : 0;
+    FILE *in = fopen(argv[1], "rb"); if (!in) { perror("in"); return 1; }
+    static uint16_t s[8192]; static float vt[16384], vv[16384]; static uint8_t ok[16384]; static ardsp_smp_t sm[16384];
+    uint32_t h[4];
+    ardsp_tb_t tb; memset(&tb, 0, sizeof tb);
+    ardsp_tb3_t tb3; memset(&tb3, 0, sizeof tb3);
+    static uint16_t ln[253 * 16];
+    ardsp_t *d = ardsp_new(8.4e6, on_field, NULL, NULL); gd = d;
+    // Test switches: RX_STD = standard (ardsp_set_standard: 0 auto, 1 NTSC, 2 PAL); RX_RETUNE = frame number at which
+    // ardsp_retune() is called (a channel change); RX_LOCKLOG = print every change of the lock state (locked; solid =
+    // locked with sync edges measured and levels found, the receiver's "picture" flag) with the frame number and the
+    // stream time in lines of 63.556 us since the first frame; RX_MARK = frame number whose time is printed too.
+    if (getenv("RX_STD")) ardsp_set_standard(d, atoi(getenv("RX_STD")));
+    const int retune_at = getenv("RX_RETUNE") ? atoi(getenv("RX_RETUNE")) : -1, mark = getenv("RX_MARK") ? atoi(getenv("RX_MARK")) : -1;
+    const int locklog = getenv("RX_LOCKLOG") != NULL;
+    const int timing = getenv("RX_TIMING") != NULL; double t_push = 0;   // RX_TIMING: the tracking stage's time per stream second
+    int fno = 0, pl_ = -1, ps_ = -1; uint64_t tcyc = 0; uint32_t lastend = 0;
+    clock_t c0 = clock(); uint64_t total = 0;
+    while (fread(h, 4, 4, in) == 4) {
+        uint32_t kn[9], n; int nk, ki[9];
+        if (h[0] == 0x33524141u) {                     // v3 record: magic, seq, nl, end stamp, start, timer, mode, 0; lines
+            uint32_t h2[4]; uint32_t nl = h[2];
+            if (fread(h2, 4, 4, in) != 4 || nl > 253 || fread(ln, 32, nl, in) != nl) break;
+            tb3.mode = (int)(h2[2] & 0xff); tb3.ant = (int)(h2[2] >> 16) & 1;
+            if (fno == retune_at) ardsp_retune(d);
+            if (getenv("RX_STDAT")) {                  // RX_STDAT=FRAME:MODE[,FRAME:MODE...]: set the standard at those frames
+                for (const char *q = getenv("RX_STDAT"); q && *q; ) {
+                    int f_ = 0, m_ = 0; if (sscanf(q, "%d:%d", &f_, &m_) == 2 && f_ == fno) { ardsp_set_standard(d, m_); printf("standard %d at frame %d\n", m_, fno); }
+                    q = strchr(q, ','); if (q) q++;
+                }
+            }
+            int m3 = ardsp_frame_v3(d, &tb3, ln, (int)nl, h[3], sm, 16384);
+            struct timespec ta, tb_; if (timing) clock_gettime(CLOCK_MONOTONIC, &ta);
+            ardsp_push_block(d, sm, m3); total += 15 * nl;
+            if (timing) { clock_gettime(CLOCK_MONOTONIC, &tb_); t_push += (tb_.tv_sec - ta.tv_sec) * 1e9 + (tb_.tv_nsec - ta.tv_nsec); }
+            if (fno) tcyc += (uint32_t)(h[3] - lastend);
+            lastend = h[3];
+            const double tl = tcyc / (63.556e-6 * 400e6);
+            if (fno == mark) printf("mark frame %d t %.1f lines\n", fno, tl);
+            if (locklog) {
+                ardsp_stats_t s_; ardsp_stats(d, &s_);
+                const int l_ = s_.locked, so_ = s_.solid && s_.lev_ok;
+                if (l_ != pl_ || so_ != ps_) printf("lockev frame %d t %.1f lines: locked %d solid %d hlost %llu\n", fno, tl, l_, so_, (unsigned long long)s_.hlost);
+                pl_ = l_; ps_ = so_;
+            }
+            fno++;
+            continue;
+        }
+        if (h[0] == 0x32524141u) {                     // v2 record: magic, seq, nk, n, knots[9], samples
+            n = h[3]; nk = (int)h[2];
+            if (fread(kn, 4, 9, in) != 9 || n > 8192 || fread(s, 2, n, in) != n || nk < 2 || nk > 9) break;
+            for (int k = 0; k < nk - 1; k++) ki[k] = 512 * k;
+            ki[nk - 1] = (int)n;
+        } else {                                       // v1 record: seq, t0, t1, n, samples
+            n = h[3];
+            if (n > 8192 || fread(s, 2, n, in) != n) break;
+            kn[0] = h[1]; kn[1] = h[2]; ki[0] = 0; ki[1] = (int)n; nk = 2;
+        }
+        int m = ardsp_frame_knots(d, &tb, s, (int)n, kn, ki, nk, vt, vv, ok, 16384);
+        for (int k = 0; k < m; k++) { sm[k].vt = vt[k]; sm[k].vv = vv[k]; sm[k].cu = sm[k].cv = 0; sm[k].ok = ok[k]; }
+        ardsp_push_block(d, sm, m); total += n;
+    }
+    double cpu = (double)(clock() - c0) / CLOCKS_PER_SEC;
+    if (timing && tcyc) printf("timing: tracking stage (ardsp_push_block) %.1f ms per second of stream (%.3f s of stream)\n", t_push / 1e6 / (tcyc / 400e6), tcyc / 400e6);
+    ardsp_stats_t st; ardsp_stats(d, &st);
+    printf("lines %llu (hsync %llu = %.0f%%, coasted %llu), broad %llu, fields %llu (last %d lines), %s line %.3f us, hlost %llu vresync %llu\n",
+           (unsigned long long)st.lines, (unsigned long long)st.hsyncs, st.lines ? 100.0 * st.hsyncs / st.lines : 0,
+           (unsigned long long)st.coasted, (unsigned long long)st.broad, (unsigned long long)st.fields, st.last_field_lines,
+           st.pal ? "PAL" : "NTSC", st.line_us, (unsigned long long)st.hlost, (unsigned long long)st.vresync);
+    printf("burst amplitude %.3f MHz\n", st.burst_mhz);
+    printf("levels: sync %.2f MHz, 40 IRE = %.2f MHz, wrap %.2f MHz, Ct %.2f Cv %.2f, lev_ok %d; cpu %.2f s for %llu samples (%.1f MS/s)\n",
+           st.sync_mhz, st.gap_mhz, st.wrap_mhz, st.ct_mhz, st.cv_mhz, st.lev_ok, cpu, (unsigned long long)total, total / cpu / 1e6);
+    return 0;
+}

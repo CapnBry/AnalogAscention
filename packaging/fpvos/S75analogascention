@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Start-up mode of AnalogAscention: at boot, go back to the analog receiver if its menu says
+# "Start-up: REMEMBER" (startup: 1 in /etc/analogascention.conf) and analog was the mode in use when the box
+# went off (the marker analogascention-ctl keeps in /etc/analogascention.mode). Otherwise, and by default,
+# nothing: the box comes up in HD as always.
+#
+# After S60ar8030 and S70kestrel on purpose: HD is started as usual and analogascention-ctl takes over from it
+# (S70kestrel is still waiting for the radio then, so kestrel-gnd does not get to show). Whatever goes wrong on
+# the way ends in HD: a missing receiver, radio image or config is found before HD is touched; a radio that does
+# not come up with the analog image, or a receiver that dies three times, sends analogascention-ctl back to HD.
+# (A receiver that runs without a usable picture is the case this cannot catch: packaging/fpvos/README.md.)
+#
+# The marker is taken away before the switch and written again only once the radio is up with the analog image:
+# a boot that fails in analog mode (power cut, hang) is followed by a boot in HD.
+CONF=${AA_CONF:-/etc/analogascention.conf}
+MARK=${AA_MARK:-/etc/analogascention.mode}
+CTL=${AA_CTLBIN:-/usr/sbin/analogascention-ctl}
+LOG=${AA_BOOTLOG:-/var/log/analogascention-boot.log}
+
+wanted() {
+    [ -x "$CTL" ] && [ -f "$MARK" ] || return 1
+    [ "$(cat "$MARK" 2> /dev/null)" = analog ] || return 1
+    # the last "startup:" line counts, as when the receiver reads the file
+    v=$(sed -n 's/^[[:space:]]*startup[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CONF" 2> /dev/null | tail -n 1)
+    [ "${v:-0}" -eq 1 ] 2> /dev/null
+}
+
+case "$1" in
+    start|"")
+        if wanted; then
+            rm -f "$MARK"
+            sync
+            echo "AnalogAscention: start-up mode REMEMBER, starting the analog receiver (background)"
+            # In the background, as S60ar8030 does: the radio bring-up takes up to a minute and must not hold up
+            # the rest of the boot.
+            setsid "$CTL" start < /dev/null > "$LOG" 2>&1 &
+        fi
+        ;;
+    stop)
+        # Nothing: the mode in use at shutdown is what the marker records, and a reboot ends the receiver anyway.
+        ;;
+    restart|reload)
+        ;;
+    *) echo "usage: $0 {start|stop}"; exit 1 ;;
+esac
+exit 0

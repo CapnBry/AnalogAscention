@@ -1,0 +1,267 @@
+# AnalogAscention on fpvOS
+
+| File | What |
+|---|---|
+| `analogascention-ctl` | the mode switch: `start` (HD to analog), `stop` (back to HD), `status` |
+| `S75analogascention` | init script for the start-up mode (the receiver's SYSTEM > Start-up: REMEMBER) |
+| `install-addon.sh` | puts everything onto an fpvOS card that is already running |
+| `kestrel-gnd-analog-receiver-row.patch` | a launcher row, RADIO > Analog Receiver, for fpvOS's own program kestrel-gnd (a `git format-patch` commit) |
+| `desktest.sh` | a test of the three scripts on a PC, against a fake fpvOS |
+| `fpvos-pr.sh` | makes the fpvOS pull request's branch in a clone of fpvOS (the package, the defconfig line) |
+| `PR-fpvos.md`, `PR-kestrel.md` | the texts of the two pull requests |
+| `BOX-TESTS.md`, `boxtest.sh` | the tests that need the box, for one sitting, and the script for the scriptable part |
+
+The Buildroot package is in `../buildroot/analogascention/`. Everything here is written for fpvOS on the Caddx
+Ascent VRX Pro: its init scripts `S12splash`, `S60ar8030` and `S70kestrel`, and its radio bring-up
+`/ar8030soc/bb_only.sh`. Another system needs its own version of those few places (`docs/PORTING.md`).
+
+## 1. In an fpvOS build
+
+fpvOS (https://github.com/gehee/fpvOS, branch `main`, GPL-3.0) is a Buildroot external tree (`br-external/`, name
+`FPVOS`) whose `external.mk` already includes every `package/*/*.mk`; its board defconfigs choose the packages.
+kestrel-gnd is its own repository, built at the commit `br-external/package/kestrel/kestrel.mk` pins
+(`KESTREL_PIN`); a change on screen is a pull request to kestrel-gnd, then a one-line pin move in fpvOS (fpvOS's
+`CONTRIBUTING.md`). Adding the package takes one directory and two lines (`fpvos-pr.sh` does exactly this, as two
+commits):
+
+1. Copy `packaging/buildroot/analogascention/` to `br-external/package/analogascention/`.
+2. In `br-external/Config.in`, next to the other `source` lines:
+
+   ```
+   source "$BR2_EXTERNAL_FPVOS_PATH/package/analogascention/Config.in"
+   ```
+
+3. In `br-external/configs/ascentvrxpro_defconfig`:
+
+   ```
+   BR2_PACKAGE_ANALOGASCENTION=y
+   ```
+
+The VRX Pro's defconfig already has `BR2_PACKAGE_ROCKCHIP_MPP=y`, so the receiver is built with recording and
+playback (linked against `librockchip_mpp.so.1`); without MPP it is built static, without them.
+
+### Where the source comes from
+
+The package downloads two assets of the release `v0.1.0` of https://github.com/abdukir/AnalogAscention: the
+source (`analogascention-0.1.0.tar.gz`, made by `git archive`) and the radio image (`analogascention.img`; it is not
+in git because it is built with Open8030's own RISC-V toolchain, see `firmware/README.md`), both checked against
+`analogascention.hash`. A later release changes the version line and the hash file only.
+
+Until that release exists (and the repository is public), the tarball has no hash yet: `analogascention.mk` lets it
+through (`BR_NO_CHECK_HASH_FOR`, removed at release, `docs/RELEASING.md`), and nothing can be downloaded. Build a
+local checkout instead:
+
+```sh
+cd /path/to/AnalogAscention && firmware/build.sh      # the radio image, into firmware/
+# in the Buildroot output directory (or the file BR2_PACKAGE_OVERRIDE_FILE names):
+echo 'ANALOGASCENTION_OVERRIDE_SRCDIR = /path/to/AnalogAscention' >> local.mk
+```
+
+The install step stops with a message if the checkout has no `firmware/analogascention.img`.
+
+### In any other Buildroot system
+
+A `BR2_EXTERNAL` of its own does it, three small files next to `package/analogascention/`:
+
+```
+external.desc:  name: ANALOGASCENTION
+Config.in:      source "$BR2_EXTERNAL_ANALOGASCENTION_PATH/package/analogascention/Config.in"
+external.mk:    include $(sort $(wildcard $(BR2_EXTERNAL_ANALOGASCENTION_PATH)/package/*/*.mk))
+```
+
+then `make BR2_EXTERNAL=/path/to/that/dir menuconfig` (External options > analogascention). The control and init
+scripts still assume fpvOS's init scripts.
+
+### What the package installs
+
+| Path | From |
+|---|---|
+| `/usr/bin/analogascention` | the reference application (`make`, board file `BR2_PACKAGE_ANALOGASCENTION_BOARD`, default `ascent_vrx_pro`) |
+| `/usr/sbin/analogascention-ctl` | `packaging/fpvos/analogascention-ctl` |
+| `/etc/init.d/S75analogascention` | `packaging/fpvos/S75analogascention` (with BusyBox or SysV init) |
+| `/lib/firmware/analogascention.img` | the radio image (source tree, or the release asset) |
+
+No radio config: it is made on the box at each start (section 5); its source,
+`/lib/firmware/bb_config_gnd_open8030.json`, comes with fpvOS's `open8030` package.
+
+`LICENSE` is GPL-3.0-or-later, `LICENSE_FILES` is `LICENSE` (checked by `legal-info`).
+
+### What has been checked
+
+With Buildroot 2025.11.3 (the version fpvOS pins), Bootlin's aarch64 glibc toolchain, Cortex-A55, BusyBox init;
+only this package and what it depends on were built (`make analogascention`), not a whole image (2026-11-26):
+
+| Build | Result |
+|---|---|
+| fpvOS's `analogascention` branch (made by `fpvos-pr.sh` from fpvOS `35d3ab6`, 2026-11-27), with MPP, local checkout; and `make ascentvrxpro_defconfig` there | builds `libdrm`, `rockchip-mpp`, then the receiver: dynamic, `NEEDED librockchip_mpp.so.1`; the four files installed, no radio config |
+| in an external tree of its own, without MPP, local checkout (`ANALOGASCENTION_OVERRIDE_SRCDIR`) | builds; static aarch64 binary; the four files installed; image SHA-256 as built (`04095dd7...` then; the current image is `bec5f9a9...`, see the download row) |
+| in its own external tree next to fpvOS's (for `rockchip-mpp`), with MPP | as the first row; built with `-DAA_DVR -I.../staging/usr/include/rockchip` |
+| download (a local web server standing in for the release: both assets fetched from `ANALOGASCENTION_SITE`) | the image's hash is checked (`analogascention.img: OK`), the tarball is let through; builds and installs as above; licence files hashed by `legal-info` |
+| `utils/check-package` | no findings besides "file does not need to be executable" (the copies came from a Windows drive) |
+| `make analogascention-legal-info` | `GPL-3.0-or-later`, `LICENSE` hash checked |
+
+Not checked: a complete fpvOS image built with the package (its own toolchain, kernel and the rest), and that
+image on a box. (fpvOS's checkout on Windows has CRLF line ends, which Buildroot rejects in `external.desc`; the
+copy used here had them converted. A checkout on Linux has none.)
+
+## 2. Onto a card that is already running
+
+Copy the four files to the box (`build/analogascention`, `packaging/fpvos/analogascention-ctl`,
+`packaging/fpvos/S75analogascention`, `firmware/analogascention.img`) next to `install-addon.sh`, or the whole
+repository after `make` and `firmware/build.sh`, then on the box:
+
+```sh
+sh install-addon.sh              # into /usr/bin, /usr/sbin, /etc/init.d, /lib/firmware; checks the radio config
+sh install-addon.sh remove       # takes it all away again (the receiver's settings stay)
+```
+
+It refuses while the analog receiver runs, and writes each file under a temporary name first, so a full card or a
+pulled cable leaves the old file rather than half a new one.
+
+## 3. The launcher row in kestrel-gnd
+
+`kestrel-gnd-analog-receiver-row.patch` (one commit, against kestrel-gnd `e3abff56`, the commit fpvOS pins on
+2026-11-27; 39 added lines in four files; rebased from `3bd50d1`, where it had item id 17, which Link Profile has
+taken since: now 18) adds one action row, RADIO > Analog Receiver, right after VRX Radio Firmware, linked or not. The row is
+listed only when `/usr/sbin/analogascention-ctl` is installed (checked once per kestrel-gnd start). Enter runs
+
+```sh
+setsid /usr/sbin/analogascention-ctl start </dev/null >/dev/null 2>&1 &
+```
+
+through kestrel's own `run_shell` (no descriptors handed down, no signal blocked), and does not wait for it: the
+script stops kestrel-gnd itself (`S70kestrel stop`, SIGINT and after 6 s SIGKILL), so it must outlive kestrel-gnd,
+and kestrel-gnd must not be sitting in a wait under its menu lock when the SIGINT comes. Like DVR > Format, the row
+refuses while the aircraft is armed ("DISARM FIRST") and while recording ("STOP RECORDING FIRST"); otherwise the
+row says STARTING until kestrel-gnd is stopped.
+
+Where it goes: a pull request to kestrel-gnd (`PR-kestrel.md`), as fpvOS's rules ask for anything on screen;
+fpvOS then takes it by moving its pin. For a test image before that: `git am` it in a kestrel-gnd checkout and
+build fpvOS with `KESTREL_OVERRIDE_SRCDIR` pointing there (`BOX-TESTS.md`).
+
+Checked: it applies to `e3abff56`, and the two changed source files compile (`g++ -std=c++17 -fsyntax-only -Wall`,
+on a PC, without warnings from the new lines). Not checked: a build for the box, the row on screen, Enter on the
+box. If `analogascention-ctl start` fails before it touches HD (a missing file), kestrel-gnd keeps running and the
+row keeps saying STARTING; the reason is in what `analogascention-ctl start` prints when run by hand. The patch
+does not touch kestrel's other menu front end (`hud/lvgl`).
+
+## 4. Start-up mode
+
+The receiver's menu has SYSTEM > Start-up: ALWAYS HD (the default) or REMEMBER, kept as `startup: 0` / `startup: 1`
+in `/etc/analogascention.conf`. `analogascention-ctl` keeps a marker, `/etc/analogascention.mode` (one line,
+`analog`): written once analog mode has come up (to a temporary file, then renamed over the marker, then `sync`),
+removed by `stop`. A power cut while in analog mode leaves it there; leaving analog mode removes it.
+
+`S75analogascention` runs after `S60ar8030` (radio bring-up, in the background) and `S70kestrel` (which waits for
+the radio in the background). With `startup: 1` and the marker present, it removes the marker and starts
+`analogascention-ctl start` in the background; otherwise it does nothing and the box comes up in HD as always. Its
+`stop` does nothing, so an orderly reboot keeps the mode in use.
+
+Why it cannot leave the box without HD:
+
+- No receiver, image, config or bring-up script: `start` notices before it touches HD and stays in HD.
+- The radio does not come up with the analog image (`bb_only.sh` fails, or the driver reports another image):
+  `start` goes back to HD at once.
+- The receiver dies three times within 10 s each: the supervisor goes back to HD.
+- The marker is taken away before the switch and written again only after the radio is up with the analog image,
+  so a boot that dies in analog mode (power cut, hang during the switch) is followed by a boot in HD.
+- Not covered: a receiver that runs but shows nothing usable (no display, keys not working). Then the box would
+  come up in analog mode again at the next boot. The ways out: the receiver's SYSTEM > Back to HD if its menu
+  can be seen; over ssh, `analogascention-ctl stop`; or, with the card in a PC, deleting `/etc/analogascention.mode`
+  (or setting `startup: 0` in `/etc/analogascention.conf`) on its root partition.
+
+The time to a picture at boot: HD's radio bring-up runs first (S60), `bb_only.sh` makes the analog one wait for it
+(a lock), then loads the analog image, so expect it later than HD's. Not measured.
+
+## 5. What analogascention-ctl does
+
+`start`, as one locked step (a `stop` during a `start` waits for it):
+
+1. Checks the files and makes the radio config (below); a missing file or a config that cannot be made stops it
+   here, with HD untouched and the reason in its output and in `/var/log/analogascention.log`.
+2. Stops kestrel-gnd (`S70kestrel stop`) and the splash (`S12splash stop`), and waits for kestrel-gnd to be gone
+   (the radio's driver can only be reloaded once nothing holds it).
+3. Saves the firmware loader's extra directory (`/sys/module/firmware_class/parameters/path`) and sets it to
+   `/run/analogascention/fw`.
+4. Runs `BB_FW=analogascention.img BB_CFG=analogascention.json /ar8030soc/bb_only.sh` and checks that the driver now
+   holds that image; if not, back to HD.
+5. Saves and sets the CPU governors (`performance`) and the interrupt affinities: the radio's USB (`ehci_hcd:usb1`,
+   `dwc3`) to core 3; the memory card, 2D engine and video codec (`dw-mci`, `rga2`, `rkvenc`, `rkvdec`, `vepu`,
+   `vdpu`) to core 1. Each value is saved once, before it is first changed, so a second `start` cannot record
+   `performance` as the original.
+6. Starts the supervisor (in a session of its own, without the lock), which runs the receiver and restarts it.
+7. Writes the start-up marker.
+
+`stop` stops the supervisor and then the receiver (SIGTERM, after 3 s SIGKILL, and waits until it is gone), writes
+back every saved governor, interrupt affinity and the firmware path, removes the saved state, the made config and
+the marker, then
+`S60ar8030 restart` (the normal radio firmware, as at boot) and `S70kestrel start`.
+
+### The radio config
+
+The radio driver uploads a JSON config with the image. Its content is the radio vendor's, so it is not shipped
+(`docs/THIRD_PARTY.md`): `start` makes it each time from the box's own HD config,
+`/lib/firmware/bb_config_gnd_open8030.json` (fpvOS's), into `/run/analogascention/fw/analogascention.json`:
+
+- The one `"freq"` list (the channel catalogue, perhaps over many lines) becomes `[5737000]`, the frequency the
+  receiver starts on (5740 MHz less its 3 MHz LO offset; it retunes by itself afterwards). Nothing else is changed.
+  BusyBox `awk`, `sed`, `tr`, `grep` and `wc` are all it needs (fpvOS has `jq`, but this does not rely on it).
+- It refuses, and the box stays in HD, when the file is missing or empty, has no `"freq"` or more than one, or its
+  `"freq"` is not a list of numbers (a cut-off file, strings in the list).
+- Then it checks the result independently of how it was made: with all whitespace removed from both files and both
+  lists emptied, the two must be the same text, and the new list must be exactly `[5737000]`; and it must fit the
+  16 KiB the radio image keeps for its config. Otherwise it refuses too.
+- The kernel's firmware loader looks for both names (`request_firmware` in the arlink driver) first in its one extra
+  directory, then in `/lib/firmware`; so `/run/analogascention/fw` holds the made config and, if the image is not in
+  `/lib/firmware` (`AA_FWDIR`), a link to it. `stop` removes the directory and puts the loader's directory back.
+
+`analogascention-ctl config` makes it and says whether that works (`install-addon.sh` asks it after installing);
+`analogascention-ctl config FILE` keeps the result in FILE.
+
+Checked on a PC with BusyBox 1.36 against the copy of fpvOS 2026.10.beta4's file taken from the box on 2026-11-24:
+the result is the same JSON as the config used on the box until now (the former `firmware/analogascention.json`),
+and so are the results from that file written again on one line, with indent 2, and with tabs and CRLF line ends;
+written with indent 4 it is refused as larger than 16 KiB (as it would be for HD); copies with two `"freq"`, none,
+a string for it, strings in it, or cut off in the list are refused.
+
+For development, `AA_CFG=<name>` uses a ready-made config `<name>` from `AA_FWDIR` instead (as before: the
+loader's directory is then `AA_FWDIR`), and `AA_CFG_SRC` names another HD config to start from.
+
+Both run in a session of their own (`setsid`), with stdin, stdout and stderr not the caller's; the caller waits for
+the result and gets its output and exit status. That is what lets the receiver's menu run `stop` (which kills the
+receiver), and kestrel-gnd's row run `start` (which stops kestrel-gnd): the caller dying halfway cannot leave the
+box half switched, and nothing started from the script (the receiver, kestrel-gnd, the radio bring-up) holds the
+script's lock or the caller's terminal.
+
+State lives in `/run/analogascention` (`/run` is a tmpfs in Buildroot's init skeleton, so a power cut or reboot
+clears it; a stale pid file is never trusted: a pid counts only if its command line still is the receiver's or the
+supervisor's). Logs: `/var/log/analogascention.log` (the receiver; `.prev` the run before),
+`/var/log/ar8030-boot.log` (the radio bring-up), `/var/log/analogascention-boot.log` (the start at boot).
+
+## 6. Tests
+
+`bash packaging/fpvos/desktest.sh ash` (and `dash`) runs the three scripts on a PC against a fake fpvOS: fake
+sysfs, interrupt files and init scripts, a fake radio bring-up and a fake receiver, all in a temporary directory.
+It needs `busybox`, `flock` and `pgrep`. 21 scenarios, 208 checks; on 2026-11-26 all passed under BusyBox 1.36
+ash and under dash, twice in a row:
+
+1. start and stop from a shell; 2. Back to HD from the receiver's own menu (`system("... &")`); 3. the same with
+the caller blocked in `system()`; 4. a receiver that dies three times; 5. a missing radio image (HD untouched);
+6. a radio that does not come up with the analog image; 7. start twice; 8. stop during a slow start; 9. the
+caller of start killed halfway; 10. stop when nothing runs; 11. stale pid files naming other processes; 12. the
+start-up script with each combination of setting and marker, with a missing image and with a missing HD config;
+13. install-addon.sh into a staging root (with and without the box's HD config; an old `analogascention.json`
+removed) and `remove`; 14. a receiver left without its supervisor; 15. an empty firmware path; 16. the radio
+config made from a made-up HD config shaped like fpvOS's (the real one is the vendor's and not in the repository),
+compared byte for byte with the expected result, and found by the fake firmware loader together with the image;
+17. the HD config missing; 18. six broken HD configs (two `"freq"`, none, a string, cut off, a string in the list,
+empty); 19. the same config on one line, and with tabs and CRLF; 20. a config maker that changes more than the
+list (caught by the check); 21. a ready-made config through `AA_CFG`.
+
+Each checks what the scripts leave behind: governors, interrupt affinities and firmware path restored, no saved
+state or made config, no supervisor, no leaked lock descriptor in the receiver, kestrel-gnd or the radio bring-up.
+Every refused start is checked to have left HD untouched and written its reason into the log.
+
+Still to be done on a box: `BOX-TESTS.md`, planned for one sitting (part A on the owner's card without a reboot,
+with `boxtest.sh` for what a script can check; part B on a second SD card with a complete fpvOS test image: the
+launcher row, the start-up mode across reboots and power cuts). Nothing of it has run on a box yet in this form.

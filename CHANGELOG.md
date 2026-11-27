@@ -1,0 +1,44 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+The first version as a project of its own, split out of the research tree it was developed in.
+
+- Receiver (`engine/`): the AR8030's sample tap streamed by an analog radio image, FM demodulation on three worker
+  threads (NEON; about 60 % of a core each), horizontal and vertical lock, NTSC colour, antenna diversity, line-locked capture, gain control, auto
+  search over 88 channels and free frequencies, retuning without reloading the radio, black-and-white snow and a
+  NO SIGNAL marker without a signal. PAL is decoded but untested.
+- Menu (`ui/`): a library with no dependencies (channel panel, banner, five tabs, settings file, themes), with its
+  own test that renders every screen.
+- Reference application (`app/`): HDMI output through two DRM planes at 59.94 Hz for NTSC (50 Hz for PAL), three
+  picture buffers committed before each vblank (no bursts of dropped or repeated fields), SIGNAL > Display LOWEST
+  DELAY and SIGNAL > Refresh Sync (the display held in step with the camera; opt-in), front keys, recording and
+  playback (H.264 in fragmented MP4 through Rockchip MPP and RGA, optional at build time), digital silence on the
+  HDMI sound output.
+- Radio image (`firmware/`): one patch against Open8030 `61f4dc7`; `build.sh` builds it from a fresh clone, Open8030's
+  pinned toolchain included, to the same bytes as the tested image (SHA-256 `04095dd7...`; with the antenna hold
+  below, `bec5f9a9...`).
+- Display mode (`app/`): chosen from the screen's own list (native size at the camera's rate, else 1080p, else 720p)
+  instead of a fixed 1280x720; SIGNAL > Resolution / Refresh rate; changed at run time without restarting the
+  receiver; hot-plug (kernel events, and the screen's identity over DDC for a re-plug the kernel missed, with a
+  re-detect through sysfs); the menu buffer at most 1920x1080, scaled up by its plane; zoom cropped for the screen's
+  shape. The display lock works in any mode (it could hold itself at a wrong camera period and never get in step: seen
+  at 1440p), at 120 Hz in flip mode too, logs and lets go when it cannot pull in, and is switched from the menu. All of
+  this display-mode work is written and tested on the PC (`make apptest`), not yet run on a box.
+- Antenna: SIGNAL > Antenna holds chain A or B (or AUTO, diversity) without restarting the stream; the radio image
+  says in its frames that it can (feature level 1), and the row is hidden with an image that cannot.
+- Quiet by default: the status line and the demodulator's debug messages only with `-v` / `AA_VERBOSE=1`; lock
+  acquired / lost is always reported. The test hooks are now `/tmp/analogascention-*` and only active with
+  `AA_DEBUG_HOOKS=1`.
+- fpvOS (`packaging/fpvos/`): `analogascention-ctl` switches between HD and analog and back (detached from its
+  caller, with a fallback to HD when the radio or the receiver fails; the radio config made on the box from the
+  box's own, so that no vendor data is shipped); `S75analogascention`, the start-up mode;
+  `install-addon.sh`; a patch for kestrel-gnd that adds RADIO > Analog Receiver; `desktest.sh`, a PC test of the
+  scripts.
+- Buildroot package (`packaging/buildroot/analogascention/`), downloading the release's source and radio image,
+  built with Buildroot 2025.11.3 inside fpvOS's tree; the fpvOS pull request's branch (`fpvos-pr.sh`) and its text,
+  the kestrel-gnd pull request's commit and text, the box tests for both (`packaging/fpvos/BOX-TESTS.md`).
+- CI (`build`: tests, static and DVR cross builds) and a release workflow that makes a draft release (off until
+  turned on); `docs/RELEASING.md`.
+
+Known gaps: see "Status" and "Limitations" in `README.md`. Tested on one Ascent VRX Pro.

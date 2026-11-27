@@ -1,0 +1,806 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention.
+// AnalogAscention engine: the radio link and the demodulator's threads (see aa_engine.h).
+// Radio: AR8030 running the analog Open8030 image (firmware/), receive only.
+// Pipeline: USB socket frames (I/Q tap samples) -> reader thread (time base, plan) -> demodulator workers ->
+//           tracking thread (line / field lock, picture lines) -> the application's callbacks.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/futex.h>
+#include <sched.h>
+#include <pthread.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#include "aa_engine.h"
+#include "arlink.h"
+#include "arlink_uapi.h"
+#include "ardsp.h"
+#include "aa_latdbg.h"
+
+#define QN 18                      // blocks that may wait (QN x BLK = ARDSP_RING_AHEAD): rides out ~10 ms hiccups
+#define BLK 8192                   // grid samples per block (a frame gives ~4600, plus up to ~2000 for a long gap before it)
+#define FS_OUT 8.4e6
+typedef struct {
+    volatile int state;                            // 0 free, 1 planned (waiting for a worker), 2 demodulated
+    int n; uint32_t seq; ardsp_v3plan_t pl; uint16_t ln[253 * 16];
+    int64_t start;                                 // where the block's samples go in the tracker's ring
+    int64_t lt[6];                                 // AA_LATDBG: read, planned, worker start / done (host ns), radio end / start stamps
+    int lt_nl;
+} block_t;
+static block_t q[QN];
+// frame sequence counters: the reader plans frame head_seq, workers claim job_seq, the tracking thread consumes tail_seq
+static volatile uint64_t head_seq, job_seq, tail_seq;
+static int n_workers = 3;
+static volatile int running = 1;
+static ardsp_t *dsp;
+static int sfd;
+static uint64_t r_frames, r_lost, r_dropped, r_bytes, r_filled, r_gaps, r_gap_us, r_antb;
+static volatile int last_ant;
+static volatile int fw_level;                      // the radio image's feature level, from the stream frames (byte 27)
+static aa_config_t cfg; static aa_sink_t sink;
+static int debug_hooks;                            // AA_DEBUG_HOOKS=1: the /tmp files below are looked for (aa_engine.h)
+
+// Wake-on-work (AA_WAKE=1; off by default, as measured in docs/LATENCY.md "Further reductions"). Without it an idle
+// worker polls the queue every 100 us and the tracking thread naps 600 us when its next block is not demodulated
+// yet: with a signal that is 0.3 ms of the 2.4 ms from capture to the picture buffer (median; the nap also makes
+// blocks pile up, so each then waits for the tracker to finish the ones before it). With it the idle threads sleep
+// on a futex and the thread that makes the work wakes exactly one: the reader a worker when it queues a frame, the
+// worker that completes the block the tracker waits for the tracker. A wake is a system call only when somebody is
+// asleep (the waiter count / flag is looked at first). The order in which blocks are demodulated and consumed is
+// the same as without it; only the timing changes (and with it, as always on the live path, the tracker state the
+// reader's plan of a frame sees: a little fresher, closer to a replay in strict sequence).
+static int wake_on_work;
+static volatile uint32_t job_word, trk_word;        // futex words: bumped by the waker
+static volatile int job_waiters, trk_waiting;
+static long futex_op(volatile uint32_t *a, int op, uint32_t v, const struct timespec *to) { return syscall(SYS_futex, a, op, v, to, NULL, 0); }
+// (Both sides follow the same pattern: the sleeper reads the futex word, says it is asleep, looks at its condition
+// again and sleeps only if the word has not moved; the waker makes the work visible, bumps the word, looks whether
+// anybody sleeps. Everything sequentially consistent, so one of the two always sees the other. The sleeps have a
+// 2 ms timeout: the loops still see `running` and do their housekeeping when no frames come.)
+static const struct timespec wake_to = {0, 2000000};
+static void work_queued(void) {                     // (reader) a block was queued: one sleeping worker, if any
+    if (!wake_on_work) return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&job_word, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&job_waiters, __ATOMIC_SEQ_CST) > 0) futex_op(&job_word, FUTEX_WAKE_PRIVATE, 1, NULL);
+}
+static void wait_for_job(void) {                    // (worker) nothing queued
+    const uint32_t w = __atomic_load_n(&job_word, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&job_waiters, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&job_seq, __ATOMIC_SEQ_CST) >= __atomic_load_n(&head_seq, __ATOMIC_SEQ_CST) && running)
+        futex_op(&job_word, FUTEX_WAIT_PRIVATE, w, &wake_to);
+    __atomic_sub_fetch(&job_waiters, 1, __ATOMIC_SEQ_CST);
+}
+static void block_done(uint64_t j) {                // (worker, or the reader for a fill block) block j is in state 2
+    if (!wake_on_work) return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&trk_waiting, __ATOMIC_SEQ_CST)) return;
+    if (j != __atomic_load_n(&tail_seq, __ATOMIC_SEQ_CST)) return;   // the tracker waits for block tail_seq only
+    __atomic_add_fetch(&trk_word, 1, __ATOMIC_SEQ_CST);
+    futex_op(&trk_word, FUTEX_WAKE_PRIVATE, 1, NULL);
+}
+static int block_ready(uint64_t t) {
+    return t < __atomic_load_n(&head_seq, __ATOMIC_SEQ_CST) && __atomic_load_n(&q[t % QN].state, __ATOMIC_SEQ_CST) == 2;
+}
+static void wait_for_block(uint64_t t) {            // (tracker) block t is not demodulated yet
+    const uint32_t w = __atomic_load_n(&trk_word, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&trk_waiting, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!block_ready(t) && running) futex_op(&trk_word, FUTEX_WAIT_PRIVATE, w, &wake_to);
+    __atomic_store_n(&trk_waiting, 0, __ATOMIC_SEQ_CST);
+}
+// AA_PMQOS=1: hold the CPU latency request at 0 us while the engine runs (/dev/cpu_dma_latency), so that a core
+// that falls idle between frames is not put into a deep idle state with a long exit (RK3568: cpu-sleep, about
+// 0.1 ms, the device tree's figure, estimated). Off by default; only matters when cores do fall idle (AA_WAKE).
+static int pmqos_fd = -1;
+
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+// radio stream mode (-m): 27 = line-locked capture with antenna diversity (the default); 17 = frames in bursts of up
+// to 8 without line sync, buffers kept in cache, chain A; 5 = one frame per pass of the radio's main loop
+static int stream_mode = 27;
+static int stream(int on) {
+    uint8_t in[12] = {0}; in[0] = on ? stream_mode : 0;
+    uint8_t o[16]; uint32_t got = 0;
+    return arlink_request(0x0c5a0045, in, 12, o, sizeof o, &got, 2000);
+}
+
+static void pin(int core) {
+    long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nc < 2 || getenv("ANALOGRX_NOPIN")) return;
+    cpu_set_t set; CPU_ZERO(&set); CPU_SET((unsigned)(core % nc), &set);
+    pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+}
+// Real-time priority for the threads that must not wait (USB reader, display flips): they share core 3 with the
+// third demod worker, which then simply gets what is left of that core.
+static void rt_prio(int prio) {
+    struct sched_param sp; memset(&sp, 0, sizeof sp); sp.sched_priority = prio;
+    if (getenv("ANALOGRX_NORT") || pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp)) return;
+}
+// USB reader thread: read a frame, copy its lines into the next block and plan it (time base, level statistics)
+static FILE *volatile rec_f; static volatile int rec_left;   // raw recording: file, frames to go
+static void *reader(void *arg) {
+    (void)arg; pin(3); rt_prio(10);
+    static uint8_t buf[16384];
+    ardsp_tb3_t tb3; memset(&tb3, 0, sizeof tb3);
+    uint32_t last_seq = 0; int have = 0;
+    while (running) {
+        ssize_t r = read(sfd, buf, sizeof buf);
+        const int64_t t_rd = aa_lat_on ? aa_lat_ns() : 0;              // (AA_LATDBG: when the frame came in)
+        if (r < 0) { if (errno == EINTR) continue; perror("read"); running = 0; break; }
+        if (r < (ssize_t)(sizeof(struct arlink_sock_rec) + 46)) continue;
+        const uint8_t *p = buf + sizeof(struct arlink_sock_rec);
+        size_t len = (size_t)r - sizeof(struct arlink_sock_rec);
+        if (memcmp(p, "AAS3", 4)) continue;                    // the analog image's frame format 3 only
+        uint32_t seq = le32(p + 4), nl = le32(p + 8);
+        if (aa_lat_on >= 2) {                                  // AA_LATDBG=2: the driver's own time of the transfer too
+            struct arlink_sock_rec sr; memcpy(&sr, buf, sizeof sr);
+            aa_lat_rec_t *lr = aa_lat_new(AA_LAT_USB);
+            if (lr) { lr->i = (int32_t)nl; lr->v[0] = (int64_t)sr.rx_ns; lr->v[1] = t_rd; lr->v[2] = seq; lr->v[3] = le32(p + 12); lr->v[4] = le32(p + 16); lr->v[5] = r; }
+        }
+        r_frames++; r_bytes += (uint64_t)r;
+        if (have && seq != last_seq + 1) r_lost += seq - last_seq - 1;
+        last_seq = seq; have = 1;
+        if (nl < 2 || nl > 253 || len < 46 + 32 * (size_t)nl) continue;
+        if (rec_f) {                                                 // raw recording on request (hook "rec", below)
+            // (before the queue test: a recording holds the stream as the radio sent it, also frames this receiver drops)
+            uint32_t hdr[8] = {0x33524141u, seq, nl, le32(p + 12), le32(p + 16), le32(p + 20), p[24] | (uint32_t)p[25] << 8 | (uint32_t)p[26] << 16, le32(p + 28)};
+            fwrite(hdr, 4, 8, rec_f); fwrite(p + 46, 32, nl, rec_f);
+            if (--rec_left <= 0) { FILE *t_ = rec_f; rec_f = NULL; fclose(t_); rename(AA_HOOK "rec.tmp", AA_HOOK "rec.bin"); }
+        }
+        uint64_t hs = head_seq;
+        // Behind (the queue is full): this frame is dropped before it touches the time base; the hole it leaves
+        // is filled with empty samples when the next frame is taken (pl.fill), so the timing stays exact.
+        if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= QN - 1) { r_dropped++; continue; }
+        block_t *b = &q[hs % QN];
+        memcpy(b->ln, p + 46, 32 * (size_t)nl);
+        tb3.mode = p[24]; tb3.ant = p[26] & 1;                       // (the receive chain this frame is from: modes 23, 25, 27)
+        r_antb += p[26] & 1; last_ant = p[26] & 1;
+        if (fw_level != p[27]) fw_level = p[27];                    // (0 from images without a feature level)
+        {   // gaps between stream frames (the radio's USB queue was full, or a request was being served)
+            static uint32_t prev_end; static int have_end;
+            const uint32_t g = le32(p + 16) - prev_end;
+            if (have_end && g > 24000u && g < 400000000u) { r_gaps++; r_gap_us += g / 400; }
+            prev_end = le32(p + 12); have_end = 1;
+        }
+        ardsp_v3plan_t pl;
+        const int bn = ardsp_v3_plan(dsp, &tb3, b->ln, (int)nl, le32(p + 12), &pl, BLK);
+        for (int left = pl.fill; left > 0 && running; ) {               // empty blocks for a hole in the stream
+            if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= QN - 1) { usleep(200); continue; }
+            block_t *g = &q[hs % QN];
+            g->n = left > BLK ? BLK : left; left -= g->n; g->seq = seq;
+            g->start = ardsp_ring_reserve(dsp, g->n);
+            memset(g->lt, 0, sizeof g->lt);
+            ardsp_ring_fill_empty(dsp, g->start, g->n);
+            __atomic_store_n(&g->state, 2, __ATOMIC_RELEASE);
+            __atomic_store_n(&head_seq, ++hs, __ATOMIC_RELEASE);
+            block_done(hs - 1);                                         // (AA_WAKE: the tracker may wait for it)
+            r_filled++;
+        }
+        if (b != &q[hs % QN]) { block_t *b2 = &q[hs % QN]; memcpy(b2->ln, b->ln, 32 * (size_t)nl); b = b2; }
+        b->pl = pl; b->n = bn;
+        b->start = b->n > 0 ? ardsp_ring_reserve(dsp, b->n) : 0;          // the worker writes straight into the ring
+        b->seq = seq;
+        if (aa_lat_on) {                                             // radio stamps as 64-bit cycle counts
+            static uint64_t hi; static uint32_t last_e;
+            const uint32_t e = le32(p + 12), s0 = le32(p + 16);
+            if (e < last_e) hi += 1ull << 32;
+            last_e = e;
+            b->lt[0] = t_rd; b->lt[1] = aa_lat_ns(); b->lt[2] = b->lt[3] = 0;
+            b->lt[4] = (int64_t)(hi | e); b->lt[5] = b->lt[4] - (int64_t)(uint32_t)(e - s0); b->lt_nl = (int)nl;
+        }
+        __atomic_store_n(&b->state, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&head_seq, hs + 1, __ATOMIC_RELEASE);
+        work_queued();                                                  // (AA_WAKE: a sleeping worker takes it)
+    }
+    return NULL;
+}
+// demod workers: FM-demodulate planned frames; any worker takes any frame
+static void *worker(void *arg) {
+    pin(1 + (int)(intptr_t)arg);
+    // ahead of everything ordinary on the box (shells, loggers, network): a worker that loses its core for a few
+    // milliseconds means dropped blocks. Not real-time: a worker may use its whole core, and the kernel stops
+    // real-time threads that do for 50 ms in every second.
+    if (!getenv("ANALOGRX_NORT")) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -20);
+    ardsp_v3scratch_t *sc = ardsp_v3_scratch_new();
+    while (running && sc) {
+        uint64_t j = __atomic_load_n(&job_seq, __ATOMIC_ACQUIRE);
+        if (j >= __atomic_load_n(&head_seq, __ATOMIC_ACQUIRE)) { if (wake_on_work) wait_for_job(); else usleep(100); continue; }
+        if (!__atomic_compare_exchange_n(&job_seq, &j, j + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        block_t *b = &q[j % QN];
+        if (aa_lat_on) b->lt[2] = aa_lat_ns();
+        if (b->n > 0) { ardsp_v3_work(sc, &b->pl, b->ln, ardsp_ring_ptr(dsp, b->start)); ardsp_ring_commit(dsp, b->start, b->n); }
+        if (aa_lat_on) b->lt[3] = aa_lat_ns();
+        __atomic_store_n(&b->state, 2, __ATOMIC_RELEASE);
+        block_done(j);                                                  // (AA_WAKE: wake the tracker if it waits for this one)
+    }
+    return NULL;
+}
+
+// receive gain hint (firmware GAIN 0x0c5a0048); returns 0 on success
+static int cur_gain = -1;
+// Sweep mode (default, needs the analog image's register write request POKE 0x0c5a004a): the radio's frame program is one
+// long measurement step (entry type 0x18 on user 13: user 11's synthesizer and receive word 0x9f8) instead of the
+// broadcast receive. No frame detection runs in it, so the sample tap never freezes; the receiver only switches off
+// for about one video line when the step restarts (every sweep_dur x 0.64 us), and the gain is fixed (0x9f8[31:24]).
+static int sweep_mode = 1, sweep_ok = 0, sweep_lock = 1; static uint32_t sweep_dur = 25912;   // one NTSC field
+static pthread_mutex_t req_mu = PTHREAD_MUTEX_INITIALIZER;      // radio requests come from two threads (gain, sweep control)
+static int poke(int flags, int n, const uint32_t *triples, uint32_t *back) {
+    uint32_t w[2 + 48], got = 0; uint8_t o[64];
+    w[0] = (uint32_t)n; w[1] = (uint32_t)flags; memcpy(w + 2, triples, 12 * (size_t)n);
+    // flags bit 1: no reply (the analog image's no-reply POKE). A reply costs the sample stream ~190 us (three video
+    // lines), so everything written while the picture runs goes out this way.
+    if (flags & 2) { pthread_mutex_lock(&req_mu); int r0 = arlink_post(0x0c5a004a, w, 8 + 12 * (uint32_t)n); pthread_mutex_unlock(&req_mu); return r0 < 0 ? r0 : 0; }
+    pthread_mutex_lock(&req_mu);
+    int r = arlink_request(0x0c5a004a, w, 8 + 12 * (uint32_t)n, o, sizeof o, &got, 2000);
+    pthread_mutex_unlock(&req_mu);
+    if (!r && back) for (int i = 0; i < n && 4 * (uint32_t)i + 4 <= got; i++) back[i] = le32(o + 4 * i);
+    return r;
+}
+static int set_gain(int hint, int flags) {
+    if (sweep_ok) {
+        const uint32_t t[3] = {0x9f8, (uint32_t)hint << 24, 0xff000000u}; uint32_t back[1] = {0};
+        int r = poke(flags & 1 ? 0 : 2, 1, t, back);                // (flags 1: the first one, with its register read back)
+        // (the automatic gain's own changes, a few a minute with a signal, only when verbose)
+        if (cfg.verbose || r || (flags & 1)) fprintf(stderr, "aa: gain hint 0x%02x (sweep step) -> %d, reg9f8=0x%08x\n", hint, r, back[0]);
+        if (!r) cur_gain = hint;
+        return r;
+    }
+    uint8_t in[8] = {(uint8_t)hint, 0, 0, 0, (uint8_t)flags, 0, 0, 0}, o[16]; uint32_t got = 0;
+    pthread_mutex_lock(&req_mu);
+    int r = arlink_request(0x0c5a0048, in, 8, o, sizeof o, &got, 2000);
+    pthread_mutex_unlock(&req_mu);
+    if (cfg.verbose || r || (flags & 1))
+        fprintf(stderr, "aa: gain hint 0x%02x flags %d -> %d, reg9e0=0x%08x e30=0x%08x e34=0x%08x\n", hint, flags, r,
+                got >= 12 ? le32(o) : 0, got >= 12 ? le32(o + 4) : 0, got >= 12 ? le32(o + 8) : 0);
+    if (!r) cur_gain = hint;
+    return r;
+}
+
+// Debug hook "req": a radio request on demand while the receiver runs. /tmp/analogascention-req holds "REQID_HEX B0 B1 ..."
+// (payload bytes, hex); the reply goes to /tmp/analogascention-rep.bin as i32 status, u32 length, bytes. The request
+// file is renamed to .done.
+static void request_if_asked(void) {
+    FILE *f = fopen(AA_HOOK "req", "r");
+    if (!f) return;
+    static uint8_t in[1024], out[8192];
+    unsigned req = 0, v; uint32_t n = 0, got = 0;
+    if (fscanf(f, "%x", &req) == 1) while (n < sizeof in && fscanf(f, "%x", &v) == 1) in[n++] = (uint8_t)v;
+    fclose(f);
+    rename(AA_HOOK "req", AA_HOOK "req.done");
+    if (!req) return;
+    pthread_mutex_lock(&req_mu);
+    int32_t r = arlink_request(req, in, n, out, sizeof out, &got, 3000);
+    pthread_mutex_unlock(&req_mu);
+    FILE *o = fopen(AA_HOOK "rep.tmp", "wb");
+    if (o) { fwrite(&r, 4, 1, o); fwrite(&got, 4, 1, o); fwrite(out, 1, got > sizeof out ? sizeof out : got, o); fclose(o); rename(AA_HOOK "rep.tmp", AA_HOOK "rep.bin"); }
+}
+
+// Debug hook "rec", raw recording while the receiver runs (the stream as the radio sends it, so with its
+// line-synchronous timing): /tmp/analogascention-rec holding the number of frames -> /tmp/analogascention-rec.bin.
+// Per frame: 8 u32 (magic "AAR3", sequence number, lines, end and start stamps in radio cycles, header word 5, stream
+// mode | burst index << 8 | receive chain << 16, header word 7), then the frame's lines of 16 u16 (a stamp and 15
+// I/Q reads); the format build/rxfile reads.
+static void record_if_asked(void) {
+    if (rec_f) return;
+    FILE *f = fopen(AA_HOOK "rec", "r");
+    if (!f) return;
+    int n = 0; if (fscanf(f, "%d", &n) != 1) n = 2600;
+    fclose(f); unlink(AA_HOOK "rec");
+    FILE *o = fopen(AA_HOOK "rec.tmp", "wb");
+    if (o) { rec_left = n > 0 && n < 40000 ? n : 2600; rec_f = o; }
+}
+
+// Automatic gain. FM has a constant envelope and the carrier-to-noise ratio does not depend on the level (measured:
+// 25 dB at amplitude 23 as at 110), so there is nothing to gain from holding a precise level, and every change
+// re-arms the receiver (a ~0.2 ms hole in the samples). So: a wide dead band and patience. Lower the gain when
+// samples clip or the amplitude stays above 95 for 0.15 s; raise it only when the amplitude stays under 18 for
+// 0.5 s; either way go straight to amplitude ~45 (1 hint step ~ 1.2 dB) and then leave it alone for 0.5 s.
+// Manual: -g HINT, the menu, or (debug hook "gain") a file /tmp/analogascention-gain holding HINT (0..127); -1 or no
+// file = automatic.
+static int fixed_gain = -1, agc_hint = 0x3c;
+static void *agc(void *arg) {
+    (void)arg; pin(3);
+    set_gain(fixed_gain >= 0 ? fixed_gain : agc_hint, 1);
+    int hi_n = 0, lo_n = 0;
+    while (running) {
+        usleep(50000);
+        if (cfg.poll) cfg.poll(cfg.user);
+        int manual = fixed_gain;
+        FILE *gf = NULL;
+        if (debug_hooks) { request_if_asked(); record_if_asked(); gf = fopen(AA_HOOK "gain", "r"); }
+        if (gf) { char ln[64]; if (fgets(ln, sizeof ln, gf)) { long g = strtol(ln, NULL, 0); if (g >= 0 && g <= 127) manual = (int)g; } fclose(gf); }
+        if (manual >= 0) { if (manual != cur_gain) set_gain(manual, 1); agc_hint = manual; hi_n = lo_n = 0; continue; }
+        ardsp_stats_t st; ardsp_stats(dsp, &st);
+        if (sweep_ok) {
+            // Sweep mode: the receiver has no gain control of its own any more (the amplitude follows the received
+            // level: 7 .. 64 while somebody walks about the room), and a change costs nothing: it is written without
+            // a reply and takes effect at the next restart, in the vertical blanking. So follow the level: outside
+            // 22 .. 100 (or clipping) for 100 ms, straight to ~55 (1.05 dB per count), then 150 ms to see the result.
+            // (A narrower band, 30 .. 90, made it hunt: 280 changes in 3 minutes with the two receive chains a few dB
+            // apart and somebody moving. FM does not care about the level as long as it neither clips nor vanishes.)
+            hi_n = (st.clip_pct > 1 || st.amp > 100) ? hi_n + 1 : 0;
+            lo_n = (st.amp < 22) ? lo_n + 1 : 0;
+            if (hi_n < 2 && lo_n < 2) continue;
+            double amp = st.amp > 1 ? st.amp : 1;
+            int step = (int)lrint(20 * log10(55.0 / amp) / 1.05);
+            if (hi_n >= 2 && st.clip_pct > 10 && step > -10) step = -10;
+            if (step > 14) step = 14;
+            if (step < -16) step = -16;
+            int nh = agc_hint + step; if (nh < 0) nh = 0; if (nh > 127) nh = 127;
+            if (nh != cur_gain) { set_gain(nh, 0); agc_hint = nh; }
+            hi_n = lo_n = 0;
+            usleep(150000);
+            continue;
+        }
+        hi_n = (st.clip_pct > 2 || st.amp > 95) ? hi_n + 1 : 0;
+        lo_n = (st.amp < 18) ? lo_n + 1 : 0;
+        if (hi_n < 3 && lo_n < 10) continue;
+        double amp = st.amp > 1 ? st.amp : 1;
+        int step = (int)lrint(20 * log10(45.0 / amp) / 1.2);
+        if (hi_n >= 3 && st.clip_pct > 10 && step > -10) step = -10;       // heavy clipping hides the true level
+        if (step > 12) step = 12;
+        if (step < -16) step = -16;
+        int nh = agc_hint + step; if (nh < 0) nh = 0; if (nh > 127) nh = 127;
+        if (nh != cur_gain) { set_gain(nh, 1); agc_hint = nh; }
+        hi_n = lo_n = 0;
+        usleep(500000);
+    }
+    return NULL;
+}
+
+// Line-synchronous capture (stream mode 27 of the analog image). The radio's capture loop has to pause:
+// ~2 us once per video line to write its buffer back, ~6 us between USB frames, ~14 us for its main loop. Told
+// where the video's sync pulses are, it takes those pauses inside the blanking: per line from 2.2 us after the
+// sync's leading edge (the edge and the first half of the tip stay intact for the horizontal lock; the pause ends
+// before the picture starts at 9 us), the frame end from 0.8 us before the edge, the main loop once per field at
+// field line 10. Sent a few times a second, without reply; times are the radio's cycle counter (low 32 bits).
+// The same message holds the receive chain to use (word 7 bits 24..25: 0 = antenna diversity, 1 = chain A, 2 =
+// chain B), for an image whose frames say it understands that (feature level >= 1 in header byte 27; an older
+// image ignores those bits anyway). A change goes out within 0.2 s and leaves the stream running: no restart, no
+// reply.
+static volatile int lsync_sent, ant_want;
+static void *lsyncctl(void *arg) {
+    (void)arg; pin(3);
+    const double at_us = getenv("AA_LSYNC_AT") ? atof(getenv("AA_LSYNC_AT")) : 2.2, lead_us = getenv("AA_LSYNC_LEAD") ? atof(getenv("AA_LSYNC_LEAD")) : 1.05;
+    const int nlines = getenv("AA_LSYNC_N") ? atoi(getenv("AA_LSYNC_N")) : 6;
+    int last = 0; uint32_t ant_sent = 0; double t_prev = 0;
+    uint32_t prev[8] = {0, 0, 0, 0, 0xffffffffu, 0, 0, 0xffffu};   // the last message (before the first: values the radio ignores)
+    while (running) {
+        usleep(200000);
+        const uint32_t ant = fw_level >= 1 ? (uint32_t)ant_want & 3u : 0u;
+        double t, per; int fl, pal; const int n = ardsp_line_timing(dsp, &t, &per, &fl, &pal);
+        if (!n || n == last || per < 20000 || per > 32000) {
+            if (ant != ant_sent) {
+                // Only the chain changed (no new line timing: no signal, or none yet). The last message again with
+                // the new chain, without its line timing (period 0 is ignored); its field moment only while it is
+                // recent: the radio moves a field moment forward by whole fields, and its 32-bit cycle counter
+                // wraps every 10.7 s. (A field moment of 0 switches the radio's field moment off, as before the
+                // first message.)
+                uint32_t w[8]; memcpy(w, prev, sizeof w);
+                w[0] = w[1] = w[2] = w[3] = 0;
+                if (now_s() - t_prev > 4.0) w[5] = w[6] = 0;
+                w[7] = (w[7] & 0x00ffffffu) | ant << 24;
+                pthread_mutex_lock(&req_mu); arlink_post(0x0c5a004b, w, 32); pthread_mutex_unlock(&req_mu);
+                ant_sent = ant; lsync_sent++;
+            }
+            continue;
+        }
+        last = n;
+        // (the tracked line start sits about one output sample, 48 cycles, after the sync's leading edge)
+        const double edge = t - 48.0, tl = edge + at_us * 400.0;
+        uint32_t w[8] = {0};
+        w[0] = (uint32_t)(uint64_t)llround(tl); w[1] = (uint32_t)floor(per); w[2] = (uint32_t)((per - floor(per)) * 65536.0); w[3] = (uint32_t)nlines;
+        // (line-locked sampling, LSYNC word 7: the image's pauses end on a lattice of stream lines, so the frame end
+        // needs no lead: it starts at the same moment as a per-line pause. AA_LSYNC_LAT=0: off, as before.)
+        const int lat = getenv("AA_LSYNC_LAT") ? atoi(getenv("AA_LSYNC_LAT")) : 697, latoff = getenv("AA_LSYNC_OFF") ? atoi(getenv("AA_LSYNC_OFF")) : 30;
+        w[4] = (uint32_t)((lat && !getenv("AA_LSYNC_LEAD") ? 0.0 : lead_us) * 400.0);
+        w[7] = (uint32_t)lat | (uint32_t)(latoff & 0xff) << 16 | ant << 24;
+        if (fl >= 0) {                                             // the main loop's moment: field line 10 of a coming field
+            const double flines = pal ? 312.5 : 262.5; double dl = 10.0 - (double)fl; while (dl < 0) dl += flines;
+            w[5] = (uint32_t)(uint64_t)llround(edge + dl * per); w[6] = (uint32_t)llround(flines * per);
+        }
+        pthread_mutex_lock(&req_mu); arlink_post(0x0c5a004b, w, 32); pthread_mutex_unlock(&req_mu);
+        memcpy(prev, w, sizeof prev); t_prev = now_s(); ant_sent = ant;
+        lsync_sent++;
+    }
+    return NULL;
+}
+
+// Sweep mode: where the receiver switches off. The measurement step restarts every (duration register x 0.6409 us +
+// 76.4 us), exactly (+-1 us, the radio's crystal), and for ~1 line there is no signal. With the duration at one field
+// the hole stands still in the picture, and it is parked in the vertical blanking (field lines 12.5 .. 17.5: the
+// equalising and broad pulses end at 9, the picture starts at 20). The register counts in steps of 0.64 us per field
+// (38 ppm), so the hole drifts by up to 0.3 line per second; when it reaches the edge of that band the duration is
+// changed by one count and it drifts back. A register write costs a 0.19 ms gap in the sample stream (3 lines,
+// somewhere in the picture), so there must be few: one every 10 s or more once the hole is parked.
+#define NLC "\n"
+static volatile float sweep_err; static volatile int sweep_pokes, sweep_holes, sweep_cur;
+static void *sweepctl(void *arg) {
+    (void)arg; pin(3);
+    const double tick = 0.6409, ovh = 76.4, lpt_n = 63.5556 / tick, lpt_p = 64.0 / tick;   // ticks per line of drift per field
+    const double target = getenv("AA_HOLELINE") ? atof(getenv("AA_HOLELINE")) : 14.5, half = getenv("AA_HOLEHALF") ? atof(getenv("AA_HOLEHALF")) : 2.5, hard = half + 1.0;
+    int last = 0, pal_cur = -1, n = 0; double fl0 = 0, pos0 = 0; uint32_t cur = sweep_dur; sweep_cur = (int)cur;
+    float flp = -1e9f; double dstar = 0; int dstar_n = 0;
+    while (running) {
+        usleep(4000);
+        float fl; int valid, pal; double pos; int c = ardsp_hole(dsp, &fl, &valid, &pal, &pos);
+        if (c == last) continue;
+        last = c; sweep_holes = c;
+        const double field_us = pal ? 20000.0 : 16683.33, flines = pal ? 312.5 : 262.5, lpt = pal ? lpt_p : lpt_n;
+        if (pal != pal_cur) {                                       // standard known or changed: the nominal length
+            pal_cur = pal; n = 0;
+            const uint32_t nd = (uint32_t)lrint((field_us - ovh) / tick);
+            if (nd != cur) { const uint32_t t[3] = {0x980, nd, 0xffff}; if (!poke(2, 1, t, NULL)) { cur = nd; sweep_cur = (int)cur; sweep_pokes++; } }
+            continue;
+        }
+        if (!valid) { n = 0; flp = -1e9f; continue; }
+        // (successive fields are 262 and 263 lines long, the holes 262.5 lines apart: the place alternates by half a
+        // line. The mean of two successive holes is used.)
+        { const float f1 = fl; if (fabsf(fl - flp) > 2.0f) { flp = f1; continue; } fl = 0.5f * (fl + flp); flp = f1; }
+        double err = fl - target; if (err > flines / 2) err -= flines;
+        sweep_err = (float)err;
+        if (n == 0) { fl0 = fl; pos0 = pos; n = 1; continue; }
+        const double fields = (pos - pos0) / FS_OUT * 1e6 / field_us;                  // since the first hole of this window
+        n++;
+        if (fields < 20) continue;                                                   // (also: at most 3 writes a second)
+        if (fabs(err) <= half) continue;                                             // parked: leave it alone
+        // The length that would not drift (dstar, a fraction of a count): from the drift over a long window only
+        // (the place of one hole is known to ~0.1 line; 150 fields give the drift to a tenth of a count).
+        double dfl = fl - fl0; if (dfl > flines / 2) dfl -= flines; if (dfl < -flines / 2) dfl += flines;
+        const double v = dfl / fields;
+        if (dstar == 0) dstar = (field_us - ovh) / tick;
+        if (fields >= 150 && fabs(v) < 0.2) { const double m = (double)cur - v * lpt; dstar = dstar_n++ ? 0.5 * (dstar + m) : m; }
+        double want;
+        if (fabs(err) > 4.5) {                                                       // far away: walk there, up to 1.5 lines per field
+            double vd = -err / 20.0; if (vd > 1.5) vd = 1.5; if (vd < -1.5) vd = -1.5;
+            want = dstar + vd * lpt;
+        } else {
+            // the count that drifts back; or, while there is still room (up to `hard`), the nearest one if its drift
+            // is next to nothing either way (it may stay there for minutes)
+            const double near_ = floor(dstar + 0.5);
+            want = err > 0 ? floor(dstar - 0.03) : ceil(dstar + 0.03);
+            if (fabs(err) <= hard) {
+                if (((double)cur - dstar) * err < 0 && fabs((double)cur - dstar) < 1.5) want = (double)cur;   // on its way back already
+                else if (fabs(dstar - near_) < 0.15) want = near_;
+            }
+        }
+        const uint32_t nd = (uint32_t)lrint(want);
+        if (nd != cur && nd > 1000 && nd < 0xfff0) {
+            const uint32_t t[3] = {0x980, nd, 0xffff};
+            if (!poke(2, 1, t, NULL)) {
+                if (getenv("AA_HOLEDBG")) fprintf(stderr, "sweep: hole at line %.2f (%+.2f), drift %+.4f lines/field over %.0f fields at %u, no drift at %.2f -> %u" NLC, fl, err, v, fields, cur, dstar, nd);
+                cur = nd; sweep_cur = (int)cur; sweep_pokes++;
+            }
+            n = 0;                                                                   // a new window with the new length
+        }
+    }
+    return NULL;
+}
+
+// ---- tuning --------------------------------------------------------------------------------------------------
+// The measurement-step receive (sweep mode) takes its synthesizer word from user 11, BB+0x90a: control byte, integer
+// low byte, 24-bit fraction; frequency = (integer + fraction / 2^24) x 20 MHz, bit 8 of the integer in the control
+// byte. Rewritten while the stream runs (no reply, no reload): the next sweep step, at most one field later, is on
+// the new frequency. The LO sits 3 MHz below the channel (the receiver has a notch at its LO; the sync tip then lies
+// about 1 MHz above it).
+static volatile int cur_khz = 5740000; static int lo_off_khz = -3000;
+static int rx_tune(int khz) {
+    if (khz < 4900000 || khz > 6100000) return -1;
+    const uint64_t n = (uint64_t)(khz + lo_off_khz) * 16777216ull / 20000ull;
+    const uint32_t ip = (uint32_t)(n >> 24), fr = (uint32_t)(n & 0xffffffu), ctrl = (ip >> 8) & 1;
+    const uint32_t t[6] = {0x908, ctrl << 16 | (ip & 255u) << 24, 0xffff0000u,
+                           0x90c, ((fr >> 16) & 255u) | ((fr >> 8) & 255u) << 8 | (fr & 255u) << 16, 0x00ffffffu};
+    const int r = poke(2, 2, t, NULL);
+    cur_khz = khz;
+    ardsp_retune(dsp);                                       // levels, line lock and vertical lock start afresh
+    return r;
+}
+
+static unsigned now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (unsigned)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u); }
+// ---- auto search ---------------------------------------------------------------------------------------------
+// Pass 1, every channel of the table: tune, wait 60 ms (the new frequency is taken at the next sweep step, at most a
+// field later; the amplitude reading then settles in ~10 ms), note the carrier amplitude at a fixed gain. Pass 2,
+// the strongest ones that are not just the skirt of a stronger neighbour (within 12 MHz): tune with the gain control
+// back on and see whether a picture locks within 1.2 s - that is what tells an analog transmitter from WiFi or a
+// digital video link. Runs as a state machine on the menu thread's 25 ms tick.
+#define SCAN_N 88
+static int scan_n = SCAN_N;                          // channels in the list of this search
+static unsigned short scan_mhz[SCAN_N];              // the list (MHz), from aa_search_start()
+typedef struct { int idx, khz, cn_db, pal, has_picture, refined; float amp; } scan_hit_t;
+static struct {
+    volatile int active, done, idx, phase; unsigned t_next, t_lock, t_solid; int fi; float fine[17]; int old_khz, old_gain, ci;
+    float amp[SCAN_N]; unsigned char level[SCAN_N];
+    int nhit; scan_hit_t hit[8];
+} scan;
+#define SCAN_GAIN 46
+static unsigned char scan_level(float amp) {              // 0..100: 2.5 per dB above an amplitude of 5
+    const double db = 20.0 * log10((amp > 5 ? amp : 5) / 5.0);
+    return (unsigned char)(db * 2.5 > 100 ? 100 : db * 2.5);
+}
+static void scan_start(void) {
+    if (scan.active) return;
+    memset(scan.amp, 0, sizeof scan.amp); memset(scan.level, 0, sizeof scan.level);
+    scan.old_khz = cur_khz; scan.old_gain = fixed_gain; scan.nhit = 0; scan.done = 0; scan.idx = 0; scan.phase = 1;
+    fixed_gain = SCAN_GAIN;
+    rx_tune(scan_mhz[0] * 1000); scan.t_next = now_ms() + 220;         // (the gain thread needs a moment to set it)
+    scan.active = 1;
+}
+static void scan_finish(int back) {
+    fixed_gain = scan.old_gain;
+    if (back) rx_tune(scan.old_khz);
+    scan.active = 0; scan.done = 1;
+}
+static void scan_cancel(void) { if (scan.active) { scan_finish(1); scan.done = 0; } }
+static void scan_tick(unsigned now) {
+    if (!scan.active) return;
+    ardsp_stats_t st; ardsp_stats(dsp, &st);
+    if (scan.phase == 1) {
+        if ((int)(now - scan.t_next) < 0) return;
+        scan.amp[scan.idx] = (float)st.amp; scan.level[scan.idx] = scan_level((float)st.amp);
+        if (++scan.idx < scan_n) { rx_tune(scan_mhz[scan.idx] * 1000); scan.t_next = now + 60; return; }
+        // candidates: local maxima at least 6 dB above the median, strongest first, at most 6
+        float s[SCAN_N]; memcpy(s, scan.amp, sizeof s);
+        for (int i = 1; i < scan_n; i++) { float v = s[i]; int j = i; while (j > 0 && s[j - 1] > v) { s[j] = s[j - 1]; j--; } s[j] = v; }
+        const float thr = 2.0f * s[scan_n / 2];
+        unsigned char used[SCAN_N]; memset(used, 0, sizeof used);
+        while (scan.nhit < 6) {
+            int b = -1;
+            for (int i = 0; i < scan_n; i++) if (!used[i] && scan.amp[i] >= thr && (b < 0 || scan.amp[i] > scan.amp[b])) b = i;
+            if (b < 0) break;
+            for (int i = 0; i < scan_n; i++) if (abs((int)scan_mhz[i] - (int)scan_mhz[b]) <= 12) used[i] = 1;   // its skirt
+            scan.hit[scan.nhit++] = (scan_hit_t){b, scan_mhz[b] * 1000, 0, 0, 0, 0, scan.amp[b]};
+        }
+        if (!scan.nhit) { scan_finish(1); return; }
+        scan.ci = 0; scan.fi = 0; scan.phase = 3;
+        rx_tune(scan.hit[0].khz - 16000); scan.t_next = now + 60;
+        return;
+    }
+    if (scan.phase == 3) {
+        // Pass 1b, around each candidate in 2 MHz steps: where exactly is the carrier? The amplitude is the same
+        // wherever the carrier falls inside the receiver's 20 MHz filter (a transmitter on 5740 read 152 there,
+        // 157 on 5745, 112 on 5752), so the strongest table channel is often a neighbour. The filter is centred
+        // on the LO, 3 MHz below the tuned frequency: the plateau of tuned frequencies is centred 3 MHz above
+        // the carrier. Its two half-amplitude edges give the carrier to about a MHz.
+        if ((int)(now - scan.t_next) < 0) return;
+        scan_hit_t *h = &scan.hit[scan.ci];
+        scan.fine[scan.fi] = (float)st.amp;
+        if (++scan.fi < 17) { rx_tune(h->khz - 16000 + 2000 * scan.fi); scan.t_next = now + 60; return; }
+        float pk = 0; for (int i = 0; i < 17; i++) if (scan.fine[i] > pk) pk = scan.fine[i];
+        const float half = 0.5f * pk; double lo = -16, hi = 16;
+        for (int i = 0; i < 17; i++) if (scan.fine[i] >= half) { lo = i == 0 ? -16 : -16 + 2 * (i - 1) + 2.0 * (half - scan.fine[i - 1]) / (scan.fine[i] - scan.fine[i - 1]); break; }
+        for (int i = 16; i >= 0; i--) if (scan.fine[i] >= half) { hi = i == 16 ? 16 : -16 + 2 * i + 2.0 * (scan.fine[i] - half) / (scan.fine[i] - scan.fine[i + 1]); break; }
+        const int est = h->khz + (int)lrint((0.5 * (lo + hi) - 3.0) * 1000.0);
+        if (getenv("AA_SCANDBG")) fprintf(stderr, "ctl: fine pass around %d MHz: edges %+.1f .. %+.1f MHz, carrier at %.1f MHz\n", h->khz / 1000, lo, hi, est / 1000.0);
+        int b = -1;
+        for (int i = 0; i < scan_n; i++) if (b < 0 || abs((int)scan_mhz[i] * 1000 - est) < abs((int)scan_mhz[b] * 1000 - est)) b = i;
+        if (abs((int)scan_mhz[b] * 1000 - est) <= 2500) { h->idx = b; h->khz = scan_mhz[b] * 1000; }
+        else { h->idx = -1; h->khz = (est + 500) / 1000 * 1000; }                 // not a table channel: the frequency itself
+        for (int i = 0; i < scan.ci; i++) if (abs(scan.hit[i].khz - h->khz) <= 4000) h->cn_db = -1;   // the same transmitter twice
+        if (++scan.ci < scan.nhit) { scan.fi = 0; rx_tune(scan.hit[scan.ci].khz - 16000); scan.t_next = now + 60; return; }
+        { int n = 0; for (int i = 0; i < scan.nhit; i++) if (scan.hit[i].cn_db >= 0) scan.hit[n++] = scan.hit[i]; scan.nhit = n; }
+        fixed_gain = scan.old_gain;                                    // the gain control is needed to lock
+        scan.ci = 0; scan.phase = 2;
+        rx_tune(scan.hit[0].khz); scan.t_next = now + 1500; scan.t_lock = scan.t_solid = 0;
+        return;
+    }
+    // pass 2: does a picture lock on it? (solid lock: the sync edges are being measured)
+    scan_hit_t *h = &scan.hit[scan.ci];
+    const int sol = st.solid && st.lev_ok;
+    if (sol && !scan.t_solid) scan.t_solid = now | 1u;
+    if (!sol) scan.t_solid = 0;
+    const int good = scan.t_solid && (int)(now - scan.t_solid) >= 400;
+    if (!good && (int)(now - scan.t_next) < 0) return;
+    h->has_picture = good; h->cn_db = (int)lrint(st.cn_db); h->pal = st.pal;
+    if (++scan.ci < scan.nhit) { rx_tune(scan.hit[scan.ci].khz); scan.t_next = now + 1500; scan.t_lock = scan.t_solid = 0; return; }
+    // pictures first, then by signal quality
+    for (int i = 1; i < scan.nhit; i++) {
+        scan_hit_t v = scan.hit[i]; int j = i;
+        while (j > 0 && (scan.hit[j - 1].has_picture < v.has_picture || (scan.hit[j - 1].has_picture == v.has_picture && scan.hit[j - 1].cn_db < v.cn_db))) { scan.hit[j] = scan.hit[j - 1]; j--; }
+        scan.hit[j] = v;
+    }
+    scan_finish(1);
+}
+static void scan_print(void) {
+    fprintf(stderr, "aa: search %s, %d of %d\n", scan.active ? "running" : scan.done ? "done" : "idle", scan.idx, scan_n);
+    for (int i = 0; i < scan_n; i += 8) {
+        fprintf(stderr, "aa:  ");
+        for (int k = i; k < i + 8 && k < scan_n; k++) fprintf(stderr, "  %4d:%5.1f", scan_mhz[k], scan.amp[k]);
+        fprintf(stderr, "\n");
+    }
+    for (int i = 0; i < scan.nhit; i++) fprintf(stderr, "aa:   found %d MHz (list entry %d): amplitude %.0f, %s, C/N %d dB, %s\n", scan.hit[i].khz / 1000, scan.hit[i].idx,
+        scan.hit[i].amp, scan.hit[i].has_picture ? "picture" : "no picture", scan.hit[i].cn_db, scan.hit[i].pal ? "PAL" : "NTSC");
+}
+
+
+// ---- threads of the engine and its interface ---------------------------------------------------------------------
+// the search's clock: every 10 ms while a search runs
+static void *scanthread(void *arg) {
+    (void)arg; pin(3);
+    while (running) {
+        usleep(scan.active ? 10000 : 100000);
+        scan_tick(now_ms());
+    }
+    return NULL;
+}
+
+// The tracking thread: takes the demodulated blocks in order and runs the line / field tracker over them (which
+// calls the application's line and field callbacks). Core 0 to itself, real-time priority 9, uses ~75 % of it.
+static bb_host_t *g_host;
+static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, th_track;
+static int have_sweep_th, have_lsync_th;
+static void *tracker(void *arg) {
+    (void)arg; pin(0); rt_prio(9);
+    const unsigned nap_us = getenv("AA_NAP") ? (unsigned)atoi(getenv("AA_NAP")) : 600;
+    double t0 = now_s(), tl = t0, tk = t0; int was_pic = 0;
+    ardsp_stats_t prev = {0};
+    uint64_t pv_frames = 0, pv_antb = 0;           // (chain B's share since the last status line)
+    while (running) {
+        uint64_t t = tail_seq; block_t *bk = &q[t % QN];
+        // (nothing ready: a longer nap, so that a block or two are waiting afterwards. Short naps cost: at 200 us
+        // this thread spent 14% of its core entering and leaving sleep.)
+        if (t >= __atomic_load_n(&head_seq, __ATOMIC_ACQUIRE) || __atomic_load_n(&bk->state, __ATOMIC_ACQUIRE) != 2) { if (wake_on_work) wait_for_block(t); else usleep(nap_us); }
+        else {
+            const int64_t tc0 = aa_lat_on ? aa_lat_ns() : 0;
+            if (bk->n > 0) ardsp_consume(dsp, bk->start, bk->n);
+            if (aa_lat_on) {
+                aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FRAME);
+                if (lr) {
+                    lr->i = bk->n; lr->v[0] = bk->lt[0]; lr->v[1] = bk->lt[1]; lr->v[2] = bk->lt[2]; lr->v[3] = bk->lt[3]; lr->v[4] = tc0; lr->v[5] = aa_lat_ns();
+                    lr->v[6] = bk->lt[4]; lr->v[7] = bk->lt[5]; lr->v[8] = bk->start; lr->v[9] = (int64_t)bk->seq | (int64_t)bk->lt_nl << 32;
+                }
+            }
+            __atomic_store_n(&bk->state, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&tail_seq, t + 1, __ATOMIC_RELEASE);
+        }
+        double now = now_s();
+        if (now - tk >= 1.0) {                    // the picture lock, checked once a second; its changes always go out
+            tk = now;
+            ardsp_stats_t st; ardsp_stats(dsp, &st);
+            const int pic = st.solid && st.lev_ok;  // (what aa_get_status() calls locked)
+            if (pic != was_pic) {
+                if (pic) fprintf(stderr, "aa: picture locked at %.1fs, %s, C/N %.0f dB, %d MHz\n", now - t0, st.pal ? "PAL" : "NTSC", st.cn_db, cur_khz / 1000);
+                else fprintf(stderr, "aa: picture lost at %.1fs, %d MHz\n", now - t0, cur_khz / 1000);
+                was_pic = pic;
+            }
+        }
+        if (cfg.status_every_s <= 0) continue;
+        if (now - tl >= (double)cfg.status_every_s) {
+            ardsp_stats_t st; ardsp_stats(dsp, &st);
+            double dt = now - tl;
+            unsigned depth = (unsigned)(head_seq - tail_seq);
+            fprintf(stderr, "%6.1fs %s %s | %.2f MS/s, lost %llu drop %llu q %u | hsync %.0f%% fields/s %.1f (%d) line %.3f us | sync %.2f 40IRE %.2f wrap %.2f lev %d | hlost %llu vresync %llu vshift %llu | amp %.0f clip %.0f%% gain %d C/N %.0f dB burst %.2f | holes %d at %+.2f pokes %d len %d | gaps %llu (%llu us) | chain B %.0f%% | lsync %d\n",
+                    now - t0, st.locked ? "LOCK" : "----", st.pal ? "PAL " : "NTSC",
+                    (st.samples - prev.samples) / dt / 1e6, (unsigned long long)r_lost,
+                    (unsigned long long)r_dropped, depth,
+                    st.lines > prev.lines ? 100.0 * (st.hsyncs - prev.hsyncs) / (double)(st.lines - prev.lines) : 0,
+                    (st.fields - prev.fields) / dt, st.last_field_lines, st.line_us, st.sync_mhz, st.gap_mhz, st.wrap_mhz,
+                    st.lev_ok, (unsigned long long)st.hlost, (unsigned long long)st.vresync, (unsigned long long)st.vshift, st.amp, st.clip_pct, cur_gain, st.cn_db, st.burst_mhz, sweep_holes, sweep_err, sweep_pokes, sweep_cur, (unsigned long long)r_gaps, (unsigned long long)r_gap_us, r_frames > pv_frames ? 100.0 * (double)(r_antb - pv_antb) / (double)(r_frames - pv_frames) : 0.0, lsync_sent);
+            prev = st; tl = now; pv_frames = r_frames; pv_antb = r_antb;
+        }
+    }
+    return NULL;
+}
+
+void aa_config_default(aa_config_t *c) {
+    memset(c, 0, sizeof *c);
+    c->stream_mode = 27; c->sweep = 1; c->sweep_ticks = 25912; c->sweep_lock = 1; c->workers = 3; c->fixed_gain = -1;
+    c->bwcode = 4; c->lo_offset_khz = -3000; c->status_every_s = 0; c->verbose = 0;
+}
+
+int aa_start(const aa_config_t *c, const aa_sink_t *s) {
+    cfg = *c; sink = *s;
+    stream_mode = cfg.stream_mode; sweep_mode = cfg.sweep; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;
+    n_workers = cfg.workers < 1 ? 1 : cfg.workers > 4 ? 4 : cfg.workers; fixed_gain = cfg.fixed_gain; lo_off_khz = cfg.lo_offset_khz;
+    // The demodulator's debug messages: lock events, line-length and edge statistics. Without a signal they are about
+    // 40 lines (2.4 kB) a second (measured), locked about 8 (0.75 kB, from the code): only when asked for.
+    if (cfg.verbose) setenv("ARDSP_DEBUG", "1", 0);
+    debug_hooks = getenv("AA_DEBUG_HOOKS") && atoi(getenv("AA_DEBUG_HOOKS")) > 0;
+    wake_on_work = getenv("AA_WAKE") && atoi(getenv("AA_WAKE")) > 0;
+    if (getenv("AA_PMQOS") && atoi(getenv("AA_PMQOS")) > 0) {
+        const int32_t us = 0;
+        pmqos_fd = open("/dev/cpu_dma_latency", O_WRONLY | O_CLOEXEC);
+        if (pmqos_fd >= 0 && write(pmqos_fd, &us, sizeof us) != (ssize_t)sizeof us) { close(pmqos_fd); pmqos_fd = -1; }
+        fprintf(stderr, "aa: CPU latency request 0 us: %s\n", pmqos_fd >= 0 ? "held" : strerror(errno));
+    }
+    if (wake_on_work) fprintf(stderr, "aa: wake-on-work (workers and tracker sleep on futexes)\n");
+    bb_dev_list_t *list; bb_dev_handle_t *dev;
+    arlink_set_heartbeat(getenv("AA_HEARTBEAT") ? atoi(getenv("AA_HEARTBEAT")) : 0);   // its echoes cost stream time
+    if (bb_host_connect(&g_host, "127.0.0.1", 50000) < 0) return -1;
+    if (bb_dev_getlist(g_host, &list) < 1 || !(dev = bb_dev_open(list[0]))) { fprintf(stderr, "aa: no radio\n"); return -1; }
+    int a = bb_ioctl_ex(dev, 0x0b000002, NULL, NULL, 3000), b = bb_ioctl_ex(dev, 0x0b000000, NULL, NULL, 3000);
+    fprintf(stderr, "aa: radio init=%d start=%d\n", a, b);
+    struct arlink_sock_attach at = {.slot = 7, .port = 0x5a};
+    sfd = ioctl(arlink_devfd(), ARLINK_IOC_SOCK_ATTACH, &at);
+    if (sfd < 0) { perror("attach"); return -1; }
+    if (cfg.bwcode >= 0) { uint8_t in[4] = {(uint8_t)cfg.bwcode, 0, 0, 0}, o[8]; uint32_t got = 0; int r = arlink_request(0x0c5a0046, in, 4, o, sizeof o, &got, 3000); fprintf(stderr, "aa: setbw %d -> %d\n", cfg.bwcode, r); usleep(200000); }
+    {   // analog mode: stop the firmware's search/recovery receiver restarts (they freeze the sample tap)
+        uint8_t in[8] = {1, 0, 0, 0, 0, 0, 0, 0}, o[16]; uint32_t got = 0;
+        int r = arlink_request(0x0c5a0047, in, 8, o, sizeof o, &got, 3000);
+        fprintf(stderr, "aa: analog mode (hold restarts) -> %d\n", r);
+    }
+    if (sweep_mode) {
+        const uint32_t t[12] = {0x810, 0x0080183a, ~0u, 0x814, 0, ~0u, 0x870, 0xfdd, ~0u, 0x980, sweep_dur, 0xffff};
+        int r = poke(1, 4, t, NULL);
+        sweep_ok = !r;
+        fprintf(stderr, "aa: sweep-step frame program (0x%x ticks) -> %d%s\n", sweep_dur, r, r ? " (old firmware? using the broadcast receive)" : "");
+    }
+    if (sweep_ok) setenv("ARDSP_SWEEP", "1", 0);                  // colour table of that receive path
+    dsp = ardsp_new(FS_OUT, (ardsp_field_cb)sink.field, (ardsp_line_cb)sink.line, sink.user);
+    if (!dsp) return -1;
+    if (stream(1)) { fprintf(stderr, "aa: stream start failed\n"); return -1; }
+    pthread_create(&th_reader, NULL, reader, NULL);
+    for (int i = 0; i < n_workers; i++) pthread_create(&th_worker[i], NULL, worker, (void *)(intptr_t)i);
+    pthread_create(&th_agc, NULL, agc, NULL);
+    if (sweep_ok && sweep_lock) { pthread_create(&th_sweep, NULL, sweepctl, NULL); have_sweep_th = 1; }
+    if (stream_mode == 27 && !getenv("AA_NOLSYNC")) { pthread_create(&th_lsync, NULL, lsyncctl, NULL); have_lsync_th = 1; }
+    pthread_create(&th_scan, NULL, scanthread, NULL);
+    pthread_create(&th_track, NULL, tracker, NULL);
+    return 0;
+}
+
+void aa_stop(void) {
+    running = 0;
+    pthread_join(th_track, NULL);
+    stream(0);
+    pthread_join(th_reader, NULL); for (int i = 0; i < n_workers; i++) pthread_join(th_worker[i], NULL);
+    pthread_join(th_agc, NULL); pthread_join(th_scan, NULL);
+    if (have_sweep_th) pthread_join(th_sweep, NULL);
+    if (have_lsync_th) pthread_join(th_lsync, NULL);
+    bb_host_disconnect(g_host);
+    if (pmqos_fd >= 0) { close(pmqos_fd); pmqos_fd = -1; }   // (the request ends with the descriptor)
+}
+int  aa_running(void) { return running; }
+int  aa_debug_hooks(void) { return debug_hooks; }
+void aa_request_stop(void) { running = 0; }
+
+int  aa_tune(int khz) { return rx_tune(khz); }
+int  aa_tuned_khz(void) { return cur_khz; }
+void aa_set_lo_offset(int khz) { if (khz != lo_off_khz) { lo_off_khz = khz; rx_tune(cur_khz); } }
+void aa_set_gain(int gain) { fixed_gain = gain; if (scan.active) scan.old_gain = gain; }
+void aa_set_sharpness(int level) { ardsp_set_sharpness(dsp, level); }
+void aa_set_noise_reduction(int on) { ardsp_set_noise_reduction(dsp, on); }
+void aa_set_colour(int on) { ardsp_set_colour(dsp, on); }
+void aa_set_no_signal(int mode) { ardsp_set_nosignal(dsp, mode); }
+void aa_set_standard(int mode) { ardsp_set_standard(dsp, mode); }
+void aa_set_antenna(int mode) { ant_want = mode >= 0 && mode <= 2 ? mode : 0; }
+int  aa_can_force_antenna(void) { return fw_level >= 1 && have_lsync_th; }
+const uint8_t *aa_field_chroma(void) { return ardsp_field_chroma(dsp); }
+void aa_pin(int core) { pin(core); }
+void aa_rt_prio(int prio) { rt_prio(prio); }
+
+void aa_get_status(aa_status_t *o) {
+    ardsp_stats_t st; ardsp_stats(dsp, &st);
+    memset(o, 0, sizeof *o);
+    o->locked = st.solid && st.lev_ok; o->pal = st.pal; o->antenna = last_ant; o->cn_db = st.cn_db;
+    o->amplitude = st.amp; o->clip_pct = st.clip_pct; o->gain = cur_gain;
+    o->frames = r_frames; o->frames_lost = r_lost; o->blocks_dropped = r_dropped; o->lock_losses = st.hlost; o->fields = st.fields;
+}
+
+int aa_search_start(const int *khz, int n) {
+    if (scan.active || n < 1 || n > SCAN_N) return -1;
+    for (int i = 0; i < n; i++) scan_mhz[i] = (unsigned short)((khz[i] + 500) / 1000);
+    scan_n = n;
+    scan_start();
+    return 0;
+}
+void aa_search_cancel(void) { scan_cancel(); }
+void aa_search_get(aa_search_t *s) {
+    memset(s, 0, sizeof *s);
+    s->active = scan.active; s->finished = !scan.active && scan.done; s->total = scan_n;
+    s->done = scan.active ? (scan.phase == 1 ? scan.idx : scan_n) : scan.done ? scan_n : 0;
+    memcpy(s->level, scan.level, SCAN_N);
+    const int nh = scan.active ? (scan.phase == 2 ? scan.ci : 0) : scan.done ? scan.nhit : 0;      // (results appear as they are confirmed)
+    for (int i = 0; i < nh && i < 8; i++) s->hit[i] = (aa_search_hit_t){scan.hit[i].idx, scan.hit[i].khz, scan.hit[i].cn_db, scan.hit[i].pal, scan.hit[i].has_picture};
+    s->n_hits = nh < 8 ? nh : 8;
+}
+void aa_search_print(void) { scan_print(); }

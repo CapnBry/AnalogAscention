@@ -1,0 +1,76 @@
+# Tests that need the box
+
+What has to run on a real Caddx Ascent VRX Pro before the fpvOS and kestrel-gnd pull requests can say "tested":
+everything in `packaging/` so far has run on a PC only (a fake fpvOS, Buildroot builds, a compile check). Planned
+for one sitting of about two hours, owner and tester together. Two rules hold throughout: **nothing is flashed to
+the box**, and **no reboot of the owner's own card** without his explicit go. The tests that need a reboot run on
+a second SD card.
+
+## Before the sitting (on the PC)
+
+1. A second microSD card, 2 GB or more (the image is about 1.1 GB; the rest becomes the recordings partition).
+   Label it ("TEST"), so it cannot be mistaken for the owner's card.
+2. The test image: fpvOS from its `analogascention` branch (made by `packaging/fpvos/fpvos-pr.sh`), with
+   kestrel-gnd from its `analog-receiver-row` branch and AnalogAscention from this working tree:
+
+   ```sh
+   # in the fpvOS clone with the branch (git clone --recurse-submodules ..., then fpvos-pr.sh)
+   scripts/extract-ascent-vrx-pro-firmware.py          # fpvOS's vendor files, from Caddx's public stock firmware
+   mkdir -p output/ascent-vrx-pro
+   printf '%s\n' "ANALOGASCENTION_OVERRIDE_SRCDIR = /path/to/AnalogAscention" \
+                 "KESTREL_OVERRIDE_SRCDIR = /path/to/kestrel-gnd" > output/ascent-vrx-pro/local.mk
+   (cd /path/to/AnalogAscention && firmware/build.sh)   # the radio image into the source tree
+   ./build.sh                                           # about 30 GB of disk; output/ascent-vrx-pro/images/
+   ```
+
+   (`OVERRIDE_SRCDIR` because no release exists yet; with one, the package downloads it and these two lines go.)
+3. Flash the image to the second card with balenaEtcher (or `dd`, fpvOS's `docs/INSTALL.md`). The owner's card is
+   not in the reader while this happens.
+
+## Part A: the owner's own card, no reboot (about 30 minutes)
+
+AnalogAscention put on the running card with `install-addon.sh` (it writes four files to the card and removes them
+again with `install-addon.sh remove`); fpvOS itself is not changed.
+
+| # | Do | Expect |
+|---|---|---|
+| A1 | `sh install-addon.sh` (from the release's add-on bundle, or the files of this tree) | "installed", and "radio config OK: N bytes, from /lib/firmware/bb_config_gnd_open8030.json" |
+| A2 | `sh boxtest.sh 2>&1 \| tee /root/boxtest.log` (this directory) | `0 failed`. It runs start / stop, a receiver that crashes at once, and a start without an HD config, and checks radio firmware, config, firmware path, governors, interrupt affinities, marker and state after each. Watch the screen while it runs: HD picture -> analog start screen -> HD picture, three times |
+| A3 | the **generated radio config reaches the radio**: during A2's 30 s in analog mode, a camera on 5740 MHz (F4) | a picture as before; `dmesg \| grep arlink` shows the image `and analogascention.json`; the log `/var/log/analogascention.log` shows the lock. This is the first time a config made from the box's current fpvOS reaches the radio (`docs/THIRD_PARTY.md`) |
+| A4 | `analogascention-ctl start` from an ssh session, then close the ssh window | analog mode stays (the script works in a session of its own) |
+| A5 | in analog mode: SYSTEM > Back to HD, OK twice, on the screen | HD comes back; `analogascention-ctl status` says "not running" |
+| A6 | `sh install-addon.sh remove` | the four files gone; HD as before |
+
+## Part B: the second card (reboots allowed on this card only, with the owner's go)
+
+Power off, take the owner's card out (into its case, labelled), put the TEST card in, power on. Everything below
+happens on the TEST card; at the end the owner's card goes back in.
+
+| # | Do | Expect |
+|---|---|---|
+| B1 | first boot | fpvOS starts in HD as usual: kestrel-gnd's picture with the air unit; the analog mode does nothing by itself |
+| B2 | `ls -l /usr/bin/analogascention /usr/sbin/analogascention-ctl /etc/init.d/S75analogascention /lib/firmware/analogascention.img` | all four there, from the package |
+| B3 | **the launcher row**: kestrel-gnd menu, RADIO | "Analog Receiver" right after "VRX Radio Firmware" (linked and unlinked); help text shown; hint "ENTER: START" |
+| B4 | RADIO > Analog Receiver, Enter, with the air unit **armed** (props off) | "DISARM FIRST", nothing else happens |
+| B5 | the same while kestrel-gnd records | "STOP RECORDING FIRST" |
+| B6 | Enter, disarmed, not recording | "STARTING", kestrel-gnd's picture goes, the analog receiver comes up within about 20 s; `/var/log/kestrel-gnd.log` shows a clean exit |
+| B7 | SYSTEM > Back to HD | kestrel-gnd back, linked to the air unit again |
+| B8 | `sh boxtest.sh` | `0 failed` (as A2, on the packaged files) |
+| B9 | **start-up mode**: in analog mode set SYSTEM > Start-up: REMEMBER; wait 5 s (the setting is saved); power off (pull the power), power on | the box comes up in analog mode by itself (`/var/log/analogascention-boot.log` says "start-up mode REMEMBER"); time from power to picture noted |
+| B10 | SYSTEM > Back to HD; power cycle | comes up in HD (Back to HD removed the marker) |
+| B11 | REMEMBER, analog mode, `reboot` (an orderly one) | comes up in analog mode (the init script's stop keeps the marker) |
+| B12 | set Start-up: ALWAYS HD, go to analog, power cycle | comes up in HD |
+| B13 | REMEMBER, analog mode, then on ssh `mv /lib/firmware/analogascention.img /root/`; power cycle | comes up in HD; `/var/log/analogascention-boot.log` names the missing image; then `mv /root/analogascention.img /lib/firmware/` |
+| B14 | fpvOS's own functions after all this: HD link, DVR in HD, WiFi AP if used | as before |
+
+Afterwards: power off, TEST card out, the owner's card back in, power on: the owner's fpvOS as it was.
+
+## What the tests answer, for the pull requests
+
+| Question | Test |
+|---|---|
+| A complete fpvOS image with the package builds and boots | B1, B2 |
+| The launcher row on screen, its guards | B3 - B7 |
+| The start-up mode after a reboot / power cut | B9 - B13 |
+| The generated radio config reaches the radio, the picture is as before | A3 |
+| The switch and its fallbacks with the real init scripts, radio and display | A2, A4, A5, B8 |

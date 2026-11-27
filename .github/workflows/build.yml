@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# On every push and pull request: the tests that need no box, and the receiver cross-built for aarch64 with Ubuntu's
+# compiler, twice: static without recording and playback, and with them against Rockchip MPP built here from the
+# commit fpvOS pins (nothing of MPP is kept in this repository). The binaries are kept as artifacts for a week.
+# The radio image is not built here (its toolchain is a 500 MB download): release.yml does, and firmware/build.sh
+# checks it against firmware/analogascention.img.sha256.
+name: build
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross busybox
+      - name: Menu library test (also compiles the library for aarch64)
+        run: bash ui/build.sh build/ui-out
+      - name: Replay tool (x86-64)
+        run: make tools
+      - name: Display mode choice and display lock (x86-64)
+        run: make apptest
+      - name: fpvOS scripts against a fake fpvOS
+        run: |
+          bash packaging/fpvos/desktest.sh ash
+          bash packaging/fpvos/desktest.sh dash
+      - name: Shell syntax
+        run: |
+          for f in packaging/fpvos/analogascention-ctl packaging/fpvos/S75analogascention packaging/fpvos/install-addon.sh \
+                   packaging/fpvos/fpvos-pr.sh packaging/fpvos/boxtest.sh packaging/snapshot-to-png.sh; do
+            busybox ash -n "$f"; dash -n "$f"
+          done
+          bash -n firmware/build.sh
+          bash -n packaging/fpvos/desktest.sh
+      - name: No radio config or image tracked (vendor data, build output)
+        run: |
+          bad=$(git ls-files | grep -E '\.(img|json)$' || true)
+          if [ -n "$bad" ]; then echo "not to be tracked:"; echo "$bad"; exit 1; fi
+
+  static:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cross compiler
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Receiver (aarch64, static, no DVR)
+        run: make && file build/analogascention
+      - uses: actions/upload-artifact@v4
+        with:
+          name: analogascention-aarch64-static
+          path: build/analogascention
+          retention-days: 7
+
+  dvr:
+    runs-on: ubuntu-24.04
+    env:
+      # the commit fpvOS's rockchip-mpp package pins (br-external/package/rockchip-mpp/rockchip-mpp.mk)
+      MPP_COMMIT: ed377c99a733e2cdbcc457a6aa3f0fcd438a9dff
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cross compilers
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross cmake
+      - name: Rockchip MPP (headers and library to link against; not shipped)
+        run: |
+          git init -q "$RUNNER_TEMP/mpp"
+          git -C "$RUNNER_TEMP/mpp" fetch -q --depth 1 https://github.com/rockchip-linux/mpp.git "$MPP_COMMIT"
+          git -C "$RUNNER_TEMP/mpp" checkout -q FETCH_HEAD
+          printf '%s\n' 'set(CMAKE_SYSTEM_NAME Linux)' 'set(CMAKE_SYSTEM_PROCESSOR aarch64)' \
+              'set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)' 'set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)' \
+              > "$RUNNER_TEMP/aarch64.cmake"
+          cmake -S "$RUNNER_TEMP/mpp" -B "$RUNNER_TEMP/mpp-build" -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/aarch64.cmake" \
+              -DBUILD_TEST=OFF -DENABLE_SHARED=ON -DENABLE_STATIC=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/mpp-build" -j"$(nproc)"
+      - name: Receiver (aarch64, with recording and playback, linked against MPP)
+        run: |
+          make MPP_INC="$RUNNER_TEMP/mpp/inc" MPP_LIB="$RUNNER_TEMP/mpp-build/mpp"
+          file build/analogascention
+          aarch64-linux-gnu-readelf -d build/analogascention | grep NEEDED
+      - uses: actions/upload-artifact@v4
+        with:
+          name: analogascention-aarch64-dvr
+          path: build/analogascention
+          retention-days: 7

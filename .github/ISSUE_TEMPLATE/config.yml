@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: fpvOS itself (HD mode, the image, flashing)
+    url: https://github.com/gehee/fpvOS/issues
+    about: AnalogAscention runs next to fpvOS; problems with fpvOS's own HD mode belong there.
+  - name: Security
+    url: https://github.com/abdukir/AnalogAscention/security/policy
+    about: How to report a security problem privately.

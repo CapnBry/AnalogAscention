@@ -1,0 +1,132 @@
+From 21a0a5f5585d91a752310ac0f1d47ef3a59f4eb7 Mon Sep 17 00:00:00 2001
+From: PLACEHOLDER-replace-before-pushing <replace-me@example.invalid>
+Date: Fri, 27 Nov 2026 02:10:39 +0300
+Subject: [PATCH] RADIO > Analog Receiver: AnalogAscention's analog 5.8 GHz
+ receiver, when it is installed
+
+A row after VRX Radio Firmware, linked or not, listed only when
+/usr/sbin/analogascention-ctl is installed (AnalogAscention, an optional
+fpvOS package). Enter starts that script detached - setsid, through
+run_shell, not waited for - because the script stops kestrel-gnd itself
+(S70kestrel stop): waiting for it under osd_mutex would hold up the
+SIGINT until the kill -9. Like DVR > Format, not while armed and not while
+recording. The script brings kestrel-gnd back when the pilot leaves analog
+mode.
+---
+ hud/osd.hpp           |  3 +++
+ hud/osd_detail.hpp    |  9 +++++++++
+ hud/osd_keys.cpp      | 17 +++++++++++++++++
+ hud/osd_menu_rows.cpp | 10 ++++++++++
+ 4 files changed, 39 insertions(+)
+
+diff --git a/hud/osd.hpp b/hud/osd.hpp
+index 9cbac3b..35c8caa 100644
+--- a/hud/osd.hpp
++++ b/hud/osd.hpp
+@@ -414,6 +414,9 @@ class OSD : public display::VideoListener {
+         dvr::format_card::Result format_info_;
+         std::string format_result_;
+         void        format_card_enter();
++        // RADIO > Analog Receiver (kAnalogCtl): why it did not start, or that it is starting.
++        std::string analog_result_;
++        void        analog_enter();
+         // DISPLAY > Screen Mode: 0 is Auto, then the connector's modes as
+         // screen_modes() lists them. -1 until first read from screen_mode.
+         int  menu_screen_mode = -1;
+diff --git a/hud/osd_detail.hpp b/hud/osd_detail.hpp
+index eaf3352..423edeb 100644
+--- a/hud/osd_detail.hpp
++++ b/hud/osd_detail.hpp
+@@ -121,6 +121,15 @@ static const int kArFwCount = 2;
+ // errored frames.
+ static const char* kArProfileLabels[] = { "LOW LATENCY", "BALANCED", "QUALITY" };
+ static const int kArProfileCount = 3;
++// RADIO > Analog Receiver: AnalogAscention, an analog 5.8 GHz receiver that
++// runs on this VRX's own radio, when it is installed. Its control script does
++// the switch: it stops kestrel-gnd (S70kestrel stop), loads its radio image
++// into the radio's RAM, and on the way back starts kestrel-gnd again.
++inline constexpr const char* kAnalogCtl = "/usr/sbin/analogascention-ctl";
++static inline bool analog_installed() {
++    static const bool on = access(kAnalogCtl, X_OK) == 0;   // installed with the image, not while running
++    return on;
++}
+ // DISPLAY > Refresh Sync's values (display::RefreshSync::mode).
+ static inline const char *refresh_sync_label(int v) {
+     return v == 2 ? "FOLLOW" : v == 1 ? "NUDGE" : "OFF";
+diff --git a/hud/osd_keys.cpp b/hud/osd_keys.cpp
+index d364a3d..711b8d2 100644
+--- a/hud/osd_keys.cpp
++++ b/hud/osd_keys.cpp
+@@ -468,6 +468,9 @@ void OSD::handle_key(int key) {
+                             // Saved; a change restarts the radio with that config.
+                             asked_.profile = parts_.radio.set_link_profile(menu_ar_profile);
+                             break;
++                        case 18:
++                            analog_enter();
++                            break;
+                         case 9:
+                             // Bind. Parked for the RX thread - the menu runs on the
+                             // OSD thread and must never call into the baseband SDK.
+@@ -582,3 +585,17 @@ void OSD::format_card_enter() {
+     formatting_ = true;
+     printf("menu: DVR > Format Card: %s\n", started.text.c_str());
+ }
++
++// RADIO > Analog Receiver: hands the VRX to AnalogAscention's control script,
++// which stops kestrel-gnd. So it runs in a session of its own and is not
++// waited for: it has to outlive this process, and this process has to be free
++// to exit when S70kestrel tells it to (waiting here, under osd_mutex, would
++// hold that up until the kill -9). Not in the air and not while recording,
++// as Format: the picture goes, and with it the recording.
++void OSD::analog_enter() {
++    if (arm_seen_ == 1) { analog_result_ = "DISARM FIRST"; return; }
++    if (DvrRecorder::instance().is_recording()) { analog_result_ = "STOP RECORDING FIRST"; return; }
++    const std::string command = std::string("setsid ") + kAnalogCtl + " start </dev/null >/dev/null 2>&1 &";
++    analog_result_ = run_shell(command.c_str()) == 0 ? "STARTING" : "COULD NOT START";
++    printf("menu: RADIO > Analog Receiver: %s\n", analog_result_.c_str());
++}
+diff --git a/hud/osd_menu_rows.cpp b/hud/osd_menu_rows.cpp
+index 197e0ea..88c05b4 100644
+--- a/hud/osd_menu_rows.cpp
++++ b/hud/osd_menu_rows.cpp
+@@ -17,6 +17,7 @@ std::vector<std::pair<const char*, int>> OSD::ar_rf_items() const {
+         v.push_back({"Bind", 9});
+         // Also unlinked: a firmware that does not link is the time to switch.
+         v.push_back({"VRX Radio Firmware", 13});
++        if (analog_installed()) v.push_back({"Analog Receiver", 18});
+         return v;
+     }
+     // Channel opens the channel page. Channel Hop (id 7) was the other half of
+@@ -39,6 +40,7 @@ std::vector<std::pair<const char*, int>> OSD::ar_rf_items() const {
+     // below it; stock: 20 or 40, the radio restarts).
+     v.push_back({"Max Bandwidth", 11});
+     v.push_back({"VRX Radio Firmware", 13});
++    if (analog_installed()) v.push_back({"Analog Receiver", 18});
+     // Open8030 on the goggle: which of its radio configs it runs.
+     if (link_->radio_fw == 1) v.push_back({"Link Profile", 17});
+     // MCS, Bandwidth and LNA Mode were removed rather than left visible.
+@@ -168,6 +170,8 @@ void OSD::menu_action_status(int tab, int i, char* hint, size_t hcap,
+                 default: break;
+             }
+         }
++        if (i < (int)rfi.size() && rfi[i].second == 18)
++            snprintf(status, scap, "%s", analog_result_.c_str());
+     }
+ }
+ 
+@@ -628,6 +632,12 @@ std::vector<OSD::MenuItem> OSD::menu_items(int tab) const {
+                     "Each block the air radio has to send again takes the link one MCS "
+                     "lower at once, and it climbs back only after 5 s without one: steadier "
+                     "latency, less bitrate. OFF, the default: the MCS follows the signal."}); break;
++                case 18: items.push_back({it.first, 3,
++                    "Turns this VRX into an analog 5.8 GHz receiver (AnalogAscention). Back "
++                    "to HD in its menu returns here, and so does a restart unless its "
++                    "Start-up is REMEMBER. The radio's firmware is not changed: the analog "
++                    "one runs from RAM.",
++                    "ENTER: START"}); break;
+                 default: items.push_back({it.first, 1}); break;
+             }
+         }
+-- 
+2.43.0
+

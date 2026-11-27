@@ -1,0 +1,7 @@
+# LF everywhere, whatever the platform of the checkout: the scripts run on the box under BusyBox ash, and a
+# Windows checkout with core.autocrlf would otherwise give them CRLF line ends, which breaks them.
+* text=auto eol=lf
+*.png binary
+*.ttf binary
+*.img binary
+*.bin binary

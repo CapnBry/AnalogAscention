@@ -1,0 +1,486 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Desk test of analogascention-ctl, S75analogascention and install-addon.sh on a PC, against a fake fpvOS: fake
+# sysfs and interrupt files, fake init scripts (S60ar8030, S70kestrel, S12splash), a fake radio bring-up and a fake
+# receiver. The scripts under test run under BusyBox ash, as on the box (or dash: a second opinion on portability),
+# with BusyBox's applets first in PATH. Nothing outside a temporary directory is touched.
+#   bash packaging/fpvos/desktest.sh [ash|dash]
+# Needs: busybox, util-linux (flock, setsid), procps (pgrep, pkill). It takes about a minute.
+# What it cannot show: the real init scripts, radio, display and kernel: packaging/fpvos/README.md lists the tests
+# that need a box.
+set -u
+SHELLNAME=${1:-ash}
+BB=$(command -v busybox) || { echo "busybox is needed (Debian/Ubuntu: apt install busybox)"; exit 2; }
+command -v flock > /dev/null && command -v pgrep > /dev/null || { echo "flock and pgrep are needed"; exit 2; }
+case $SHELLNAME in
+    ash) SHEBANG="#!$BB ash" ;;
+    dash) SHEBANG="#!$(command -v dash)" ;;
+    *) echo "usage: $0 [ash|dash]"; exit 2 ;;
+esac
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+H=$(mktemp -d "${TMPDIR:-/tmp}/aa-desktest.XXXXXX")
+mkdir -p $H/bin $H/bb $H/initd $H/fw $H/run $H/etc $H/sys/module/firmware_class/parameters \
+    $H/sys/module/arlink/parameters $H/sys/devices/system/cpu/cpufreq/policy0 $H/proc
+export H
+# BusyBox's applets first; flock (not in every BusyBox build) is the system's
+for a in setsid usleep killall pidof sed grep tr cut mv sync cat kill sleep ls rm cp chmod mkdir awk wc ln rmdir; do
+    ln -s "$BB" $H/bb/$a
+done
+export PATH=$H/bin:$H/bb:/usr/bin:/bin:/usr/sbin:/sbin
+
+# the scripts under test, with the shell of this pass
+for f in analogascention-ctl S75analogascention install-addon.sh; do
+    { echo "$SHEBANG"; tail -n +2 "$REPO/packaging/fpvos/$f"; } > $H/bin/$f
+    chmod +x $H/bin/$f
+done
+CTL=$H/bin/analogascention-ctl
+
+# --- fakes ---
+cat > $H/bin/kestrel-gnd <<'EOF'
+#!/bin/sh
+ls -l /proc/$$/fd > $H/kestrel.fds 2>&1
+trap 'exit 0' TERM
+while :; do usleep 100000; done
+EOF
+cat > $H/initd/S70kestrel <<'EOF'
+#!/bin/sh
+case $1 in
+start) echo "S70 start" >> $H/calls; pidof kestrel-gnd > /dev/null || { setsid kestrel-gnd < /dev/null > /dev/null 2>&1 & } ;;
+stop) echo "S70 stop" >> $H/calls; p=$(pidof kestrel-gnd) && kill $p ;;
+esac
+exit 0
+EOF
+cat > $H/initd/S60ar8030 <<'EOF'
+#!/bin/sh
+echo "S60 $1" >> $H/calls
+[ -e /proc/$$/fd/8 ] && echo "LEAK fd8 in S60" >> $H/calls
+echo open8030.img > $H/sys/module/arlink/parameters/fw_name
+echo open8030.json > $H/sys/module/arlink/parameters/cfg_name
+exit 0
+EOF
+cat > $H/initd/S12splash <<'EOF'
+#!/bin/sh
+echo "S12 $1" >> $H/calls
+EOF
+# The radio bring-up, with the kernel's firmware loader as far as it matters here: each name is looked up in the
+# one extra directory (firmware_class.path), then in /lib/firmware ($H/libfw); a name not found fails, as there.
+cat > $H/bb_only.sh <<'EOF'
+#!/bin/sh
+echo "bringup $BB_FW $BB_CFG" >> $H/calls
+[ -e /proc/$$/fd/8 ] && echo "LEAK fd8 in bringup" >> $H/calls
+sleep "$(cat $H/bringup_delay 2> /dev/null || echo 0)"
+[ -f $H/bringup_fail ] && exit 1
+extra=$(cat $H/sys/module/firmware_class/parameters/path)
+for n in "$BB_FW" "$BB_CFG"; do
+    f=
+    for d in "$extra" $H/libfw; do [ -n "$d" ] && [ -f "$d/$n" ] && { f=$d/$n; break; }; done
+    [ -n "$f" ] || { echo "loader: $n not found" >> $H/calls; exit 1; }
+    echo "loaded $n from $f" >> $H/calls
+    [ "$n" = "$BB_CFG" ] && cp "$f" $H/loaded.json
+done
+echo "$BB_FW" > $H/sys/module/arlink/parameters/fw_name
+echo "$BB_CFG" > $H/sys/module/arlink/parameters/cfg_name
+exit 0
+EOF
+cat > $H/bin/analogascention <<'EOF'
+#!/bin/sh
+echo "receiver $$ up" >> $H/calls
+ls -l /proc/$$/fd > $H/receiver.fds 2>&1
+trap 'echo "receiver $$ TERM" >> $H/calls; exit 0' TERM
+case "$(cat $H/receiver_mode 2> /dev/null)" in
+    crash) exit 3 ;;
+    # the menu's "Back to HD", as the application does it: system("analogascention-ctl stop > /dev/null 2>&1 &")
+    backtohd) rm -f $H/receiver_mode; usleep 300000; sh -c "analogascention-ctl stop > /dev/null 2>&1 &" ;;
+    # the same with a caller that waits (system() without &): the receiver is blocked while stop kills it
+    backtohd_sync) rm -f $H/receiver_mode; usleep 300000; sh -c "analogascention-ctl stop > /dev/null 2>&1" ;;
+esac
+while :; do usleep 100000; done
+EOF
+chmod +x $H/bin/* $H/initd/* $H/bb_only.sh
+
+# The box's own HD radio config, made up here in the shape of fpvOS's (the real one is the radio vendor's, and
+# not part of this repository): nested objects, other lists, strings with spaces, and the channel list over lines.
+source_config() {
+    cat <<'EOF'
+{
+ "system": {},
+ "baseband": {
+  "basic": {
+   "role": "dev",
+   "ap": {
+    "mac": "66000000",
+    "candidate": { "slot": [], "help": "user name: slot0..slot7 and slot match all" },
+    "mcs_tab": [ { "mcs": -1, "snr_up": 58 }, { "mcs": 0, "snr_up": 111 } ]
+   },
+   "channel": {
+    "band_hop": "manu",
+    "freq": [
+     4915000,
+     4945000,
+     5839000
+    ],
+    "subchan": { "enable": true, "list": [ 1, 2, 3 ] }
+   }
+  }
+ }
+}
+EOF
+}
+# what the analog config made from it has to be, exactly
+expected_config() {
+    cat <<'EOF'
+{
+ "system": {},
+ "baseband": {
+  "basic": {
+   "role": "dev",
+   "ap": {
+    "mac": "66000000",
+    "candidate": { "slot": [], "help": "user name: slot0..slot7 and slot match all" },
+    "mcs_tab": [ { "mcs": -1, "snr_up": 58 }, { "mcs": 0, "snr_up": 111 } ]
+   },
+   "channel": {
+    "band_hop": "manu",
+    "freq": [5737000],
+    "subchan": { "enable": true, "list": [ 1, 2, 3 ] }
+   }
+  }
+ }
+}
+EOF
+}
+
+fresh_box() {   # HD running, defaults everywhere
+    printf '/orig/fw' > $H/sys/module/firmware_class/parameters/path
+    echo open8030.img > $H/sys/module/arlink/parameters/fw_name
+    echo open8030.json > $H/sys/module/arlink/parameters/cfg_name
+    echo schedutil > $H/sys/devices/system/cpu/cpufreq/policy0/scaling_governor
+    cat > $H/proc/interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 17:          0          0          0          0     GICv3  29 Level     arch_timer
+ 45:     123456          0          0          0     GICv3 162 Level     ehci_hcd:usb1
+ 46:        100          0          0          0     GICv3 163 Level     ohci_hcd:usb2
+ 52:       5000          0          0          0     GICv3 130 Level     dw-mci
+ 60:         10          0          0          0     GICv3 122 Level     rga2
+ 61:         10          0          0          0     GICv3 172 Level     rkvenc
+ 62:         10          0          0          0     GICv3 171 Level     vdpu
+ 70:          0          0          0          0     GICv3 135 Level     dwc3
+IPI0:      1000       1000       1000       1000       Rescheduling interrupts
+EOF
+    for i in 17 45 46 52 60 61 62 70; do mkdir -p $H/proc/irq/$i; echo f > $H/proc/irq/$i/smp_affinity; done
+    touch $H/fw/analogascention.img
+    source_config > $AA_CFG_SRC
+    rm -f $H/receiver_mode $H/bringup_fail $H/bringup_delay $H/calls $H/loaded.json $H/aa.log
+    touch $H/calls
+    pidof kestrel-gnd > /dev/null || { setsid kestrel-gnd < /dev/null > /dev/null 2>&1 & }
+    sleep 0.3
+}
+export AA_BIN=$H/bin/analogascention AA_FWDIR=$H/fw AA_LOG=$H/aa.log AA_INITD=$H/initd AA_BRINGUP=$H/bb_only.sh \
+    AA_RADIOLOG=$H/radio.log AA_SYS=$H/sys AA_PROC=$H/proc AA_STATE=$H/run AA_MARK=$H/etc/analogascention.mode \
+    AA_CFG_SRC=$H/libfw/bb_config_gnd_open8030.json
+mkdir -p $H/libfw
+
+pass=0; fail=0
+ok() { if eval "$2"; then echo "  PASS $1"; pass=$((pass + 1)); else echo "  FAIL $1   [$2]"; fail=$((fail + 1)); fi; }
+show() { sed 's/^/    | /' "$1"; }
+irq() { cat $H/proc/irq/$1/smp_affinity; }
+gov() { cat $H/sys/devices/system/cpu/cpufreq/policy0/scaling_governor; }
+receiver_up() { [ -n "$(pgrep -f "$H/bin/analogascention\$")" ]; }
+kestrel_up() { pidof kestrel-gnd > /dev/null; }
+wait_for() { n=0; while ! eval "$1" && [ $n -lt ${2:-100} ]; do sleep 0.1; n=$((n + 1)); done; eval "$1"; }
+analog_ok() {
+    ok "receiver running" receiver_up
+    ok "kestrel stopped" '! kestrel_up'
+    ok "radio has the analog image" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention.img ]'
+    ok "governor performance" '[ "$(gov)" = performance ]'
+    ok "USB irqs to core 3" '[ "$(irq 45)" = 8 ] && [ "$(irq 70)" = 8 ]'
+    ok "card/RGA/codec irqs to core 1" '[ "$(irq 52)$(irq 60)$(irq 61)$(irq 62)" = 2222 ]'
+    ok "other irqs untouched" '[ "$(irq 17)$(irq 46)" = ff ]'
+    if [ -z "${AA_CFG:-}" ]; then
+        ok "firmware path: the made config's directory" '[ "$(cat $H/sys/module/firmware_class/parameters/path)" = $H/run/fw ]'
+        ok "radio got the made config" 'grep -q "loaded analogascention.json from $H/run/fw/" $H/calls && expected_config | cmp -s - $H/loaded.json'
+        ok "radio got the image (through the link)" 'grep -q "loaded analogascention.img from $H/run/fw/" $H/calls && [ -L $H/run/fw/analogascention.img ]'
+    else
+        ok "firmware path: AA_FWDIR" '[ "$(cat $H/sys/module/firmware_class/parameters/path)" = $H/fw ]'
+        ok "radio got the ready-made config" 'grep -q "loaded $AA_CFG from $H/fw/" $H/calls'
+    fi
+    ok "marker says analog" '[ "$(cat $AA_MARK 2>/dev/null)" = analog ]'
+    ok "no lock fd in the receiver" '! grep -q " 8 -> " $H/receiver.fds'
+    ok "no fd 8 leaks" '! grep -q LEAK $H/calls'
+}
+hd_ok() {
+    wait_for '[ -z "$(ls $H/run | grep "\.out$")" ]' 50    # the caller of the last stop has its answer
+    ok "receiver gone" '! receiver_up'
+    ok "kestrel running" kestrel_up
+    ok "S60 restart called" 'grep -q "S60 restart" $H/calls'
+    ok "governor restored" '[ "$(gov)" = schedutil ]'
+    ok "irqs restored" '[ "$(irq 17)$(irq 45)$(irq 46)$(irq 52)$(irq 60)$(irq 61)$(irq 62)$(irq 70)" = ffffffff ]'
+    ok "firmware path restored" '[ "$(cat $H/sys/module/firmware_class/parameters/path)" = /orig/fw ]'
+    ok "marker removed" '[ ! -e $AA_MARK ]'
+    ok "no saved state left" '[ -z "$(ls $H/run | grep -v -e "^lock$")" ]'
+    ok "no supervisor left" '[ -z "$(pgrep -f "analogascention-ctl _supervise")" ]'
+    ok "no fd 8 leaks" '! grep -q LEAK $H/calls'
+    ok "kestrel holds no lock" '! grep -q "run/lock" $H/kestrel.fds'
+}
+
+echo "== $SHELLNAME: 1 start / stop from a shell"
+fresh_box
+$CTL start > $H/out 2>&1; rc=$?
+show $H/out
+ok "start exit 0" '[ $rc = 0 ]'
+analog_ok
+ok "splash stopped" 'grep -q "S12 stop" $H/calls'
+$CTL status > $H/out; show $H/out
+$CTL stop > $H/out 2>&1; rc=$?
+show $H/out
+ok "stop exit 0" '[ $rc = 0 ]'
+sleep 0.3
+hd_ok
+
+echo "== $SHELLNAME: 2 Back to HD from the receiver's own menu (system with &)"
+fresh_box
+echo backtohd > $H/receiver_mode
+$CTL start > /dev/null 2>&1
+wait_for 'kestrel_up && ! receiver_up' 80
+sleep 0.5
+hd_ok
+ok "receiver got TERM (clean exit)" 'grep -q "receiver .* TERM" $H/calls'
+
+echo "== $SHELLNAME: 3 Back to HD from the receiver, caller blocked in system()"
+fresh_box
+echo backtohd_sync > $H/receiver_mode
+$CTL start > /dev/null 2>&1
+wait_for 'kestrel_up && ! receiver_up' 120
+sleep 0.5
+hd_ok
+
+echo "== $SHELLNAME: 4 receiver dies three times in a row"
+fresh_box
+echo crash > $H/receiver_mode
+$CTL start > /dev/null 2>&1
+wait_for 'kestrel_up' 150
+sleep 0.5
+ok "three receiver starts" '[ $(grep -c "receiver .* up" $H/calls) = 3 ]'
+ok "log says why" 'grep -q "three times" $H/aa.log'
+hd_ok
+
+echo "== $SHELLNAME: 5 radio image missing: HD untouched"
+fresh_box
+mv $H/fw/analogascention.img $H/fw/x.img
+$CTL start > $H/out 2>&1; rc=$?
+show $H/out
+ok "start fails" '[ $rc != 0 ]'
+ok "kestrel never stopped" '! grep -q "S70 stop" $H/calls && kestrel_up'
+ok "no bring-up" '! grep -q bringup $H/calls'
+mv $H/fw/x.img $H/fw/analogascention.img
+
+echo "== $SHELLNAME: 6 radio does not come up with the analog image: back to HD"
+fresh_box
+touch $H/bringup_fail
+$CTL start > $H/out 2>&1; rc=$?
+show $H/out
+ok "start fails" '[ $rc != 0 ]'
+sleep 0.3
+hd_ok
+
+echo "== $SHELLNAME: 7 start twice: originals saved once"
+fresh_box
+$CTL start > /dev/null 2>&1
+$CTL start > $H/out 2>&1
+show $H/out
+ok "second start: already running" 'grep -q "already running" $H/out'
+ok "one bring-up only" '[ $(grep -c bringup $H/calls) = 1 ]'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+
+echo "== $SHELLNAME: 8 stop during a slow start (waits for it, ends in HD)"
+fresh_box
+echo 2 > $H/bringup_delay
+$CTL start > /dev/null 2>&1 &
+sleep 0.5
+$CTL stop > $H/out 2>&1
+wait
+sleep 0.3
+show $H/out
+hd_ok
+
+echo "== $SHELLNAME: 9 the caller of start is killed halfway (kestrel's menu dying): the switch completes"
+fresh_box
+echo 1 > $H/bringup_delay
+$CTL start > /dev/null 2>&1 &
+cpid=$!
+sleep 0.4; kill -9 $cpid 2> /dev/null; wait $cpid 2> /dev/null
+wait_for receiver_up 50
+analog_ok
+$CTL stop > /dev/null 2>&1; sleep 0.3
+
+echo "== $SHELLNAME: 10 stop when nothing runs"
+fresh_box
+$CTL stop > $H/out 2>&1
+show $H/out
+ok "says not running, HD left alone" 'grep -q "not running" $H/out && ! grep -q S60 $H/calls'
+
+echo "== $SHELLNAME: 11 stale pid files after a power cut (the pids now belong to other processes)"
+fresh_box
+sleep 300 & other=$!
+echo $other > $H/run/pid; echo $other > $H/run/supervisor
+$CTL status > $H/out 2>&1; rc=$?
+ok "status: not running" '[ $rc = 1 ] && grep -q "not running" $H/out'
+$CTL start > /dev/null 2>&1
+ok "start works over stale files" receiver_up
+ok "the unrelated process was not killed" 'kill -0 $other'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+kill $other
+
+echo "== $SHELLNAME: 12 S75analogascention at boot"
+export AA_CONF=$H/etc/analogascention.conf AA_CTLBIN=$CTL AA_BOOTLOG=$H/boot.log
+for case in "1 analog yes" "0 analog no" "none analog no" "1 none no" "1 analog-missing-image no" \
+            "1 analog-missing-hd-config no"; do
+    set -- $case
+    fresh_box
+    case $1 in
+        none) rm -f $AA_CONF ;;
+        *) printf '# AnalogAscention settings\nfrequency_mhz: 5740\nstartup: %s\nlook: 0\n' $1 > $AA_CONF ;;
+    esac
+    case $2 in
+        none) rm -f $AA_MARK ;;
+        analog) echo analog > $AA_MARK ;;
+        analog-missing-image) echo analog > $AA_MARK; mv $H/fw/analogascention.img $H/fw/x.img ;;
+        analog-missing-hd-config) echo analog > $AA_MARK; rm -f $AA_CFG_SRC ;;
+    esac
+    $H/bin/S75analogascention start > /dev/null
+    if [ $3 = yes ]; then
+        wait_for receiver_up 50
+        ok "startup=$1 marker=$2: analog" 'receiver_up && ! kestrel_up'
+        ok "  marker written again" '[ "$(cat $AA_MARK)" = analog ]'
+        $CTL stop > /dev/null 2>&1; sleep 0.3
+    else
+        sleep 1.5
+        ok "startup=$1 marker=$2: HD" '! receiver_up && kestrel_up'
+    fi
+    [ -f $H/fw/x.img ] && mv $H/fw/x.img $H/fw/analogascention.img
+done
+ok "S75 stop keeps the marker" 'echo analog > $AA_MARK; $H/bin/S75analogascention stop; [ -f $AA_MARK ]'
+
+echo "== $SHELLNAME: 13 install-addon.sh into a staging root"
+R=$H/root; mkdir -p $R $H/kit
+fresh_box
+touch $H/kit/analogascention.img
+cp $H/bin/analogascention-ctl $H/bin/S75analogascention $H/bin/install-addon.sh $H/bin/analogascention $H/kit/
+# an earlier version installed a radio config of its own: it goes
+mkdir -p $R/lib/firmware; echo '{}' > $R/lib/firmware/analogascention.json
+AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
+show $H/out
+ok "install exit 0" '[ $rc = 0 ]'
+ok "four files in place" '[ -x $R/usr/bin/analogascention ] && [ -x $R/usr/sbin/analogascention-ctl ] && [ -x $R/etc/init.d/S75analogascention ] && [ -f $R/lib/firmware/analogascention.img ]'
+ok "the old radio config removed" '[ ! -e $R/lib/firmware/analogascention.json ]'
+ok "it checked the radio config can be made" 'grep -q "radio config OK" $H/out'
+ok "no temporary files" '[ -z "$(find $R -name "*.new")" ]'
+rm -f $AA_CFG_SRC
+AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
+show $H/out
+ok "without the box's HD config: installs, and warns" '[ $rc = 0 ] && grep -q "WARNING" $H/out'
+AA_ROOT=$R sh $H/kit/install-addon.sh remove > /dev/null 2>&1
+ok "remove" '[ -z "$(find $R -type f)" ]'
+
+echo "== $SHELLNAME: 14 the supervisor was killed, its receiver still runs"
+fresh_box
+$CTL start > /dev/null 2>&1
+kill -9 $(cat $H/run/supervisor); sleep 0.3
+$CTL start > $H/out 2>&1; rc=$?
+show $H/out
+ok "start refuses a second receiver" '[ $rc != 0 ] && [ $(pgrep -f -c "$H/bin/analogascention\$") = 1 ]'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+
+echo "== $SHELLNAME: 15 the firmware path was empty before"
+fresh_box
+: > $H/sys/module/firmware_class/parameters/path
+$CTL start > /dev/null 2>&1
+$CTL stop > /dev/null 2>&1; sleep 0.3
+ok "path written back as empty (a newline)" '[ "$(od -An -c $H/sys/module/firmware_class/parameters/path | tr -d " ")" = "\\n" ]'
+
+# A start the radio config stops before HD is touched: refused, said in the output and in the log, HD as it was.
+refused() {   # refused NAME WORDS: start must fail before touching HD, saying WORDS
+    why=$2
+    $CTL start > $H/out 2>&1; rc=$?
+    show $H/out
+    ok "$1: start refused" '[ $rc != 0 ] && grep -q -- "$why" $H/out && grep -q "staying in HD" $H/out'
+    ok "$1: the reason in the log" 'grep -q -- "$why" $H/aa.log'
+    ok "$1: HD untouched" '! grep -q "S70 stop" $H/calls && ! grep -q bringup $H/calls && kestrel_up'
+    ok "$1: nothing left in the state directory" '[ -z "$(ls $H/run | grep -v -e "^lock$")" ]'
+}
+
+echo "== $SHELLNAME: 16 the radio config is made from the box's own"
+fresh_box
+$CTL config > $H/out 2>&1; rc=$?
+show $H/out
+ok "config: OK, exit 0" '[ $rc = 0 ] && grep -q "radio config OK" $H/out'
+$CTL config $H/made.json > /dev/null 2>&1
+ok "config OUT: exactly the source with [5737000] as its channel list" 'expected_config | cmp -s - $H/made.json'
+ok "config leaves nothing behind" '[ -z "$(ls $H/run | grep -v -e "^lock$")" ]'
+
+echo "== $SHELLNAME: 17 the box's HD config is missing"
+fresh_box
+rm -f $AA_CFG_SRC
+refused "missing" "not found"
+
+echo "== $SHELLNAME: 18 the box's HD config is not what is expected"
+fresh_box
+source_config | sed 's/"system": {}/"system": { "freq": [ 1 ] }/' > $AA_CFG_SRC
+refused "two freq keys" "more than one"
+source_config | sed 's/"freq"/"frequencies"/' > $AA_CFG_SRC
+refused "no freq key" "no \"freq\""
+source_config | sed 's/"freq": \[/"freq": "4915000", "old": [/' > $AA_CFG_SRC
+refused "freq not a list" "not a list of numbers"
+source_config | sed '/5839000/,$d' > $AA_CFG_SRC
+refused "list cut off" "not a list of numbers"
+source_config | sed 's/4945000/"4945000"/' > $AA_CFG_SRC
+refused "a string in the list" "not a list of numbers"
+: > $AA_CFG_SRC
+refused "empty file" "no \"freq\""
+
+echo "== $SHELLNAME: 19 the same config written differently (one line; CRLF and tabs)"
+for form in oneline crlf; do
+    fresh_box
+    case $form in
+        oneline) source_config | tr -d '\n' > $AA_CFG_SRC ;;
+        crlf) tab=$(printf '\t'); cr=$(printf '\r'); source_config | sed "s/^ /$tab/; s/\$/$cr/" > $AA_CFG_SRC ;;
+    esac
+    $CTL config $H/made.json > $H/out 2>&1; rc=$?
+    show $H/out
+    ok "$form: made" '[ $rc = 0 ]'
+    ok "$form: only the list changed (same as the expected one, whitespace aside)" \
+        '[ "$(tr -d " \t\r\n" < $H/made.json)" = "$(expected_config | tr -d " \t\r\n")" ]'
+done
+
+echo "== $SHELLNAME: 20 a config maker that changes more than the list is caught"
+fresh_box
+mkdir -p $H/badawk
+cat > $H/badawk/awk <<EOF
+#!/bin/sh
+"$BB" awk "\$@" | sed 's/"role": "dev"/"role": "ap"/'
+EOF
+chmod +x $H/badawk/awk
+PATH=$H/badawk:$PATH $CTL config > $H/out 2>&1; rc=$?
+show $H/out
+ok "refused" '[ $rc != 0 ] && grep -q "more than the channel list" $H/out'
+
+echo "== $SHELLNAME: 21 development: a ready-made config in AA_FWDIR (AA_CFG)"
+fresh_box
+rm -f $AA_CFG_SRC
+echo '{ "freq": [5737000] }' > $H/fw/bb_cfg_a5737000.json
+export AA_CFG=bb_cfg_a5737000.json
+$CTL start > $H/out 2>&1; rc=$?
+show $H/out
+ok "start exit 0 without the box's HD config" '[ $rc = 0 ]'
+analog_ok
+ok "nothing made" '[ ! -e $H/run/fw ]'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+unset AA_CFG
+
+pkill -f "$H/bin/kestrel-gnd" 2> /dev/null
+echo "== $SHELLNAME: $pass passed, $fail failed"
+if [ $fail = 0 ]; then rm -rf "$H"; else echo "   (left for a look: $H)"; fi
+[ $fail = 0 ]

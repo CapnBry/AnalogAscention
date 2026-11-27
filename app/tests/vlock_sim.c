@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention.
+// The display lock (app/vlock.c, the code the receiver runs) against a model of the display and the camera, on the
+// PC; and the lock as it was before 2026-11-27 (ported below as old_step) for comparison.
+//   cc -O2 -o vlock_sim app/tests/vlock_sim.c -lm && ./vlock_sim          (make apptest)
+// Display model: a frame is (the register's lines) x the line time; a write lands in the frame being scanned out (the
+// VOP2's immediate bit: the step runs 0.15 .. 0.25 ms after the vblank, in the first half). Camera: fields every F,
+// each reference late by a Gaussian of 0.3 ms (the pipeline's jitter, measured sd ~0.3 ms) and 0.5 % of them 2 ms
+// late (worker outliers). Faults: the register's writes ignored, or only lengthening ignored; an old-loop camera
+// period estimate started wrong. Reported: when the true phase error last left 0.5 ms (pull-in), then over the last
+// 30 s of 60: mean and p99 |error| (true, no jitter), the lines used, writes a second, and the state at the end.
+#include "../vlock.c"
+#include <stdio.h>
+
+// ---- the display's frame length register, as the board hook writes it
+static int reg_total, reg_vtotal, fault;            // fault: 1 = writes ignored, 2 = lengthening ignored
+static int hw_open(int c) { (void)c; return 0; }
+static int hw_take(int vtotal, int vs) { (void)vs; reg_vtotal = vtotal; reg_total = vtotal; return 0; }
+static void hw_set(int total) { if (fault == 1 || (fault == 2 && total > reg_vtotal)) return; reg_total = total; }
+static void hw_restore(void) { reg_total = reg_vtotal; }
+static const aa_frame_length_t hw = {hw_open, hw_take, hw_set, hw_restore};
+static int quiet_log;
+static void logf_(const char *s) { if (!quiet_log) printf("      | %s\n", s); }
+
+// ---- random
+static uint64_t rs = 88172645463325252ull;
+static double urand(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (double)(rs >> 11) / 9007199254740992.0; }
+static double grand(void) { double u = urand(), v = urand(); if (u < 1e-12) u = 1e-12; return sqrt(-2 * log(u)) * cos(6.283185307179586 * v); }
+
+// ---- the lock before 2026-11-27 (app/main.c vl_step), same inputs
+typedef struct { int64_t ref[128]; unsigned w, r; int64_t err[15]; int nerr, d; double I, Fh, e_med; } old_t;
+static void old_step(old_t *o, const vlk_mode_t *m, double margin_flip, double lead, double margin, int kind, int pal, int64_t v0, int64_t now) {
+    const double Lt = m->htotal * 1e6 / m->clock_khz, Pm = m->vtotal * Lt;
+    const unsigned w = o->w;
+    const double A = (m->vtotal - m->vsync_start + m->dst_y) * Lt;
+    for (; o->r != w; o->r++) {
+        const int64_t t = o->ref[o->r % 128];
+        const double vw = kind == 0 ? (double)t + margin - A : (double)t + margin_flip + lead;
+        double e = fmod(vw - (double)v0, Pm); if (e >= Pm / 2) e -= Pm; if (e < -Pm / 2) e += Pm;
+        if (o->nerr < 15) o->err[o->nerr++] = (int64_t)e; else { memmove(o->err, o->err + 1, 14 * sizeof o->err[0]); o->err[14] = (int64_t)e; }
+    }
+    {
+        int n = 0; double F0 = pal ? 20.0e6 : 16.6834e6, sx = 0, sy = 0, sxx = 0, sxy = 0; int64_t t0 = 0;
+        for (unsigned k = 1; k <= 128 && k <= w; k++) {
+            const int64_t t = o->ref[(w - k) % 128];
+            if (k == 1) t0 = t;
+            if (t0 - t > 2000000000 || t > t0) break;
+            const double x = round((double)(t0 - t) / (o->Fh > 0 ? o->Fh : F0)); const double y = (double)(t0 - t);
+            sx += x; sy += y; sxx += x * x; sxy += x * y; n++;
+        }
+        if (n >= 30) { const double den = n * sxx - sx * sx; if (den > 0) { const double F = (n * sxy - sx * sy) / den; if (F > 0.9 * F0 && F < 1.1 * F0) o->Fh = F; } }
+    }
+    if (o->nerr < 8 || o->Fh <= 0) return;
+    int64_t s[15]; memcpy(s, o->err, sizeof(int64_t) * (size_t)o->nerr);
+    for (int a = 1; a < o->nerr; a++) for (int b = a; b > 0 && s[b] < s[b - 1]; b--) { const int64_t x = s[b]; s[b] = s[b - 1]; s[b - 1] = x; }
+    const double e = (double)s[o->nerr / 2]; o->e_med = e;
+    const double base = (o->Fh - Pm) / Lt;
+    if (fabs(e) < 2e6) { o->I += 0.002 * e / Lt; if (o->I > 2) o->I = 2; if (o->I < -2) o->I = -2; }
+    const int maxl = 3, maxs = (int)(0.005 * m->vtotal) < maxl ? (int)(0.005 * m->vtotal) : maxl;
+    long d = lround(base + 0.1 * e / Lt + o->I); if (d > maxl) d = maxl; if (d < -maxs) d = -maxs;
+    if (d != o->d && (double)(now - v0) < Pm / 2) { hw_set(m->vtotal + (int)d); o->d = (int)d; }
+}
+
+typedef struct { const char *name; int clock, htotal, vtotal, vss, vse; double cam_us; int kind, pal, fault, old; double fh0_us, snow_s; } scen_t;
+static double last_fh, last_e;                      // (the last run's camera period estimate and phase error)
+static int cmpd(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+static double run(const scen_t *s, double secs) {
+    vlock_t v; vlk_setup(&v, &hw, logf_);
+    const vlk_mode_t m = {s->clock, s->htotal, s->vtotal, s->vss, s->vse, 0};
+    vlk_set_mode(&v, &m);
+    old_t o; memset(&o, 0, sizeof o); if (s->fh0_us > 0) o.Fh = s->fh0_us * 1e3;
+    fault = s->fault; reg_vtotal = s->vtotal; reg_total = s->vtotal; if (s->old) hw_take(s->vtotal, s->vse - s->vss);
+    const double Lt = s->htotal * 1e6 / s->clock, F = s->cam_us * 1e3;
+    const int N = (int)lround(F / (s->vtotal * Lt)) < 1 ? 1 : (int)lround(F / (s->vtotal * Lt)), Ns = N;
+    // the first vblank; the camera's phase against it: random. With snow_s: the free-running snow (60.054 Hz) first,
+    // then the picture locks at a phase of its own (the lock is wanted from then on, as with AA_VSYNC_LOCK=1)
+    const double tsw = 1e9 + s->snow_s * 1e9, Fsnow = 1e9 / 60.054;
+    double tv = 1e9, tfield0 = tsw + (0.2 + 0.6 * urand()) * F, tsnow0 = 1e9 + urand() * Fsnow;
+    long j = 0, js = 0; int64_t prev_step = 0;
+    double last_out = -1; int nst = 0; static double est[20000]; long nwr = 0, wr0 = 0; int dmin = 99, dmax = -99, d_prev = 0; uint32_t seq = 0;
+    const double lead = 700e3, mflip = 1800e3, mlow = 1300e3, A = (s->vtotal - s->vss) * Lt;
+    while (tv < 1e9 + secs * 1e9) {
+        const int64_t now = (int64_t)(tv + 150e3 + 100e3 * urand());
+        int64_t refs[8]; int nr = 0;
+        for (;;) {                                    // (the snow's fields before the picture)
+            const double ts = tsnow0 + js * Fsnow + 0.3e6 * grand();
+            if (ts >= tsw - 2e6 || ts > (double)now) break;
+            if (ts > (double)prev_step && nr < 8) refs[nr++] = (int64_t)ts;
+            js++;
+        }
+        for (;;) {                                    // the references that came since the last step
+            double tj = tfield0 + j * F; double jit = 0.3e6 * grand(); if (urand() < 0.005) jit += 2e6; if (jit < -0.6e6) jit = -0.6e6;
+            if (tj + jit > (double)now) break;
+            if (tj + jit > (double)prev_step && nr < 8) refs[nr++] = (int64_t)(tj + jit);
+            j++;
+        }
+        prev_step = now;
+        // true phase: the wanted vblank instants recur every F / N
+        const double vw = s->kind == 1 ? tfield0 + mflip + lead : tfield0 + mlow - A, Fs = F / Ns;
+        double et = fmod(vw - tv, Fs); if (et >= Fs / 2) et -= Fs; if (et < -Fs / 2) et += Fs;
+        if (s->old) {
+            for (int i = 0; i < nr; i++) { o.ref[o.w % 128] = refs[i]; o.w++; }
+            if (tv >= tsw) old_step(&o, &m, mflip, lead, mlow, s->kind, s->pal, (int64_t)tv, now);
+            else o.r = o.w;
+            if (o.d != d_prev) { nwr++; d_prev = o.d; }
+        } else {
+            const vlk_in_t in = {seq, (int64_t)tv, now, refs, nr, s->kind, tv >= tsw, s->pal};
+            vlk_step(&v, &in);
+            nwr = (long)v.writes;
+        }
+        const int dnow = s->old ? o.d : v.d;
+        if (fabs(et) > 0.5e6) last_out = tv;
+        if (tv >= 1e9 + (secs - 30) * 1e9) { if (nst < 20000) est[nst++] = fabs(et); if (dnow < dmin) dmin = dnow; if (dnow > dmax) dmax = dnow; }
+        else wr0 = nwr;
+        tv += reg_total * Lt; seq++;
+    }
+    qsort(est, (size_t)nst, sizeof est[0], cmpd);
+    double mean = 0; for (int i = 0; i < nst; i++) mean += est[i]; mean /= nst ? nst : 1;
+    const double pin = last_out < tsw ? 0 : (last_out - tsw) / 1e9;
+    last_fh = s->old ? o.Fh : v.Fh; last_e = s->old ? o.e_med : v.e_med;
+    if (s->name[0] == '-') return pin > secs - s->snow_s - 30 ? -1 : pin;      // (quiet: for the counts below)
+    char pbuf[32]; if (pin > secs - s->snow_s - 30) snprintf(pbuf, sizeof pbuf, "never"); else snprintf(pbuf, sizeof pbuf, "%.1f s", pin);
+    printf("  %-44s pull-in %-6s |e| mean %5.2f ms p99 %5.2f ms, lines %+d..%+d, %4.1f writes/s, %s%s",
+           s->name, pbuf, mean / 1e6, nst ? est[nst * 99 / 100] / 1e6 : 0, dmin, dmax, (nwr - wr0) / 30.0, s->old ? "" : "state ", s->old ? "" : vlk_state_name(&v));
+    if (s->old) printf("e_med %+.2f ms, camera field %.1f us", o.e_med / 1e6, o.Fh / 1e3);
+    else printf(", camera field %.1f us, %d refresh%s a field", v.Fh / 1e3, v.N, v.N > 1 ? "es" : "");
+    printf("\n");
+    return pin;
+}
+// how often a lock that starts on the snow -> picture change (2 s of 60.054 Hz snow refs, then a phase jump) never pulls in
+static void count_runs(const char *what, scen_t s, int runs) {
+    int never = 0; double worst = 0; char nm[64]; snprintf(nm, sizeof nm, "-%s", what); s.name = nm;
+    char bad[256] = ""; size_t bl = 0;
+    for (int k = 0; k < runs; k++) {
+        const double p = run(&s, 45);
+        if (p < 0) { never++; if (bl < sizeof bad - 64) bl += (size_t)snprintf(bad + bl, sizeof bad - bl, " (error %+.2f ms, camera field %.1f us)", last_e / 1e6, last_fh / 1e3); }
+        else if (p > worst) worst = p;
+    }
+    printf("  %-44s %d of %d runs never in step%s; slowest pull-in of the others %.1f s\n", what, never, runs, bad, worst);
+}
+int main(void) {
+    const double cam = 16682.3, pal = 20000.0;
+    const scen_t sc[] = {
+        // name                                        clock   htot vtot  vss   vse  camera kind pal fault old fh0
+        {"720p59.94 flip (display slower)",            74176, 1650, 750,  725,  730, cam,   1,   0,  0,   0,  0, 0},
+        {"720p59.94 lowest delay",                     74176, 1650, 750,  725,  730, cam,   0,   0,  0,   0,  0, 0},
+        {"720p60 flip (display faster)",               74250, 1650, 750,  725,  730, cam,   1,   0,  0,   0,  0, 0},
+        {"1080p59.94 flip",                           148352, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   0,  0, 0},
+        {"1080p60 flip (faster, +1.1 lines)",         148500, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   0,  0, 0},
+        {"1080p60 lowest delay",                      148500, 2200, 1125, 1084, 1089, cam,  0,   0,  0,   0,  0, 0},
+        {"1080p120 flip (2 refreshes a field)",       297000, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   0,  0, 0},
+        {"1080p120 lowest delay (refused)",           297000, 2200, 1125, 1084, 1089, cam,  0,   0,  0,   0,  0, 0},
+        {"1440p59.951 flip (display faster)",         241500, 2720, 1481, 1443, 1448, cam,  1,   0,  0,   0,  0, 0},
+        {"1440p59.951 lowest delay",                  241500, 2720, 1481, 1443, 1448, cam,  0,   0,  0,   0,  0, 0},
+        {"1080p50 flip, PAL camera",                  148500, 2640, 1125, 1084, 1089, pal,  1,   1,  0,   0,  0, 0},
+        {"1080p59.94 flip, PAL camera (refused)",     148352, 2200, 1125, 1084, 1089, pal,  1,   1,  0,   0,  0, 0},
+        {"1440p59.951 flip, writes ignored",          241500, 2720, 1481, 1443, 1448, cam,  1,   0,  1,   0,  0, 0},
+        {"1440p59.951 flip, lengthening ignored",     241500, 2720, 1481, 1443, 1448, cam,  1,   0,  2,   0,  0, 0},
+    };
+    const scen_t so[] = {
+        {"720p59.94 flip",                             74176, 1650, 750,  725,  730, cam,   1,   0,  0,   1,  0, 0},
+        {"720p59.94 lowest delay",                     74176, 1650, 750,  725,  730, cam,   0,   0,  0,   1,  0, 0},
+        {"1080p60 flip",                              148500, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   1,  0, 0},
+        {"1080p120 flip",                             297000, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   1,  0, 0},
+        {"1440p59.951 flip",                          241500, 2720, 1481, 1443, 1448, cam,  1,   0,  0,   1,  0, 0},
+        {"1440p59.951 flip, period estimate 16.25 ms", 241500, 2720, 1481, 1443, 1448, cam,  1,   0,  0,   1,  16250, 0},
+        {"720p59.94 flip, period estimate 16.25 ms",   74176, 1650, 750,  725,  730, cam,   1,   0,  0,   1,  16250, 0},
+        {"1440p59.951 flip, period estimate 16.60 ms", 241500, 2720, 1481, 1443, 1448, cam,  1,   0,  0,   1,  16600, 0},
+    };
+    printf("display lock, app/vlock.c (60 s each; camera field %.1f us NTSC, %.1f PAL):\n", cam, pal);
+    for (unsigned i = 0; i < sizeof sc / sizeof sc[0]; i++) run(&sc[i], 60);
+    printf("\nthe lock before (app/main.c vl_step as of 2026-11-26):\n");
+    quiet_log = 1;
+    for (unsigned i = 0; i < sizeof so / sizeof so[0]; i++) run(&so[i], 60);
+    printf("\nstarting on the snow, then a picture (40 runs of 45 s each, random phases):\n");
+    const scen_t t1 = {"", 241500, 2720, 1481, 1443, 1448, cam, 1, 0, 0, 1, 0, 3}, t2 = {"", 74176, 1650, 750, 725, 730, cam, 1, 0, 0, 1, 0, 3};
+    count_runs("before: 1440p59.951 flip", t1, 40);
+    count_runs("before: 720p59.94 flip", t2, 40);
+    scen_t n1 = t1, n2 = t2; n1.old = n2.old = 0;
+    quiet_log = 1;
+    count_runs("now: 1440p59.951 flip", n1, 40);
+    count_runs("now: 720p59.94 flip", n2, 40);
+    return 0;
+}

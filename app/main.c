@@ -1,0 +1,1120 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention.
+// analogascention: the reference application. Engine (engine/) + HDMI output through DRM/KMS + front keys + the
+// on-screen menu (ui/).
+//   analogascention [-W width -H height -R hz] [-t seconds] [-v] [-q] [-n] [-g gain] [-j workers] [-m mode] [-c settings-file]
+// Quiet by default (start-up, lock acquired / lost, settings and recordings, errors); -v or AA_VERBOSE=1: also a status
+// line a second and the demodulator's debug messages (-q: without the status line).
+// Debug hooks, only with AA_DEBUG_HOOKS=1 (files /tmp/analogascention-NAME, see the functions below): snap, cmd, key,
+// osd (output), invert, parity, bob, lowlat; the engine's rec, req, gain.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/netlink.h>
+#include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#include "../engine/aa_engine.h"
+#include "../engine/aa_latdbg.h"
+#include <drm/drm.h>
+#include <sys/ioctl.h>
+#include "../ui/ui.h"
+#include "audio.h"
+#include "board.h"
+#include "drmout.h"
+#include "dvr.h"
+#include "modepick.h"
+#include "vlock.h"
+
+static drmout_t out; static volatile int have_out, out_open;    // out_open: the card is open (a screen may come later)
+static int xmap[4096];
+static int first_active_ntsc = 20, first_active_pal = 22;
+static int use_plane, invert, cli_invert, lowlat;
+static volatile int plane_vis;                     // rows of the source rectangle on screen
+static volatile int plane_w = AA_COLS;            // width of the source rectangle on screen (a recording: 640)
+static volatile int playing;                       // a recording is on screen: the live fields are not drawn
+static volatile int menu_invert, menu_lowlat;
+static volatile int parity_flip, bob_off = 1, pic_mirror, pic_flip;      // mirror: left-right, flip: upside down (menu)
+static volatile int dvr_pause_on_loss, sig_locked = 1;                   // DVR setting "when signal is lost: pause"
+static volatile int field_pal;                     // the standard of the fields coming in (without a lock: NTSC snow,
+                                                   // while the status may still say PAL from the last lock)
+
+// ---- picture buffers and the display thread -------------------------------------------------------------------
+// Flip mode. Three buffers: the one on screen (scr), the one committed for the coming vblank (queued), and the
+// newest complete picture not yet committed (ready); a field is always copied into a buffer that is none of these,
+// so nothing is ever written into a buffer that is on screen or about to be. The display thread wakes a fixed time
+// (AA_FLIP_LEAD_US, 700 us) before each vblank and commits the newest complete picture; a picture that is overtaken
+// before that is dropped (counted), a refresh without a new picture repeats the one before (counted). (Before: one
+// blocking SETPLANE per field, issued when the field came; a field that came while the thread still waited for the
+// previous vblank was copied into the buffer being latched, and with a source faster than the display half the
+// fields were never shown.)
+// Lowest-delay mode: the lines are written into the buffer on screen as they come, luma and colour.
+static pthread_mutex_t disp_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t disp_c = PTHREAD_COND_INITIALIZER;
+static volatile int scr, prev_scr = -1, queued = -1, ready = -1, older = -1, writing = -1;   // older: the complete one before ready
+static int bvis[DRMOUT_NBUF], bw[DRMOUT_NBUF];     // rows, width (0 = live, AA_COLS) of the picture in each buffer
+static int64_t bready_t[DRMOUT_NBUF];              // when it became complete
+static volatile unsigned long flips, fields_in, fields_dropped, refr_repeat, deadline_missed;
+static volatile int64_t last_field_t;              // (a field came recently: a refresh without one is a repeat)
+static volatile int show_req, show_req_vis;        // put buffer scr up again with this many rows (lowest-delay mode)
+static void display_report(const char *what);
+
+// ---- the display mode ---------------------------------------------------------------------------------------------
+// Chosen automatically (app/modepick.c: the screen's native size where it has the camera's rate, else 1920x1080, else
+// 1280x720; the rate nearest the camera's field rate), or as asked: the menu's Resolution / Refresh rate (ops
+// out_apply), the command line's -W / -H / -R (they win over the menu's stored mode for that run), the debug hook
+// "mode". Set by the display thread only (it owns the planes): others post a request. The kernel's mode list is
+// read again on a hot-plug (watch_thread); the mode is then picked again and everything that follows it re-made (the
+// primary buffer, the menu buffers and their scaling, the picture's placement, the display lock) without stopping
+// the receiver.
+static pthread_mutex_t modes_m = PTHREAD_MUTEX_INITIALIZER;     // out.modes / edid while the display thread probes
+static pthread_mutex_t osd_m;                                   // the menu buffers (priority inheritance: see main)
+static volatile int osd_gen, out_gen, mode_gen;   // menu buffers re-made; the mode list changed; the mode changed
+static volatile int cur_w, cur_h, cur_mhz;         // the mode in use (for the menu)
+static mp_sel_t user_sel;                          // the wish (0 = automatic), as last applied
+static int cli_sel, mode_by_std = 1, menu_cap_w = 1920, menu_cap_h = 1080, max_clock_khz;
+static volatile int ui_list_read;                  // the menu just read the list: its next out_apply is its stored mode
+static volatile int hp_pending, hp_from_event, redetect_req;    // a hot-plug to handle; it came from the kernel; re-detect asked
+static int redetect_done_gen = -1;                 // (re-detect at most once per screen change)
+static pthread_mutex_t rq_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t rq_c = PTHREAD_COND_INITIALIZER;
+static struct { mp_sel_t sel; unsigned seq, done; int result, repick; } rq;   // mode requests to the display thread
+static int64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
+// a buffer to fill (under disp_m): neither on screen, nor committed, nor the newest complete one. If none is free,
+// the newest complete one is taken (its picture is dropped). -1: no buffer at all (only with fewer than three).
+static int buf_begin(void) {
+    pthread_mutex_lock(&disp_m);
+    int b = -1;
+    for (int k = 0; k < out.nbuf && b < 0; k++) if (k != scr && k != queued && k != ready && k != older) b = k;
+    if (b < 0 && older >= 0) { b = older; older = -1; fields_dropped++; }
+    if (b < 0 && ready >= 0) { b = ready; ready = -1; fields_dropped++; }
+    if (b < 0) fields_dropped++;
+    writing = b;
+    pthread_mutex_unlock(&disp_m);
+    return b;
+}
+static void buf_end(int b, int vis, int w) {      // b is complete: it is the newest picture now
+    pthread_mutex_lock(&disp_m);
+    if (ready >= 0) { if (older >= 0) fields_dropped++; older = ready; }   // (the one before is kept for the guard below)
+    ready = b; writing = -1; bvis[b] = vis; bw[b] = w; bready_t[b] = now_ns();
+    pthread_cond_signal(&disp_c);
+    pthread_mutex_unlock(&disp_m);
+}
+// The guard at the commit deadline. Fields come at a phase that drifts slowly against the refresh (the 59.94 Hz
+// camera against a 60 Hz display, the 60.05 Hz snow against either); while their phase is near the deadline, the
+// pipeline's jitter (sd ~0.3 ms) puts some before it and some after: one shown a refresh late, the next one
+// overtaking it - a dropped and a repeated field, a burst of them each time the beat brings the phase across. So the
+// display thread follows the fields' mean phase (x: complete-time less the deadline, an average), and while it is
+// within AA_FLIP_GUARD_US (1200 us) of the deadline it commits only fields complete a guard before that mean: those
+// fields all go a refresh later, consistently, and the beat costs one drop (or one repeat) instead of a burst.
+// (The mean is quick, a fifth of each new phase: the snow drifts 32 us a field against 59.94 Hz, and a slower mean lags
+// the fields by up to 0.6 ms, half the guard: 0.47 % dropped against the 0.19 % the rates force, measured.)
+// (Not while the display lock holds the phase: it keeps the fields well before the deadline.)
+static struct { int have, late; double x; int64_t last_t; unsigned long held; } fg;
+
+// ---- display lock (Refresh Sync; AA_VSYNC_LOCK) -------------------------------------------------------------------
+// app/vlock.c: the display's refresh held in step with the camera through the board's frame_length hook (RK3568: VOP2
+// DSP_VTOTAL_VS_END, as fpvOS's kestrel-gnd Refresh Sync writes it). Each field gives a reference time: in the
+// lowest-delay mode when the top row of the picture was written, in flip mode when the field was complete; the
+// display thread hands them to vlk_step once per refresh (also with the lock off: they give the camera's rate). On
+// from the menu (SIGNAL > Refresh Sync), or for one run with AA_VSYNC_LOCK=1 (while a picture is locked) / 2 (also on
+// the free-running snow: a test) / 0, which wins over the menu. Released (the mode's own frame length, then the
+// register as the driver had it) when there is nothing to follow for 0.5 s, before a mode change (and taken again for
+// the new mode), when switched off, and on exit.
+#define VL_REFS 128
+static volatile int64_t vl_ref[VL_REFS]; static volatile unsigned vl_ref_w, vl_kind_from; static volatile int vl_kind = -1;   // 0 lowest-delay, 1 flip
+static vlock_t vk; static unsigned vl_ref_r; static int vl_ready;
+static volatile int vl_mode;                       // 0 off, 1 while a picture is locked, 2 also on the snow
+static int vl_env = -1, can_lock;                  // AA_VSYNC_LOCK as given (-1: not given); the board can do it
+static void vl_ref_push(int kind, int64_t t) {
+    if (kind != vl_kind) { vl_kind = kind; vl_ref_w += VL_REFS; vl_kind_from = vl_ref_w; }   // (a jump of a whole ring: the step starts over)
+    vl_ref[vl_ref_w % VL_REFS] = t; __atomic_store_n(&vl_ref_w, vl_ref_w + 1, __ATOMIC_RELEASE);
+}
+static double line_ns(void) { return out.mode.clock ? out.mode.htotal * 1e6 / out.mode.clock : 22222.2; }
+static void vl_log(const char *s) { fprintf(stderr, "%s\n", s); }
+static void vl_mode_to_lock(void) {               // the mode in use -> the lock (released; its limits for this mode)
+    const vlk_mode_t m = {(int)out.mode.clock, out.mode.htotal, out.mode.vtotal, out.mode.vsync_start, out.mode.vsync_end, out.dst_y};
+    vlk_set_mode(&vk, &m);
+}
+static void vl_init(void) {
+    const char *e = getenv("AA_VSYNC_LOCK");
+    vl_env = e ? atoi(e) : -1;
+    vlk_setup(&vk, NULL, vl_log);
+    vk.margin_ns = (getenv("AA_VSYNC_MARGIN_US") ? atof(getenv("AA_VSYNC_MARGIN_US")) : 1300.0) * 1e3;
+    vk.margin_flip_ns = (getenv("AA_VSYNC_FLIP_MARGIN_US") ? atof(getenv("AA_VSYNC_FLIP_MARGIN_US")) : 1800.0) * 1e3;
+    vk.maxl_env = getenv("AA_VSYNC_MAXLINES") ? atoi(getenv("AA_VSYNC_MAXLINES")) : 0;
+    if (vk.maxl_env < 0) vk.maxl_env = 0;
+    if (vk.maxl_env > 20) vk.maxl_env = 20;
+    if (out_open && aa_board.frame_length && aa_board.frame_length->open(out.crtc_index) == 0) { can_lock = 1; vk.hw = aa_board.frame_length; }
+    else if (vl_env > 0) fprintf(stderr, "app: display lock: %s: off\n", aa_board.frame_length ? "not available" : "this board has no frame length control");
+    if (vl_env >= 0) vl_mode = can_lock ? vl_env : 0;
+    vl_ready = 1;
+    if (have_out) vl_mode_to_lock();
+}
+// once per refresh, just after the vblank (display thread)
+static void vl_tick(uint32_t seq, int64_t v0) {
+    static int mode_was;
+    if (!can_lock) return;
+    if (vl_mode != mode_was) {
+        if (!vl_mode) { vlk_release(&vk, 0); fprintf(stderr, "app: display lock off\n"); }
+        else fprintf(stderr, "app: display lock on (%s), margin %.0f us, at most +%d / -%d lines a frame\n", vl_mode == 2 ? "also on the snow" : "while a picture is locked", vk.margin_ns / 1e3, vk.dmax, vk.dmin);
+        mode_was = vl_mode;
+    }
+    aa_status_t st; aa_get_status(&st);
+    const unsigned w = __atomic_load_n(&vl_ref_w, __ATOMIC_ACQUIRE);
+    if (w - vl_kind_from < w - vl_ref_r) vl_ref_r = vl_kind_from;   // (the kind changed: from its first reference)
+    if (w - vl_ref_r > 8) vl_ref_r = w - 8;
+    int64_t refs[8]; int nr = 0;
+    for (; vl_ref_r != w; vl_ref_r++) refs[nr++] = vl_ref[vl_ref_r % VL_REFS];
+    const int fresh = nr > 0 || (w && now_ns() - vl_ref[(w - 1) % VL_REFS] < 100000000);
+    vk.m.dst_y = out.dst_y;                        // (the picture's top line: it moves with the aspect setting)
+    const vlk_in_t in = {seq, v0, now_ns(), refs, nr, vl_kind < 0 ? 1 : vl_kind, vl_mode && (vl_mode == 2 || st.locked) && fresh && !playing, field_pal};
+    vlk_step(&vk, &in);
+    if (aa_lat_on && vl_mode) {
+        aa_lat_rec_t *lr = aa_lat_new(AA_LAT_VLOCK);
+        if (lr) { lr->v[0] = seq; lr->v[1] = v0; lr->v[2] = (int64_t)vk.e_med; lr->v[3] = vk.d; lr->v[4] = vk.Lt > 0 ? (int64_t)(vk.r_ns / vk.Lt * 1000) : 0;
+                  lr->v[5] = vk.Lt > 0 ? (int64_t)(vk.I / vk.Lt * 1000) : 0; lr->v[6] = (int64_t)vk.Fh; lr->v[7] = vl_kind; lr->v[8] = vk.N | vk.state << 8; lr->v[9] = (int64_t)vk.p0; }
+    }
+}
+// the camera's field rate for choosing a mode: as measured while a picture is locked (within 0.3 % of the standard's),
+// else the standard's (59.94 / 50 Hz)
+static int cam_mhz(void) {
+    const int nom = field_pal ? 50000 : 59940;
+    aa_status_t st; aa_get_status(&st);
+    if (st.locked && vk.Fh > 0) { const int m = (int)lround(1e12 / vk.Fh); if (abs(m - nom) * 333 < nom) return m; }
+    return nom;
+}
+
+// ---- the display mode, set by the display thread -------------------------------------------------------------------
+static void show_buffer(int b, int vis, int w) {   // (display thread) b on screen now; blocks until the vblank
+    const int r = w ? drmout_plane_show_src(&out, b, w, vis) : drmout_plane_show(&out, b, vis);
+    if (r == 0) { pthread_mutex_lock(&disp_m); if (b != scr) prev_scr = scr; scr = b; pthread_mutex_unlock(&disp_m); plane_vis = vis; plane_w = w ? w : AA_COLS; }
+}
+static mp_ctx_t mode_ctx(void) { const mp_ctx_t c = {cam_mhz(), lowlat, mode_by_std, max_clock_khz}; return c; }
+static int pick_mode(const mp_sel_t *sel, struct drm_mode_modeinfo *m) {
+    const mp_ctx_t c = mode_ctx();
+    pthread_mutex_lock(&modes_m);
+    const int i = mp_pick(out.modes, out.nmodes, sel, &c);
+    if (i >= 0) *m = out.modes[i];
+    pthread_mutex_unlock(&modes_m);
+    return i;
+}
+static void mode_snapshot(void) { cur_w = (int)out.w; cur_h = (int)out.h; cur_mhz = drmout_mode_mhz(&out.mode); mode_gen++; }
+static void edid_str(const unsigned char id[10], int have, const char *name, char *b, size_t n) {
+    if (!have) { snprintf(b, n, "no EDID"); return; }
+    const unsigned mk = (unsigned)id[0] << 8 | id[1];
+    snprintf(b, n, "%s%s%c%c%c product %04x serial %08x", name && name[0] ? name : "", name && name[0] ? ", " : "", '@' + (mk >> 10 & 31), '@' + (mk >> 5 & 31), '@' + (mk & 31),
+             (unsigned)id[2] | (unsigned)id[3] << 8, (unsigned)id[4] | (unsigned)id[5] << 8 | (unsigned)id[6] << 16 | (unsigned)id[7] << 24);
+}
+static void log_screen(const char *what) {
+    char d[96]; edid_str(out.edid_id, out.have_edid, out.sink_name, d, sizeof d);
+    const int p = mp_preferred(out.modes, out.nmodes);
+    fprintf(stderr, "app: display: %s: %s, %d modes, preferred %s%dx%d at %.3f Hz\n", what, d, out.nmodes, p < 0 ? "none, " : "",
+            p < 0 ? 0 : out.modes[p].hdisplay, p < 0 ? 0 : out.modes[p].vdisplay, p < 0 ? 0.0 : drmout_mode_mhz(&out.modes[p]) / 1000.0);
+}
+// a mode in place of the one in use, with everything that follows it: the menu buffers (their size and scaling), the
+// picture's placement (aspect), the flip timing, the display lock. The receiver goes on meanwhile. 0 = set, -1 = the
+// one before is kept.
+static int apply_mode(const struct drm_mode_modeinfo *m) {
+    if (out.mode_set && drmout_same_timing(m, &out.mode)) return 0;
+    if (!use_plane && out.mode_set && (m->hdisplay != out.w || m->vdisplay != out.h)) { fprintf(stderr, "app: display: no size change without the planes (AR_NOPLANE)\n"); return -1; }
+    const int64_t t0 = now_ns();
+    vlk_release(&vk, 1);
+    pthread_mutex_lock(&osd_m);                       // (the menu thread copies into the menu buffers under it)
+    const int r = drmout_set_mode(&out, m);
+    const int og = out.oplane ? drmout_osd_resize(&out, menu_cap_w, menu_cap_h) : 0;
+    pthread_mutex_unlock(&osd_m);
+    if (og) osd_gen++;
+    if (use_plane) show_buffer(scr, plane_vis, plane_w == AA_COLS ? 0 : plane_w);
+    for (uint32_t x = 0; x < out.w && x < 4096; x++) xmap[x] = (int)((uint64_t)x * AA_COLS / out.w);
+    fg.have = 0; fg.late = 0;
+    mode_snapshot();
+    if (vl_ready) vl_mode_to_lock();
+    fprintf(stderr, "app: display: %s (%.0f ms)\n", r ? "that mode was refused; the one before is kept" : "mode changed", (double)(now_ns() - t0) / 1e6);
+    return r;
+}
+// the mode picked again for the wish in force (or automatically, when the screen lacks it), set if it differs
+static void repick(const char *why) {
+    struct drm_mode_modeinfo m;
+    if (pick_mode(&user_sel, &m) < 0) { const mp_sel_t a = {0, 0, 0}; if (pick_mode(&a, &m) < 0) return; }
+    if (out.mode_set && drmout_same_timing(&m, &out.mode)) return;
+    fprintf(stderr, "app: display: %s: %ux%u at %.3f Hz\n", why, m.hdisplay, m.vdisplay, drmout_mode_mhz(&m) / 1000.0);
+    if (apply_mode(&m) && aa_board.display && aa_board.display->redetect && redetect_done_gen != out_gen) {
+        redetect_done_gen = out_gen; redetect_req = 1;   // (a mode the kernel lists but will not set: perhaps an old screen's list)
+        fprintf(stderr, "app: display: asking the kernel to read the screen again\n");
+    }
+}
+static int audio_on;
+// the screen's first mode, the picture plane, the menu plane (at start, or when a screen comes later)
+static int display_bringup(void) {
+    struct drm_mode_modeinfo m;
+    if (pick_mode(&user_sel, &m) < 0) {
+        if (user_sel.w || user_sel.h || user_sel.mhz) fprintf(stderr, "app: display: %dx%d at %.3f Hz is not offered: chosen automatically\n", user_sel.w, user_sel.h, user_sel.mhz / 1000.0);
+        const mp_sel_t a = {0, 0, 0};
+        if (pick_mode(&a, &m) < 0) { fprintf(stderr, "app: display: no usable mode\n"); return -1; }
+    }
+    if (drmout_set_mode(&out, &m)) return -1;
+    if (!getenv("AR_NOPLANE") && drmout_plane(&out, AA_COLS, 576) == 0) {
+        use_plane = 1; plane_vis = 288;
+        if (!getenv("AA_NOOSD")) { pthread_mutex_lock(&osd_m); drmout_osd(&out, menu_cap_w, menu_cap_h); pthread_mutex_unlock(&osd_m); osd_gen++; }
+    }
+    for (uint32_t x = 0; x < out.w && x < 4096; x++) xmap[x] = (int)((uint64_t)x * AA_COLS / out.w);
+    mode_snapshot();
+    if (vl_ready) vl_mode_to_lock();
+    __atomic_store_n(&have_out, 1, __ATOMIC_RELEASE);
+    // HDMI sound: silence (an HDMI output without any sound can make a screen or capture device play noise).
+    // AA_AUDIO=DEVICE instead of the board's, AA_AUDIO=none: no sound output.
+    if (!audio_on) { const char *ad = getenv("AA_AUDIO") ? getenv("AA_AUDIO") : aa_board.audio_dev; if (ad && strcmp(ad, "none")) audio_start(ad); audio_on = 1; }
+    return 0;
+}
+// a hot-plug (an event from the kernel, the screen's identity seen changed on DDC, or a re-detect): probe the
+// connector for real, then the mode for the screen there now
+static void display_hotplug(void) {
+    const int from_event = hp_from_event; hp_from_event = 0;
+    const int64_t t0 = now_ns();
+    pthread_mutex_lock(&modes_m);
+    const int r = drmout_probe(&out, 1);
+    pthread_mutex_unlock(&modes_m);
+    if (r < 0) { fprintf(stderr, "app: display: probe failed: %s\n", strerror(errno)); return; }
+    if (r & 2) { out_gen++; log_screen((r & 1) ? "screen" : "disconnected"); fprintf(stderr, "app: display: probed in %.0f ms\n", (double)(now_ns() - t0) / 1e6); }
+    if (!(r & 1)) return;                              // (no screen: the mode runs on, nothing to change)
+    if (!(r & 2) && from_event && !(aa_board.display && aa_board.display->sink_id) && aa_board.display && aa_board.display->redetect && redetect_done_gen != out_gen) {
+        // a hot-plug, and the kernel reports the same screen: perhaps it did not read it (no DDC check on this board)
+        redetect_done_gen = out_gen; redetect_req = 1;
+        fprintf(stderr, "app: display: a hot-plug, but the same screen as before: asking the kernel to read it again\n");
+        return;
+    }
+    if (!have_out) { if (display_bringup() == 0) fprintf(stderr, "app: display: up\n"); return; }
+    if (r & 2) repick("for this screen");
+}
+// requests from other threads: a mode (menu, debug hook), or a new pick (standard, Display setting)
+static void handle_requests(void) {
+    pthread_mutex_lock(&rq_m);
+    const int ap = rq.seq != rq.done, rp = rq.repick; const mp_sel_t sel = rq.sel; const unsigned sq = rq.seq; rq.repick = 0;
+    pthread_mutex_unlock(&rq_m);
+    if (ap) {
+        int r = -1; struct drm_mode_modeinfo m;
+        if (!have_out) fprintf(stderr, "app: display: no screen\n");
+        else if (pick_mode(&sel, &m) < 0) fprintf(stderr, "app: display: %dx%d at %.3f Hz is not offered by this screen\n", sel.w, sel.h, sel.mhz / 1000.0);
+        else if ((r = apply_mode(&m)) == 0) user_sel = sel;
+        pthread_mutex_lock(&rq_m); rq.done = sq; rq.result = r; pthread_cond_broadcast(&rq_c); pthread_mutex_unlock(&rq_m);
+    }
+    if (rp && have_out) repick("picked again");
+}
+// post a mode wish (0 = automatic) and wait until the display thread has set it: 0 = set (or already in use)
+static int mode_request(const mp_sel_t *s) {
+    pthread_mutex_lock(&rq_m);
+    rq.sel = *s; const unsigned my = ++rq.seq;
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 5;
+    while ((int)(rq.done - my) < 0 && aa_running()) if (pthread_cond_timedwait(&rq_c, &rq_m, &ts) == ETIMEDOUT) break;
+    const int r = rq.done == my ? rq.result : -1;
+    pthread_mutex_unlock(&rq_m);
+    return r;
+}
+static void repick_request(void) { pthread_mutex_lock(&rq_m); rq.repick = 1; pthread_mutex_unlock(&rq_m); }
+
+static void sleep_until_ns(int64_t t) { struct timespec ts = {(time_t)(t / 1000000000), (long)(t % 1000000000)}; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {} }
+static void *display_thread(void *arg) {
+    (void)arg;
+    // Core 0, above the tracking thread: it runs a few tens of microseconds twice a refresh. (On core 3, among the USB
+    // reader and its interrupts, one commit in ten issued 0.4 ms before the vblank missed it; on core 0, 4 in 1500.)
+    aa_pin(getenv("AA_DISP_CORE") ? atoi(getenv("AA_DISP_CORE")) : 0); aa_rt_prio(getenv("AA_DISP_PRIO") ? atoi(getenv("AA_DISP_PRIO")) : 11);
+    const int64_t lead = (int64_t)((getenv("AA_FLIP_LEAD_US") ? atof(getenv("AA_FLIP_LEAD_US")) : 700.0) * 1e3);
+    const double guard = (getenv("AA_FLIP_GUARD_US") ? atof(getenv("AA_FLIP_GUARD_US")) : 1200.0) * 1e3;
+    vk.lead_ns = (double)lead;
+    uint32_t seq = 0; int64_t v0 = 0; int have_vbl = -1, since_new = 0;
+    while (aa_running()) {
+        if (hp_pending) { hp_pending = 0; display_hotplug(); have_vbl = -1; continue; }
+        handle_requests();
+        if (!have_out) { usleep(50000); continue; }
+        if (have_vbl < 0) { have_vbl = drmout_vblank(&out, 0, &seq, &v0) == 0; if (!have_vbl) fprintf(stderr, "app: no vblank events: pictures go up as they come\n"); }
+        if (show_req && use_plane) { show_req = 0; show_buffer(scr, show_req_vis, 0); continue; }
+        if (!have_vbl) {                                          // (no vblank events: commit each picture as it comes)
+            pthread_mutex_lock(&disp_m);
+            if (ready < 0 && aa_running()) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 100000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } pthread_cond_timedwait(&disp_c, &disp_m, &ts); }
+            const int b = ready >= 0 && (!lowlat || playing) ? ready : -1; if (b >= 0) { queued = b; ready = -1; if (older >= 0) { fields_dropped++; older = -1; } }
+            pthread_mutex_unlock(&disp_m);
+            if (b >= 0) { show_buffer(b, bvis[b], bw[b]); pthread_mutex_lock(&disp_m); queued = -1; pthread_mutex_unlock(&disp_m); flips++; }
+            continue;
+        }
+        if (drmout_vblank(&out, 0, &seq, &v0)) { usleep(20000); continue; }
+        vl_tick(seq, v0);                                          // (just after a vblank: the first half of the frame)
+        const double Pn = out.mode.vtotal * line_ns(), P = (out.mode.vtotal + vk.d) * line_ns();
+        const int nd = vk.Fh > 0 && lround(vk.Fh / Pn) > 1 ? (int)lround(vk.Fh / Pn) : 1;   // refreshes a field (2 at 120 Hz)
+        const int64_t dl = v0 + (int64_t)P - lead;
+        if ((lowlat && !playing) || !use_plane || now_ns() > dl) { drmout_vblank(&out, 1, &seq, &v0); continue; }
+        sleep_until_ns(dl);
+        const int64_t tw = now_ns();
+        pthread_mutex_lock(&disp_m);
+        // (the fields' mean phase against this deadline, from those complete since the last one)
+        for (int k = 0; k < 2; k++) {
+            const int c = k ? ready : older;
+            if (c < 0 || bready_t[c] <= fg.last_t) continue;
+            fg.last_t = bready_t[c];
+            double x = fmod((double)(bready_t[c] - dl), P); if (x >= P / 2) x -= P; if (x < -P / 2) x += P;
+            if (!fg.have) { fg.x = x; fg.have = 1; }
+            else { double d = x - fg.x; if (d >= P / 2) d -= P; if (d < -P / 2) d += P; fg.x += 0.2 * d; if (fg.x >= P / 2) fg.x -= P; if (fg.x < -P / 2) fg.x += P; }
+        }
+        if (!fg.late && fg.have && fg.x > -guard) fg.late = 1;
+        else if (fg.late && fg.x < -guard - 300000) fg.late = 0;
+        const int64_t cut = fg.late && vk.state != VLK_IN_STEP ? dl + (int64_t)(fg.x - guard < 0 ? fg.x - guard : 0) : dl;
+        int b = -1;
+        if (ready >= 0 && ready != writing && bready_t[ready] <= cut) { b = ready; ready = -1; if (older >= 0) { fields_dropped++; older = -1; } }
+        else if (older >= 0) { b = older; older = -1; if (cut < dl) fg.held++; }
+        if (b >= 0) queued = b;
+        pthread_mutex_unlock(&disp_m);
+        if (b < 0) {                                               // nothing new: the refresh shows the picture before
+            since_new++;                                           // (a repeat only past the refreshes a field has anyway)
+            if (!playing && tw - last_field_t < 100000000 && since_new >= nd) refr_repeat++;
+            drmout_vblank(&out, 1, &seq, &v0);
+            continue;
+        }
+        since_new = 0;
+        show_buffer(b, bvis[b], bw[b]);
+        const int64_t te = now_ns(); uint32_t s1 = 0; int64_t t1 = 0; drmout_vblank(&out, 0, &s1, &t1);
+        if (s1 != seq + 1) deadline_missed++;
+        pthread_mutex_lock(&disp_m); queued = -1; pthread_mutex_unlock(&disp_m);
+        flips++;
+        if (aa_lat_on) { aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FLIP); if (lr) { lr->v[0] = tw; lr->v[1] = tw; lr->v[2] = te; lr->v[3] = s1; lr->v[4] = t1; lr->v[5] = b; lr->v[6] = 0; } }
+    }
+    if (vk.taken && vk.hw) {                                       // the mode's own frame length, then the driver's value
+        if (vk.d) { drmout_vblank(&out, 1, &seq, &v0); vk.hw->set_total((int)out.mode.vtotal); vk.d = 0; }
+        drmout_vblank(&out, 1, &seq, &v0); vk.hw->restore(); vk.taken = 0;
+    }
+    return NULL;
+}
+// ---- the screen watch --------------------------------------------------------------------------------------------
+// The kernel's hot-plug events (a "change" uevent of the DRM device with HOTPLUG=1, read from the kernel's uevent
+// socket), and, with the board's sink_id hook, the screen's identity read straight over DDC every AA_DDC_POLL_S
+// seconds (3; 0 = never): the kernel on this box can miss a re-plug and keep the old screen's EDID and modes, without an
+// event. Seen different twice in a row: the board's redetect hook (sysfs "off" + "detect"), then a probe. A re-detect
+// asked by the display thread (a hot-plug with the same screen and no DDC hook, or a listed mode that would not set)
+// runs here too. Idle class on cores 1..3: a few hundred microseconds every few seconds.
+static void *watch_thread(void *arg) {
+    (void)arg;
+    { cpu_set_t set; CPU_ZERO(&set); CPU_SET(1, &set); CPU_SET(2, &set); CPU_SET(3, &set); pthread_setaffinity_np(pthread_self(), sizeof set, &set); }
+    { struct sched_param sp; memset(&sp, 0, sizeof sp); pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp); }
+    int ns = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
+    if (ns >= 0) { struct sockaddr_nl sa; memset(&sa, 0, sizeof sa); sa.nl_family = AF_NETLINK; sa.nl_groups = 1; if (bind(ns, (struct sockaddr *)&sa, sizeof sa)) { close(ns); ns = -1; } }
+    const int poll_s = getenv("AA_DDC_POLL_S") ? atoi(getenv("AA_DDC_POLL_S")) : 3;
+    const int can_id = aa_board.display && aa_board.display->sink_id && poll_s > 0, can_re = aa_board.display && aa_board.display->redetect;
+    if (ns < 0) fprintf(stderr, "app: display: no hot-plug events (%s)%s\n", strerror(errno), can_id ? "; the screen is checked over DDC" : "");
+    int64_t next_id = now_ns() + (int64_t)poll_s * 1000000000; int mism = 0; unsigned char last_re[10] = {0}; int said_stuck = 0;
+    while (aa_running()) {
+        if (redetect_req) {
+            redetect_req = 0;
+            if (can_re) { const int r = aa_board.display->redetect(out.conn_name); fprintf(stderr, "app: display: %s re-detect: %s\n", out.conn_name, r ? "failed" : "done"); }
+            hp_pending = 1;
+            continue;
+        }
+        struct pollfd p = {ns, POLLIN, 0};
+        const int pr = ns >= 0 ? poll(&p, 1, 300) : (usleep(300000), 0);
+        if (pr > 0) {
+            char buf[4096]; ssize_t n;
+            while ((n = recv(ns, buf, sizeof buf - 1, 0)) > 0) {
+                buf[n] = 0; int drm = 0, hpd = 0;
+                for (char *s = buf; s < buf + n; s += strlen(s) + 1) { if (!strcmp(s, "SUBSYSTEM=drm")) drm = 1; if (!strcmp(s, "HOTPLUG=1")) hpd = 1; }
+                if (drm && hpd) { fprintf(stderr, "app: display: hot-plug event\n"); hp_from_event = 1; hp_pending = 1; }
+            }
+        }
+        if (can_id && out_open && now_ns() >= next_id) {
+            next_id = now_ns() + (int64_t)poll_s * 1000000000;
+            unsigned char id[10];
+            if (aa_board.display->sink_id(out.conn_name, id) == 0) {
+                pthread_mutex_lock(&modes_m);
+                const int differs = !out.connected || !out.have_edid || memcmp(id, out.edid_id, 10);
+                char k[96]; edid_str(out.edid_id, out.have_edid && out.connected, out.sink_name, k, sizeof k);
+                pthread_mutex_unlock(&modes_m);
+                if (!differs) { mism = 0; said_stuck = 0; }
+                else if (++mism == 2) {                          // (twice, a poll apart: not a cable going in right now)
+                    char s[96]; edid_str(id, 1, "", s, sizeof s);
+                    if (!memcmp(id, last_re, 10)) { if (!said_stuck) { said_stuck = 1; fprintf(stderr, "app: display: the kernel still has %s after a re-detect; the screen answers as %s\n", k, s); } }
+                    else if (can_re) {
+                        memcpy(last_re, id, 10);
+                        fprintf(stderr, "app: display: the screen answers on DDC as %s, the kernel has %s: asking the kernel to read it again\n", s, k);
+                        const int r = aa_board.display->redetect(out.conn_name);
+                        fprintf(stderr, "app: display: %s re-detect: %s\n", out.conn_name, r ? "failed" : "done");
+                        hp_pending = 1;
+                    } else { hp_pending = 1; }
+                }
+            }
+        }
+    }
+    if (ns >= 0) close(ns);
+    return NULL;
+}
+// AA_LATDBG: a thread that notes every vblank (and the display mode, at start and after each change)
+static void *lat_vblthread(void *arg) {
+    (void)arg;
+    {
+        aa_lat_rec_t *lr = aa_lat_new(AA_LAT_MODE);
+        if (lr) { const struct drm_mode_modeinfo *m = &out.mode; lr->v[0] = m->clock; lr->v[1] = m->hdisplay; lr->v[2] = m->htotal; lr->v[3] = m->vdisplay; lr->v[4] = m->vsync_start; lr->v[5] = m->vsync_end; lr->v[6] = m->vtotal; }
+        fprintf(stderr, "latdbg: mode %ux%u clock %u kHz htotal %u vtotal %u vsync %u-%u\n", out.mode.hdisplay, out.mode.vdisplay, out.mode.clock, out.mode.htotal, out.mode.vtotal, out.mode.vsync_start, out.mode.vsync_end);
+    }
+    int mg = mode_gen;
+    while (aa_running()) {
+        uint32_t seq; int64_t t;
+        if (drmout_vblank(&out, 1, &seq, &t)) { usleep(20000); continue; }
+        if (mode_gen != mg) {                                      // (a mode change: its timing)
+            mg = mode_gen; aa_lat_rec_t *lm = aa_lat_new(AA_LAT_MODE);
+            if (lm) { const struct drm_mode_modeinfo *m = &out.mode; lm->v[0] = m->clock; lm->v[1] = m->hdisplay; lm->v[2] = m->htotal; lm->v[3] = m->vdisplay; lm->v[4] = m->vsync_start; lm->v[5] = m->vsync_end; lm->v[6] = m->vtotal; lm->v[7] = t; }
+        }
+        aa_lat_rec_t *lr = aa_lat_new(AA_LAT_VBL);
+        if (lr) { lr->v[0] = seq; lr->v[1] = t; lr->v[2] = aa_lat_ns(); lr->v[3] = vk.d; }
+    }
+    return NULL;
+}
+
+// one picture row into an NV12 buffer as the settings want it (mirror, negative); s2: the row a quarter line towards
+// the other field (bob), or NULL
+static void put_luma_row(uint8_t *d, const uint8_t *s, const uint8_t *s2, int mir) {
+    if (mir) { if (!invert) for (int xx = 0; xx < AA_COLS; xx++) d[xx] = s[AA_COLS - 1 - xx]; else for (int xx = 0; xx < AA_COLS; xx++) d[xx] = 255 - s[AA_COLS - 1 - xx]; }
+    else if (!s2) { if (!invert) memcpy(d, s, AA_COLS); else for (int xx = 0; xx < AA_COLS; xx++) d[xx] = 255 - s[xx]; }
+    else if (!invert) for (int xx = 0; xx < AA_COLS; xx++) d[xx] = (uint8_t)((3 * s[xx] + s2[xx] + 2) >> 2);
+    else for (int xx = 0; xx < AA_COLS; xx++) d[xx] = (uint8_t)(255 - ((3 * s[xx] + s2[xx] + 2) >> 2));
+}
+static void put_chroma_row(uint8_t *d, const uint8_t *cs, int mir) {
+    if (!mir) memcpy(d, cs, AA_COLS);
+    else for (int xx = 0; xx < AA_COLS; xx += 2) { d[xx] = cs[AA_COLS - 2 - xx]; d[xx + 1] = cs[AA_COLS - 1 - xx]; }
+}
+static void on_line(void *u, int row, const uint8_t *px, int pal) {
+    (void)u;
+    if (!have_out || playing) return;
+    int fa = pal ? first_active_pal : first_active_ntsc, vis = pal ? 286 : 240;
+    int r = row - fa;
+    if (r < 0 || r >= vis) return;
+    if (use_plane) {
+        if (!lowlat && out.nbuf > 1) return;                 // flip mode: whole fields are copied at field end
+        if (plane_vis != vis && !show_req) { show_req_vis = vis; show_req = 1; }    // (the display thread puts it up)
+        uint8_t *const base = out.ppxn[scr];
+        if (out.pfmt == 0) {                       // NV12, written as on_field writes a whole field (no bob: the row below is not there yet)
+            const int flp = pic_flip, mir = pic_mirror, rr = flp ? vis - 1 - r : r;
+            put_luma_row(base + (size_t)rr * out.ppitch, px, NULL, mir);
+            if (!(r & 1)) {                        // the colour of a row pair is made on its even row: it is complete now
+                const int j = flp ? vis / 2 - 1 - r / 2 : r / 2;
+                if (j >= 0 && j < out.ph / 2) put_chroma_row(base + (size_t)out.ppitch * (size_t)out.ph + (size_t)j * out.ppitch, aa_field_chroma() + (size_t)(row & ~1) * AA_COLS, mir);
+            }
+            if (rr == 0) vl_ref_push(0, now_ns());                  // (the display lock: the top row was just written)
+        } else {
+            uint32_t *d = (uint32_t *)(base + (size_t)r * out.ppitch);
+            for (int x = 0; x < AA_COLS; x++) { uint32_t g = invert ? 255 - px[x] : px[x]; d[x] = 0xff000000u | g << 16 | g << 8 | g; }
+        }
+        return;
+    }
+    int y0 = r * (int)out.h / vis, y1 = (r + 1) * (int)out.h / vis;
+    uint32_t *dst = (uint32_t *)(out.px + (size_t)y0 * out.pitch);
+    for (uint32_t x = 0; x < out.w; x++) { uint32_t g = px[xmap[x]]; dst[x] = 0xff000000u | g << 16 | g << 8 | g; }
+    for (int y = y0 + 1; y < y1; y++) memcpy(out.px + (size_t)y * out.pitch, dst, out.w * 4);
+}
+static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_us, int par, uint64_t no) {
+    (void)u; (void)line_us; (void)par; (void)no;
+    const int64_t tf0 = aa_lat_on ? aa_lat_ns() : 0;                // (AA_LATDBG: when the field came)
+    int fa = pal ? first_active_pal : first_active_ntsc, vis = pal ? 286 : 240;
+    field_pal = pal;
+    // the recorder gets every field whatever the display does (also in the lowest-delay mode, and with no display)
+    if (dvr_rec_active() && lines >= fa + vis && (sig_locked || !dvr_pause_on_loss))
+        dvr_rec_field(l + (size_t)fa * AA_COLS, AA_COLS, aa_field_chroma() + (size_t)fa * AA_COLS, AA_COLS, vis);
+    if (aa_lat_on && lowlat) { aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FIELD); if (lr) { lr->v[0] = tf0; lr->v[3] = (int64_t)no; lr->v[4] = lines; lr->v[5] = 1; lr->v[7] = scr; } }
+    if (!have_out || !use_plane || lowlat || out.nbuf < 2 || out.pfmt != 0) return;
+    if (playing) return;
+    last_field_t = now_ns(); fields_in++;
+    const int back = buf_begin();
+    if (back < 0) return;
+    uint8_t *dst = out.ppxn[back];
+    // (The tracker stores both fields so that a row holds the same picture line in each.) Optional
+    // (debug hook "bob"): each field moved a quarter line towards the other, for true-interlace cameras. The offset is
+    // that of this field's own parity and goes into its own buffer, so it follows the field that is shown, also when a
+    // field is repeated or dropped.
+    const int p = ((lines & 1) ^ parity_flip) & 1, nb = bob_off ? 0 : (p ? -1 : 1);
+    const int mir = pic_mirror, flp = pic_flip;
+    for (int r = 0; r < vis; r++) {
+        int src = fa + (flp ? vis - 1 - r : r), s2 = src + nb;
+        uint8_t *d = dst + (size_t)r * out.ppitch;
+        if (src >= lines) { memset(d, 0, AA_COLS); continue; }
+        put_luma_row(d, l + (size_t)src * AA_COLS, nb == 0 || mir || s2 < fa || s2 >= lines ? NULL : l + (size_t)s2 * AA_COLS, mir);
+    }
+    {   // chroma (NV12: one row of 360 CbCr pairs per two luma rows, right after the luma plane)
+        const uint8_t *ch = aa_field_chroma();
+        uint8_t *uv = dst + (size_t)out.ppitch * (size_t)out.ph;
+        for (int j = 0; j < vis / 2; j++) {
+            int s0 = fa + 2 * (flp ? vis / 2 - 1 - j : j);
+            uint8_t *d = uv + (size_t)j * out.ppitch;
+            if (s0 >= lines) { memset(d, 128, AA_COLS); continue; }
+            put_chroma_row(d, ch + (size_t)(s0 & ~1) * AA_COLS, mir);          // chroma is made on even rows
+        }
+    }
+    const int64_t tf1 = aa_lat_on ? aa_lat_ns() : 0;
+    const unsigned long dr0 = fields_dropped;
+    buf_end(back, vis, 0);
+    vl_ref_push(1, now_ns());
+    if (aa_lat_on) {
+        aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FIELD);
+        if (lr) { lr->v[0] = tf0; lr->v[1] = tf1; lr->v[2] = aa_lat_ns(); lr->v[3] = (int64_t)no; lr->v[4] = lines; lr->v[5] = 0; lr->v[6] = (int64_t)(fields_dropped - dr0); lr->v[7] = back; }
+    }
+}
+
+// debug hook "snap": the picture on screen -> /tmp/analogascention-snap.nv12 (u32 width, u32 height, NV12), and the
+// field before (luma only) -> /tmp/analogascention-snapb.nv12
+static void snapshot_if_asked(void) {
+    if (have_out && use_plane && out.pfmt == 0 && access(AA_HOOK "snap", F_OK) == 0) {
+        const uint8_t *src = out.ppxn[scr]; int vis = plane_vis; const size_t pw = (size_t)plane_w;
+        FILE *sf = fopen(AA_HOOK "snap.nv12", "wb");
+        if (sf) {                                   // (the source rectangle on screen: 720 wide live, 640 for a recording)
+            uint32_t hd[2] = {(uint32_t)pw, (uint32_t)vis}; fwrite(hd, 4, 2, sf);
+            for (int r = 0; r < vis; r++) fwrite(src + (size_t)r * out.ppitch, 1, pw, sf);
+            for (int r = 0; r < vis / 2; r++) fwrite(src + (size_t)out.ppitch * (size_t)out.ph + (size_t)r * out.ppitch, 1, pw, sf);
+            fclose(sf);
+        }
+        const int pb = prev_scr;
+        if (pb >= 0 && pb < out.nbuf && (sf = fopen(AA_HOOK "snapb.nv12", "wb")) != NULL) {   // the field before (luma)
+            const uint8_t *sb = out.ppxn[pb];
+            uint32_t hd[2] = {AA_COLS, (uint32_t)vis}; fwrite(hd, 4, 2, sf);
+            for (int r = 0; r < vis; r++) fwrite(sb + (size_t)r * out.ppitch, 1, AA_COLS, sf);
+            fclose(sf);
+        }
+        unlink(AA_HOOK "snap");
+    }
+}
+
+
+// ---- front keys ----------------------------------------------------------------------------------------------
+// Keys on a resistor ladder at one ADC input (the board file says where and which voltages). Polled every 25 ms; a
+// reading counts when seen on two polls in a row; the arrows repeat after 450 ms every 140 ms.
+#define K_NONE (-1)
+static unsigned now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (unsigned)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u); }
+static int key_classify(int mv) {
+    if (mv <= aa_board.key_none_mv) return K_NONE;
+    int best = K_NONE, bd = aa_board.key_window_mv + 1;
+    for (int i = 0; i < AA_KEY_COUNT; i++) { const int d = abs(mv - aa_board.key_mv[i]); if (d < bd) { bd = d; best = i; } }
+    return best;
+}
+static int key_mv(void) {
+    char b[32]; int fd = aa_board.key_adc_path ? open(aa_board.key_adc_path, O_RDONLY) : -1; if (fd < 0) return -1;
+    const ssize_t n = read(fd, b, sizeof b - 1); close(fd);
+    if (n <= 0) return -1;
+    b[n] = 0; return (int)(strtol(b, NULL, 10) * aa_board.key_adc_mv / aa_board.key_adc_max);
+}
+typedef struct { int pending, stable, held; unsigned next_rep; } keystate_t;
+// one poll: the key that was just pressed (or repeats), else K_NONE
+static int key_poll(keystate_t *k, unsigned now) {
+    const int mv = key_mv(); const int cur = mv < 0 ? K_NONE : key_classify(mv);
+    if (cur != k->pending) { k->pending = cur; k->stable = 0; return K_NONE; }
+    if (k->stable < 1) { k->stable++; if (k->stable < 1) return K_NONE; }
+    if (cur == K_NONE) { k->held = K_NONE; return K_NONE; }
+    if (cur != k->held) { k->held = cur; k->next_rep = now + 450; return cur; }
+    if (cur <= AA_KEY_RIGHT && (int)(now - k->next_rep) >= 0) { k->next_rep = now + 140; return cur; }
+    return K_NONE;
+}
+// Key presses are collected by a thread of their own, every 25 ms at normal priority (a few microseconds of work),
+// and queued: the menu thread only runs when a core is idle and may be kept waiting a few hundred ms - a press is
+// shorter than that.
+static volatile unsigned keyq_w, keyq_r; static volatile unsigned char keyq[64];
+static void key_push(int k) { keyq[keyq_w & 63] = (unsigned char)k; keyq_w++; }
+static const char *const key_name[AA_KEY_COUNT] = {"up", "down", "left", "right", "ok", "esc", "rec"};
+static void *keythread(void *arg) {
+    (void)arg; aa_pin(3);
+    keystate_t ks = {K_NONE, 0, K_NONE, 0};
+    const int keydbg = getenv("AA_KEYDBG") != NULL, hooks = aa_debug_hooks();
+    while (aa_running()) {
+        usleep(25000);
+        const int k = key_poll(&ks, now_ms());
+        if (k != K_NONE) { key_push(k); if (keydbg) fprintf(stderr, "app: key %s\n", key_name[k]); }
+        FILE *kf = hooks ? fopen(AA_HOOK "key", "r") : NULL;      // debug hook "key": a key name, as if pressed
+        if (kf) { char ln[32] = ""; if (fgets(ln, sizeof ln, kf)) for (int i = 0; i < AA_KEY_COUNT; i++) if (!strncmp(ln, key_name[i], strlen(key_name[i]))) key_push(i); fclose(kf); unlink(AA_HOOK "key"); }
+    }
+    return NULL;
+}
+
+// ---- recordings -------------------------------------------------------------------------------------------------
+// a decoded picture of a recording: copied into the hidden picture buffer and flipped in like a live field
+static void on_play_frame(void *u, const uint8_t *y, int yp, const uint8_t *uv, int uvp, int w, int h) {
+    (void)u;
+    if (!have_out || !use_plane || out.pfmt != 0 || out.nbuf < 2) return;
+    if (w > out.pw) w = out.pw;
+    if (h > out.ph) h = out.ph;
+    const int back = buf_begin();
+    if (back < 0) return;
+    uint8_t *dst = out.ppxn[back];
+    for (int r = 0; r < h; r++) memcpy(dst + (size_t)r * out.ppitch, y + (size_t)r * (size_t)yp, (size_t)w);
+    uint8_t *duv = dst + (size_t)out.ppitch * (size_t)out.ph;
+    for (int r = 0; r < h / 2; r++) memcpy(duv + (size_t)r * out.ppitch, uv + (size_t)r * (size_t)uvp, (size_t)w);
+    buf_end(back, h, w);
+}
+// Playback and recording do not overlap: a recording is not played while one is being made (the screen would show
+// the old flight while the live one goes on unseen), and REC does nothing while a recording is on screen. Start and
+// stop come from the menu thread and from the housekeeping (end of file), hence the lock.
+static pthread_mutex_t play_m = PTHREAD_MUTEX_INITIALIZER;
+static int play_start(const char *name) {
+    pthread_mutex_lock(&play_m);
+    int r = -1;
+    if (dvr_rec_active()) fprintf(stderr, "app: not playing %s while recording\n", name);
+    else {
+        playing = 1;                                   // (before the first picture comes: the live fields stop being drawn)
+        r = dvr_play_start(name, on_play_frame, NULL);
+        if (r == 0) fprintf(stderr, "app: playing %s (%d s)\n", name, dvr_play_total());
+        else { playing = 0; fprintf(stderr, "app: cannot play %s\n", name); }
+    }
+    pthread_mutex_unlock(&play_m);
+    return r;
+}
+static void play_stop_locked(void) {
+    if (playing || dvr_play_active()) {
+        dvr_play_stop(); playing = 0;
+        // the live picture back at its own size; in the lowest-delay mode the rows go into the buffer on screen
+        if (lowlat && have_out && use_plane) { show_req_vis = field_pal ? 286 : 240; show_req = 1; }
+    }
+}
+static void play_stop(void) { pthread_mutex_lock(&play_m); play_stop_locked(); pthread_mutex_unlock(&play_m); }
+static void record_toggle(int mbit) {
+    if (dvr_rec_active()) { const unsigned t0 = now_ms(); dvr_rec_stop(); fprintf(stderr, "app: recording stopped (%u ms)\n", now_ms() - t0); }
+    else if (playing) fprintf(stderr, "app: not recording while a recording is on screen\n");
+    else if (dvr_rec_start(mbit, field_pal)) fprintf(stderr, "app: recording did not start\n");
+}
+
+// ---- the menu (ui/) ------------------------------------------------------------------------------------------
+static ui_t *g_ui;
+static int chan_khz[UI_BANDS * 8], search_n = UI_BANDS * 8;        // the channel table, in the UI's order
+static void ops_tune(void *u, int khz) { (void)u; aa_tune(khz); fprintf(stderr, "app: tune %d MHz\n", khz / 1000); }
+static void ops_setting(void *u, int id, int v) {
+    (void)u;
+    switch (id) {
+        // brightness, contrast, saturation and hue are done by the display hardware (connector properties, 0..100,
+        // 50 neutral; hue: 2 units = 1 degree): no CPU
+        case UI_SET_BRIGHTNESS: drmout_conn_prop(&out, "brightness", (uint64_t)v); break;
+        case UI_SET_CONTRAST:   drmout_conn_prop(&out, "contrast", (uint64_t)v); break;
+        case UI_SET_SATURATION: drmout_conn_prop(&out, "saturation", (uint64_t)v); break;
+        case UI_SET_HUE:        { int h = 50 + v * 5 / 3; drmout_conn_prop(&out, "hue", (uint64_t)(h < 0 ? 0 : h > 100 ? 100 : h)); break; }
+        case UI_SET_SHARPNESS:  aa_set_sharpness(v); break;
+        case UI_SET_NOISE_REDUCTION: aa_set_noise_reduction(v); break;
+        case UI_SET_COLOUR:     aa_set_colour(v); break;
+        case UI_SET_ASPECT:     drmout_aspect(&out, v); if (lowlat && have_out && use_plane && !playing) { show_req_vis = plane_vis; show_req = 1; } break;   // (lowest delay: no flips put it up)
+        case UI_SET_MIRROR:     pic_mirror = v; dvr_rec_view(pic_mirror, pic_flip); break;
+        case UI_SET_FLIP:       pic_flip = v; dvr_rec_view(pic_mirror, pic_flip); break;
+        case UI_SET_DVR_ON_LOSS: dvr_pause_on_loss = v != 0; if (!v) sig_locked = 1; break;
+        case UI_SET_NEGATIVE:   menu_invert = v != 0; break;
+        case UI_SET_GAIN:       aa_set_gain(v == UI_AUTO ? -1 : 16 + 4 * v); break;      // levels 1..10 = gain 20..56
+        case UI_SET_NO_SIGNAL:  aa_set_no_signal(v); break;
+        case UI_SET_DISPLAY:    menu_lowlat = v != 0; if (have_out && !user_sel.mhz) repick_request(); break;   // (AUTO's rate suits the Display setting)
+        case UI_SET_VSYNC_LOCK: if (vl_env < 0 && can_lock) vl_mode = v ? 1 : 0; break;   // (AA_VSYNC_LOCK wins for the run)
+        case UI_SET_FINE_TUNE:  aa_set_lo_offset(-3000 + (v == UI_AUTO ? 0 : v * 1000)); break;
+        case UI_SET_STANDARD:   aa_set_standard(v); break;                     // 0 auto, 1 NTSC, 2 PAL
+        case UI_SET_SEARCH_BANDS: search_n = v ? 48 : UI_BANDS * 8; break;                // 48 = the common bands A B E F R L
+        case UI_SET_ANTENNA:    aa_set_antenna(v); break;                      // 0 auto, 1 A, 2 B (the row only shows when the radio can)
+        default: break;                               // start-up is the mode switch's; DVR quality is read at REC; the rest is the UI's own
+    }
+}
+static void ops_action(void *u, int id) {
+    (void)u;
+    switch (id) {
+        case UI_ACT_SEARCH_START:  aa_search_start(chan_khz, search_n); break;
+        case UI_ACT_SEARCH_CANCEL: aa_search_cancel(); break;
+        case UI_ACT_RECORD_TOGGLE: record_toggle(g_ui ? ui_get(g_ui, UI_SET_DVR_QUALITY) : 6); break;
+        case UI_ACT_BACK_TO_HD:
+            fprintf(stderr, "app: back to HD requested\n");
+            dvr_rec_stop();                             // (an open recording would otherwise be handed to the programs started next)
+            if (aa_board.back_to_hd) { char cmd[256]; snprintf(cmd, sizeof cmd, "setsid %s < /dev/null > /dev/null 2>&1 &", aa_board.back_to_hd); if (system(cmd)) {} }
+            break;
+        default: break;
+    }
+}
+// The recordings list: read once per rec_count (when the list screen opens or the set of files changed) and answered
+// from here, so that rec_info, called for every row, touches no files. Only the menu thread uses it.
+#define REC_MAX 2000                                   // (the menu reads at most this many)
+static dvr_file_t *rec_list; static int rec_n;
+static int ops_rec_count(void *u) {
+    (void)u;
+    if (!rec_list) rec_list = malloc(sizeof(dvr_file_t) * REC_MAX);
+    rec_n = rec_list ? dvr_list(rec_list, REC_MAX) : 0;
+    return rec_n;
+}
+static int ops_rec_info(void *u, int i, ui_rec_info_t *o) {
+    (void)u;
+    if (i < 0 || i >= rec_n) return -1;
+    const dvr_file_t *f = &rec_list[i];
+    snprintf(o->name, sizeof o->name, "%s", f->name); o->seconds = f->seconds; o->size_mb = f->size_mb;
+    // the menu shows the time as UTC: hand it local time
+    struct tm tm; const time_t t = (time_t)f->mtime; localtime_r(&t, &tm); o->mtime = f->mtime + tm.tm_gmtoff;
+    return 0;
+}
+static int ops_rec_play(void *u, int i) { (void)u; return (i >= 0 && i < rec_n) ? play_start(rec_list[i].name) : -1; }
+static void ops_rec_delete(void *u, int i) {
+    (void)u;
+    if (i >= 0 && i < rec_n) { const int r = dvr_delete(rec_list[i].name); fprintf(stderr, "app: delete %s%s\n", rec_list[i].name, r ? ": failed" : ""); }
+}
+static void ops_player(void *u, int cmd, int arg) {
+    (void)u;
+    switch (cmd) {
+        case UI_PLAYER_PAUSE: dvr_play_pause(arg); break;
+        case UI_PLAYER_SEEK:  dvr_play_seek(arg); break;
+        case UI_PLAYER_STOP:  play_stop(); break;
+        default: break;
+    }
+}
+static const char *display_hint(void);
+static int read_int_file(const char *p) { char b[32]; int fd = p ? open(p, O_RDONLY) : -1; if (fd < 0) return 0; const ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return 0; b[n] = 0; return atoi(b); }
+static void ui_fill(ui_state_t *s) {
+    static int slow; static int free_mb, temp;
+    aa_status_t st; aa_get_status(&st);
+    aa_search_t se; aa_search_get(&se);
+    memset(s, 0, sizeof *s);
+    s->khz = aa_tuned_khz(); s->locked = st.locked; s->cn_db = (int)lrint(st.cn_db < 0 ? 0 : st.cn_db > 40 ? 40 : st.cn_db);
+    s->antenna = st.antenna; s->pal = st.pal;
+    s->searching = se.active; s->search_total = se.total; s->search_khz = s->khz; s->search_done = se.done;
+    memcpy(s->search_level, se.level, sizeof s->search_level < sizeof se.level ? sizeof s->search_level : sizeof se.level);
+    for (int i = 0; i < se.n_hits && i < 8; i++) { s->found[i].khz = se.hit[i].khz; s->found[i].cn_db = se.hit[i].cn_db; s->found[i].pal = se.hit[i].pal; s->found[i].has_picture = se.hit[i].has_picture; }
+    s->n_found = se.n_hits;
+    if (slow-- <= 0) {                                 // once every few seconds
+        slow = 40;
+        struct statvfs vf; free_mb = !aa_board.dvr_path || statvfs(aa_board.dvr_path, &vf) ? 0 : (int)((uint64_t)vf.f_bavail * vf.f_frsize >> 20);
+        temp = read_int_file(aa_board.temp_path) / 1000;
+    }
+    s->recording = dvr_rec_active(); s->rec_seconds = dvr_rec_seconds();
+    s->playing = playing; s->play_paused = dvr_play_paused(); s->play_seconds = dvr_play_seconds(); s->play_total_seconds = dvr_play_total();
+    s->rec_changed = dvr_generation();
+    // A play request that failed: the player screen has been opened and leaves on `playing` going 1 -> 0, so it is
+    // shown 1 once (the next fill says 0, as for the end of a file).
+    s->dvr_free_mb = free_mb; s->temp_c = temp; s->radio_image = aa_board.radio_image; s->version = AA_VERSION;
+    s->can_force_antenna = aa_can_force_antenna();
+    // the display mode
+    s->out_modes_gen = out_gen; s->out_w = have_out ? cur_w : 0; s->out_h = have_out ? cur_h : 0; s->out_millihz = have_out ? cur_mhz : 0;
+    s->can_vsync_lock = can_lock; s->display_hint = display_hint();
+}
+// The menu's display modes (SIGNAL > Resolution / Refresh rate): the screen's modes as the kernel validated them
+// (the link and the display controller can carry them), filtered and one per size and rate (app/modepick.c). Called
+// from the menu thread.
+static int ops_out_modes(void *u, ui_out_mode_t *list, int max) {
+    (void)u;
+    mp_sel_t l[UI_OUT_MAX_MODES]; const mp_ctx_t c = mode_ctx();
+    pthread_mutex_lock(&modes_m);
+    const int n = mp_list(out.modes, out.nmodes, &c, l, max < UI_OUT_MAX_MODES ? max : UI_OUT_MAX_MODES);
+    pthread_mutex_unlock(&modes_m);
+    for (int i = 0; i < n; i++) { list[i].w = l[i].w; list[i].h = l[i].h; list[i].millihz = l[i].mhz; }
+    ui_list_read = 1;
+    return n;
+}
+// Set a mode (0 = automatic, size and rate each): the display thread does it while this (idle-class) menu thread
+// waits; the picture stops only for the modeset itself. The first call after a list read is the menu's stored mode:
+// with -W / -H / -R on the command line that one is not applied (the command line wins for the run).
+static int ops_out_apply(void *u, int w, int h, int millihz) {
+    (void)u;
+    const int stored = ui_list_read; ui_list_read = 0;
+    if (cli_sel && stored) { static int said; if (!said) { said = 1; fprintf(stderr, "app: display: the command line's mode is kept (the menu's stored one is not applied)\n"); } return 0; }
+    const mp_sel_t s = {w, h, millihz};
+    const int r = mode_request(&s);
+    fprintf(stderr, "app: display: menu asked %dx%d at %.3f Hz (0 = automatic): %s\n", w, h, millihz / 1000.0, r ? "not set" : "ok");
+    return r;
+}
+// One line under the menu's Display row about what the settings do together (nothing is refused, only explained):
+// the lowest-delay display tears when the screen's rate is not the camera's; flip mode judders at a rate that is
+// neither the camera's nor a multiple of it; Refresh Sync's own reason when it cannot follow.
+static const char *display_hint(void) {
+    static char b[96];
+    if (!have_out) return "";
+    const int cam = field_pal ? 50000 : 59940, disp = cur_mhz;
+    char rs[16], rc[16]; mp_rate_str(rs, sizeof rs, disp); mp_rate_str(rc, sizeof rc, cam);
+    if (vl_mode && vk.note[0]) return vk.note;
+    if (lowlat && !mp_in_class(disp, cam, 1)) { snprintf(b, sizeof b, "Tears: screen %s Hz, camera %s Hz", rs, rc); return b; }
+    if (!lowlat && !mp_in_class(disp, cam, 1) && !mp_in_class(disp, cam, 2) && !mp_in_class(disp, cam, 3) && !mp_in_class(disp, cam, 4)) {
+        snprintf(b, sizeof b, "Judder: screen %s Hz, camera %s Hz", rs, rc); return b;
+    }
+    if (lowlat && !vl_mode && can_lock) return "A tear line drifts by; Refresh Sync holds it";
+    return "";
+}
+
+// ---- test hooks (debug) --------------------------------------------------------------------------------------
+// the menu layer as it is on screen, for looking at it without a display: /tmp/analogascention-osd.argb = u32 width,
+// u32 height, then the ARGB8888 (premultiplied) pixels
+static void osd_dump(void) {
+    if (!out.oplane) return;
+    FILE *f = fopen(AA_HOOK "osd.tmp", "wb");
+    if (!f) return;
+    pthread_mutex_lock(&osd_m);
+    const uint32_t hd[2] = {(uint32_t)out.ow, (uint32_t)out.oh};
+    fwrite(hd, 4, 2, f);
+    for (int y = 0; y < out.oh; y++) fwrite(out.opx[0] + (size_t)y * out.opitch, 4, (size_t)out.ow, f);
+    pthread_mutex_unlock(&osd_m);
+    fclose(f); rename(AA_HOOK "osd.tmp", AA_HOOK "osd.argb");
+}
+// debug hook "cmd", /tmp/analogascention-cmd holding one line:  tune MHZ | rate MILLIHERTZ (display refresh, same size) |
+// mode W H MILLIHERTZ (0 = automatic) | modes (the menu's list) | probe (a hot-plug) | redetect | lock 0/1/2 | display
+// (its figures) | aspect 0..2 | antenna 0..2 | prop NAME VALUE |
+// osddump | scan | scanprint | keys | rec (start / stop) | list | play [N] | playstop | pause 0/1 | seek SECONDS | pos
+static void cmd_if_asked(void) {
+    FILE *f = fopen(AA_HOOK "cmd", "r");
+    if (!f) return;
+    char ln[128] = ""; if (!fgets(ln, sizeof ln, f)) ln[0] = 0;
+    fclose(f); unlink(AA_HOOK "cmd");
+    char name[64]; int a = 0, b = 0, c3 = 0, showpos = 0;
+    if (sscanf(ln, "tune %d", &a) == 1) { const int r = aa_tune(a * 1000); fprintf(stderr, "app: tune %d MHz -> %d\n", a, r); }
+    else if (sscanf(ln, "rate %d", &a) == 1) { const mp_sel_t s = {cur_w, cur_h, a}; const int r = mode_request(&s); fprintf(stderr, "app: display rate %.3f Hz asked: %s\n", a / 1000.0, r ? "not set" : "ok"); }
+    else if (sscanf(ln, "mode %d %d %d", &a, &b, &c3) == 3) { const mp_sel_t s = {a, b, c3}; const int r = mode_request(&s); fprintf(stderr, "app: display mode %dx%d at %.3f Hz asked: %s\n", a, b, c3 / 1000.0, r ? "not set" : "ok"); display_report("app: display"); }
+    else if (!strncmp(ln, "modes", 5)) {
+        ui_out_mode_t l[UI_OUT_MAX_MODES]; const int n = ops_out_modes(NULL, l, UI_OUT_MAX_MODES); ui_list_read = 0;
+        pthread_mutex_lock(&modes_m); log_screen("modes"); pthread_mutex_unlock(&modes_m);
+        for (int i = 0; i < n; i++) fprintf(stderr, "app: display mode %d: %d %d %d\n", i, l[i].w, l[i].h, l[i].millihz);
+        pthread_mutex_lock(&modes_m);
+        for (int i = 0; i < out.nmodes; i++) { const struct drm_mode_modeinfo *m = &out.modes[i]; fprintf(stderr, "app: kernel mode %d: %ux%u%s at %.3f Hz, clock %u kHz, %u x %u, vsync %u-%u, type 0x%x flags 0x%x\n", i, m->hdisplay, m->vdisplay, (m->flags & DRM_MODE_FLAG_INTERLACE) ? "i" : "", drmout_mode_mhz(m) / 1000.0, m->clock, m->htotal, m->vtotal, m->vsync_start, m->vsync_end, m->type, m->flags); }
+        pthread_mutex_unlock(&modes_m);
+    }
+    else if (!strncmp(ln, "probe", 5)) { hp_from_event = 1; hp_pending = 1; fprintf(stderr, "app: display: probe asked\n"); }
+    else if (!strncmp(ln, "redetect", 8)) { redetect_req = 1; fprintf(stderr, "app: display: re-detect asked\n"); }
+    else if (sscanf(ln, "lock %d", &a) == 1) { if (can_lock) vl_mode = a; fprintf(stderr, "app: display lock %d asked (available: %d)\n", a, can_lock); }
+    else if (!strncmp(ln, "display", 7)) display_report("app: display");
+    else if (sscanf(ln, "aspect %d", &a) == 1) { drmout_aspect(&out, a); fprintf(stderr, "app: aspect %d\n", a); }
+    else if (sscanf(ln, "antenna %d", &a) == 1) { aa_set_antenna(a); fprintf(stderr, "app: antenna %d (radio can hold one: %d)\n", a, aa_can_force_antenna()); }
+    else if (sscanf(ln, "prop %63s %d", name, &b) == 2) { const int r = drmout_conn_prop(&out, name, (uint64_t)b); fprintf(stderr, "app: %s = %d -> %d\n", name, b, r); }
+    else if (!strncmp(ln, "osddump", 7)) osd_dump();
+    else if (!strncmp(ln, "rec", 3)) { record_toggle(6); fprintf(stderr, "app: recording %s\n", dvr_rec_active() ? "on" : "off"); }
+    else if (!strncmp(ln, "playstop", 8)) play_stop();
+    else if (sscanf(ln, "seek %d", &a) == 1) { dvr_play_seek(a); showpos = 1; }
+    else if (sscanf(ln, "pause %d", &a) == 1) { dvr_play_pause(a); showpos = 1; }
+    else if (!strncmp(ln, "pos", 3)) showpos = 1;
+    else if (!strncmp(ln, "list", 4) || !strncmp(ln, "play", 4)) {     // list: how long listing takes; play [N]: the Nth newest
+        static dvr_file_t fl[REC_MAX]; const unsigned t0 = now_ms(); const int n = dvr_list(fl, REC_MAX); const unsigned dt = now_ms() - t0;
+        fprintf(stderr, "app: %d recordings listed in %u ms\n", n, dt);
+        for (int i = 0; i < n && i < 8; i++) fprintf(stderr, "app: recording %d: %s, %d s, %d MB\n", i, fl[i].name, fl[i].seconds, fl[i].size_mb);
+        if (ln[1] == 'l' && n) { if (sscanf(ln, "play %d", &a) != 1 || a < 0 || a >= n) a = 0; play_start(fl[a].name); }
+    }
+    else if (!strncmp(ln, "scanprint", 9)) aa_search_print();
+    else if (!strncmp(ln, "scan", 4)) { aa_search_start(chan_khz, search_n); fprintf(stderr, "app: search started\n"); }
+    else if (!strncmp(ln, "keys", 4)) fprintf(stderr, "app: key ladder reads %d mV\n", key_mv());
+    if (showpos)                                       // seek, pause, pos: where the player is
+        fprintf(stderr, "app: pos %d / %d s, paused %d, playing %d; flips %lu, on screen %dx%d, buffer %d\n", dvr_play_seconds(), dvr_play_total(), dvr_play_paused(), playing, flips, plane_w, plane_vis, scr);
+}
+
+// Keys from the queue, state to the UI every 100 ms, a redraw whenever the UI says its picture changed.
+// The menu must never take time from the demodulator: its workers have about a tenth of their cores to spare, and a
+// redraw of the channel panel is 11 ms of CPU. At a normal priority one block in four redraws was dropped (a streak
+// in the picture). So this thread runs in the idle class: only when a core has nothing else to do.
+// The menu is drawn at the menu buffer's size, which is the screen's up to AA_MENU_MAX (1920x1080) and scaled up by
+// the menu plane beyond (2560x1440, 3840x2160: the draw and the copy then cost what they cost at 1080p, x86 proxy:
+// the channel panel 1.4 ms at 1080p against 2.5 at 1440p and 6.7 at 2160p, the copy 14.7 MB at 1440p). After a mode
+// change the buffers may be new (osd_gen): the shadow follows and the menu is drawn again.
+static const char *conf_path;
+static void *uithread(void *arg) {
+    (void)arg;
+    { cpu_set_t set; CPU_ZERO(&set); CPU_SET(1, &set); CPU_SET(2, &set); CPU_SET(3, &set); pthread_setaffinity_np(pthread_self(), sizeof set, &set); }
+    { struct sched_param sp; memset(&sp, 0, sizeof sp); if (getenv("AA_UIPRIO") || pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp)) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), getenv("AA_UIPRIO") ? atoi(getenv("AA_UIPRIO")) : 10); }
+    static const ui_key_t km[AA_KEY_COUNT] = {UI_KEY_UP, UI_KEY_DOWN, UI_KEY_LEFT, UI_KEY_RIGHT, UI_KEY_OK, UI_KEY_ESC, UI_KEY_REC};
+    const int uidbg = getenv("AA_UIDBG") != NULL;
+    const int uistress = getenv("AA_UISTRESS") ? atoi(getenv("AA_UISTRESS")) : 0;   // test: 1 = redraw 10 times a second, 4 = keys made here
+    const int hooks = aa_debug_hooks();
+    static const ui_ops_t ops_dvr = {.tune = ops_tune, .setting = ops_setting, .action = ops_action, .rec_count = ops_rec_count,
+                                     .rec_info = ops_rec_info, .rec_play = ops_rec_play, .rec_delete = ops_rec_delete, .player = ops_player,
+                                     .out_modes = ops_out_modes, .out_apply = ops_out_apply};
+    static const ui_ops_t ops_nodvr = {.tune = ops_tune, .setting = ops_setting, .action = ops_action,     // (no recordings row)
+                                       .out_modes = ops_out_modes, .out_apply = ops_out_apply};
+    const ui_ops_t *ops = dvr_available() ? &ops_dvr : &ops_nodvr;
+    for (int b = 0; b < UI_BANDS; b++) for (int k = 0; k < 8; k++) chan_khz[8 * b + k] = ui_channel_khz(b, k);
+    int sub = 0, seen_osd = -1, sw = 0, shh = 0; unsigned t_draw_max = 0; uint32_t *shadow = NULL;
+    while (aa_running()) {
+        usleep(25000);
+        const unsigned t = now_ms();
+        int nkeys = 0;
+        if (!g_ui && out.oplane && !getenv("AA_NOMENU")) g_ui = ui_new(ops, NULL, conf_path);   // (also when a screen comes later)
+        if (g_ui && seen_osd != osd_gen) {             // the menu buffers' size (new after a mode change)
+            seen_osd = osd_gen;
+            pthread_mutex_lock(&osd_m); const int w = out.oplane ? out.ow : 0, h = out.oplane ? out.oh : 0; pthread_mutex_unlock(&osd_m);
+            if (w != sw || h != shh) { free(shadow); shadow = w && h ? malloc((size_t)w * (size_t)h * 4) : NULL; sw = shadow ? w : 0; shh = shadow ? h : 0; }
+            ui_invalidate(g_ui);
+        }
+        if (uistress == 4 && g_ui) {                     // test: keys made here, four a second, that move about the channel
+            static unsigned tk, nk;                      // panel without tuning (no shell on the box to disturb the receiver)
+            static const int seq[4] = {AA_KEY_RIGHT, AA_KEY_DOWN, AA_KEY_LEFT, AA_KEY_UP};
+            if (!tk) tk = t + 9000;
+            if ((int)(t - tk) >= 0) { tk = t + 250; key_push(nk == 0 ? AA_KEY_OK : seq[nk & 3]); nk++; }
+        }
+        if (g_ui) {
+            while (keyq_r != keyq_w) { ui_key(g_ui, km[keyq[keyq_r & 63] % AA_KEY_COUNT], t); keyq_r++; nkeys++; }
+            if (nkeys || ++sub >= 4) {
+                sub = 0;
+                ui_state_t s; ui_fill(&s);
+                const int dirty = ui_tick(g_ui, &s, t);    // (may call out_apply: a mode change, done by the display thread)
+                ui_list_read = 0;
+                if ((dirty || uistress == 1) && shadow && seen_osd == osd_gen) {
+                    // Drawn in ordinary memory and copied over: the display buffer is mapped uncached, and blending
+                    // reads back what is there (the channel panel took 135 ms of CPU drawn in place). Copied straight
+                    // into the menu buffer that is on screen, with no plane update: a flip of the menu plane is a
+                    // display commit of its own and can make the video plane's commit wait a refresh. A menu that
+                    // tears for one refresh while it changes costs nothing.
+                    ui_surface_t sf = {shadow, sw, shh, sw};
+                    struct timespec c0, c1; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+                    const unsigned t0 = now_ms();
+                    ui_draw(g_ui, &sf);
+                    pthread_mutex_lock(&osd_m);
+                    if (out.oplane && out.ow == sw && out.oh == shh && out.opx[0])
+                        for (int y = 0; y < shh; y++) memcpy(out.opx[0] + (size_t)y * out.opitch, shadow + (size_t)y * (size_t)sw, (size_t)sw * 4);
+                    else ui_invalidate(g_ui);                // (the buffers changed meanwhile: again with their size)
+                    pthread_mutex_unlock(&osd_m);
+                    const unsigned dt = now_ms() - t0;
+                    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+                    if (dt > t_draw_max || uidbg) { if (dt > t_draw_max) t_draw_max = dt; fprintf(stderr, "ui: redraw %dx%d took %u ms (%.1f ms of CPU)\n", sw, shh, dt, (double)(c1.tv_sec - c0.tv_sec) * 1e3 + (double)(c1.tv_nsec - c0.tv_nsec) * 1e-6); }
+                }
+            }
+        }
+        if (hooks) cmd_if_asked();
+    }
+    if (g_ui) ui_free(g_ui);
+    free(shadow);
+    return NULL;
+}
+
+// housekeeping from the engine's slow thread (every 50 ms): snapshot hook, and once a second the display switches
+// (the menu's, and the debug hooks "invert", "parity", "bob", "lowlat": present = on)
+// the display's figures (on -v every 10 s, and at exit)
+static int app_verbose;
+static void display_report(const char *what) {
+    if (!have_out || !use_plane) return;
+    const unsigned long fi = fields_in, fd = fields_dropped;
+    fprintf(stderr, "%s: %dx%d at %.3f Hz, %s; fields %lu, shown %lu, dropped %lu (%.2f %%), refreshes without a new field %lu, commits late %lu, guard %s (phase %+.2f ms, %lu held)",
+            what, cur_w, cur_h, cur_mhz / 1000.0, lowlat ? "lowest delay" : "flip", fi, flips, fd, fi ? 100.0 * (double)fd / (double)fi : 0.0, refr_repeat, deadline_missed,
+            fg.late ? "on" : "off", fg.x / 1e6, fg.held);
+    if (vl_mode) fprintf(stderr, "; lock %s, error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes",
+                         vlk_state_name(&vk), vk.e_med / 1e6, vk.d, vk.dmax, vk.dmin, vk.Fh / 1e3, vk.N, vk.N > 1 ? "es" : "", vk.p0 / 1e3, vk.writes);
+    fprintf(stderr, "\n");
+}
+static void app_poll(void *u) {
+    (void)u;
+    static int n, n10, std_n;
+    const int hooks = aa_debug_hooks();
+    if (hooks) snapshot_if_asked();
+    if (playing && !dvr_play_active() && pthread_mutex_trylock(&play_m) == 0) {   // (busy: a start or stop is under way)
+        if (playing && !dvr_play_active()) { play_stop_locked(); fprintf(stderr, "app: end of the recording\n"); }
+        pthread_mutex_unlock(&play_m);
+    }
+    if (dvr_pause_on_loss && dvr_rec_active()) { aa_status_t st; aa_get_status(&st); sig_locked = st.locked; }
+    if (mode_by_std && have_out && use_plane && !user_sel.mhz) {
+        // the display's refresh by the standard of the picture (only with the rate automatic): a modeset (the screen
+        // blanks for a moment), so only on a standard that has been there, locked, for a second, and only when the
+        // rate in use is not of the camera's class (59.94 / 60 for NTSC, 50 for PAL) and the screen has a better one
+        aa_status_t st; aa_get_status(&st);
+        const int nom = field_pal ? 50000 : 59940;
+        struct drm_mode_modeinfo m;
+        if (st.locked && !mp_in_class(cur_mhz, nom, 1) && pick_mode(&user_sel, &m) >= 0 && !drmout_same_timing(&m, &out.mode)) {
+            if (++std_n >= 20) { std_n = 0; repick_request(); fprintf(stderr, "app: %s picture: display to %ux%u at %.3f Hz\n", field_pal ? "PAL" : "NTSC", m.hdisplay, m.vdisplay, drmout_mode_mhz(&m) / 1000.0); }
+        } else std_n = 0;
+    }
+    if (++n < 20) return;
+    n = 0;
+    invert = cli_invert ^ (hooks && access(AA_HOOK "invert", F_OK) == 0) ^ menu_invert;
+    parity_flip = hooks && access(AA_HOOK "parity", F_OK) == 0; bob_off = !hooks || access(AA_HOOK "bob", F_OK) != 0;      // quarter-line blend only on request (true-interlace cameras)
+    const int ll = (hooks && access(AA_HOOK "lowlat", F_OK) == 0) || menu_lowlat;
+    if (ll != lowlat) lowlat = ll;                   // (the lowest-delay mode writes into the buffer on screen, whichever)
+    if (app_verbose && ++n10 >= 10) { n10 = 0; display_report("app: display"); }
+}
+
+static void on_sig(int s) { (void)s; aa_request_stop(); }
+
+// At start, with the board's sink_id hook: the screen's identity straight over DDC against the EDID the kernel has.
+// Different (the kernel missed a re-plug and kept the old screen: seen on this box for an hour): the board's
+// redetect hook, and the connector probed again.
+static void startup_identity_check(void) {
+    if (!aa_board.display || !aa_board.display->sink_id) return;
+    unsigned char id[10];
+    if (aa_board.display->sink_id(out.conn_name, id)) { if (!out.connected) fprintf(stderr, "app: display: no screen answers on DDC either\n"); return; }
+    if (out.connected && out.have_edid && !memcmp(id, out.edid_id, 10)) return;
+    char s[96], k[96]; edid_str(id, 1, "", s, sizeof s); edid_str(out.edid_id, out.have_edid && out.connected, out.sink_name, k, sizeof k);
+    fprintf(stderr, "app: display: the screen answers on DDC as %s, the kernel has %s\n", s, k);
+    if (!aa_board.display->redetect) return;
+    const int r = aa_board.display->redetect(out.conn_name);
+    fprintf(stderr, "app: display: %s re-detect: %s\n", out.conn_name, r ? "failed" : "done");
+    usleep(200000);
+    pthread_mutex_lock(&modes_m); const int p = drmout_probe(&out, 1); if (p >= 0) log_screen("now"); pthread_mutex_unlock(&modes_m);
+    if (p >= 0 && (p & 2)) out_gen++;
+}
+
+int main(int argc, char **argv) {
+    int W = 0, H = 0, quiet = 0, headless = 0; double HZ = 0, secs = 0;     // 0: automatic
+    aa_config_t cfg; aa_config_default(&cfg);
+    conf_path = getenv("AA_CONF") ? getenv("AA_CONF") : aa_board.settings_path;
+    // Quiet unless asked: the mode switch keeps stderr in a log in RAM for the whole session. Verbose, without a
+    // signal, is about 160 kB a minute (measured; mostly the demodulator's acquisition attempts), locked about 60 kB
+    // (estimated: the status line and two statistics lines every 4000 lines); quiet, a few hundred bytes a session.
+    cfg.verbose = getenv("AA_VERBOSE") && atoi(getenv("AA_VERBOSE")) > 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-W") && i + 1 < argc) W = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-v")) cfg.verbose = 1;
+        else if (!strcmp(argv[i], "-H") && i + 1 < argc) H = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-R") && i + 1 < argc) HZ = atof(argv[++i]);
+        else if (!strcmp(argv[i], "-t") && i + 1 < argc) secs = atof(argv[++i]);
+        else if (!strcmp(argv[i], "-q")) quiet = 1;
+        else if (!strcmp(argv[i], "-i")) invert = cli_invert = 1;
+        else if (!strcmp(argv[i], "-b") && i + 1 < argc) cfg.bwcode = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-g") && i + 1 < argc) cfg.fixed_gain = (int)strtol(argv[++i], NULL, 0);
+        else if (!strcmp(argv[i], "-j") && i + 1 < argc) cfg.workers = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-m") && i + 1 < argc) cfg.stream_mode = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-S") && i + 1 < argc) { cfg.sweep_ticks = (uint32_t)strtoul(argv[++i], NULL, 16); cfg.sweep = cfg.sweep_ticks != 0; }
+        else if (!strcmp(argv[i], "-L") && i + 1 < argc) cfg.sweep_lock = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-c") && i + 1 < argc) conf_path = argv[++i];
+        else if (!strcmp(argv[i], "-n")) headless = 1;
+    }
+    cfg.status_every_s = cfg.verbose && !quiet ? 1 : 0;
+    app_verbose = cfg.verbose && !quiet;
+    // The display mode: automatic (the screen's native size where it has the camera's rate, else 1920x1080, else
+    // 1280x720; the rate by the standard: 59.94 before 60 Hz for NTSC, 50 Hz for PAL, changed when a picture of the
+    // other standard is locked), or the menu's (SIGNAL > Resolution / Refresh rate). -W / -H (both) and -R (Hz, e.g.
+    // 59.94) hold a size and / or a rate for this run, over the menu's stored mode. AA_MODE_BY_STD=0: the automatic
+    // rate is the screen's own (its preferred mode, else the first of the size) and does not follow the standard.
+    // AA_MAX_PIXCLK_KHZ: no modes above this pixel clock (594000). AA_MENU_MAX=WxH: the menu buffer's largest size
+    // (1920x1080; 0 = the screen's), beyond it scaled up by the menu plane.
+    if ((W > 0) != (H > 0)) fprintf(stderr, "app: -W and -H go together: the size is automatic\n");
+    if (W > 0 && H > 0) { user_sel.w = W; user_sel.h = H; cli_sel = 1; }
+    if (HZ > 0) { user_sel.mhz = (int)lround(HZ * 1000); cli_sel = 1; }
+    mode_by_std = !(getenv("AA_MODE_BY_STD") && !atoi(getenv("AA_MODE_BY_STD")));
+    max_clock_khz = getenv("AA_MAX_PIXCLK_KHZ") ? atoi(getenv("AA_MAX_PIXCLK_KHZ")) : 0;
+    if (getenv("AA_MENU_MAX")) { int a = 0, b = 0; if (sscanf(getenv("AA_MENU_MAX"), "%dx%d", &a, &b) == 2 && a > 0 && b > 0) { menu_cap_w = a; menu_cap_h = b; } else menu_cap_w = menu_cap_h = 0; }
+    {   // the menu buffers' lock: the display thread (real-time) may wait on the idle-class menu thread's copy, which
+        // then runs at the display thread's priority until it lets go
+        pthread_mutexattr_t ma; pthread_mutexattr_init(&ma); pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT); pthread_mutex_init(&osd_m, &ma); pthread_mutexattr_destroy(&ma);
+    }
+    signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
+    fprintf(stderr, "AnalogAscention %s on %s\n", AA_VERSION, aa_board.name);
+    if (!headless && drmout_open(&out, aa_board.drm_card) == 0) {
+        out_open = 1;
+        if (out.connected) log_screen("screen");
+        startup_identity_check();
+        if (!out.connected) fprintf(stderr, "app: no picture until a screen is connected\n");
+        else if (display_bringup()) {                  // (a listed mode that will not set: perhaps an old screen's list)
+            fprintf(stderr, "app: no picture yet: the screen's mode did not set\n");
+            if (aa_board.display && aa_board.display->redetect) { redetect_done_gen = out_gen; redetect_req = 1; }
+        }
+    } else fprintf(stderr, "app: no display output, running headless\n");
+    dvr_init(aa_board.dvr_path);
+    cfg.poll = app_poll;
+    const aa_sink_t sink = {on_field, on_line, NULL};
+    if (aa_start(&cfg, &sink)) { fprintf(stderr, "app: the engine did not start\n"); return 1; }
+    pthread_t ft, ut, kt, vt, wt;
+    vl_init();
+    pthread_create(&ft, NULL, display_thread, NULL);
+    if (out_open) pthread_create(&wt, NULL, watch_thread, NULL);
+    const int lat_vbl = aa_lat_on && have_out;                       // AA_LATDBG: a thread that notes every vblank
+    if (lat_vbl) pthread_create(&vt, NULL, lat_vblthread, NULL);
+    pthread_create(&ut, NULL, uithread, NULL);
+    pthread_create(&kt, NULL, keythread, NULL);
+    const double t0 = (double)now_ms();
+    while (aa_running()) {
+        usleep(100000);
+        if (secs > 0 && ((double)now_ms() - t0) > secs * 1000.0) aa_request_stop();
+    }
+    pthread_join(ut, NULL); pthread_join(kt, NULL);   // (the menu thread starts and stops recordings: first that one)
+    dvr_rec_stop(); play_stop();
+    pthread_mutex_lock(&rq_m); pthread_cond_broadcast(&rq_c); pthread_mutex_unlock(&rq_m);
+    pthread_cond_signal(&disp_c); pthread_join(ft, NULL);
+    if (out_open) pthread_join(wt, NULL);
+    display_report("app: display at exit");
+    if (lat_vbl) pthread_join(vt, NULL);
+    aa_stop();
+    audio_stop();
+    if (out_open) drmout_close(&out);
+    return 0;
+}

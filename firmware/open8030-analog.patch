@@ -1,0 +1,950 @@
+diff --git a/include/ar_usb_device.h b/include/ar_usb_device.h
+index f7f0901..f36b295 100644
+--- a/include/ar_usb_device.h
++++ b/include/ar_usb_device.h
+@@ -16,6 +16,7 @@ void ar_usb_init(void);
+  * The consumer may send replies before it finishes reading those bytes. */
+ size_t ar_usb_receive(const uint8_t **data);
+ int ar_usb_send(const uint8_t *data, size_t length);
++int ar_usb_send_zc(const uint8_t *data, size_t length);
+ unsigned ar_usb_tx_room(void);
+ const struct ar_usb_stats *ar_usb_statistics(void);
+ void ar_usb_record_fault(uint32_t reason, uint32_t cause, uint32_t pc, uint32_t value);
+diff --git a/src/main.c b/src/main.c
+index de30477..9b6a90b 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -90,6 +90,362 @@ void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
+ 	for (;;) { arch_nop(); }
+ }
+ static uint8_t transformed[AR_MAX_PAYLOAD];
++/* ---- AscentAnalog: analog I/Q sample streaming ---- */
++#define AA_STREAM_MAX 4072u
++static uint32_t aa_stream_on, aa_stream_addr = UINT32_C(0x0a110e78), aa_stream_n = AA_STREAM_MAX, aa_stream_seq;
++static uint32_t aa_frame_words[(18 + 16 + 2 * AA_STREAM_MAX + 1 + 3) / 4];
++static unsigned aa_timing, aa_small;   /* aa_small: mode 21, four 4 KiB slots */
++#define AA_T(k) { uint32_t v_ = *reg; uint32_t c_; __asm__ volatile("csrr %0, mcycle" : "=r"(c_)); (void)v_; p[k] = (uint16_t)c_; }
++#define AA_TLINE AA_T(1) AA_T(2) AA_T(3) AA_T(4) AA_T(5) AA_T(6) AA_T(7) AA_T(8) AA_T(9) AA_T(10) AA_T(11) AA_T(12) AA_T(13) AA_T(14) AA_T(15)
++#define AA_S(k) p[k] = (uint16_t)*reg;
++#define AA_LINE AA_S(1) AA_S(2) AA_S(3) AA_S(4) AA_S(5) AA_S(6) AA_S(7) AA_S(8) AA_S(9) AA_S(10) AA_S(11) AA_S(12) AA_S(13) AA_S(14) AA_S(15)
++__attribute__((noinline, optimize("O2")))
++static uint32_t aa_capture_lines(uint16_t *p, uint16_t *end, volatile const uint32_t *reg,
++	volatile const uint32_t *cnt, unsigned mode)
++{
++	uint32_t c;
++	if (mode == 13 || mode == 15) {
++#define AA_STAMP(o) __asm__ volatile("csrr %0, mcycle" : "=r"(c)); p[o] = (uint16_t)c;
++#define AA_SO(o, k) p[(o) + (k)] = (uint16_t)*reg;
++#define AA_TO(o, k) { uint32_t v_ = *reg; uint32_t c_; __asm__ volatile("csrr %0, mcycle" : "=r"(c_)); (void)v_; p[(o) + (k)] = (uint16_t)c_; }
++#define AA_ROW(X, o) X(o, 1) X(o, 2) X(o, 3) X(o, 4) X(o, 5) X(o, 6) X(o, 7) X(o, 8) X(o, 9) X(o, 10) X(o, 11) X(o, 12) X(o, 13) X(o, 14) X(o, 15)
++#define AA_WRITEBACK4 if (p != p0) { \
++			for (uint16_t *q = p - 64; q < p; q += 16) { \
++				register uintptr_t a5 __asm__("a5") = (uintptr_t)q; \
++				__asm__ volatile(".word 0x0297800b" :: "r"(a5) : "memory");   /* th.dcache.cpa a5 */ \
++			} \
++			__asm__ volatile("fence" ::: "memory"); }
++#define AA_LINE4(X) for (; p + 64 <= end; p += 64) { \
++			AA_STAMP(0) AA_WRITEBACK4 AA_ROW(X, 0) \
++			AA_STAMP(16) AA_ROW(X, 16) AA_STAMP(32) AA_ROW(X, 32) AA_STAMP(48) AA_ROW(X, 48) } \
++		for (; p < end; p += 16) { AA_STAMP(0) AA_ROW(X, 0) }
++		uint16_t *const p0 = p;
++		if (aa_timing) { AA_LINE4(AA_TO) } else { AA_LINE4(AA_SO) }
++		__asm__ volatile("csrr %0, mcycle" : "=r"(c));
++		return c;
++	}
++	if (mode == 7) {
++		__asm__ volatile("fence" ::: "memory");
++		__asm__ volatile("csrrc zero, 0x7c1, %0" :: "r"(4u) : "memory");
++		__asm__ volatile("fence" ::: "memory");
++		for (; p < end; p += 16) { __asm__ volatile("csrr %0, mcycle" : "=r"(c)); p[0] = (uint16_t)c; AA_LINE }
++		__asm__ volatile("csrr %0, mcycle" : "=r"(c));
++		__asm__ volatile("fence" ::: "memory");
++		__asm__ volatile("csrrs zero, 0x7c1, %0" :: "r"(4u) : "memory");
++		__asm__ volatile("fence" ::: "memory");
++		return c;
++	}
++	if (mode == 5 || mode >= 9) {
++		for (; p < end; p += 16) { __asm__ volatile("csrr %0, mcycle" : "=r"(c)); p[0] = (uint16_t)c; AA_LINE }
++		__asm__ volatile("csrr %0, mcycle" : "=r"(c));
++		return c;
++	}
++	for (; p < end; p += 16) { p[0] = (uint16_t)*cnt; AA_LINE }
++	return *cnt;
++}
++/* The same four-line loop for receive chain B: 16-bit reads of BB+0xe76 (see apply_stream12.py). */
++__attribute__((noinline, optimize("O2")))
++static uint32_t aa_capture_lines_b(uint16_t *p, uint16_t *end, volatile const uint16_t *reg)
++{
++	uint32_t c;
++	uint16_t *const p0 = p;
++#define AA_SB(o, k) p[(o) + (k)] = *reg;
++	AA_LINE4(AA_SB)
++	__asm__ volatile("csrr %0, mcycle" : "=r"(c));
++	return c;
++}
++/* Line-synchronous capture (see apply_stream13.py, apply_stream13c.py). */
++extern void ar_usb_tx_poll(void);
++static inline void aa_ls_poll(void) { ar_usb_tx_poll(); }
++static uint32_t aa_ls_next, aa_ls_acc, aa_ls_per = 25422, aa_ls_frac = 14564, aa_ls_n = 6, aa_sync;
++static uint32_t aa_ls_lead, aa_vs_next, aa_vs_per, aa_pr_a, aa_pr_b, aa_pr_new;
++static unsigned aa_ant_mode, aa_ant;   /* (defined below; needed here) */
++static uint32_t aa_ls_lat, aa_ls_off = 30;
++#define AA_LATTICE_PRE { uint32_t now_; __asm__ volatile("csrr %0, mcycle" : "=r"(now_)); \
++	const uint32_t tgt_ = now_ + (uint32_t)(trig + latoff - now_) % lat; \
++	for (const uint16_t *q = p; q < p + 10 * 16 && q < end; q += 16) { (void)*(volatile const uint8_t *)q; } \
++	do { __asm__ volatile("csrr %0, mcycle" : "=r"(now_)); } while ((int32_t)(now_ - tgt_) < 0); }
++#define AA_LATTICE { uint32_t now_; __asm__ volatile("csrr %0, mcycle" : "=r"(now_)); \
++	const uint32_t tgt_ = now_ + (uint32_t)(trig + latoff - now_) % lat; \
++	do { __asm__ volatile("csrr %0, mcycle" : "=r"(now_)); } while ((int32_t)(now_ - tgt_) < 0); }
++#define AA_CPA(q) { register uintptr_t a5 __asm__("a5") = (uintptr_t)(q); __asm__ volatile(".word 0x0297800b" :: "r"(a5) : "memory"); }
++#define AA_PRETOUCH(from) { const uint16_t *lim_ = (from) + 40 * 16 < end ? (from) + 40 * 16 : end; \
++	for (const uint16_t *q = (from); q < lim_; q += 16) { (void)*(volatile const uint8_t *)q; } }
++#define AA_SL(RD, o) \
++	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
++	if (__builtin_expect((int32_t)(c - trig) >= 0, 0)) { \
++		uint16_t *cur = p + (o); \
++		for (uint16_t *q = fl; q < cur; q += 16) { AA_CPA(q) } \
++		__asm__ volatile("fence" ::: "memory"); \
++		fl = cur; \
++		if ((int32_t)(c - next) > (int32_t)(64 * per)) { next = c; } \
++		do { next += per; acc += frac; if (acc >= 65536u) { acc -= 65536u; next++; } } while ((int32_t)(c + ld - next) >= 0); \
++		if (++vl >= nv) { p = cur; goto done; } \
++		if (vl == 1 && aa_ant_mode == 2) {   /* which chain is the stronger one (for the next frame) */ \
++			uint32_t sa = 0, sb = 0; \
++			for (unsigned k = 0; k < 4; k++) { \
++				const uint32_t va = *rega, vb = *regb; \
++				int ia = (int8_t)va, qa = (int8_t)(va >> 8), ib = (int8_t)vb, qb = (int8_t)(vb >> 8); \
++				sa += (uint32_t)((ia < 0 ? -ia : ia) + (qa < 0 ? -qa : qa)); sb += (uint32_t)((ib < 0 ? -ib : ib) + (qb < 0 ? -qb : qb)); \
++			} \
++			aa_pr_a = sa; aa_pr_b = sb; aa_pr_new = 1; \
++		} \
++		if (vl >= 2) { aa_ls_poll(); } \
++		if (!lat || vl == 1) { AA_PRETOUCH(cur) } \
++		ld = vl + 1 >= nv ? lead : 0; trig = next - ld; \
++		if (lat) { AA_LATTICE } \
++	} \
++	p[(o)] = (uint16_t)c; \
++	p[(o) + 1] = RD; p[(o) + 2] = RD; p[(o) + 3] = RD; p[(o) + 4] = RD; p[(o) + 5] = RD; \
++	p[(o) + 6] = RD; p[(o) + 7] = RD; p[(o) + 8] = RD; p[(o) + 9] = RD; p[(o) + 10] = RD; \
++	p[(o) + 11] = RD; p[(o) + 12] = RD; p[(o) + 13] = RD; p[(o) + 14] = RD; p[(o) + 15] = RD;
++#define AA_SYNC_FN(NAME, RTYPE, RD) \
++__attribute__((noinline, optimize("O2"))) \
++static uint32_t NAME(uint16_t *p, uint16_t *end, RTYPE reg, uint16_t **pend) \
++{ \
++	volatile const uint32_t *const rega = (volatile const uint32_t *)(uintptr_t)UINT32_C(0x0a110e78); \
++	volatile const uint16_t *const regb = (volatile const uint16_t *)(uintptr_t)UINT32_C(0x0a110e76); \
++	uint32_t c; uint16_t *fl = p; unsigned vl = 0; \
++	uint32_t next = aa_ls_next, acc = aa_ls_acc; const uint32_t per = aa_ls_per, frac = aa_ls_frac, lead = aa_ls_lead; const unsigned nv = aa_ls_n; \
++	const uint32_t lat = aa_ls_lat, latoff = aa_ls_off; \
++	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
++	if ((uint32_t)(next - c + 64 * per) > 128 * per) { next = c + per; }   /* not near now: start afresh */ \
++	uint32_t ld = nv <= 1 ? lead : 0, trig = next - ld; \
++	if (lat && (int32_t)(trig - c) > 0) { AA_LATTICE_PRE } \
++	for (; p + 64 <= end; p += 64) { AA_SL(RD, 0) AA_SL(RD, 16) AA_SL(RD, 32) AA_SL(RD, 48) } \
++	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
++done: \
++	aa_ls_next = next; aa_ls_acc = acc; \
++	for (uint16_t *q = fl; q < p; q += 16) { AA_CPA(q) } \
++	__asm__ volatile("fence" ::: "memory"); \
++	*pend = p; return c; \
++}
++AA_SYNC_FN(aa_capture_sync_a, volatile const uint32_t *, (uint16_t)*reg)
++AA_SYNC_FN(aa_capture_sync_b, volatile const uint16_t *, *reg)
++
++static unsigned aa_ant_mode, aa_ant;   /* 0 chain A, 1 chain B, 2 the stronger one; the chain in use */
++static uint32_t aa_t_ret, aa_t_hdr, aa_t_send;
++static uint32_t aa_capture_lines(uint16_t *p, uint16_t *end, volatile const uint32_t *reg,
++	volatile const uint32_t *cnt, unsigned mode);
++static inline void aa_clean(const uint8_t *a, const uint8_t *e)
++{
++	for (uintptr_t x = (uintptr_t)a & ~(uintptr_t)31; x < (uintptr_t)e; x += 32) {
++		register uintptr_t a5 __asm__("a5") = x;
++		__asm__ volatile(".word 0x0297800b" :: "r"(a5) : "memory");   /* th.dcache.cpa a5 */
++	}
++}
++#define AA_FEATURES 1u   /* stream frame header byte 27: 1 = LSYNC word 7 bits 24..25 select the chain */
++static unsigned aa_ant_force;   /* mode 27: 0 as the mode says (diversity), 1 chain A, 2 chain B */
++void ar_aa_lsync3(uint32_t w)
++{
++	const uint32_t lat = w & 0xffff, ant = (w >> 24) & 3;
++	if (lat == 0 || (lat >= 600 && lat <= 800)) { aa_ls_lat = lat; aa_ls_off = (w >> 16) & 0xff; }
++	aa_ant_force = ant == 3 ? 0 : ant;
++}
++void ar_aa_lsync2(uint32_t lead, uint32_t vt, uint32_t vper)
++{
++	if (lead <= 4000) { aa_ls_lead = lead; }
++	if (vper >= 4000000u && vper <= 9000000u) {
++		uint32_t now; __asm__ volatile("csrr %0, mcycle" : "=r"(now));
++		while ((int32_t)(now - vt) >= 0) { vt += vper; }
++		aa_vs_next = vt; aa_vs_per = vper;
++	} else { aa_vs_per = 0; }
++}
++/* Mode 17: up to 8 frames back to back (see apply_stream8.py). */
++static void aa_stream_burst(void)
++{
++	extern uint8_t *ar_aa_stream_slot(unsigned i);
++	extern int ar_usb_send_zc(const uint8_t *data, size_t length);
++	extern int ar_usb_zc_busy(const uint8_t *data);
++	extern void ar_usb_tx_poll(void);
++	extern void ar_usb_zc_mark_cleaned(void);
++	extern unsigned ar_usb_tx_room(void);
++	static unsigned ring;
++	enum { HDR = 46, NLMAX = 253 };
++	const uint32_t nlmax = aa_small ? 124 : NLMAX;
++	uint32_t nl = aa_stream_n && aa_stream_n <= nlmax ? aa_stream_n : nlmax, len = HDR + 32 * nl;
++	volatile const uint32_t *reg = (volatile const uint32_t *)(uintptr_t)aa_stream_addr;
++	const uint32_t t_entry = ({ uint32_t c_; __asm__ volatile("csrr %0, mcycle" : "=r"(c_)); c_; });
++	unsigned field_pass = 0;
++	for (unsigned rep = 0; rep < (aa_sync && aa_vs_per ? 64u : aa_small ? 16u : 8u) && !field_pass; rep++) {
++		ar_usb_tx_poll();
++		if (ar_usb_tx_room() < 2) { break; }
++		uint8_t *f;
++		if (aa_small) {
++			unsigned k = 0;
++			do { f = ar_aa_stream_slot(0) + ((ring + k) & 3) * 4096u; } while (ar_usb_zc_busy(f) && ++k < 4);
++			if (k == 4) { break; }
++			ring += k;
++		} else {
++			f = ar_aa_stream_slot(ring & 1);
++			if (ar_usb_zc_busy(f)) { f = ar_aa_stream_slot((ring + 1) & 1); if (ar_usb_zc_busy(f)) { break; } ring++; }
++		}
++		ring++;
++		uint16_t *s = (uint16_t *)(f + 18 + HDR);
++		uint32_t start;
++		__asm__ volatile("csrr %0, mcycle" : "=r"(start));
++		volatile const uint16_t *const regb = (volatile const uint16_t *)(uintptr_t)UINT32_C(0x0a110e76);
++		uint32_t sa = 0, sb = 0;
++		if (aa_sync) {
++			if (aa_ant_mode == 2) {
++				if (aa_pr_new) { sa = aa_pr_a; sb = aa_pr_b; aa_pr_new = 0; if (aa_ant ? 4 * sa > 5 * sb : 4 * sb > 5 * sa) { aa_ant ^= 1; } }
++			} else { aa_ant = aa_ant_mode; }
++		} else if (aa_ant_mode == 2) {
++			for (unsigned k = 0; k < 8; k++) {
++				const uint32_t va = *reg, vb = *regb;
++				int ia = (int8_t)va, qa = (int8_t)(va >> 8), ib = (int8_t)vb, qb = (int8_t)(vb >> 8);
++				sa += (uint32_t)((ia < 0 ? -ia : ia) + (qa < 0 ? -qa : qa)); sb += (uint32_t)((ib < 0 ? -ib : ib) + (qb < 0 ? -qb : qb));
++			}
++			if (aa_ant ? 4 * sa > 5 * sb : 4 * sb > 5 * sa) { aa_ant ^= 1; }
++		} else { aa_ant = aa_ant_mode; }
++		__asm__ volatile("csrr %0, mcycle" : "=r"(start));
++		uint32_t endstamp;
++		if (aa_sync) {
++			uint16_t *pe = s;
++			endstamp = aa_ant ? aa_capture_sync_b(s, s + 16 * 252, regb, &pe) : aa_capture_sync_a(s, s + 16 * 252, reg, &pe);
++			nl = (uint32_t)(pe - s) / 16; len = HDR + 32 * nl;
++			if (aa_vs_per && (int32_t)(endstamp - aa_vs_next) >= 0) {   /* the field's moment for the main loop */
++				do { aa_vs_next += aa_vs_per; } while ((int32_t)(endstamp - aa_vs_next) >= 0);
++				field_pass = 1;
++			}
++		} else {
++			endstamp = aa_ant ? aa_capture_lines_b(s, s + 16 * nl, regb) : aa_capture_lines(s, s + 16 * nl, reg, reg, 13);
++		}
++		const uint32_t seq = aa_stream_seq++;
++		uint32_t *w = (uint32_t *)f;
++		for (unsigned i = 0; i < 16; i++) { w[i] = 0; }
++		uint8_t *h = f + 18;
++		h[0] = 'A'; h[1] = 'A'; h[2] = 'S'; h[3] = '3';
++		for (unsigned b = 0; b < 4; b++) {
++			h[4 + b] = seq >> (8 * b); h[8 + b] = nl >> (8 * b); h[12 + b] = endstamp >> (8 * b);
++			h[16 + b] = start >> (8 * b);
++		}
++		h[24] = aa_sync ? 27 : aa_ant_mode == 2 ? 25 : aa_ant_mode ? 23 : aa_small ? 21 : aa_timing ? 19 : 17; h[25] = (uint8_t)rep; h[26] = (uint8_t)aa_ant; h[27] = AA_FEATURES;
++		h[36] = (uint8_t)sa; h[37] = (uint8_t)(sa >> 8); h[38] = (uint8_t)sb; h[39] = (uint8_t)(sb >> 8);
++		if (!rep) { const uint32_t d = t_entry - aa_t_ret; for (unsigned b = 0; b < 4; b++) { h[28 + b] = d >> (8 * b); } }
++		const uint32_t reqid = UINT32_C(0x0402075a), status = UINT32_C(0x12345678);
++		f[0] = 0xaa; f[1] = len; f[2] = len >> 8; f[3] = len >> 16; f[4] = len >> 24;
++		for (unsigned b = 0; b < 4; b++) {
++			f[5 + b] = reqid >> (24 - 8 * b); f[9 + b] = seq >> (24 - 8 * b); f[13 + b] = status >> (24 - 8 * b);
++		}
++		uint8_t check = 0xff;
++		for (unsigned i = 0; i < 17; i++) { check ^= f[i]; }
++		f[17] = check;
++		f[18 + len] = 0xbb;
++		aa_clean(f, f + 64);                                           /* the header */
++		aa_clean((const uint8_t *)(s + 16 * nl) - 5 * 32, f + 18 + len + 1);  /* what the batches left, and the end mark */
++		__asm__ volatile("fence" ::: "memory");
++		ar_usb_zc_mark_cleaned();
++		(void)ar_usb_send_zc(f, 18 + len + 1);
++	}
++	ar_usb_tx_poll();
++	__asm__ volatile("csrr %0, mcycle" : "=r"(aa_t_ret));
++}
++static inline uint32_t aa_cyc(void) { uint32_t c; __asm__ volatile("csrr %0, mcycle" : "=r"(c)); return c; }
++static void aa_stream_chunk3(const struct ar_transport *bus, unsigned mode)
++{
++	if (mode == 17 || mode == 19 || mode == 21 || mode == 23 || mode == 25 || mode == 27) {
++		(void)bus; aa_timing = mode == 19; aa_small = mode == 21; aa_ant_mode = mode == 27 && aa_ant_force ? aa_ant_force - 1 : mode == 23 ? 1 : mode >= 25 ? 2 : 0; aa_sync = mode == 27;
++		aa_stream_burst(); return;
++	}
++	const uint32_t t_entry = aa_cyc();
++	extern uint8_t *ar_aa_stream_slot(unsigned i);
++	extern int ar_usb_send_zc(const uint8_t *data, size_t length);
++	static unsigned ring3;
++	uint8_t *f;
++	if (mode >= 9) {
++		extern int ar_usb_zc_busy(const uint8_t *data);
++		const unsigned nring = mode == 9 ? 3 : 2;   /* 11, 13, 15: two slots */
++		unsigned k;
++		for (k = 0; k < nring; k++) {
++			f = ar_aa_stream_slot((ring3 + k) % nring);
++			if (!ar_usb_zc_busy(f)) { break; }
++		}
++		if (k == nring) { return; }
++		ring3 = (ring3 + k + 1) % nring;
++	} else {
++		f = ar_aa_stream_slot(ring3++);
++	}
++	enum { HDR = 46, NLMAX = 253 };
++	uint32_t nl = aa_stream_n && aa_stream_n <= NLMAX ? aa_stream_n : NLMAX;
++	uint16_t *s = (uint16_t *)(f + 18 + HDR);
++	volatile const uint32_t *reg = (volatile const uint32_t *)(uintptr_t)aa_stream_addr;
++	volatile const uint32_t *cnt = (volatile const uint32_t *)(uintptr_t)UINT32_C(0x0a110e90);
++	volatile const uint32_t *timer = (volatile const uint32_t *)(uintptr_t)UINT32_C(0xe000bff8);
++	uint32_t start;
++	if (mode >= 5) { __asm__ volatile("csrr %0, mcycle" : "=r"(start)); } else { start = *cnt; }
++	uint32_t endstamp = aa_capture_lines(s, s + 16 * nl, reg, cnt, mode);
++	uint32_t tim = *timer, seq = aa_stream_seq++, len = HDR + 32 * nl;
++	uint8_t *h = f + 18;
++	for (unsigned i = 0; i < HDR; i++) { h[i] = 0; }
++	h[0] = 'A'; h[1] = 'A'; h[2] = 'S'; h[3] = '3';
++	for (unsigned b = 0; b < 4; b++) {
++		h[4 + b] = seq >> (8 * b); h[8 + b] = nl >> (8 * b); h[12 + b] = endstamp >> (8 * b);
++		h[16 + b] = start >> (8 * b); h[20 + b] = tim >> (8 * b);
++	}
++	h[24] = (uint8_t)mode;
++	{ extern uint32_t ar_usb_clean_cycles; uint32_t v = ar_usb_clean_cycles >> 4; h[44] = (uint8_t)v; h[45] = (uint8_t)(v >> 8); }
++	{
++		const uint32_t d[4] = {t_entry - aa_t_ret, start - t_entry, aa_t_hdr, aa_t_send};
++		for (unsigned k = 0; k < 4; k++) { for (unsigned b = 0; b < 4; b++) { h[28 + 4 * k + b] = d[k] >> (8 * b); } }
++	}
++	const uint32_t reqid = UINT32_C(0x0402075a), status = UINT32_C(0x12345678);
++	f[0] = 0xaa; f[1] = len; f[2] = len >> 8; f[3] = len >> 16; f[4] = len >> 24;
++	for (unsigned b = 0; b < 4; b++) {
++		f[5 + b] = reqid >> (24 - 8 * b); f[9 + b] = seq >> (24 - 8 * b); f[13 + b] = status >> (24 - 8 * b);
++	}
++	uint8_t check = 0xff;
++	for (unsigned i = 0; i < 17; i++) { check ^= f[i]; }
++	f[17] = check;
++	f[18 + len] = 0xbb;
++	const uint32_t t_send = aa_cyc();
++	aa_t_hdr = t_send - endstamp;
++#ifdef AR_FORCE_USB
++	(void)bus; (void)ar_usb_send_zc(f, 18 + len + 1);
++#else
++	(void)bus->send(f, 18 + len + 1);
++#endif
++	aa_t_ret = aa_cyc();
++	aa_t_send = aa_t_ret - t_send;
++}
++static void aa_stream_chunk(const struct ar_transport *bus)
++{
++	if (aa_stream_on > 1) { aa_stream_chunk3(bus, aa_stream_on); return; }
++	extern uint8_t *ar_aa_stream_slot(unsigned i);
++	extern int ar_usb_send_zc(const uint8_t *data, size_t length);
++	static unsigned ring;
++	uint8_t *f = ar_aa_stream_slot(ring++);
++	enum { HDR = 48 };
++	uint16_t *s = (uint16_t *)(f + 18 + HDR);
++	volatile const uint32_t *reg = (volatile const uint32_t *)(uintptr_t)aa_stream_addr;
++	volatile const uint32_t *timer = (volatile const uint32_t *)(uintptr_t)UINT32_C(0xe000bff8);
++	uint32_t n = aa_stream_n > 4060u ? 4060u : aa_stream_n, st[9] = {0};
++	for (uint32_t i = 0; i < n; i++) {
++		if (!(i & 511)) { st[i >> 9] = *timer; }
++		s[i] = (uint16_t)*reg;
++	}
++	uint32_t ns = (n + 511) / 512;
++	st[ns] = *timer;
++	uint32_t seq = aa_stream_seq++, len = HDR + 2 * n;
++	uint8_t *h = f + 18;
++	h[0] = 'A'; h[1] = 'A'; h[2] = 'S'; h[3] = '2';
++	for (unsigned b = 0; b < 4; b++) { h[4 + b] = seq >> (8 * b); h[8 + b] = (ns + 1) >> (8 * b); }
++	for (unsigned k = 0; k < 9; k++) for (unsigned b = 0; b < 4; b++) { h[12 + 4 * k + b] = st[k] >> (8 * b); }
++	const uint32_t reqid = UINT32_C(0x0402075a), status = UINT32_C(0x12345678);
++	f[0] = 0xaa; f[1] = len; f[2] = len >> 8; f[3] = len >> 16; f[4] = len >> 24;
++	for (unsigned b = 0; b < 4; b++) {
++		f[5 + b] = reqid >> (24 - 8 * b); f[9 + b] = seq >> (24 - 8 * b); f[13 + b] = status >> (24 - 8 * b);
++	}
++	uint8_t check = 0xff;
++	for (unsigned i = 0; i < 17; i++) { check ^= f[i]; }
++	f[17] = check;
++	f[18 + len] = 0xbb;
++#ifdef AR_FORCE_USB
++	(void)bus; (void)ar_usb_send_zc(f, 18 + len + 1);
++#else
++	(void)bus->send(f, 18 + len + 1);
++#endif
++}
+ static uint32_t observed_unary(uint32_t input)
+ {
+ 	/* Observed register-only instruction in socket key construction. Its
+@@ -231,6 +587,204 @@ static void receive(const struct ar_frame *frame, void *context)
+ 		size_t size = ar_encode(reply, sizeof reply, &response);
+ 		(void)bus->send(reply, size); return;
+ 	}
++	/* AscentAnalog LSYNC (0x0c5a004b), no reply: t, period, fraction x 65536, video lines per frame. */
++	if (frame->reqid == UINT32_C(0x0c5a004b) && !frame->status && (frame->length == 16 || frame->length == 32)) {
++		const uint8_t *p = frame->payload; uint32_t v[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++		for (unsigned k = 0; k < frame->length / 4; k++) { v[k] = p[4*k] | (uint32_t)p[4*k+1] << 8 | (uint32_t)p[4*k+2] << 16 | (uint32_t)p[4*k+3] << 24; }
++		if (frame->length == 32) {
++			extern void ar_aa_lsync2(uint32_t lead, uint32_t vt, uint32_t vper);
++			ar_aa_lsync2(v[4], v[5], v[6]);
++			{ extern void ar_aa_lsync3(uint32_t w); ar_aa_lsync3(v[7]); }
++		}
++		if (v[1] >= 20000 && v[1] <= 32000 && v[2] < 65536 && v[3] >= 2 && v[3] <= 6) {
++			uint32_t now, next = v[0], acc = 0;
++			__asm__ volatile("csrr %0, mcycle" : "=r"(now));
++			const int32_t d = (int32_t)(now - next);
++			if (d > 0) {   /* forward to the first moment after now */
++				uint32_t k = (uint32_t)d / v[1] + 1; if (k > 60000) { k = 60000; }
++				const uint32_t fr = k * v[2];
++				next += k * v[1] + (fr >> 16); acc = fr & 0xffff;
++			}
++			aa_ls_per = v[1]; aa_ls_frac = v[2]; aa_ls_n = v[3]; aa_ls_next = next; aa_ls_acc = acc;
++		}
++		return;
++	}
++	/* AscentAnalog POKE (0x0c5a004a): n, flags, n x {offset, value, mask} -> n x register read back. */
++	if (frame->reqid == UINT32_C(0x0c5a004a) && !frame->status && frame->length >= 20) {
++		extern int ar_aa_poke(const uint8_t *p, unsigned length, uint32_t out[16], unsigned *count);
++		static uint8_t poked[64];
++		uint32_t o[16]; unsigned count = 0;
++		int status = ar_aa_poke(frame->payload, frame->length, o, &count);
++		for (unsigned i = 0; i < count; i++) {
++			for (unsigned byte = 0; byte < 4; byte++) { poked[4 * i + byte] = o[i] >> (8 * byte); }
++		}
++		if (frame->payload[4] & 2) { return; }   /* no reply asked for */
++		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid, .status = status,
++			.payload = poked, .length = status ? 0 : 4 * count};
++		size_t size = ar_encode(reply, sizeof reply, &response);
++		(void)bus->send(reply, size); return;
++	}
++	/* AscentAnalog GAIN (0x0c5a0048): u32 hint, u32 flags -> u32 reg 0x9e0, u32 0xe30, u32 0xe34. */
++	if (frame->reqid == UINT32_C(0x0c5a0048) && !frame->status && frame->length == 8) {
++		extern int ar_aa_set_gain(unsigned hint, unsigned flags, uint32_t out[3]);
++		const uint8_t *p = frame->payload;
++		uint32_t hint = p[0] | (uint32_t)p[1] << 8, flags = p[4];
++		uint32_t o[3] = {0, 0, 0};
++		int status = ar_aa_set_gain(hint, flags, o);
++		for (unsigned i = 0; i < 3; i++) {
++			for (unsigned byte = 0; byte < 4; byte++) { transformed[4 * i + byte] = o[i] >> (8 * byte); }
++		}
++		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid, .status = status,
++			.payload = transformed, .length = status ? 0 : 12};
++		size_t size = ar_encode(reply, sizeof reply, &response);
++		(void)bus->send(reply, size); return;
++	}
++	/* AscentAnalog AMODE (0x0c5a0047): u32 hold, u32 window -> u32 hold, u32 reg 0x970. */
++	if (frame->reqid == UINT32_C(0x0c5a0047) && !frame->status && frame->length == 8) {
++		extern int ar_aa_analog_mode(unsigned hold, unsigned window, uint32_t out[2]);
++		const uint8_t *p = frame->payload;
++		uint32_t hold = p[0] | (uint32_t)p[1] << 8, window = p[4] | (uint32_t)p[5] << 8 | (uint32_t)p[6] << 16;
++		uint32_t o[2] = {0, 0};
++		int status = ar_aa_analog_mode(hold, window, o);
++		for (unsigned i = 0; i < 2; i++) {
++			for (unsigned byte = 0; byte < 4; byte++) { transformed[4 * i + byte] = o[i] >> (8 * byte); }
++		}
++		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid, .status = status,
++			.payload = transformed, .length = status ? 0 : 8};
++		size_t size = ar_encode(reply, sizeof reply, &response);
++		(void)bus->send(reply, size); return;
++	}
++	/* AscentAnalog SETBW (0x0c5a0046): u32 code -> u32 bw_code in effect. */
++	if (frame->reqid == UINT32_C(0x0c5a0046) && !frame->status && frame->length == 4) {
++		extern int ar_aa_set_bw(unsigned code);
++		int r = ar_aa_set_bw(frame->payload[0]);
++		uint8_t o[4] = {(uint8_t)r, (uint8_t)(r >> 8), (uint8_t)(r >> 16), (uint8_t)(r >> 24)};
++		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid, .status = r < 0 ? r : 0,
++			.payload = o, .length = r < 0 ? 0 : 4};
++		size_t size = ar_encode(reply, sizeof reply, &response);
++		(void)bus->send(reply, size); return;
++	}
++	/* AscentAnalog STREAM (0x0c5a0045): u32 enable, u32 addr (0 = BB+0xe78), u32 samples/frame (0 = max). */
++	if (frame->reqid == UINT32_C(0x0c5a0045) && !frame->status && frame->length == 12) {
++		const uint8_t *p = frame->payload;
++		uint32_t v[3];
++		for (unsigned k = 0; k < 3; k++) { v[k] = p[4*k] | (uint32_t)p[4*k+1] << 8 | (uint32_t)p[4*k+2] << 16 | (uint32_t)p[4*k+3] << 24; }
++		int status = (v[1] & 3) || v[2] > AA_STREAM_MAX ? AR_STATUS_INVALID : 0;
++		if (!status) {
++			aa_stream_addr = v[1] ? v[1] : UINT32_C(0x0a110e78);
++			aa_stream_n = v[2] ? v[2] : AA_STREAM_MAX;
++			if (v[0] && !aa_stream_on) { aa_stream_seq = 0; }
++			aa_stream_on = v[0] >= 3 && v[0] <= 27 && (v[0] & 1) ? v[0] : v[0] ? 1 : 0;
++		}
++		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid, .status = status};
++		size_t size = ar_encode(reply, sizeof reply, &response);
++		(void)bus->send(reply, size); return;
++	}
++	/* AscentAnalog fast CAPTURE v4 (0x0c5a0049): addr, count, pad, flags -> t0, t1, buffer, count. */
++	if (frame->reqid == UINT32_C(0x0c5a0049) && !frame->status && frame->length == 16) {
++		extern int ar_aa_capture4(const uint32_t in[4], uint32_t out[4]);
++		const uint8_t *p = frame->payload;
++		uint32_t v[4], o[4] = {0};
++		for (unsigned k = 0; k < 4; k++) { v[k] = p[4*k] | (uint32_t)p[4*k+1] << 8 | (uint32_t)p[4*k+2] << 16 | (uint32_t)p[4*k+3] << 24; }
++		unsigned int key = (v[3] & 1) ? arch_irq_lock() : 0;
++		int status = ar_aa_capture4(v, o);
++		if (v[3] & 1) { arch_irq_unlock(key); }
++		for (unsigned i = 0; i < 4; i++) {
++			for (unsigned byte = 0; byte < 4; byte++) { transformed[4 * i + byte] = o[i] >> (8 * byte); }
++		}
++		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid, .status = status,
++			.payload = transformed, .length = status ? 0 : 16};
++		size_t size = ar_encode(reply, sizeof reply, &response);
++		(void)bus->send(reply, size); return;
++	}
++	/* AscentAnalog tuned CAPTURE v3 (0x0c5a0044): 16-bit samples, trigger on 0xe6c. */
++	if (frame->reqid == UINT32_C(0x0c5a0044) && !frame->status && frame->length == 28) {
++		extern int ar_aa_capture3(const uint32_t in[7], uint32_t out[7]);
++		const uint8_t *p = frame->payload;
++		uint32_t v[7], o[7] = {0};
++		for (unsigned k = 0; k < 7; k++) { v[k] = p[4*k] | (uint32_t)p[4*k+1] << 8 | (uint32_t)p[4*k+2] << 16 | (uint32_t)p[4*k+3] << 24; }
++		int status = ar_aa_capture3(v, o);
++		for (unsigned i = 0; i < 7; i++) {
++			for (unsigned byte = 0; byte < 4; byte++) { transformed[4 * i + byte] = o[i] >> (8 * byte); }
++		}
++		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid, .status = status,
++			.payload = transformed, .length = status ? 0 : 28};
++		size_t size = ar_encode(reply, sizeof reply, &response);
++		(void)bus->send(reply, size); return;
++	}
++	/* AscentAnalog tuned CAPTURE v2 (0x0c5a0043): trigger on 0xe6c + command log. */
++	if (frame->reqid == UINT32_C(0x0c5a0043) && !frame->status && frame->length == 28) {
++		extern int ar_aa_capture2(const uint32_t in[7], uint32_t out[7]);
++		const uint8_t *p = frame->payload;
++		uint32_t v[7], o[7] = {0};
++		for (unsigned k = 0; k < 7; k++) { v[k] = p[4*k] | (uint32_t)p[4*k+1] << 8 | (uint32_t)p[4*k+2] << 16 | (uint32_t)p[4*k+3] << 24; }
++		int status = ar_aa_capture2(v, o);
++		for (unsigned i = 0; i < 7; i++) {
++			for (unsigned byte = 0; byte < 4; byte++) { transformed[4 * i + byte] = o[i] >> (8 * byte); }
++		}
++		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid, .status = status,
++			.payload = transformed, .length = status ? 0 : 28};
++		size_t size = ar_encode(reply, sizeof reply, &response);
++		(void)bus->send(reply, size); return;
++	}
++	/* AscentAnalog tuned CAPTURE (0x0c5a0042): khz, settle_us, addr, count -> t0, t1, buffer, count. */
++	if (frame->reqid == UINT32_C(0x0c5a0042) && !frame->status && frame->length == 16) {
++		extern int ar_aa_capture(uint32_t khz, uint32_t settle_us, uint32_t addr, uint32_t count, uint32_t out[4]);
++		const uint8_t *p = frame->payload;
++		uint32_t v[4];
++		for (unsigned k = 0; k < 4; k++) { v[k] = p[4*k] | (uint32_t)p[4*k+1] << 8 | (uint32_t)p[4*k+2] << 16 | (uint32_t)p[4*k+3] << 24; }
++		uint32_t out[4] = {0};
++		int status = ar_aa_capture(v[0], v[1], v[2], v[3], out);
++		for (unsigned i = 0; i < 4; i++) {
++			for (unsigned byte = 0; byte < 4; byte++) { transformed[4 * i + byte] = out[i] >> (8 * byte); }
++		}
++		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid, .status = status,
++			.payload = transformed, .length = status ? 0 : 16};
++		size_t size = ar_encode(reply, sizeof reply, &response);
++		(void)bus->send(reply, size); return;
++	}
++	/* AscentAnalog CAPTURE (0x0c5a0041): u32 address, u32 count, u32 words per sample -> t0, t1, words. */
++	if (frame->reqid == UINT32_C(0x0c5a0041) && !frame->status && frame->length == 12) {
++		const uint8_t *p = frame->payload;
++		uint32_t address = p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++		uint32_t count = p[4] | (uint32_t)p[5] << 8 | (uint32_t)p[6] << 16 | (uint32_t)p[7] << 24;
++		uint32_t wps = p[8] | (uint32_t)p[9] << 8 | (uint32_t)p[10] << 16 | (uint32_t)p[11] << 24;
++		int status = (address & 3) || !count || !wps || wps > 4 || count * wps > AR_MAX_PAYLOAD / 4 - 2 ?
++			AR_STATUS_INVALID : 0;
++		if (!status) {
++			static uint32_t words[AR_MAX_PAYLOAD / 4];
++			volatile const uint32_t *reg = (volatile const uint32_t *)(uintptr_t)address;
++			volatile const uint32_t *timer = (volatile const uint32_t *)(uintptr_t)UINT32_C(0xe000bff8);
++			uint32_t *w = words + 2;
++			words[0] = *timer;
++			if (wps == 1) { for (uint32_t i = 0; i < count; i++) { w[i] = reg[0]; } }
++			else if (wps == 2) { for (uint32_t i = 0; i < count; i++) { w[2*i] = reg[0]; w[2*i+1] = reg[1]; } }
++			else { for (uint32_t i = 0; i < count; i++) { for (uint32_t k = 0; k < wps; k++) { w[wps*i+k] = reg[k]; } } }
++			words[1] = *timer;
++			for (uint32_t i = 0; i < count * wps + 2; i++) {
++				for (unsigned byte = 0; byte < 4; byte++) { transformed[4 * i + byte] = words[i] >> (8 * byte); }
++			}
++		}
++		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid, .status = status,
++			.payload = transformed, .length = status ? 0 : (count * wps + 2) * 4};
++		size_t size = ar_encode(reply, sizeof reply, &response);
++		(void)bus->send(reply, size); return;
++	}
++	/* AscentAnalog PEEK (0x0c5a0040): u32 address, u32 count -> count raw 32-bit MMIO/memory words. */
++	if (frame->reqid == UINT32_C(0x0c5a0040) && !frame->status && frame->length == 8) {
++		const uint8_t *p = frame->payload;
++		uint32_t address = p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++		uint32_t count = p[4] | (uint32_t)p[5] << 8 | (uint32_t)p[6] << 16 | (uint32_t)p[7] << 24;
++		int status = (address & 3) || !count || count > AR_MAX_PAYLOAD / 4 ? AR_STATUS_INVALID : 0;
++		for (uint32_t i = 0; !status && i < count; i++) {
++			uint32_t value = *(volatile const uint32_t *)(uintptr_t)(address + 4 * i);
++			for (unsigned byte = 0; byte < 4; byte++) { transformed[4 * i + byte] = value >> (8 * byte); }
++		}
++		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid, .status = status,
++			.payload = transformed, .length = status ? 0 : count * 4};
++		size_t size = ar_encode(reply, sizeof reply, &response);
++		(void)bus->send(reply, size); return;
++	}
+ 	if (diagnostic_reqid == AR_REQ_RF_SCAN_INFO && !frame->status && !frame->length) {
+ 		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid,
+ 			.payload = (const uint8_t *)ar_rf_scan_information(), .length = sizeof(struct ar_rf_scan_info)};
+@@ -760,6 +1314,7 @@ int main(void)
+ 		ar_socket_close_service(&sockets);
+ 		ar_rf_note_host_stage(2, (*(volatile uint32_t *)0xe000bff8u - stage) / 40);
+ 		ar_rf_poll();
++		if (aa_stream_on && bus->tx_room() > 1) { aa_stream_chunk(bus); }
+ 		struct ar_frame frame;
+ 		/* Leave one entry for a reply to an already granted host request. */
+ 		if (bus->tx_room() > 1) {
+diff --git a/src/rf_device.c b/src/rf_device.c
+index 5806f20..bbd1e80 100644
+--- a/src/rf_device.c
++++ b/src/rf_device.c
+@@ -39,6 +39,8 @@ static void progress(uint32_t stage, uint32_t a, uint32_t b, uint32_t c) { (void
+ #define CLOCK UINT32_C(0x0a104000)
+ #define OTP UINT32_C(0x00140000)
+ #define TIMER UINT32_C(0xe000bff8)
++static unsigned aa_hold_search;   /* AscentAnalog: analog mode, no engine restarts (bit 1: no decode-timeout resets either) */
++static uint32_t aa_skipped_resets;
+ static struct ar_rf_info information;
+ static uint8_t calibration[5];
+ static unsigned pins_configured;
+@@ -1218,6 +1220,7 @@ int ar_rf_host_distance(const uint8_t *payload, size_t length, uint8_t output[32
+ static void distance_push(void)
+ {
+ 	static uint32_t last_ms; static int32_t last = -2;
++	if (aa_hold_search) { return; }   /* analog mode: no distance event (each one stops the sample stream for ~190 us) */
+ 	const uint32_t now = elapsed_ms();
+ 	if (now - last_ms < 100) { return; }
+ 	const int32_t m = distance_metres();
+@@ -2303,6 +2306,7 @@ static struct ar_dev_mcs *dev_mcs_context(void)
+ static void dev_mcs_reset_rx(void)
+ {
+ 	if (!mcs_info.reset_pending || receive_pending) { return; }
++	if (aa_hold_search & 2) { mcs_info.reset_pending = 0; aa_skipped_resets++; return; }
+ 	mcs_info.reset_pending = 0;
+ 	/* A timed-out coding request must not destroy the producer while it
+ 	 * still owes the CPU a DMA completion. Coalesce requests until drained. */
+@@ -4824,7 +4828,9 @@ void ar_rf_poll(void)
+ 		}
+ 		phy_poll_tick = tick;
+ 	}
+-	if (!(receive_iterations & 1023)) { progress(0xa005, receive_iterations, (uint32_t)elapsed_ticks(), receiver.irq_total); }
++	if (!(receive_iterations & 1023) && !aa_hold_search) {   /* analog mode: no progress events (each stops the sample stream for ~190 us) */
++		progress(0xa005, receive_iterations, (uint32_t)elapsed_ticks(), receiver.irq_total);
++	}
+ 		/* The AP takes IRQ 17 (its broadcast's last block out, ~0.3 ms
+ 		 * before the sweep ends) ahead of IRQ 5 when a late pass finds both:
+ 		 * in index order the IRQ 5 read the PHY block a tick behind - a
+@@ -5471,7 +5477,7 @@ void ar_rf_poll(void)
+ 				receiver.search_suspended = 1;
+ 			}
+ 		}
+-		if (!receiver.search_suspended &&
++		if (!aa_hold_search && !receiver.search_suspended &&
+ 		    (uint32_t)(now - search_started) >= receiver.search_dwell_ms * 40000) {
+ 			unsigned next = 0, wrap = 1;
+ 			if (receiver.channel_count) {
+@@ -5537,7 +5543,7 @@ void ar_rf_poll(void)
+ 		}
+ 	}
+ 	if (expired) { stop_receive(); }
+-	else if (automatic_recovery()) {
++	else if (!aa_hold_search && automatic_recovery()) {
+ 		monitor_poll(timer_ticks()/40000);
+ 		if (recovery.pending) { recover_host(); return; }
+ 		if (recovery_reset_pending) {
+@@ -6109,3 +6115,211 @@ int ar_rf_read_registers(unsigned offset, unsigned length, uint8_t *output)
+ 	}
+ 	return 0;
+ }
++
++/* ---- AscentAnalog: tuned raw-sample capture (experimental, RX only) ---- */
++#define AA_BUF_WORDS 16384u
++static uint32_t aa_buf[AA_BUF_WORDS] __attribute__((aligned(512)));
++static void aa_bank_read(unsigned off, uint8_t b[5])
++{
++	for (unsigned i = 0; i < 5; i++) {
++		unsigned a = off + i;
++		b[i] = (uint8_t)(read32(BB + (a & ~3u)) >> ((a & 3) * 8));
++	}
++}
++static void aa_bank_write(unsigned off, const uint8_t b[5])
++{
++	for (unsigned i = 0; i < 5; i++) {
++		unsigned a = off + i, shift = (a & 3) * 8;
++		volatile uint32_t *r = (volatile uint32_t *)(uintptr_t)(BB + (a & ~3u));
++		*r = (*r & ~(UINT32_C(0xff) << shift)) | ((uint32_t)b[i] << shift);
++	}
++}
++int ar_aa_capture(uint32_t khz, uint32_t settle_us, uint32_t addr, uint32_t count, uint32_t out[4])
++{
++	if (!count || count > AA_BUF_WORDS || (addr & 3) || settle_us > 100000) { return -22; }
++	uint8_t saved[5];
++	aa_bank_read(0x905, saved);
++	if (khz) {
++		uint64_t w;
++		if (ar_rf_pll_word(khz, &w)) { return -22; }
++		const uint8_t tuned[5] = {(uint8_t)(w >> 32), (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w};
++		aa_bank_write(0x905, tuned);
++		uint32_t t = read32(TIMER);
++		while ((uint32_t)(read32(TIMER) - t) < settle_us * 40u) { }
++	}
++	volatile const uint32_t *reg = (volatile const uint32_t *)(uintptr_t)addr;
++	out[0] = read32(TIMER);
++	for (uint32_t i = 0; i < count; i++) { aa_buf[i] = *reg; }
++	out[1] = read32(TIMER);
++	if (khz) { aa_bank_write(0x905, saved); }
++	out[2] = (uint32_t)(uintptr_t)aa_buf;
++	out[3] = count;
++	return 0;
++}
++
++static uint32_t aa_cmd[AA_BUF_WORDS / 64];
++int ar_aa_capture2(const uint32_t in[7], uint32_t out[7])
++{
++	uint32_t khz = in[0], settle_us = in[1], addr = in[2], count = in[3];
++	uint32_t mask = in[4], value = in[5], tmo = in[6];
++	if (!count || count > AA_BUF_WORDS || (addr & 3) || settle_us > 100000 || tmo > 200000) { return -22; }
++	uint8_t saved[5];
++	aa_bank_read(0x905, saved);
++	if (khz) {
++		uint64_t w;
++		if (ar_rf_pll_word(khz, &w)) { return -22; }
++		const uint8_t tuned[5] = {(uint8_t)(w >> 32), (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w};
++		aa_bank_write(0x905, tuned);
++		uint32_t t = read32(TIMER);
++		while ((uint32_t)(read32(TIMER) - t) < settle_us * 40u) { }
++	}
++	uint32_t triggered = 0, tt = read32(TIMER);
++	if (mask) {
++		while ((uint32_t)(read32(TIMER) - tt) < tmo * 40u) {
++			if ((read32(BB + 0xe6c) & mask) == value) { triggered = 1; break; }
++		}
++	}
++	out[6] = read32(TIMER) - tt;
++	volatile const uint32_t *reg = (volatile const uint32_t *)(uintptr_t)addr;
++	out[0] = read32(TIMER);
++	for (uint32_t i = 0; i < count; i++) {
++		aa_buf[i] = *reg;
++		if (!(i & 63)) { aa_cmd[i >> 6] = read32(BB + 0xe6c); }
++	}
++	out[1] = read32(TIMER);
++	if (khz) { aa_bank_write(0x905, saved); }
++	out[2] = (uint32_t)(uintptr_t)aa_buf; out[3] = count;
++	out[4] = (uint32_t)(uintptr_t)aa_cmd; out[5] = triggered;
++	return 0;
++}
++
++int ar_aa_capture3(const uint32_t in[7], uint32_t out[7])
++{
++	uint32_t khz = in[0], settle_us = in[1], addr = in[2], count = in[3];
++	uint32_t mask = in[4], value = in[5], tmo = in[6];
++	uint16_t *b16 = (uint16_t *)aa_buf;
++	if (!count || count > 2 * AA_BUF_WORDS || (addr & 3) || settle_us > 100000 || tmo > 200000) { return -22; }
++	uint8_t saved[5];
++	aa_bank_read(0x905, saved);
++	if (khz) {
++		uint64_t w;
++		if (ar_rf_pll_word(khz, &w)) { return -22; }
++		const uint8_t tuned[5] = {(uint8_t)(w >> 32), (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w};
++		aa_bank_write(0x905, tuned);
++		uint32_t t = read32(TIMER);
++		while ((uint32_t)(read32(TIMER) - t) < settle_us * 40u) { }
++	}
++	uint32_t triggered = 0, tt = read32(TIMER);
++	if (mask) {
++		while ((uint32_t)(read32(TIMER) - tt) < tmo * 40u) {
++			if ((read32(BB + 0xe6c) & mask) == value) { triggered = 1; break; }
++		}
++	}
++	out[6] = read32(TIMER) - tt;
++	volatile const uint32_t *reg = (volatile const uint32_t *)(uintptr_t)addr;
++	out[0] = read32(TIMER);
++	for (uint32_t i = 0; i < count; i++) { b16[i] = (uint16_t)*reg; }
++	out[1] = read32(TIMER);
++	if (khz) { aa_bank_write(0x905, saved); }
++	out[2] = (uint32_t)(uintptr_t)aa_buf; out[3] = count; out[4] = 0; out[5] = triggered;
++	return 0;
++}
++
++/* AscentAnalog: 8 x 8 KiB stream frame slots inside aa_buf (zero-copy USB source). */
++uint8_t *ar_aa_stream_slot(unsigned i) { return (uint8_t *)aa_buf + (i & 7u) * 8192u; }
++
++/* AscentAnalog: RX8 bandwidth switch for analog mode. */
++int ar_aa_set_bw(unsigned code) { if (code > 5) { return -22; } apply_bandwidth(code, 1); return (int)bw_code; }
++
++/* AscentAnalog: analog receive mode (see apply_amode.py). */
++int ar_aa_analog_mode(unsigned hold, unsigned window, uint32_t out[2])
++{
++	if (window > 0xffff) { return -22; }
++	if (window) {
++		int result = hold_engines();
++		if (result) { release_engines(); return result; }
++		field(0x9701010, window);
++		release_engines();
++	}
++	aa_hold_search = hold & 3;
++	out[0] = aa_hold_search | aa_skipped_resets << 8; out[1] = read32(BB + 0x970);
++	return 0;
++}
++
++/* AscentAnalog: masked baseband register writes (see apply_poke.py). */
++int ar_aa_poke(const uint8_t *p, unsigned length, uint32_t out[16], unsigned *count)
++{
++	if (length < 8) { return -22; }
++	uint32_t n = p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24, flags = p[4];
++	if (!n || n > 16 || length != 8 + 12 * n) { return -22; }
++	uint32_t w[48];
++	for (unsigned i = 0; i < 3 * n; i++) {
++		const uint8_t *q = p + 8 + 4 * i;
++		w[i] = q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24;
++	}
++	for (unsigned i = 0; i < n; i++) { if (w[3 * i] >= 0x1000 || (w[3 * i] & 3)) { return -22; } }
++	if (flags & 1) {
++		int result = hold_engines();
++		if (result) { release_engines(); return result; }
++	}
++	for (unsigned i = 0; i < n; i++) {
++		uint32_t offset = w[3 * i], value = w[3 * i + 1], mask = w[3 * i + 2];
++		if (offset == 0x800) { mask &= ~UINT32_C(0x6); }          /* the transmit holds stay as they are */
++		if (offset == 0x808) { mask &= ~(UINT32_C(1) << 26); }    /* no single tone */
++		write32(BB + offset, (read32(BB + offset) & ~mask) | (value & mask));
++	}
++	if (flags & 1) { release_engines(); }
++	for (unsigned i = 0; i < n; i++) { out[i] = read32(BB + w[3 * i]); }
++	*count = n;
++	return 0;
++}
++
++/* AscentAnalog: receive gain hint of RX user 8 (see apply_gain.py). */
++int ar_aa_set_gain(unsigned hint, unsigned flags, uint32_t out[3])
++{
++	if (hint > 0xff) { return -22; }
++	if (flags & 1) {
++		int result = hold_engines();
++		if (result) { release_engines(); return result; }
++	}
++	field(0x9e01808, hint);
++	if (flags & 1) { release_engines(); }
++	out[0] = read32(BB + 0x9e0); out[1] = read32(BB + 0xe30); out[2] = read32(BB + 0xe34);
++	return 0;
++}
++
++/* AscentAnalog: fast burst capture (see apply_tcap4.py). */
++#define AA_NOP0
++#define AA_NOP1 __asm__ volatile("nop");
++#define AA_NOP2 AA_NOP1 AA_NOP1
++#define AA_NOP3 AA_NOP2 AA_NOP1
++#define AA_NOP4 AA_NOP2 AA_NOP2
++#define AA_NOP5 AA_NOP4 AA_NOP1
++#define AA_NOP6 AA_NOP4 AA_NOP2
++#define AA_NOP7 AA_NOP4 AA_NOP3
++#define AA_R(k, P) b[k] = (uint16_t)*reg; P
++#define AA_LOOP(P) for (; b < end; b += 16) { \
++	AA_R(0, P) AA_R(1, P) AA_R(2, P) AA_R(3, P) AA_R(4, P) AA_R(5, P) AA_R(6, P) AA_R(7, P) \
++	AA_R(8, P) AA_R(9, P) AA_R(10, P) AA_R(11, P) AA_R(12, P) AA_R(13, P) AA_R(14, P) AA_R(15, P) }
++__attribute__((noinline, optimize("O2")))
++int ar_aa_capture4(const uint32_t in[4], uint32_t out[4])
++{
++	uint32_t addr = in[0], count = in[1] & ~UINT32_C(15), pad = in[2];
++	if (!count || count > 2 * AA_BUF_WORDS || (addr & 3) || pad > 7) { return -22; }
++	volatile const uint32_t *reg = (volatile const uint32_t *)(uintptr_t)addr;
++	uint16_t *b = (uint16_t *)aa_buf, *end = b + count;
++	out[0] = read32(TIMER);
++	switch (pad) {
++	case 0: AA_LOOP(AA_NOP0) break;
++	case 1: AA_LOOP(AA_NOP1) break;
++	case 2: AA_LOOP(AA_NOP2) break;
++	case 3: AA_LOOP(AA_NOP3) break;
++	case 4: AA_LOOP(AA_NOP4) break;
++	case 5: AA_LOOP(AA_NOP5) break;
++	case 6: AA_LOOP(AA_NOP6) break;
++	default: AA_LOOP(AA_NOP7) break;
++	}
++	out[1] = read32(TIMER);
++	out[2] = (uint32_t)(uintptr_t)aa_buf; out[3] = count;
++	return 0;
++}
+diff --git a/src/usb_device.c b/src/usb_device.c
+index e9587bd..964f2b7 100644
+--- a/src/usb_device.c
++++ b/src/usb_device.c
+@@ -181,6 +181,8 @@ static uint8_t setup_buf[64] __attribute__((aligned(32)));   /* up to 3 back-to-
+ #define receive_buffer ar_transport_dma.usb.receive
+ #define transmit_buffers ar_transport_dma.usb.transmit
+ static size_t transmit_lengths[AR_USB_TX_DEPTH];
++static const uint8_t *transmit_ext[AR_USB_TX_DEPTH];   /* AscentAnalog zero-copy */
++static uint8_t transmit_cleaned[AR_USB_TX_DEPTH];      /* AscentAnalog: caller already wrote the lines back */
+ static unsigned tx_head, tx_count;
+ 
+ static struct ar_usb_stats stats;
+@@ -362,6 +364,7 @@ static void arm_bulk_rx(void)
+ 	rx_armed = 1;
+ }
+ 
++uint32_t ar_usb_clean_cycles;
+ static void start_bulk_tx(void)
+ {
+ 	if (!configured || tx_pending || !tx_count) return;
+@@ -369,8 +372,11 @@ static void start_bulk_tx(void)
+ 	uint32_t pktcnt = (len + BULK_MPS - 1) / BULK_MPS;
+ 	if (!pktcnt) pktcnt = 1;
+ 	usbwr(DIEPTSIZ(BULK_IN_EP), (len & DEPTSIZ_XFERSIZE_MASK) | (pktcnt << DEPTSIZ_PKTCNT_SHIFT));
+-	ar_cache_clean(transmit_buffers[tx_head], len);
+-	usbwr(DIEPDMA(BULK_IN_EP), (uint32_t)(uintptr_t)transmit_buffers[tx_head]);
++	const uint8_t *src = transmit_ext[tx_head] ? transmit_ext[tx_head] : transmit_buffers[tx_head];
++	{ uint32_t c0, c1; __asm__ volatile("csrr %0, mcycle" : "=r"(c0));
++	  if (!(transmit_ext[tx_head] && transmit_cleaned[tx_head])) { ar_cache_clean((void *)src, len); }
++	  __asm__ volatile("csrr %0, mcycle" : "=r"(c1)); ar_usb_clean_cycles = c1 - c0; }
++	usbwr(DIEPDMA(BULK_IN_EP), (uint32_t)(uintptr_t)src);
+ 	barrier();
+ 	usbwr(DIEPCTL(BULK_IN_EP), usbreg(DIEPCTL(BULK_IN_EP)) | DEPCTL_EPENA | DEPCTL_CNAK);
+ 	tx_pending = 1;
+@@ -574,6 +580,7 @@ int ar_usb_send(const uint8_t *data, size_t length)
+ 	if (tx_count == AR_USB_TX_DEPTH) { stats.tx_backpressure++; return -1; }
+ 	unsigned tail = (tx_head + tx_count) % AR_USB_TX_DEPTH;
+ 	memcpy(transmit_buffers[tail], data, length);
++	transmit_ext[tail] = NULL; transmit_cleaned[tail] = 0;
+ 	transmit_lengths[tail] = length;
+ 	tx_count++;
+ 	if (tx_count > stats.tx_queue_high_water) stats.tx_queue_high_water = tx_count;
+@@ -631,3 +638,44 @@ void ar_usb_pulse_diag(void)
+ 	for (;;) { barrier(); }
+ }
+ #endif
++
++/* AscentAnalog: is this buffer still queued or in flight? */
++int ar_usb_zc_busy(const uint8_t *data)
++{
++	for (unsigned i = 0; i < tx_count; i++) {
++		if (transmit_ext[(tx_head + i) % AR_USB_TX_DEPTH] == data) return 1;
++	}
++	return 0;
++}
++
++/* AscentAnalog: light bulk-IN service for the stream's frame bursts: complete the transfer in flight (if it is
++ * done) and start the next queued one. */
++static uint8_t zc_cleaned;
++void ar_usb_tx_poll(void)
++{
++	if (!configured) return;
++	if (tx_pending) {
++		if (!(usbreg(DIEPINT(BULK_IN_EP)) & DEPINT_XFERCOMPL)) return;
++		usbwr(DIEPINT(BULK_IN_EP), DEPINT_XFERCOMPL);
++		finish_bulk_tx();
++	}
++	start_bulk_tx();
++}
++/* The next ar_usb_send_zc() buffer has been written back to RAM by the caller. */
++void ar_usb_zc_mark_cleaned(void) { zc_cleaned = 1; }
++
++/* AscentAnalog: queue a frame for DMA straight from the caller's buffer (word aligned, kept unchanged until
++ * at least AR_USB_TX_DEPTH later frames have been queued). */
++int ar_usb_send_zc(const uint8_t *data, size_t length)
++{
++	if (!configured || !length || ((uintptr_t)data & 3)) return -1;
++	if (tx_count == AR_USB_TX_DEPTH) { stats.tx_backpressure++; return -1; }
++	unsigned tail = (tx_head + tx_count) % AR_USB_TX_DEPTH;
++	transmit_ext[tail] = data; transmit_cleaned[tail] = zc_cleaned; zc_cleaned = 0;
++	transmit_lengths[tail] = length;
++	tx_count++;
++	if (tx_count > stats.tx_queue_high_water) stats.tx_queue_high_water = tx_count;
++	start_bulk_tx();
++	arm_bulk_rx();
++	return 0;
++}

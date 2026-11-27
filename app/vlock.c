@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention.
+// The display lock. Per refresh, just after the vblank:
+//  - the camera's field period Fh: a regression of the reference times over the last 2 s, the periods between two
+//    references counted against the standard's nominal period (so a wrong estimate can never hold itself: the count
+//    is right for any camera within 25 % of the nominal rate), kept only within 1 % of the nominal;
+//  - N = the display's refreshes per field (1; 2 for 119.88 / 120 Hz in flip mode; the lowest-delay mode needs 1);
+//  - the phase error: each of the last 15 references gives a wanted vblank instant (flip: the field complete
+//    margin_flip + lead before it; lowest delay: the top row scanned out margin after it was written); the wanted
+//    instants recur every Fh / N, so each is wrapped against this vblank by Fh / N, and the median is the error e
+//    (re-evaluated every refresh against the vblank just passed: the corrections already made are in it, no lag);
+//  - lines added to the frame being scanned out: d = (r + 0.1 e + I) / line, r = Fh / N - frame (the rate
+//    difference), I an integral (0.002 e a refresh, within half the shortening limit), all in time and turned into
+//    lines with the mode's own line time; at most dmax lines longer (AA_VSYNC_MAXLINES, else 0.4 % of the frame, at
+//    least 3: 3 at 720p, 4 at 1080p, 5 at 1440p) and dmin shorter (the same, never more than 0.5 %: kestrel-gnd's
+//    bound); written only in the first half of a frame;
+//  - a large error is pulled in the way that is quicker with the limits (lengthening and shortening move the phase
+//    at different speeds when the rate difference is not 0);
+//  - refused (logged once, unlocked) when the mode cannot follow the camera: not the camera's rate or a multiple, a
+//    multiple in the lowest-delay mode, or a rate difference beyond 70 % of the limits;
+//  - self-check: pulling in for 5 s without the error shrinking by 30 % is logged once with what was seen (lines at
+//    their limit, how much of what the writes asked the vblank really moved, the display's measured frame), then the
+//    lock lets go and tries again 30 s later.
+#include "vlock.h"
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void say(vlock_t *v, const char *fmt, ...) {
+    char b[1024]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    if (v->log) v->log(b);
+}
+void vlk_setup(vlock_t *v, const aa_frame_length_t *hw, void (*log)(const char *)) {
+    memset(v, 0, sizeof *v);
+    v->hw = hw; v->log = log; v->kind = -1; v->state = VLK_IDLE;
+    v->margin_ns = 1300e3; v->margin_flip_ns = 1800e3; v->lead_ns = 700e3;
+}
+static void window_reset(vlock_t *v, int64_t t) { v->pi_since = t; v->eh_t = t; v->neh = 0; v->s_meas = v->s_cmd = 0; v->nfr = v->nlim = 0; }
+void vlk_release(vlock_t *v, int at_once) {
+    if (v->taken && v->hw) {
+        if (v->d && v->have_mode) { v->hw->set_total(v->m.vtotal); v->d = 0; }
+        if (at_once) { v->hw->restore(); v->taken = 0; v->restore_pending = 0; }
+        else v->restore_pending = 1;
+    }
+    v->d = 0;
+    if (v->state == VLK_PULLING || v->state == VLK_IN_STEP) v->state = VLK_IDLE;
+    v->I = 0; v->dir = 0; v->said_in = 0;
+}
+void vlk_set_mode(vlock_t *v, const vlk_mode_t *m) {
+    vlk_release(v, 1);
+    v->m = *m; v->have_mode = m->clock_khz > 0 && m->htotal > 0 && m->vtotal > 0;
+    if (!v->have_mode) return;
+    v->Lt = m->htotal * 1e6 / m->clock_khz; v->Pm = m->vtotal * v->Lt;
+    int dm = v->maxl_env > 0 ? v->maxl_env : (int)(0.004 * m->vtotal);
+    if (dm < 3) dm = 3;
+    if (dm > 20) dm = 20;
+    v->dmax = dm; v->dmin = (int)(0.005 * m->vtotal) < dm ? (int)(0.005 * m->vtotal) : dm;
+    if (v->dmin < 1) v->dmin = 1;
+    v->state = VLK_IDLE; v->said_refused = 0; v->note[0] = 0; v->v0_prev = 0; v->p0 = 0; v->backoff_until = 0;
+    window_reset(v, 0);
+}
+int vlk_active(const vlock_t *v) { return v->state == VLK_PULLING || v->state == VLK_IN_STEP; }
+const char *vlk_state_name(const vlock_t *v) {
+    switch (v->state) { case VLK_PULLING: return "pulling in"; case VLK_IN_STEP: return "in step"; case VLK_REFUSED: return "off (mode)"; case VLK_GAVE_UP: return "gave up"; default: return "idle"; }
+}
+static void refuse(vlock_t *v, const char *note, const char *fmt, ...) {
+    if (v->taken || vlk_active(v)) vlk_release(v, 0);
+    v->state = VLK_REFUSED;
+    snprintf(v->note, sizeof v->note, "%s", note);
+    va_list ap; va_start(ap, fmt); vsnprintf(v->why, sizeof v->why, fmt, ap); va_end(ap);
+    if (!v->said_refused) { v->said_refused = 1; if (v->log) v->log(v->why); }
+}
+// the camera's field period (see the top of the file)
+static void est_period(vlock_t *v, double Fnom) {
+    const unsigned n = v->nref < VLK_HIST ? v->nref : VLK_HIST;
+    if (n < 30) return;
+    const int64_t t0 = v->ref[(v->nref - 1) % VLK_HIST]; int64_t prev = t0;
+    double sx = 0, sy = 0, sxx = 0, sxy = 0; long x = 0; int cnt = 0;
+    for (unsigned k = 0; k < n; k++) {
+        const int64_t t = v->ref[(v->nref - 1 - k) % VLK_HIST];
+        if (k) {
+            const double dt = (double)(prev - t); const long c = lround(dt / Fnom);
+            if (c < 1 || fabs(dt - (double)c * Fnom) > 0.25 * Fnom) break;
+            x += c;
+        }
+        if (t0 - t > 2200000000LL) break;
+        prev = t;
+        const double y = (double)(t0 - t);
+        sx += (double)x; sy += y; sxx += (double)x * (double)x; sxy += (double)x * y; cnt++;
+    }
+    if (cnt < 30 || x < 30) return;
+    const double den = cnt * sxx - sx * sx; if (den <= 0) return;
+    const double F = (cnt * sxy - sx * sy) / den;
+    if (fabs(F / Fnom - 1) < 0.01) v->Fh = F;
+}
+static int cmp_d(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+void vlk_step(vlock_t *v, const vlk_in_t *in) {
+    if (!v->have_mode || !v->hw) return;
+    const double Lt = v->Lt, Pm = v->Pm;
+    if (v->restore_pending) { v->restore_pending = 0; v->hw->restore(); v->taken = 0; }
+    // the display's response: the vblank interval against the frame length in effect over it
+    if (v->v0_prev && in->seq != v->seq_prev) {
+        const uint32_t frn = in->seq - v->seq_prev;
+        if (frn >= 1 && frn <= 3) {
+            const double fr = frn, meas = (double)(in->v0 - v->v0_prev), base = meas / fr - v->d_eff * Lt;
+            v->p0 = v->p0 > 0 ? v->p0 + 0.02 * (base - v->p0) : base;
+            v->s_meas += meas - fr * Pm; v->s_cmd += fr * v->d_eff * Lt; v->nfr += (long)frn;
+            if (v->d_eff && (v->d_eff >= v->dmax || v->d_eff <= -v->dmin)) v->nlim += (long)frn;
+        }
+    }
+    v->v0_prev = in->v0; v->seq_prev = in->seq;
+    // references -> history (the period) and wanted vblank instants (the phase)
+    const double Fnom = in->pal ? 20.0e6 : 1001.0e9 / 60000.0;
+    if (in->nrefs && in->kind != v->kind) { v->kind = in->kind; v->nref = 0; v->nvw = 0; v->vw_w = 0; }
+    const double A = (v->m.vtotal - v->m.vsync_start + v->m.dst_y) * Lt;   // vblank event -> the picture's top line
+    for (int i = 0; i < in->nrefs; i++) {
+        const int64_t t = in->refs[i];
+        v->ref[v->nref % VLK_HIST] = t; v->nref++;
+        v->vw[v->vw_w] = v->kind == 0 ? (double)t + v->margin_ns - A : (double)t + v->margin_flip_ns + v->lead_ns;
+        v->vw_w = (v->vw_w + 1) % VLK_NE; if (v->nvw < VLK_NE) v->nvw++;
+    }
+    if (v->Fh <= 0 || fabs(v->Fh / Fnom - 1) >= 0.01) v->Fh = Fnom;
+    if (in->nrefs) est_period(v, Fnom);
+    // something to follow?
+    if (!in->want || in->v0 < v->backoff_until) {
+        if (!v->idle_since) v->idle_since = in->v0;
+        if (vlk_active(v) && in->v0 - v->idle_since > 500000000) { vlk_release(v, 0); say(v, "app: display lock: released (nothing to follow)"); }
+        v->d_eff = v->taken ? v->d : 0;
+        return;
+    }
+    v->idle_since = 0;
+    // can this mode follow the camera at all?
+    const int N = (int)lround(v->Fh / Pm);
+    if (N < 1 || N > 4 || fabs(v->Fh / N - Pm) > 0.01 * Pm) {
+        refuse(v, "Refresh Sync off: the rate does not suit the camera", "app: display lock: off: the screen's %.3f Hz is neither the camera's %.3f Hz nor a multiple of it",
+               1e9 / Pm, 1e9 / v->Fh);
+        v->d_eff = v->taken ? v->d : 0; return;
+    }
+    if (N > 1 && v->kind == 0) {
+        refuse(v, "Refresh Sync off: lowest delay needs the camera's rate", "app: display lock: off: the lowest-delay display needs the screen at the camera's rate (%.3f Hz), not %d times it",
+               1e9 / v->Fh, N);
+        v->d_eff = v->taken ? v->d : 0; return;
+    }
+    const double Fs = v->Fh / N, r = Fs - Pm;
+    if (r > 0.7 * v->dmax * Lt || -r > 0.7 * v->dmin * Lt) {
+        refuse(v, "Refresh Sync off: the rate is too far from the camera's", "app: display lock: off: the screen's frame differs from the camera's field%s by %+.2f lines; the lock moves it by at most +%d / -%d",
+               N > 1 ? " share" : "", r / Lt, v->dmax, v->dmin);
+        v->d_eff = v->taken ? v->d : 0; return;
+    }
+    if (v->state == VLK_REFUSED) { v->state = VLK_IDLE; v->said_refused = 0; v->note[0] = 0; }
+    v->N = N; v->r_ns = r;
+    if (!v->taken) {
+        if (v->hw->take_mode(v->m.vtotal, v->m.vsync_end - v->m.vsync_start)) {     // (the hook says why)
+            refuse(v, "Refresh Sync off: not available", "app: display lock: off: the frame length register does not hold this mode (next try in 30 s)");
+            v->backoff_until = in->v0 + 30000000000LL; v->d_eff = 0;
+            return;
+        }
+        v->taken = 1; v->d = 0;
+    }
+    if (v->state == VLK_IDLE || v->state == VLK_GAVE_UP) { v->state = VLK_PULLING; window_reset(v, in->v0); }
+    if (v->nvw < 8) { v->d_eff = v->d; return; }
+    // the phase error
+    double es[VLK_NE];
+    for (int i = 0; i < v->nvw; i++) { double e = fmod(v->vw[i] - (double)in->v0, Fs); if (e >= Fs / 2) e -= Fs; if (e < -Fs / 2) e += Fs; es[i] = e; }
+    qsort(es, (size_t)v->nvw, sizeof es[0], cmp_d);
+    const double e = es[v->nvw / 2]; v->e_med = e;
+    // the way to pull in: lengthening moves the phase by dmax lines - r a frame, shortening by dmin lines + r
+    const double sl_len = v->dmax * Lt - r, sl_sh = v->dmin * Lt + r;
+    if (v->dir && ((v->dir > 0 && e > 0) || (v->dir < 0 && e < 0)) && fabs(e) < Fs / 4) v->dir = 0;
+    if (!v->dir && v->state != VLK_IN_STEP && fabs(e) > 1e6) {
+        if (e > 0) v->dir = (Fs - e) / sl_sh < 0.8 * e / sl_len ? -1 : 0;
+        else v->dir = (Fs + e) / sl_len < 0.8 * -e / sl_sh ? 1 : 0;
+    }
+    double eu = e;
+    if (v->dir > 0 && e < 0) eu = e + Fs;
+    if (v->dir < 0 && e > 0) eu = e - Fs;
+    // the lines
+    const double kp = 0.1, ki = 0.002, Imax = 0.5 * v->dmin * Lt;
+    const double u = (r + kp * eu + v->I) / Lt;
+    long d = lround(u); if (d > v->dmax) d = v->dmax; if (d < -v->dmin) d = -v->dmin;
+    const int sat = (u > v->dmax + 0.5 && eu > 0) || (u < -v->dmin - 0.5 && eu < 0);
+    if (fabs(eu) < 2e6 && !sat) { v->I += ki * eu; if (v->I > Imax) v->I = Imax; if (v->I < -Imax) v->I = -Imax; }
+    if (d != v->d && (double)(in->now - in->v0) < Pm / 2) { v->hw->set_total(v->m.vtotal + (int)d); v->d = (int)d; v->writes++; }
+    v->d_eff = v->d;
+    // in step
+    if (v->state == VLK_PULLING && fabs(e) < 500000) {
+        v->state = VLK_IN_STEP; v->note[0] = 0;
+        if (!v->said_in) { v->said_in = 1; say(v, "app: display lock: in step (camera field %.3f us, display frame %.3f us%s)", v->Fh / 1e3, Pm / 1e3, N > 1 ? ", every second refresh" : ""); }
+    } else if (v->state == VLK_IN_STEP && fabs(e) > 1000000) { v->state = VLK_PULLING; window_reset(v, in->v0); }
+    // the self-check
+    if (v->state == VLK_PULLING) {
+        if (in->v0 - v->eh_t >= 1000000000) { memmove(v->eh + 1, v->eh, 7 * sizeof v->eh[0]); v->eh[0] = fabs(eu); v->eh_t = in->v0; if (v->neh < 8) v->neh++; }
+        if (in->v0 - v->pi_since > 5000000000LL && v->neh >= 6 && fabs(eu) > 0.7 * v->eh[5]) {
+            const double eff = fabs(v->s_cmd) > 10 * Lt ? v->s_meas / v->s_cmd : NAN; const int limp = v->nfr ? (int)(100 * v->nlim / v->nfr) : 0;
+            const char *cause = !isnan(eff) && eff < 0.3 ? "the frame length writes did not move the vblank" : limp > 80 ? "the lines were at their limit all along" :
+                                fabs(v->p0 - Pm) > 0.25 * Lt ? "the display's frame is not the mode's" : "the error does not shrink";
+            snprintf(v->why, sizeof v->why, "app: display lock: no pull-in in %.0f s (error %+.2f ms, %+.2f 5 s before): %s", (in->v0 - v->pi_since) / 1e9, eu / 1e6,
+                     (eu < 0 ? -1 : 1) * v->eh[5] / 1e6, cause);
+            say(v, "%s; lines at the limit (+%d / -%d) in %d %% of frames; the vblank moved %s%.0f %% of what the writes asked (%+.0f us asked, %+.0f us seen over %ld frames); "
+                   "display frame at the mode's length %.1f us measured, %.1f us by the mode; camera field %.1f us (nominal %.1f), %d refresh%s a field; rate term %+.2f lines, integral %+.2f lines; "
+                   "released, next try in 30 s", v->why, v->dmax, v->dmin, limp, isnan(eff) ? "(too little asked to tell) " : "", isnan(eff) ? 0.0 : 100 * eff, v->s_cmd / 1e3, v->s_meas / 1e3, v->nfr,
+                v->p0 / 1e3, Pm / 1e3, v->Fh / 1e3, Fnom / 1e3, N, N > 1 ? "es" : "", r / Lt, v->I / Lt);
+            vlk_release(v, 0);
+            v->state = VLK_GAVE_UP; v->backoff_until = in->v0 + 30000000000LL;
+            snprintf(v->note, sizeof v->note, "Refresh Sync could not follow (log)");
+            v->d_eff = v->taken ? v->d : 0;
+        }
+    }
+}

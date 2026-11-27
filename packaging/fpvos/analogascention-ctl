@@ -1,0 +1,307 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# analogascention-ctl: switch a box running fpvOS between its normal HD mode and the analog receiver.
+#   analogascention-ctl start     stop the HD program, load the analog radio image (RAM only), run the receiver
+#   analogascention-ctl stop      stop the receiver, reload the normal radio firmware, start the HD program again
+#   analogascention-ctl status
+#   analogascention-ctl config [OUT]   make the radio config (see below) and check it; into OUT if given
+# Nothing is written to the radio's or the box's flash: a reboot always ends in normal fpvOS, unless the receiver's
+# "Start-up: REMEMBER" setting asks S75analogascention to come back to analog mode (see there).
+# Written for BusyBox ash. Files (override with the variables): the application, the radio image and its config.
+BIN=${AA_BIN:-/usr/bin/analogascention}
+FWDIR=${AA_FWDIR:-/lib/firmware}
+IMG=${AA_IMG:-analogascention.img}
+# The radio config is not shipped (its content is the radio vendor's, see docs/THIRD_PARTY.md): it is made at each
+# start from the box's own HD config, CFG_SRC, with its channel list replaced by the one frequency the analog
+# receiver starts on (it retunes by itself afterwards), and put where the kernel's firmware loader finds it.
+# AA_CFG=<name> uses a ready-made config <name> in AA_FWDIR instead (development: a config of one's own).
+CFG_SRC=${AA_CFG_SRC:-/lib/firmware/bb_config_gnd_open8030.json}
+START_KHZ=${AA_START_KHZ:-5737000}
+CFG=${AA_CFG:-analogascention.json}
+LOG=${AA_LOG:-/var/log/analogascention.log}
+# fpvOS's init scripts and radio bring-up, and where sysfs and the interrupt files are (overridable for tests)
+INITD=${AA_INITD:-/etc/init.d}
+BRINGUP=${AA_BRINGUP:-/ar8030soc/bb_only.sh}
+RADIOLOG=${AA_RADIOLOG:-/var/log/ar8030-boot.log}
+SYS=${AA_SYS:-/sys}
+PROC=${AA_PROC:-/proc}
+# Runtime state: /run is a tmpfs, so none of it outlives a reboot or a power cut.
+STATE=${AA_STATE:-/run/analogascention}
+# "analog was the mode in use": on the card next to the receiver's settings, so that it does outlive a power cut.
+# Written when analog mode has come up, removed by stop. S75analogascention reads it at boot.
+MARK=${AA_MARK:-/etc/analogascention.mode}
+PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+# This script, by a path that works from any directory (it runs itself again, in other sessions)
+case $0 in /*) SELF=$0 ;; *) SELF=$(cd "$(dirname "$0")" && pwd)/${0##*/} ;; esac
+
+say() { echo "analogascention-ctl: $*"; }
+# A reason not to start: to the caller and into the log (the menus that start this discard its output).
+fail() { say "$*"; say "$*" >> "$LOG" 2> /dev/null; }
+
+# A JSON file without any whitespace and with its "freq" list emptied: what must not change.
+flat() { tr -d ' \t\r\n' < "$1" | sed 's/"freq":\[[0-9,]*]/"freq":[]/'; }
+
+# make_config SRC OUT: the radio config for analog mode, or a reason on stdout and status 1. SRC's one "freq" list
+# (a list of numbers, perhaps over many lines) becomes [START_KHZ]; nothing else changes, and that is checked
+# afterwards independently of how it was done: with all whitespace taken out of both files and both lists
+# emptied, they must be the same, and the new list must be exactly the start frequency.
+make_config() {
+    [ -f "$1" ] || { echo "$1 not found"; return 1; }
+    awk -v khz="$START_KHZ" '
+        { s = s $0 "\n" }
+        END {
+            n = 0; t = s
+            while (match(t, /"freq"[[:space:]]*:/)) { n++; t = substr(t, RSTART + RLENGTH) }
+            if (n == 0) exit 3
+            if (n > 1) exit 4
+            if (!match(s, /"freq"[[:space:]]*:[[:space:]]*\[[[:space:]0-9,]*]/)) exit 5
+            printf "%s\"freq\": [%s]%s", substr(s, 1, RSTART - 1), khz, substr(s, RSTART + RLENGTH)
+        }' "$1" > "$2.tmp"
+    case $? in
+        0) ;;
+        3) rm -f "$2.tmp"; echo "$1 has no \"freq\" list"; return 1 ;;
+        4) rm -f "$2.tmp"; echo "$1 has more than one \"freq\""; return 1 ;;
+        5) rm -f "$2.tmp"; echo "$1: \"freq\" is not a list of numbers"; return 1 ;;
+        *) rm -f "$2.tmp"; echo "$1 could not be read"; return 1 ;;
+    esac
+    # (compared as text, not by a checksum: a missing checksum tool must not make the check pass)
+    a=$(flat "$1"); b=$(flat "$2.tmp")
+    if [ -z "$a" ] || [ "$a" != "$b" ] ||
+       [ "$(tr -d ' \t\r\n' < "$2.tmp" | grep -o '"freq":\[[^]]*]')" != "\"freq\":[$START_KHZ]" ]; then
+        rm -f "$2.tmp"; echo "made from $1, but it differs from it in more than the channel list"; return 1
+    fi
+    # the room the radio image keeps for its config (16 KiB)
+    [ "$(wc -c < "$2.tmp")" -le 16384 ] || { rm -f "$2.tmp"; echo "made from $1, but larger than 16 KiB"; return 1; }
+    mv -f "$2.tmp" "$2"
+}
+
+# Is process $1 the one meant: $2 is one of the words of its command line, exactly (a pid can be reused after a
+# crash; and a substring would also find this script, analogascention-ctl).
+is() { tr '\0' '\n' < "/proc/$1/cmdline" 2> /dev/null | grep -qxF -- "$2"; }
+alive() {
+    p=$(cat "$1" 2> /dev/null)
+    [ -n "$p" ] && is "$p" "$2" && echo "$p"
+}
+supervisor() { alive "$STATE/supervisor" _supervise; }
+# The receivers running: the one in the pid file and any other (one started by hand, or one whose supervisor was
+# stopped before it wrote the pid file). pidof finds the candidates by name, is() keeps the real ones.
+receivers() {
+    for p in $(pidof "${BIN##*/}"); do is "$p" "$BIN" && echo "$p"; done
+}
+
+# Wait up to $2 tenths of a second for process $1 to end.
+gone() {
+    n=0
+    while kill -0 "$1" 2> /dev/null && [ $n -lt "$2" ]; do usleep 100000; n=$((n + 1)); done
+    ! kill -0 "$1" 2> /dev/null
+}
+
+hd_running() { pidof kestrel-gnd > /dev/null 2>&1; }
+
+# The receiver, restarted if it dies; after three quick deaths back to HD. Runs in a session of its own
+# (started by start), so it outlives whoever ran start.
+supervise() {
+    echo $$ > "$STATE/supervisor"
+    fails=0
+    while [ -f "$STATE/want" ]; do
+        t0=$(cut -d. -f1 /proc/uptime)
+        "$BIN" $AA_ARGS >> "$LOG" 2>&1 &
+        echo $! > "$STATE/pid"
+        wait $!
+        [ -f "$STATE/want" ] || break
+        if [ $(($(cut -d. -f1 /proc/uptime) - t0)) -lt 10 ]; then fails=$((fails + 1)); else fails=0; fi
+        if [ $fails -ge 3 ]; then
+            echo "receiver died three times in a row: back to HD" >> "$LOG"
+            # stop kills this supervisor, so it runs as a process of its own (it waits for the lock if a start
+            # or stop is under way)
+            AA_CTL_INNER=1 setsid "$SELF" stop < /dev/null >> "$LOG" 2>&1 &
+            exit 0
+        fi
+        sleep 1
+    done
+    rm -f "$STATE/supervisor"
+}
+
+# Undo what start did: the receiver, the CPU and interrupt settings, the firmware path; then the normal radio
+# firmware and the HD program, as at boot.
+restore() {
+    rm -f "$STATE/want"
+    # The supervisor first, or it starts the receiver again.
+    if p=$(supervisor); then kill "$p" 2> /dev/null; gone "$p" 20; fi
+    rm -f "$STATE/supervisor"
+    pids=$(receivers)
+    if [ -n "$pids" ]; then
+        kill $pids 2> /dev/null
+        for p in $pids; do gone "$p" 30 || { kill -9 "$p" 2> /dev/null; gone "$p" 20; }; done
+    fi
+    rm -f "$STATE/pid"
+    [ -f "$STATE/governors" ] && while read -r g v; do echo "$v" > "$g" 2> /dev/null; done < "$STATE/governors"
+    [ -f "$STATE/irqs" ] && while read -r i v m; do echo "$v" > "$PROC/irq/$i/smp_affinity" 2> /dev/null; done < "$STATE/irqs"
+    # The firmware path, if start changed it. An empty one is written back as a newline: writing nothing to a
+    # sysfs file leaves it as it is.
+    if [ -f "$STATE/fwpath" ]; then
+        v=$(cat "$STATE/fwpath")
+        if [ -n "$v" ]; then printf '%s' "$v"; else echo; fi > "$SYS/module/firmware_class/parameters/path"
+    fi
+    # (and the config made for the radio, with the link to its image: the loader reads them at the radio's start)
+    rm -f "$STATE/governors" "$STATE/irqs" "$STATE/fwpath" "$STATE/active"
+    rm -rf "$STATE/fw"
+    # The radio must be free before S60ar8030 unloads its driver, or the driver stays loaded with the analog
+    # image as its parameter and the chip would come back with it: the receiver has been waited for above.
+    # 8>&-: what is started here must not hold our lock.
+    [ -x "$INITD/S60ar8030" ] && "$INITD/S60ar8030" restart < /dev/null > /dev/null 2>&1 8>&-
+    [ -x "$INITD/S70kestrel" ] && "$INITD/S70kestrel" start < /dev/null > /dev/null 2>&1 8>&-
+}
+
+start() {
+    if p=$(supervisor); then say "already running (supervisor $p)"; return 0; fi
+    if [ -n "$(receivers)" ]; then say "a receiver is running without a supervisor: stop first"; return 1; fi
+    # Everything is checked, and the radio config made, before HD is touched: a missing or unexpected file leaves
+    # the box in HD.
+    [ -x "$BIN" ] || { fail "$BIN missing: staying in HD"; return 1; }
+    [ -f "$FWDIR/$IMG" ] || { fail "radio image $FWDIR/$IMG missing: staying in HD"; return 1; }
+    [ -x "$BRINGUP" ] || { fail "$BRINGUP missing: staying in HD"; return 1; }
+    # Where the firmware loader is to look first (its one extra directory; it searches /lib/firmware after it):
+    # $STATE/fw with the config made now, and a link to the image if that is not in /lib/firmware; or, with a
+    # ready-made config (AA_CFG), FWDIR if that is not /lib/firmware.
+    if [ -z "$AA_CFG" ]; then
+        mkdir -p "$STATE/fw"
+        if ! why=$(make_config "$CFG_SRC" "$STATE/fw/$CFG"); then
+            fail "radio config: $why: staying in HD"
+            rm -rf "$STATE/fw"
+            return 1
+        fi
+        [ "$FWDIR" = /lib/firmware ] || ln -sf "$FWDIR/$IMG" "$STATE/fw/$IMG"
+        loaddir=$STATE/fw
+    else
+        [ -f "$FWDIR/$CFG" ] || { fail "radio config $FWDIR/$CFG missing: staying in HD"; return 1; }
+        loaddir=
+        [ "$FWDIR" = /lib/firmware ] || loaddir=$FWDIR
+    fi
+    : > "$STATE/want"
+    : > "$STATE/active"
+    # The HD program and the splash hold the display and the radio. The splash is still up when kestrel never
+    # started (analog mode from boot, see S75analogascention).
+    [ -x "$INITD/S70kestrel" ] && "$INITD/S70kestrel" stop < /dev/null > /dev/null 2>&1 8>&-
+    [ -x "$INITD/S12splash" ] && "$INITD/S12splash" stop < /dev/null > /dev/null 2>&1 8>&-
+    killall -q kestrel-splash 2> /dev/null
+    # S70kestrel's last resort is a kill -9 without a wait: the radio's driver can only be unloaded (and the chip
+    # reloaded with our image) once the process has closed it.
+    n=0
+    while hd_running && [ $n -lt 30 ]; do usleep 100000; n=$((n + 1)); done
+    # The firmware loader's extra directory, saved once (a start after a failed one must not take our own value for
+    # the original) and set.
+    if [ -n "$loaddir" ]; then
+        fp=$SYS/module/firmware_class/parameters/path
+        [ -f "$STATE/fwpath" ] || cat "$fp" > "$STATE/fwpath" 2> /dev/null
+        printf '%s' "$loaddir" > "$fp"
+    fi
+    if ! BB_FW=$IMG BB_CFG=$CFG "$BRINGUP" < /dev/null > "$RADIOLOG" 2>&1 8>&- ||
+       [ "$(cat "$SYS/module/arlink/parameters/fw_name" 2> /dev/null)" != "$IMG" ]; then
+        say "the radio did not come up with $IMG (see $RADIOLOG): back to HD"
+        restore
+        return 1
+    fi
+    say "radio: $(cat "$SYS/module/arlink/parameters/fw_name") + $(cat "$SYS/module/arlink/parameters/cfg_name" 2> /dev/null)"
+    # Full CPU clock while the receiver runs (the default governor lets it sag between bursts of work).
+    if [ ! -f "$STATE/governors" ]; then
+        : > "$STATE/governors.new"
+        for g in "$SYS"/devices/system/cpu/cpufreq/policy*/scaling_governor; do
+            [ -f "$g" ] && echo "$g $(cat "$g")" >> "$STATE/governors.new"
+        done
+        mv -f "$STATE/governors.new" "$STATE/governors"
+    fi
+    while read -r g v; do echo performance > "$g" 2> /dev/null; done < "$STATE/governors"
+    # Interrupts away from core 0, which belongs to the picture thread: the radio's USB (8000 a second) to core 3;
+    # the memory card, the 2D engine and the video codec (recording, playback) to core 1 (with them on core 0 a
+    # recording cost the receiver about twice the dropped blocks, 187 against 98 in 20 s). Each interrupt is saved
+    # once, with the affinity it had before.
+    if [ ! -f "$STATE/irqs" ]; then
+        : > "$STATE/irqs.new"
+        while read -r i rest; do
+            i=${i%:}
+            case "$rest" in
+                *ehci_hcd:usb1*|*dwc3*) m=8 ;;
+                *dw-mci*|*rga2*|*rkvenc*|*rkvdec*|*vepu*|*vdpu*) m=2 ;;
+                *) continue ;;
+            esac
+            [ -f "$PROC/irq/$i/smp_affinity" ] && echo "$i $(cat "$PROC/irq/$i/smp_affinity") $m" >> "$STATE/irqs.new"
+        done < "$PROC/interrupts"
+        mv -f "$STATE/irqs.new" "$STATE/irqs"
+    fi
+    while read -r i v m; do echo "$m" > "$PROC/irq/$i/smp_affinity" 2> /dev/null; done < "$STATE/irqs"
+    # The receiver in a session of its own, with none of our descriptors (8: the lock).
+    mv -f "$LOG" "$LOG.prev" 2> /dev/null
+    setsid "$SELF" _supervise < /dev/null >> "$LOG" 2>&1 8>&- &
+    echo $! > "$STATE/supervisor"
+    # Analog is now the mode in use (for "Start-up: REMEMBER"): a temporary file renamed over the marker, so a
+    # power cut leaves either the old marker or the new one, never half of one.
+    echo analog > "$MARK.tmp" && mv -f "$MARK.tmp" "$MARK" && sync
+    say "analog receiver started (log: $LOG)"
+    return 0
+}
+
+stop() {
+    if [ ! -f "$STATE/active" ] && ! supervisor > /dev/null && [ -z "$(receivers)" ] && hd_running; then
+        say "not running"
+        rm -f "$MARK"
+        return 0
+    fi
+    restore
+    rm -f "$MARK" "$MARK.tmp"
+    sync
+    say "back to HD"
+    return 0
+}
+
+case "$1" in
+    start|stop)
+        mkdir -p "$STATE"
+        # start is run by the HD program it stops (fpvOS's menu), stop by the receiver it stops (its menu's
+        # "Back to HD"): the work is done in a session of its own, with no terminal and none of the caller's
+        # descriptors on stdin/stdout, so the caller dying halfway, or a closed ssh session, cannot leave the box
+        # half switched. The caller waits for it and gets its output and status.
+        if [ -z "$AA_CTL_INNER" ]; then
+            out=$STATE/$1.$$.out
+            AA_CTL_INNER=1 setsid "$SELF" "$1" < /dev/null > "$out" 2>&1 &
+            wait $!
+            rc=$?
+            cat "$out" 2> /dev/null
+            rm -f "$out"
+            exit $rc
+        fi
+        # Not handed down: the receiver and the HD program started from here run this script again from their
+        # menus, and that must detach again.
+        unset AA_CTL_INNER
+        # The output files of callers that were killed while they waited (start.PID.out, stop.PID.out)
+        for f in "$STATE"/*.*.out; do
+            p=${f%.out}; p=${p##*.}
+            [ -f "$f" ] && ! kill -0 "$p" 2> /dev/null && rm -f "$f"
+        done
+        # One switch at a time: a stop during a start waits for it (a bring-up can take two minutes).
+        exec 8> "$STATE/lock"
+        flock -w 180 8 || { say "another start or stop has been running for three minutes"; exit 1; }
+        "$1"
+        ;;
+    _supervise) supervise ;;
+    config)
+        # what start would load, made and checked without touching anything else (install-addon.sh asks this)
+        mkdir -p "$STATE"
+        out=${2:-$STATE/config-check.$$.json}
+        if why=$(make_config "$CFG_SRC" "$out"); then
+            say "radio config OK: $(wc -c < "$out") bytes, from $CFG_SRC with the channel list [$START_KHZ]"
+            [ -n "$2" ] || rm -f "$out"
+        else
+            say "radio config: $why"
+            exit 1
+        fi
+        ;;
+    status)
+        if p=$(alive "$STATE/pid" "$BIN"); then say "analog receiver running (pid $p)"
+        elif supervisor > /dev/null; then say "analog mode on, receiver restarting"
+        else say "not running"; exit 1
+        fi
+        ;;
+    *) echo "usage: $0 {start|stop|status|config [OUT]}"; exit 1 ;;
+esac

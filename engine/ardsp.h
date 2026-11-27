@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention.
+// ardsp: streaming analog-video receiver DSP for AnalogAscention (AR8030 I/Q tap -> luma fields). v3.
+//
+// The tap is read at ~8 MS/s while the FM video swings ~8 MHz (sync tip .. white), so the discriminator
+// output is only known modulo the sample rate. v3 handles that explicitly:
+//   * phasor-domain averaging (sum of z[n]*conj(z[n-1]), then one atan2): no garbage from averaging
+//     across the wrap point, and weak (noisy) samples weigh less;
+//   * two wrap windows from the same angle: a "tracking" window that keeps the sync tip intact, and a
+//     "video" window whose cut sits in the empty sync-to-blank gap, so active video can never wrap;
+//   * window centres and the 40-IRE sync height are measured wrap-invariantly (circular means) at the
+//     tracked sync position, and luma is scaled from that sync height like a TV does;
+//   * frozen tap samples (receiver re-arms) are treated as gaps.
+#ifndef ARDSP_H
+#define ARDSP_H
+#include <stdint.h>
+
+#define ARDSP_COLS 720
+#define ARDSP_MAX_FIELD_LINES 320
+
+typedef struct ardsp ardsp_t;
+
+// Called once per finished field: luma[lines][ARDSP_COLS] (rows not received this field keep the last one).
+typedef void (*ardsp_field_cb)(void *user, const uint8_t *luma, int lines, int pal, double line_us,
+                               int field_parity, uint64_t field_no);
+// Called once per finished line (lowest-latency path).
+typedef void (*ardsp_line_cb)(void *user, int field_line, const uint8_t *px, int pal);
+
+ardsp_t *ardsp_new(double grid_rate, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user);
+void ardsp_free(ardsp_t *d);
+
+// Stage 1 (reader thread): one stream frame of n raw tap samples (low byte I, high byte Q) with radio
+// timer knots (40 MHz ticks at sample indices kidx[0..nk-1], last = n) -> demodulated values resampled
+// onto the fixed grid. vt = tracking window, vv = video window (MHz, sync = highest), ok = valid.
+typedef struct {
+    int have, have_prev; uint64_t last_t1, hi; uint32_t raw_last; double t_next;
+    int pi, pq; uint16_t last_s;
+    int32_t re[4], im[4]; int ri, rn; int32_t sre, sim;     // last LPV phasor products
+    int32_t avr[8]; int ai, an; int32_t at_prev;            // last video angles (tracking = their mean)
+} ardsp_tb_t;
+int ardsp_frame_knots(ardsp_t *d, ardsp_tb_t *tb, const uint16_t *s, int n, const uint32_t *knots,
+                      const int *kidx, int nk, float *vt, float *vv, uint8_t *ok, int cap);
+
+// Stage 1 for stream v3 ('AAS3', mcycle stamps): nl lines of 16 u16 (stamp + 15 samples), 32-bit end stamp.
+typedef struct { int have; uint64_t hi; uint32_t raw_last; double t_next; int mode, ant; } ardsp_tb3_t;   // mode: the frame's stream mode (header byte 24), set by the caller
+// One demodulated grid sample: tracking and video value (MHz, sync tip highest), complex chroma, validity.
+typedef struct { float vt, vv, cu, cv, ps; uint16_t pc, ok; } ardsp_smp_t;
+int ardsp_frame_v3(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, uint32_t endstamp, ardsp_smp_t *out, int cap);
+// The same in two parts, for several demod threads: plan() in frame order (cheap), work() anywhere.
+typedef struct { int nl, m_pre, m_main, dI, dQ, vsmooth, chroma, lev_ok; uint32_t kn; float gk[8], f_lo, f_hi; int32_t a2thr, a2rec; int dbg_m, fill, qa, qb, edgedir; float g; int nsz; float zlo[2], zhi[2], ylo[3], yhi[3], zt0[16], zt1[16]; int32_t Ct, over, bright; float tr0, fstep; int64_t t0; int64_t nxt[256]; } ardsp_v3plan_t;
+typedef struct ardsp_v3scratch ardsp_v3scratch_t;
+ardsp_v3scratch_t *ardsp_v3_scratch_new(void);
+int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, uint32_t endstamp, ardsp_v3plan_t *pl, int cap);
+int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_t *lines, ardsp_smp_t *out);
+
+// Stage 2 (DSP thread): grid samples -> sync, levels, fields, callbacks.
+void ardsp_push_block(ardsp_t *d, const ardsp_smp_t *s, int n);
+// Direct path (several threads): the frame-order thread reserves room for a block in the sample ring, a worker
+// writes the block there (ardsp_v3_work fills ps/pc, the block's own running sum and count of valid vt) and
+// commits it, and the tracking thread consumes the blocks in order. Up to ARDSP_RING_AHEAD samples may be
+// reserved beyond what the tracker has consumed.
+#define ARDSP_RING_BLOCK 8192
+#define ARDSP_RING_AHEAD 147456
+int64_t ardsp_ring_reserve(ardsp_t *d, int n);
+ardsp_smp_t *ardsp_ring_ptr(ardsp_t *d, int64_t start);
+void ardsp_ring_commit(ardsp_t *d, int64_t start, int n);
+void ardsp_consume(ardsp_t *d, int64_t start, int n);
+// n empty samples at `start` (reserved before): for holes in the stream (ardsp_v3plan_t.fill)
+void ardsp_ring_fill_empty(ardsp_t *d, int64_t start, int n);
+// Chroma of the field just delivered: same rows as the luma, ARDSP_COLS bytes per row = 360 (Cb, Cr) pairs.
+const uint8_t *ardsp_field_chroma(const ardsp_t *d);
+
+typedef struct {
+    uint64_t samples, lines, hsyncs, coasted, broad, fields, hlost, vresync, vshift;
+    int locked, pal, last_field_lines, lev_ok;   // pal: standard of the fields being handed out (the snow: 0, NTSC)
+    int solid;                                // locked AND the sync edges are being measured (not so on noise or a ghost)
+    double line_us, sync_mhz, gap_mhz, wrap_mhz, ct_mhz, cv_mhz;
+    double burst_mhz;                         // colour burst amplitude seen (0 = none)
+    double cn_db;                             // carrier-to-noise estimate from the envelope ripple (dB)
+    double amp, clip_pct;                     // mean I/Q amplitude (0..180) and % of clipped samples
+} ardsp_stats_t;
+void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st);
+// Sweep mode: number of receiver-off holes seen so far (one per restart of the radio's measurement step); for the
+// last one, the field line it started on (valid only with vertical lock), the standard, and its place on the
+// sample grid (samples at the output rate since the start).
+int ardsp_hole(const ardsp_t *d, float *field_line, int *valid, int *pal, double *pos);
+// Line timing in the radio's clock, for line-synchronous capture: start time of the tracker's last line (CPU cycles,
+// 64-bit count as a double), cycles per line, that line's number in its field (-1: no vertical lock). Returns 0
+// while the horizontal loop is not steady, otherwise a counter that goes up with every new value.
+int ardsp_line_timing(const ardsp_t *d, double *t, double *per, int *field_line, int *pal);
+// The radio was tuned to another channel: drop the lock and everything learned about the old signal (levels,
+// line and field timing, colour reference) and acquire afresh. May be called from any thread.
+void ardsp_retune(ardsp_t *d);
+// What is shown while there is no lock: 0 = black-and-white snow from the demodulator on a free-running raster
+// (as an analog receiver does), 1 = black, 2 = nothing (the last picture stays).
+void ardsp_set_nosignal(ardsp_t *d, int mode);
+// The video standard: 0 = automatic (acquisition tries both line lengths, the measured line length switches between
+// NTSC and PAL), 1 = NTSC only, 2 = PAL only. Takes effect at the next block; a lock on the other standard is dropped.
+// May be called from any thread.
+void ardsp_set_standard(ardsp_t *d, int mode);
+// Picture settings done in the decoder: sharpness 0 (soft) .. 3 (crisp; 2 = default), temporal noise reduction
+// on / off, colour on / off (off = black and white).
+void ardsp_set_sharpness(ardsp_t *d, int level);
+void ardsp_set_noise_reduction(ardsp_t *d, int on);
+void ardsp_set_colour(ardsp_t *d, int on);
+#endif

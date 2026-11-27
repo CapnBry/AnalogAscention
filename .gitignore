@@ -1,0 +1,22 @@
+# build output
+build/
+ui/build/
+ui/out/
+*.o
+*.a
+# the radio image is built (firmware/build.sh) or taken from a release; its SHA-256 is kept
+firmware/*.img
+# radio configs: made on the box from its own (packaging/fpvos/analogascention-ctl), never kept here, as their
+# content is the radio vendor's (docs/THIRD_PARTY.md)
+firmware/*.json
+# tools and editors
+__pycache__/
+*.pyc
+*.orig
+*.rej
+*~
+*.swp
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

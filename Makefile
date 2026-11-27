@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# AnalogAscention: build the reference application for the box (aarch64) and the host-side tools.
+#   make                 the application (build/analogascention), statically linked
+#   make tools           build/rxfile for this machine: replays a raw stream recording through the demodulator
+#   make test            the menu library's own test (renders every screen, checks the key logic)
+#   make BOARD=name      another board file from app/boards/
+CROSS   ?= aarch64-linux-gnu-
+CC      := $(CROSS)gcc
+HOSTCC  ?= gcc
+BOARD   ?= ascent_vrx_pro
+VERSION := $(shell cat VERSION)
+CFLAGS  ?= -O3 -ffast-math -mcpu=cortex-a55 -Wall
+DEFS    := -DAA_VERSION=\"$(VERSION)\"
+
+ENGINE  := engine/aa_engine.c engine/ardsp.c engine/arlink.c engine/aa_latdbg.c
+UI      := ui/ui.c ui/ui_draw.c ui/osd.c ui/settings.c ui/chan.c ui/stbtt_impl.c
+APP     := app/main.c app/drmout.c app/modepick.c app/vlock.c app/dvr.c app/audio.c app/boards/$(BOARD).c
+
+# Recording and playback use the box's hardware codec (Rockchip MPP). Give its headers and library to build them
+# in (the application is then linked dynamically); without, the application is static and has no DVR. The 2D engine
+# library (librga.so.2) is not linked: it is looked up when a recording starts (no headers needed; without it the
+# CPU scales the pictures).
+#   make MPP_INC=/path/to/mpp/inc MPP_LIB=/path/with/librockchip_mpp.so
+ifneq ($(MPP_INC),)
+DEFS    += -DAA_DVR -I$(MPP_INC)
+LINK    := -L$(MPP_LIB) -l:librockchip_mpp.so.1 -ldl -Wl,--allow-shlib-undefined -Wl,-rpath-link,$(MPP_LIB)
+else
+LINK    := -static
+endif
+
+all: build/analogascention
+
+build/analogascention: $(APP) $(ENGINE) $(UI) app/dvr.h app/audio.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/vlock.h VERSION
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(DEFS) -pthread -o $@ $(APP) $(ENGINE) $(UI) $(LINK) -lm
+
+# the demodulator's source is kept in two files: engine/frame_v3.inc is spliced into engine/ardsp.c
+splice:
+	python3 engine/splice.py
+
+tools: build/rxfile
+build/rxfile: engine/rxfile.c engine/ardsp.c engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+	@mkdir -p build
+	$(HOSTCC) -O2 -w -o $@ engine/rxfile.c engine/ardsp.c engine/aa_latdbg.c -lm
+
+test:
+	bash ui/build.sh build/ui-out
+
+# the application's own tests on this machine: the mode choice (app/modepick.c) against screens' mode lists, and the
+# display lock (app/vlock.c) against a model of the display in each mode (pull-in, steady-state error, faults)
+apptest:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Wextra -o build/modepick_test app/tests/modepick_test.c app/modepick.c -lm && build/modepick_test
+	$(HOSTCC) -O2 -Wall -Wextra -o build/vlock_sim app/tests/vlock_sim.c -lm && build/vlock_sim
+
+clean:
+	rm -rf build
+
+.PHONY: all splice tools test apptest clean

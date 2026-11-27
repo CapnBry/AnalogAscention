@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A DRAFT release for a version tag (vX.Y.Z): builds the release assets from the tagged source and attaches them to a
+# draft GitHub release, which the owner reads and then publishes by hand (docs/RELEASING.md).
+#
+# Off until the owner turns it on: the job runs only when the repository variable AA_RELEASE_ENABLED is "true"
+# (Settings > Secrets and variables > Actions > Variables). Without it a tag push starts the workflow, which then
+# skips its job and does nothing.
+#
+# Assets:
+#   analogascention-X.Y.Z.tar.gz             the source (git archive), what the Buildroot package downloads
+#   analogascention.img                      the analog radio image, rebuilt here; must match the committed sha256
+#   analogascention-X.Y.Z-aarch64-dvr        the receiver with recording and playback (needs librockchip_mpp.so.1,
+#                                            which fpvOS has; glibc 2.38 or newer)
+#   analogascention-X.Y.Z-aarch64-static     the receiver without recording and playback, runs anywhere on aarch64
+#   analogascention-X.Y.Z-fpvos-addon.tar.gz what install-addon.sh needs on an fpvOS card (the DVR receiver)
+#   SHA256SUMS
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    if: vars.AA_RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      MPP_COMMIT: ed377c99a733e2cdbcc457a6aa3f0fcd438a9dff
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The tag is the version in VERSION
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          [ "$v" = "$(cat VERSION)" ] || { echo "tag $GITHUB_REF_NAME, VERSION says $(cat VERSION)"; exit 1; }
+          echo "V=$v" >> "$GITHUB_ENV"
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross cmake \
+              python3-venv device-tree-compiler busybox
+      - name: Radio image, rebuilt from Open8030 and the patch (must give the committed sha256)
+        run: bash firmware/build.sh "$RUNNER_TEMP/open8030"
+      - name: Receiver, static
+        run: |
+          make
+          cp build/analogascention "analogascention-$V-aarch64-static"
+          aarch64-linux-gnu-strip "analogascention-$V-aarch64-static"
+          make clean
+      - name: Rockchip MPP and the receiver with recording and playback
+        run: |
+          git init -q "$RUNNER_TEMP/mpp"
+          git -C "$RUNNER_TEMP/mpp" fetch -q --depth 1 https://github.com/rockchip-linux/mpp.git "$MPP_COMMIT"
+          git -C "$RUNNER_TEMP/mpp" checkout -q FETCH_HEAD
+          printf '%s\n' 'set(CMAKE_SYSTEM_NAME Linux)' 'set(CMAKE_SYSTEM_PROCESSOR aarch64)' \
+              'set(CMAKE_C_COMPILER aarch64-linux-gnu-gcc)' 'set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)' \
+              > "$RUNNER_TEMP/aarch64.cmake"
+          cmake -S "$RUNNER_TEMP/mpp" -B "$RUNNER_TEMP/mpp-build" -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/aarch64.cmake" \
+              -DBUILD_TEST=OFF -DENABLE_SHARED=ON -DENABLE_STATIC=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/mpp-build" -j"$(nproc)"
+          make MPP_INC="$RUNNER_TEMP/mpp/inc" MPP_LIB="$RUNNER_TEMP/mpp-build/mpp"
+          cp build/analogascention "analogascention-$V-aarch64-dvr"
+          aarch64-linux-gnu-strip "analogascention-$V-aarch64-dvr"
+      - name: Tests (as on every push)
+        run: |
+          bash ui/build.sh "$RUNNER_TEMP/ui-out"
+          bash packaging/fpvos/desktest.sh ash
+      - name: Source tarball and the fpvOS add-on
+        run: |
+          git archive --format=tar --prefix="analogascention-$V/" "$GITHUB_REF_NAME" | gzip -n -9 > "analogascention-$V.tar.gz"
+          cp firmware/analogascention.img .
+          d="analogascention-$V-fpvos-addon"
+          mkdir "$d"
+          cp "analogascention-$V-aarch64-dvr" "$d/analogascention"
+          cp packaging/fpvos/analogascention-ctl packaging/fpvos/S75analogascention packaging/fpvos/install-addon.sh \
+              firmware/analogascention.img "$d/"
+          chmod 0755 "$d/analogascention" "$d/analogascention-ctl" "$d/S75analogascention" "$d/install-addon.sh"
+          tar --owner=0 --group=0 --sort=name -czf "$d.tar.gz" "$d"
+          sha256sum "analogascention-$V.tar.gz" analogascention.img "analogascention-$V-aarch64-dvr" \
+              "analogascention-$V-aarch64-static" "$d.tar.gz" > SHA256SUMS
+          cat SHA256SUMS
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v v="$V" '/^## / { p = index($0, "## " v) == 1; next } p' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --title "AnalogAscention $V" --notes-file notes.md \
+              "analogascention-$V.tar.gz" analogascention.img "analogascention-$V-aarch64-dvr" \
+              "analogascention-$V-aarch64-static" "analogascention-$V-fpvos-addon.tar.gz" SHA256SUMS

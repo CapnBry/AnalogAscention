@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention.
+/* Internal state of the AnalogAscention UI, shared by ui.c, ui_draw.c and settings.c. */
+#ifndef ANALOGASCENTION_UI_INTERNAL_H
+#define ANALOGASCENTION_UI_INTERNAL_H
+
+#include "ui.h"
+#include "osd.h"
+
+/* ------------------------------------------------------------------ settings (settings.c) */
+
+typedef struct { int value; const char *label; } ui_choice_t;
+
+typedef struct {
+    const char *key;            /* settings file key; NULL = not saved */
+    const char *name;           /* row label */
+    int def, min, max;          /* numeric range when choices == NULL */
+    const ui_choice_t *choices;
+    int nchoices;
+    int wrap;                   /* stepping wraps around (choice lists) */
+    int has_auto;               /* numeric with an AUTO value (UI_AUTO) below min */
+    const char *unit;           /* appended to numeric labels */
+    int sign;                   /* show '+' on positive numbers */
+    int picture;                /* reset by "Reset picture" */
+} ui_setdesc_t;
+
+extern const ui_setdesc_t ui_setdesc[UI_SET_COUNT];
+
+int  set_valid(int id, int v);
+int  set_step(int id, int v, int up);          /* UP moves to the value drawn above the current one */
+void set_label(int id, int v, char *buf, int n);
+void set_defaults(int *val);
+int  set_load(const char *path, int *val);      /* 0 = loaded */
+int  set_save(const char *path, const int *val);/* 0 = written */
+
+/* ------------------------------------------------------------------ menu rows (ui.c) */
+
+enum { ROW_HEADER, ROW_SET, ROW_BAND, ROW_CHAN, ROW_FREQ, ROW_ACTION, ROW_INFO, ROW_RES, ROW_RATE };
+enum { HDR_PLAIN, HDR_OUTPUT };      /* id of a ROW_HEADER: HDR_OUTPUT is shown only with the display-mode ops */
+enum { ACT_SEARCH, ACT_RESET, ACT_RECORD, ACT_BACK_HD, ACT_DETAILS, ACT_RECORDINGS };
+enum { INFO_FORMAT, INFO_SPACE, INFO_ABOUT, INFO_IMAGE, INFO_TEMP };
+
+typedef struct { int kind, id; const char *label; const char *help; } ui_row_t;
+typedef struct { const char *name; const ui_row_t *rows; int nrows; } ui_tab_t;
+
+#define UI_NTABS 5
+extern const ui_tab_t ui_tabs[UI_NTABS];
+
+/* ------------------------------------------------------------------ state */
+
+/* same values as enum ui_screen */
+enum { ST_START, ST_LIVE, ST_CHANNELS, ST_MENU, ST_SEARCH, ST_RECORDINGS, ST_PLAYER };
+enum { SP_RUNNING, SP_LIST, SP_NOTHING };
+
+#define START_MS        2000
+#define BANNER_MS       4000
+#define NOSIG_DELAY_MS  500
+#define HD_ARM_MS       5000
+#define SAVE_DELAY_MS   2000
+#define NOTHING_MS      3000
+#define CN_UPDATE_MS    250
+#define DEL_ARM_MS      5000
+#define PLAYER_BAR_MS   4000
+#define REC_MAX         2000    /* recordings listed at most */
+#define REC_VISIBLE     10      /* rows on the RECORDINGS screen */
+#define PLAY_START_MS   3000    /* rec_play said ok but st.playing never came: give up */
+#define MSG_MS          3000    /* "CANNOT PLAY THIS FILE" */
+#define OUT_MAX_RES     8       /* resolutions listed */
+#define OUT_MAX_RATES   16      /* rates listed for one resolution */
+#define OUT_CONFIRM_MS  10000   /* a new display mode is undone unless OK comes within this */
+
+/* Everything the drawing reads that comes from the receiver or from timers. ui_tick compares it with
+ * the copy taken at the last ui_draw to decide whether the picture changed; fields that are not on
+ * screen in the current state are left at zero so they cause no redraws. */
+typedef struct {
+    int state;
+    int khz;
+    int nosig, nosig_secs;
+    int banner;
+    int cn, antenna, pal;
+    int rec, rec_secs;
+    int start_step;
+    int searching, done, total, search_khz, n_found, phase;
+    struct { int khz, cn_db, pal, has_picture; } found[8];
+    unsigned char level[96];
+    int dvr_free_mb, temp_c;
+    char radio_image[48], version[40];
+    int hd_armed;
+    int share_a, drops, lock_secs, locked;
+    int del_armed;
+    int pl_bar, pl_paused, pl_secs, pl_total;
+    int rl_msg, rec_mark;
+    int out_w, out_h, out_mhz, oc_active, oc_secs, out_msg;
+    char display_hint[96];
+} ui_view_t;
+
+struct ui {
+    ui_ops_t ops;
+    void *user;
+    char *path;
+    osd_t *osd;
+
+    int val[UI_SET_COUNT];
+    int pref_band, pref_ch;            /* the table cell the user picked (frequencies repeat across bands) */
+    int save_pending;
+    unsigned change_ms;
+
+    int clock_ok;
+    unsigned now, start_ms;
+    int state;
+
+    /* receiver state */
+    ui_state_t st;
+    int have_st;
+    char radio_image[48], version[40];
+
+    /* live view */
+    unsigned banner_until;
+    int banner_on;                     /* banner_until is meaningful */
+    int was_locked, nosig_shown;
+    unsigned lost_since;
+    int cn_shown;
+    unsigned cn_ms;
+    int drops;
+    unsigned lock_since, ms_a, ms_b, last_tick;
+    int prev_khz;
+
+    /* channel panel */
+    int pc_row, pc_col, pc_btn;        /* pc_row 0..10 grid, 11 = buttons */
+    int pc_fresh;                      /* panel just opened, cursor not yet in the grid: UP enters at the tuned cell */
+    int freq_edit, freq_edit_mhz;
+    unsigned char levels[96];          /* from the last search, for the grid bars */
+
+    /* menu */
+    int tab, sel[UI_NTABS];
+    int editing, edit_old, edit_old_band, edit_old_ch;
+    int details;
+    int hd_armed;
+    unsigned hd_until;
+
+    /* search */
+    int s_phase, s_saw, s_sel, s_sel_khz, s_old_khz;
+    unsigned s_nothing_until;
+
+    /* recordings (read only when the screen opens, when st.rec_changed moves, or after a delete) */
+    ui_rec_info_t *recs;
+    int nrecs, recs_cap;
+    int rec_n;                         /* count for the menu row, -1 = not read yet */
+    int rec_changed_seen, rec_stale;
+    int rl_sel, rl_first;
+    int del_armed;
+    unsigned del_until;
+
+    /* player */
+    ui_rec_info_t pl_info;
+    int pl_saw, pl_paused, pl_last_st_paused;
+    unsigned pl_bar_until, pl_start;
+    int rl_msg;                        /* "CANNOT PLAY THIS FILE" on the list */
+    unsigned rl_msg_until;
+
+    /* display modes (read on the first tick and when st.out_modes_gen moves) */
+    ui_out_mode_t modes[UI_OUT_MAX_MODES];
+    int nmodes, modes_read, modes_gen_seen;
+    int oe_w, oe_h, oe_mhz;            /* candidate while a Resolution / Refresh rate row is edited */
+    int oc_active;                     /* "Keep this display mode?" box */
+    unsigned oc_until;
+    int oc_new[3], oc_old[3];
+    int out_msg;                       /* "this mode could not be set" in the help line */
+    unsigned out_msg_until;
+    char display_hint[96];
+
+    ui_view_t v, drawn;
+    int dirty;
+
+    /* look */
+    ui_theme_t theme;                  /* strings point to the buffers below */
+    char th_product[64], th_product_uc[64], th_title[64], th_tagline[64];
+};
+
+void ui_build_view(ui_t *ui);
+void ui_render(ui_t *ui, ui_surface_t *dst);     /* ui_draw.c */
+
+/* helpers shared with ui_draw.c */
+int  ui_cur_khz(const ui_t *ui);
+int  ui_cur_channel(const ui_t *ui, int khz, int *band, int *ch);  /* 1 if on the table */
+int  ui_row_selectable(const ui_row_t *r);
+int  ui_row_visible(const ui_t *ui, const ui_row_t *r);   /* 0: its feature is absent */
+
+/* display modes (ui.c) */
+int  out_res_list(const ui_t *ui, int *w, int *h);              /* distinct WxH, largest first */
+int  out_rate_list(const ui_t *ui, int w, int h, int *mhz);     /* rates at WxH (0x0 = the one in use), ascending */
+void out_effective(const ui_t *ui, int *w, int *h, int *mhz);   /* stored mode, AUTO where the display lacks it */
+void out_res_label(int w, int h, char *buf, int n);             /* "2560x1440", "AUTO" */
+void out_rate_label(int mhz, char *buf, int n);                 /* "60 Hz", "59.94 Hz", "AUTO" */
+void ui_chan_id(const ui_t *ui, int khz, char *buf, int n);       /* "F1", or "5741" off the table */
+
+#endif
