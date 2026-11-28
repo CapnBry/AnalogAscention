@@ -480,6 +480,64 @@ $CTL stop > /dev/null 2>&1; sleep 0.3
 hd_ok
 unset AA_CFG
 
+# kestrel-gnd's menu starts the script from its key thread, SCHED_FIFO 10: a fake chrt that reports that policy
+# (and records every call into the call log, so the order shows), a fake taskset, four cores.
+mkdir -p $H/schedbin
+cat > $H/schedbin/chrt <<'EOF'
+#!/bin/sh
+if [ "$1" = -p ]; then
+    if [ -f $H/sched_fifo ]; then echo "pid $2's current scheduling policy: SCHED_FIFO"; echo "pid $2's current scheduling priority: 10"
+    else echo "pid $2's current scheduling policy: SCHED_OTHER"; echo "pid $2's current scheduling priority: 0"; fi
+    exit 0
+fi
+echo "chrt $*" >> $H/calls
+[ -f $H/sched_fail ] && exit 1
+exit 0
+EOF
+cat > $H/schedbin/taskset <<'EOF'
+#!/bin/sh
+echo "taskset $*" >> $H/calls
+EOF
+chmod +x $H/schedbin/*
+printf 'processor\t: 0\n\nprocessor\t: 1\n\nprocessor\t: 2\n\nprocessor\t: 3\n' > $H/proc/cpuinfo
+first_line() { grep -n -m1 -- "$1" $H/calls | cut -d: -f1; }
+
+echo "== $SHELLNAME: 22 started from a real-time thread (kestrel-gnd's menu): normal scheduling, all cores"
+fresh_box
+touch $H/sched_fifo
+PATH=$H/schedbin:$PATH $CTL start > $H/out 2>&1; rc=$?
+show $H/out
+ok "start exit 0" '[ $rc = 0 ]'
+ok "the script itself back to the normal class" 'grep -qE "^chrt -o -p 0 [0-9]+$" $H/calls'
+ok "and on all four cores" 'grep -qE "^taskset -p f [0-9]+$" $H/calls'
+ok "before anything is stopped or started" '[ "$(first_line "chrt -o")" -lt "$(first_line "S70 stop")" ] && [ "$(first_line "taskset -p")" -lt "$(first_line bringup)" ]'
+ok "the log says what it was started with" 'grep -q "started with SCHED_FIFO: normal now" $H/aa.log'
+analog_ok
+PATH=$H/schedbin:$PATH $CTL stop > /dev/null 2>&1; sleep 0.3
+ok "stop does the same (it restarts kestrel-gnd: that must not inherit a policy either)" '[ $(grep -c "^chrt -o -p 0" $H/calls) = 2 ]'
+hd_ok
+
+echo "== $SHELLNAME: 23 chrt there but refusing: the switch works all the same, and the log says so"
+fresh_box
+touch $H/sched_fifo $H/sched_fail
+PATH=$H/schedbin:$PATH $CTL start > $H/out 2>&1; rc=$?
+ok "start exit 0" '[ $rc = 0 ]'
+ok "the log says it could not" 'grep -q "could not make it normal" $H/aa.log'
+analog_ok
+PATH=$H/schedbin:$PATH $CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+
+echo "== $SHELLNAME: 24 already normal: nothing changed, nothing logged"
+fresh_box
+rm -f $H/sched_fifo $H/sched_fail
+PATH=$H/schedbin:$PATH $CTL start > $H/out 2>&1; rc=$?
+ok "start exit 0" '[ $rc = 0 ]'
+ok "no chrt call that sets anything" '! grep -q "^chrt -o" $H/calls'
+ok "nothing about scheduling in the log" '! grep -q "started with" $H/aa.log'
+PATH=$H/schedbin:$PATH $CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+rm -f $H/proc/cpuinfo
+
 pkill -f "$H/bin/kestrel-gnd" 2> /dev/null
 echo "== $SHELLNAME: $pass passed, $fail failed"
 if [ $fail = 0 ]; then rm -rf "$H"; else echo "   (left for a look: $H)"; fi

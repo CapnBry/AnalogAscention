@@ -241,8 +241,8 @@ supervisor's). Logs: `/var/log/analogascention.log` (the receiver; `.prev` the r
 
 `bash packaging/fpvos/desktest.sh ash` (and `dash`) runs the three scripts on a PC against a fake fpvOS: fake
 sysfs, interrupt files and init scripts, a fake radio bring-up and a fake receiver, all in a temporary directory.
-It needs `busybox`, `flock` and `pgrep`. 21 scenarios, 208 checks; on 2026-11-26 all passed under BusyBox 1.36
-ash and under dash, twice in a row:
+It needs `busybox`, `flock` and `pgrep`. 24 scenarios, 278 checks; on 2026-11-28 all passed under BusyBox 1.36
+ash and under dash:
 
 1. start and stop from a shell; 2. Back to HD from the receiver's own menu (`system("... &")`); 3. the same with
 the caller blocked in `system()`; 4. a receiver that dies three times; 5. a missing radio image (HD untouched);
@@ -255,7 +255,10 @@ config made from a made-up HD config shaped like fpvOS's (the real one is the ve
 compared byte for byte with the expected result, and found by the fake firmware loader together with the image;
 17. the HD config missing; 18. six broken HD configs (two `"freq"`, none, a string, cut off, a string in the list,
 empty); 19. the same config on one line, and with tabs and CRLF; 20. a config maker that changes more than the
-list (caught by the check); 21. a ready-made config through `AA_CFG`.
+list (caught by the check); 21. a ready-made config through `AA_CFG`; 22. a start and a stop from a real-time
+caller (a fake `chrt` reporting SCHED_FIFO, as kestrel-gnd's menu thread hands on): the script resets itself to
+the normal class and all cores before it stops or starts anything, and logs it; 23. the same with a `chrt` that
+refuses (the switch works, the log says so); 24. a normal caller (nothing changed, nothing logged).
 
 Each checks what the scripts leave behind: governors, interrupt affinities and firmware path restored, no saved
 state or made config, no supervisor, no leaked lock descriptor in the receiver, kestrel-gnd or the radio bring-up.

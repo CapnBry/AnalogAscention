@@ -88,6 +88,15 @@ again with `install-addon.sh remove`); fpvOS itself is not changed.
 Power off, take the owner's card out (into its case, labelled), put the TEST card in, power on. Everything below
 happens on the TEST card; at the end the owner's card goes back in.
 
+**Run so far** (2026-11-28, image `fpvos-vrxpro-2026.11.beta1+gf996ea46`, the owner's VRX Pro): B1 in part (fpvOS
+booted, HD menu up; the link with an air unit not looked at), B2, B3 (the row listed), B6 (the analog picture
+locked, with the radio config made on the box). B6 showed a damaged picture once a second: the receiver had
+inherited kestrel-gnd's SCHED_FIFO 10 through the row's `posix_spawn` and ran into the kernel's real-time limit
+(fixed: `CHANGELOG.md`; the fixed receiver and script were put on that card with `install-addon.sh`, the card's
+kestrel-gnd stayed as flashed). A start at boot through `S75analogascention` with Start-up: REMEMBER once (analog
+picture 12.5 s after power), not yet the power-cut and reboot steps as written below. Still to run: B1's air link,
+B4, B5, B7 - B14.
+
 | # | Do | Expect |
 |---|---|---|
 | B1 | first boot | fpvOS starts in HD as usual: kestrel-gnd's picture with the air unit; the analog mode does nothing by itself |

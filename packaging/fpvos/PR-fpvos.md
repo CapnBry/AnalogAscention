@@ -1,7 +1,7 @@
 # AnalogAscention: an analog 5.8 GHz receiver mode for the VRX Pro, as an optional package
 
-*Text for the fpvOS pull request (https://github.com/gehee/fpvOS), opened as a draft until the image below has been
-booted on a box. Everything after the line is the pull request's text; `KESTREL_PR` is replaced by the kestrel-gnd
+*Text for the fpvOS pull request (https://github.com/gehee/fpvOS), opened as a draft until the rest of the box
+tests below has run. Everything after the line is the pull request's text; `KESTREL_PR` is replaced by the kestrel-gnd
 pull request's address when it is opened.*
 
 ---
@@ -58,7 +58,8 @@ Two commits, so the second can be dropped:
 
 ## How it works on the box
 
-`analogascention-ctl start`: checks its files and makes the radio config (refusing, with HD untouched, if it
+`analogascention-ctl start` (and `stop`) first puts itself in the normal scheduling class on all cores (`chrt -o`,
+`taskset`, where they exist), whatever its caller had; then `start` checks its files and makes the radio config (refusing, with HD untouched, if it
 cannot); `S70kestrel stop` and `S12splash stop`; points `firmware_class.path` at `/run/analogascention/fw` (where
 the made config is) and runs `BB_FW=analogascention.img BB_CFG=analogascention.json /ar8030soc/bb_only.sh`; checks
 `arlink`'s `fw_name`; sets the CPU governors to `performance` and moves the radio's USB interrupts to core 3 and the
@@ -70,28 +71,35 @@ when the receiver's own setting Start-up is REMEMBER and analog was the mode in 
 
 ## How it was tested
 
-On real hardware, one Caddx Ascent VRX Pro, fpvOS 2026.10.beta4 with the receiver run by hand (not through this
-package):
+On real hardware, one Caddx Ascent VRX Pro:
 
-- the analog receiver itself with a real camera: NTSC colour, auto search, channel change, recording and playback,
-  HDMI at 59.94 Hz without dropped fields; and on 2026-11-28 with a 1440p monitor: every display mode, re-plugging
-  the screen;
-- switching HD -> analog -> HD with an earlier version of `analogascention-ctl`.
+- **An image of this branch** (fpvOS `fe52988` with these two commits and the kestrel-gnd row, Buildroot 2025.11.3),
+  booted on 2026-11-28: HD menu up; RADIO > Analog Receiver listed and starting the analog mode; the analog
+  picture locked, with the radio config made on the box from the image's `bb_config_gnd_open8030.json`. Once, a
+  start at boot through `S75analogascention` (Start-up: REMEMBER): the analog picture 12.5 s after power.
+- That boot found a bug, fixed in the release this package downloads: kestrel-gnd's key thread is SCHED_FIFO 10,
+  `posix_spawn` hands that to the shell and everything it starts, and the receiver's demodulator threads ran
+  real-time into the kernel's real-time limit (`sched: RT throttling activated`): a damaged picture once a
+  second, 3 % of the fields dropped. The receiver and `analogascention-ctl` now put themselves back in the normal
+  class, and the kestrel-gnd row spawns with ordinary scheduling. Checked on the box with a start made as the row
+  makes it: no glitch in 120 s, no dropped field.
+- Before, on fpvOS 2026.10.beta4 with the receiver installed by hand: the analog receiver itself with a real
+  camera (NTSC colour, auto search, channel change, recording and playback, HDMI at 59.94 Hz without dropped
+  fields; every display mode and re-plugging the screen), and switching HD -> analog -> HD with an earlier
+  version of `analogascention-ctl`.
 
-Built, not run on a box:
+**Not yet run on this image** (AnalogAscention's `packaging/fpvos/BOX-TESTS.md` part B; this stays a draft until
+it has): the HD link with an air unit; Back to HD from the receiver's menu; the row's DISARM FIRST and STOP
+RECORDING FIRST; the start-up mode across a power cut and an orderly reboot, and ALWAYS HD; the fallback to HD when
+the analog image is missing; recording, in HD and in analog mode.
 
-- this branch's complete VRX Pro image (Buildroot 2025.11.3, with kestrel-gnd and the row): it builds, and checked
-  offline: the package's files and modes in the root filesystem, every library the receiver needs present,
-  kestrel-gnd carrying the row, `S75analogascention` after `S60ar8030` and `S70kestrel`, and the radio config made
-  from the image's own `open8030.json` (valid JSON, only the channel list changed). **This image has not been
-  booted yet**; the test plan for it is AnalogAscention's `packaging/fpvos/BOX-TESTS.md` part B (the launcher row,
-  the start-up mode across reboots, the made config reaching the radio). This pull request stays a draft until
-  that has run.
-- the package alone (`make analogascention`, with MPP: dynamic, `NEEDED librockchip_mpp.so.1`; `check-package`
-  clean), its download path, and `make ascentvrxpro_defconfig` with the second commit.
+Built and checked offline: the image's package files and modes, every library the receiver needs present,
+kestrel-gnd carrying the row, `S75analogascention` after `S60ar8030` and `S70kestrel`; the package alone (`make
+analogascention`, with MPP: dynamic, `NEEDED librockchip_mpp.so.1`; `check-package` clean), its download path
+against the release's assets, and `make ascentvrxpro_defconfig` with the second commit.
 
 Desk-tested: `analogascention-ctl`, `S75analogascention` and the installer against a fake fpvOS (fake sysfs, init
-scripts and radio bring-up), 208 checks under BusyBox ash and dash.
+scripts and radio bring-up, a fake `chrt` for the inherited scheduling), 278 checks under BusyBox ash and dash.
 
 How to try it: build the VRX Pro image as usual (with the kestrel-gnd row), then RADIO > Analog Receiver, or
 `analogascention-ctl start` over ssh; back with the receiver's SYSTEM > Back to HD, `analogascention-ctl stop`, or

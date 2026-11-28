@@ -39,6 +39,27 @@ say() { echo "analogascention-ctl: $*"; }
 # A reason not to start: to the caller and into the log (the menus that start this discard its output).
 fail() { say "$*"; say "$*" >> "$LOG" 2> /dev/null; }
 
+# This script, and so everything it starts (the radio bring-up, the init scripts, the supervisor, the receiver), in
+# the normal scheduling class on all cores, whatever its caller had: kestrel-gnd's menu starts it from a real-time
+# thread (SCHED_FIFO 10) and posix_spawn hands that on; the receiver's threads then ran real-time, into the
+# kernel's real-time limit, and stalled once a second. chrt and taskset only where they exist; nothing fails if
+# they do not. (The nice value has no portable tool here: the receiver resets its own.) SCHED_NOTE: for the log.
+sched_normal() {
+    SCHED_NOTE=
+    if command -v chrt > /dev/null 2>&1; then
+        was=$(chrt -p $$ 2> /dev/null | sed -n 's/.*policy: *//p')
+        if [ "$was" != SCHED_OTHER ]; then
+            if chrt -o -p 0 $$ > /dev/null 2>&1; then SCHED_NOTE="started with ${was:-an unknown policy}: normal now"
+            else SCHED_NOTE="started with ${was:-an unknown policy}: could not make it normal (chrt)"; fi
+        fi
+    fi
+    if command -v taskset > /dev/null 2>&1; then
+        n=$(grep -c '^processor' "$PROC/cpuinfo" 2> /dev/null)
+        [ "${n:-0}" -gt 0 ] && taskset -p "$(printf '%x' $(( (1 << n) - 1 )))" $$ > /dev/null 2>&1
+    fi
+    return 0
+}
+
 # A JSON file without any whitespace and with its "freq" list emptied: what must not change.
 flat() { tr -d ' \t\r\n' < "$1" | sed 's/"freq":\[[0-9,]*]/"freq":[]/'; }
 
@@ -233,6 +254,7 @@ start() {
     while read -r i v m; do echo "$m" > "$PROC/irq/$i/smp_affinity" 2> /dev/null; done < "$STATE/irqs"
     # The receiver in a session of its own, with none of our descriptors (8: the lock).
     mv -f "$LOG" "$LOG.prev" 2> /dev/null
+    [ -z "$SCHED_NOTE" ] || say "$SCHED_NOTE" >> "$LOG" 2> /dev/null
     setsid "$SELF" _supervise < /dev/null >> "$LOG" 2>&1 8>&- &
     echo $! > "$STATE/supervisor"
     # Analog is now the mode in use (for "Start-up: REMEMBER"): a temporary file renamed over the marker, so a
@@ -243,6 +265,7 @@ start() {
 }
 
 stop() {
+    [ -z "$SCHED_NOTE" ] || say "stop $SCHED_NOTE" >> "$LOG" 2> /dev/null
     if [ ! -f "$STATE/active" ] && ! supervisor > /dev/null && [ -z "$(receivers)" ] && hd_running; then
         say "not running"
         rm -f "$MARK"
@@ -274,6 +297,7 @@ case "$1" in
         # Not handed down: the receiver and the HD program started from here run this script again from their
         # menus, and that must detach again.
         unset AA_CTL_INNER
+        sched_normal
         # The output files of callers that were killed while they waited (start.PID.out, stop.PID.out)
         for f in "$STATE"/*.*.out; do
             p=${f%.out}; p=${p##*.}

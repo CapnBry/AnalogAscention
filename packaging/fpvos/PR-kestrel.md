@@ -24,19 +24,34 @@ has Back to HD.
 - Like DVR > Format it refuses while armed ("DISARM FIRST") and while recording ("STOP RECORDING FIRST"); otherwise
   the row's status reads STARTING until kestrel-gnd is stopped. The script brings kestrel-gnd back
   (`S70kestrel start`) when the pilot leaves analog mode.
+- The spawn runs with ordinary scheduling: `analog_enter()` is called on the key thread, which is SCHED_FIFO 10,
+  and `posix_spawn` hands the calling thread's policy to the child. Left as it was, the shell, the script, the
+  radio bring-up and AnalogAscention's receiver all ran SCHED_FIFO 10; the receiver's demodulator threads then ran
+  into the kernel's real-time limit and stalled once a second (seen on the box: `sched: RT throttling activated`,
+  a damaged picture each second). As `DvrRecorder`'s `OrdinaryScheduling` does for a recording, the thread goes to
+  SCHED_OTHER for the `run_shell` call and back right after it (`run_shell` returns at once: the script is
+  detached). `run_shell` itself is not changed, so its other callers behave as before.
 - Item id 18 (17 is Link Profile).
 
-39 lines in `hud/osd.hpp`, `hud/osd_detail.hpp`, `hud/osd_keys.cpp`, `hud/osd_menu_rows.cpp`. The native menu
+56 lines in `hud/osd.hpp`, `hud/osd_detail.hpp`, `hud/osd_keys.cpp`, `hud/osd_menu_rows.cpp`. The native menu
 (`hud/lvgl`) is not changed: the native receivers have no AR8030 USB radio for AnalogAscention to use.
 
 ## How it was tested
 
 - Applies to `73df162`; both changed files compile on a PC (`g++ -std=c++17 -fsyntax-only -Wall`, no warning from
-  the new lines), and kestrel-gnd builds with it for the VRX Pro inside a complete fpvOS image (Buildroot 2025.11.3;
-  the row's strings are in the binary).
-- **Not yet seen on a screen**: that image has not been booted yet. The test steps (the row listed only with the
-  package installed; DISARM FIRST / STOP RECORDING FIRST; Enter switches to the analog receiver; Back to HD brings
-  kestrel-gnd back) are AnalogAscention's `packaging/fpvos/BOX-TESTS.md` B3 - B7; I will report them here.
+  the new lines), and kestrel-gnd builds with it for the VRX Pro inside a complete fpvOS image (Buildroot 2025.11.3).
+- On the box (one VRX Pro, 2026-11-28, that image without the scheduling change): the row is listed in RADIO and
+  Enter switches to the analog receiver. That is where the inherited SCHED_FIFO 10 showed; the change is checked on
+  the box with a start made the way the row makes it (no stall in 120 s), and builds, but this exact binary has not
+  been on a screen yet.
+- Not yet tried: DISARM FIRST, STOP RECORDING FIRST, and kestrel-gnd coming back after Back to HD on that image
+  (AnalogAscention's `packaging/fpvos/BOX-TESTS.md` B4, B5, B7); I will report them here.
+
+An observation you may want for your own shell-outs: `run_shell` hands the calling thread's scheduling to the child,
+so whatever it starts from a real-time thread runs SCHED_FIFO (`posix_spawnattr` with `POSIX_SPAWN_SETSCHEDULER`
+would set it per call). For example `Ar8030Link::restart_with` runs `S70kestrel stop; S60ar8030 restart; ...;
+S70kestrel start` through it, and a kestrel-gnd started that way would begin with its caller's policy; I have not
+checked which thread calls it there.
 
 ## Questions
 

@@ -1065,6 +1065,28 @@ static void startup_identity_check(void) {
     if (p >= 0 && (p & 2)) out_gen++;
 }
 
+// The scheduling the receiver starts with is whatever its launcher had: started from kestrel-gnd's menu (its key
+// thread VRX_BTN, SCHED_FIFO 10, through posix_spawn, the shell and analogascention-ctl) every thread that does not
+// set its own policy ran as SCHED_FIFO 10, the demodulator workers among them. With the workers' 60-90 % of a core
+// as real-time time, the kernel's real-time limit (sched_rt_runtime_us, 950 ms in each second) ran out and it stopped
+// every real-time thread on the core for the rest of each second: a damaged picture and a dropped and a repeated
+// field every 1.00 s (3 % of the fields; "sched: RT throttling activated" in the kernel log). Started from a shell it
+// does not happen. So the main thread goes back to the normal class, nice 0, all cores, before any other thread
+// exists; the threads that want real time or a core set them themselves.
+static void sched_clean(void) {
+    const int pol = sched_getscheduler(0); struct sched_param sp; memset(&sp, 0, sizeof sp); sched_getparam(0, &sp);
+    errno = 0; const int nice0 = getpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid));
+    cpu_set_t was; CPU_ZERO(&was); sched_getaffinity(0, sizeof was, &was);
+    cpu_set_t all; CPU_ZERO(&all); const long nc = sysconf(_SC_NPROCESSORS_CONF);
+    for (long i = 0; i < nc && i < CPU_SETSIZE; i++) CPU_SET((int)i, &all);
+    const int other = pol == SCHED_OTHER && nice0 == 0 && CPU_EQUAL(&was, &all);
+    if (other) return;
+    struct sched_param z; memset(&z, 0, sizeof z);
+    const int r1 = sched_setscheduler(0, SCHED_OTHER, &z), r2 = setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 0), r3 = sched_setaffinity(0, sizeof all, &all);
+    fprintf(stderr, "app: started with scheduling policy %d priority %d, nice %d, on %d of %ld cores (from the launcher): normal, nice 0, all cores%s\n",
+            pol, sp.sched_priority, nice0, CPU_COUNT(&was), nc, r1 || r2 || r3 ? " - could not reset it all" : "");
+}
+
 int main(int argc, char **argv) {
     int W = 0, H = 0, quiet = 0, headless = 0; double HZ = 0, secs = 0;     // 0: automatic
     aa_config_t cfg; aa_config_default(&cfg);
@@ -1114,6 +1136,7 @@ int main(int argc, char **argv) {
     }
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
     fprintf(stderr, "AnalogAscention %s on %s\n", AA_VERSION, aa_board.name);
+    sched_clean();
     if (!headless && drmout_open(&out, aa_board.drm_card) == 0) {
         out_open = 1;
         out.primary_off = getenv("AA_PRIMARY_OFF") && atoi(getenv("AA_PRIMARY_OFF")) > 0;

@@ -48,4 +48,12 @@ The first version as a project of its own, split out of the research tree it was
 - Refresh Sync is experimental: off by default and not in the menu (`AA_VSYNC_LOCK_MENU=1` shows the row,
   `AA_VSYNC_LOCK=1` turns it on for a run), as it makes the picture and the menu flicker on the one monitor it was
   looked at with (ASUS VG27AQ5A).
+- Fixed before release (found when the fpvOS image with the package was first booted, 2026-11-28): started from
+  kestrel-gnd's menu row the receiver inherited the menu's key thread's real-time scheduling (SCHED_FIFO 10,
+  handed on by `posix_spawn`), its demodulator threads ran into the kernel's real-time limit, and the picture was
+  damaged once a second (3 % of the fields dropped). The receiver now starts in the normal class, nice 0, on all
+  cores (one log line when it had to change that); `analogascention-ctl` does the same for itself and so for the
+  radio bring-up, the supervisor and kestrel-gnd when it restarts it (with `chrt` / `taskset` where they exist);
+  the kestrel-gnd row spawns the script with ordinary scheduling.
+
 Known gaps: see "Status" and "Limitations" in `README.md`. Tested on one Ascent VRX Pro.
