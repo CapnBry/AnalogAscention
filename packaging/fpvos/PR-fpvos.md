@@ -84,8 +84,8 @@ On real hardware, one Caddx Ascent VRX Pro:
   class, and the kestrel-gnd row spawns with ordinary scheduling. Checked on the box with a start made as the row
   makes it: no glitch in 120 s, no dropped field; then an image of this branch with the fix was flashed and
   booted on the same box (2026-11-28), and the analog mode started from the row gave a clean picture (no damaged
-  frame). On that image the owner also used HD with his air unit (the link works) and switched from HD to analog
-  and back to HD, both ways, without a problem.
+  frame). On that image the owner also used HD with his air unit (the link works), entered analog mode from the row
+  and went back with the receiver's SYSTEM > Back to HD, each switch taking a few seconds.
 - Before, on fpvOS 2026.10.beta4 with the receiver installed by hand: the analog receiver itself with a real
   camera (NTSC colour, auto search, channel change, recording and playback, HDMI at 59.94 Hz without dropped
   fields; every display mode and re-plugging the screen), and switching HD -> analog -> HD with an earlier

@@ -43,8 +43,8 @@ has Back to HD.
 - On the box (one VRX Pro, 2026-11-28): with an image without the scheduling change the row was listed in RADIO
   and Enter switched to the analog receiver, and that is where the inherited SCHED_FIFO 10 showed. An image with
   this commit was then flashed and booted on the same box: Enter on the row started the analog receiver with a
-  clean picture (no stall). On that image the HD link with an air unit works, and switching from HD to analog and
-  back to HD (kestrel-gnd coming back) works both ways.
+  clean picture (no stall). On that image the HD link with an air unit works, and the way back works too: the
+  receiver's SYSTEM > Back to HD brings kestrel-gnd back (a few seconds each way).
 - Not yet tried: DISARM FIRST and STOP RECORDING FIRST (AnalogAscention's `packaging/fpvos/BOX-TESTS.md` B4, B5);
   I will report them here.
 

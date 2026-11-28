@@ -94,8 +94,8 @@ locked, with the radio config made on the box). B6 showed a damaged picture once
 inherited kestrel-gnd's SCHED_FIFO 10 through the row's `posix_spawn` and ran into the kernel's real-time limit
 (fixed: `CHANGELOG.md`; in the image `fpvos-vrxpro-2026.11.beta1+g9c8285f5` above). A start at boot through `S75analogascention` with Start-up: REMEMBER once (analog
 picture 12.5 s after power), not yet the power-cut and reboot steps as written below.
-On `fpvos-vrxpro-2026.11.beta1+g9c8285f5` (with the fix, the published test image) the owner used HD with his air unit (B1's link), the analog mode from the row without the once-a-second damage (B6), and switching from HD to
-analog and back to HD (B7). Still to run: B4, B5, B8 - B14.
+On `fpvos-vrxpro-2026.11.beta1+g9c8285f5` (with the fix, the published test image) the owner used HD with his air unit (B1's link), the analog mode from the row without the once-a-second damage (B6), and SYSTEM > Back to HD
+(B7), a few seconds each way. Still to run: B4, B5, B8 - B14.
 
 | # | Do | Expect |
 |---|---|---|
