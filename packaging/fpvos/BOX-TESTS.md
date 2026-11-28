@@ -37,14 +37,14 @@ test card is made.
    out and put it in its case, marked "OWN"). It is not put into the PC's reader at any point of this procedure.
 2. **The image file.** The build leaves it in its output directory, `output/ascent-vrx-pro/images/` of the fpvOS
    clone (built in WSL: reachable from Windows as `\\wsl.localhost\<distribution>\<path to the clone>\output\...`):
-   `fpvos-vrxpro-2026.11.beta1+gf996ea46.img.xz` (63 MB compressed, 1.1 GB once written; built on 2026-11-28 from
+   `fpvos-vrxpro-2026.11.beta1+g9c8285f5.img.xz` (63 MB compressed, 1.1 GB once written; built on 2026-11-28 from
    fpvOS `fe52988` with the `analogascention` branch, kestrel-gnd `73df162` with the row, and AnalogAscention
-   `cb45c63` (0.1.0-beta1); the name carries fpvOS's version, `2026.11.beta1+gf996ea46`: it is a test image, not an fpvOS
+   `ab13224` (0.1.0-beta1, with the scheduling fix); the name carries fpvOS's version, `2026.11.beta1+g9c8285f5`: it is a test image, not an fpvOS
    release). Copy it to a folder on the PC (Explorer, or PowerShell `Copy-Item`) and check it, in PowerShell:
 
    ```powershell
-   Get-FileHash .\fpvos-vrxpro-2026.11.beta1+gf996ea46.img.xz -Algorithm SHA256
-   # must be 841a522a488d7ab7a2a2437a01f0e7ffd8eb54036191455021bc61c8e652786a
+   Get-FileHash .\fpvos-vrxpro-2026.11.beta1+g9c8285f5.img.xz -Algorithm SHA256
+   # must be b2e93bf54ff5162a284257e539015ba4a3563aafd1c396982251923e009c77a3
    ```
 
 3. **Only the test card in the reader.** No other SD card, no USB stick plugged in. Insert the new card (2 GB or
@@ -92,8 +92,8 @@ happens on the TEST card; at the end the owner's card goes back in.
 booted, HD menu up; the link with an air unit not looked at), B2, B3 (the row listed), B6 (the analog picture
 locked, with the radio config made on the box). B6 showed a damaged picture once a second: the receiver had
 inherited kestrel-gnd's SCHED_FIFO 10 through the row's `posix_spawn` and ran into the kernel's real-time limit
-(fixed: `CHANGELOG.md`; the fixed receiver and script were put on that card with `install-addon.sh`, the card's
-kestrel-gnd stayed as flashed). A start at boot through `S75analogascention` with Start-up: REMEMBER once (analog
+(fixed: `CHANGELOG.md`; in the image `fpvos-vrxpro-2026.11.beta1+g9c8285f5` above, which has the whole part B
+still to run). A start at boot through `S75analogascention` with Start-up: REMEMBER once (analog
 picture 12.5 s after power), not yet the power-cut and reboot steps as written below. Still to run: B1's air link,
 B4, B5, B7 - B14.
 

@@ -33,11 +33,11 @@ Two commits, so the second can be dropped:
    | File | Size |
    |---|---|
    | `/usr/bin/analogascention` | 597 kB stripped |
-   | `/usr/sbin/analogascention-ctl` | 16 kB |
+   | `/usr/sbin/analogascention-ctl` | 17 kB |
    | `/etc/init.d/S75analogascention` | 2 kB |
    | `/lib/firmware/analogascention.img` | 158 kB |
 
-   773 kB in the root filesystem, about 334 kB more in the compressed card image (the image's own size does not
+   775 kB in the root filesystem, about 336 kB more in the compressed card image (the image's own size does not
    change: its partitions are fixed). Off unless a defconfig enables it.
 2. **`ascentvrxpro_defconfig`**: `BR2_PACKAGE_ANALOGASCENTION=y`. Nothing of the package runs until the analog mode
    is started; the box boots into HD as before. (This follows how Open8030 is shipped: in the image, chosen at run

@@ -64,6 +64,6 @@ The package of the commit before, on for the VRX Pro only. Nothing of it runs
 until the analog mode is started (kestrel-gnd's RADIO > Analog Receiver, or
 analogascention-ctl start), and the box boots into HD as before unless the
 receiver's own Start-up setting is REMEMBER. About 0.77 MB in the image (the
-receiver 0.60 MB stripped, the radio image 0.16 MB, two scripts 18 kB).
+receiver 0.60 MB stripped, the radio image 0.16 MB, two scripts 20 kB).
 EOF
 git log --oneline -3
