@@ -662,6 +662,37 @@ static void edit_neighbours(dc_t *c, const ui_row_t *r, char *cur, char *up, cha
     }
 }
 
+static int wrap_lines(dc_t *c, int f, float size, float maxw, const char *str, int *starts, int *lens, int maxl);
+
+/* the help line for row r as the menu shows it now (row text, per-value text, messages) */
+const char *ui_help_text(const ui_t *ui, const ui_row_t *r, char *buf, int n)
+{
+    const ui_view_t *v = &ui->v;
+    const char *help = r->help;
+    if (r->kind == ROW_SET && r->id == UI_SET_ASPECT) help = aspect_help(ui->val[UI_SET_ASPECT]);
+    if (v->out_msg) help = "That display mode could not be set; the screen stays as it was.";
+    else if (r->kind == ROW_ACTION && r->id == ACT_BACK_HD && v->hd_armed)
+        help = "Press OK again within 5 seconds to switch to HD; ESC or an arrow cancels.";
+    if (r->kind == ROW_INFO && r->id == INFO_ABOUT && help && !strncmp(help, DEF_PRODUCT, strlen(DEF_PRODUCT))) {
+        snprintf(buf, (size_t)n, "%s%s", ui->th_product, help + strlen(DEF_PRODUCT));
+        help = buf;
+    }
+    return help ? help : "";
+}
+
+/* lines the help text needs in the menu's help area when drawn for a surface of height screen_h
+ * (the menu shows at most 2) */
+int ui_help_lines(ui_t *ui, int screen_h, const char *help)
+{
+    dc_t c;
+    memset(&c, 0, sizeof c);
+    c.ui = ui;
+    c.o = ui->osd;
+    c.s = screen_h / 720.0f;
+    int st[16], ln[16];
+    return wrap_lines(&c, SB, 16, MENU_W - 44, help, st, ln, 16);
+}
+
 static int wrap_lines(dc_t *c, int f, float size, float maxw, const char *str, int *starts, int *lens, int maxl)
 {
     int n = 0;
@@ -768,17 +799,8 @@ static void draw_menu(dc_t *c)
     const ui_tab_t *tab = &ui_tabs[ui->tab];
     int si = ui->sel[ui->tab];
     const ui_row_t *sr = &tab->rows[si];
-    const char *help = sr->help;
-    if (sr->kind == ROW_SET && sr->id == UI_SET_ASPECT) help = aspect_help(ui->val[UI_SET_ASPECT]);
-    if (v->out_msg) help = "That display mode could not be set; the screen stays as it was.";
-    else if (sr->kind == ROW_ACTION && sr->id == ACT_BACK_HD && v->hd_armed)
-        help = "Press OK again within 5 seconds to switch to HD; ESC or an arrow cancels.";
     char about[160];
-    if (sr->kind == ROW_INFO && sr->id == INFO_ABOUT && help && !strncmp(help, DEF_PRODUCT, strlen(DEF_PRODUCT))) {
-        snprintf(about, sizeof about, "%s%s", c->ui->th_product, help + strlen(DEF_PRODUCT));
-        help = about;
-    }
-    if (!help) help = "";
+    const char *help = ui_help_text(ui, sr, about, sizeof about);
     int st[3], ln[3];
     int nl = wrap_lines(c, SB, 16, MENU_W - 44, help, st, ln, 2);
     if (nl < 1) nl = 1;

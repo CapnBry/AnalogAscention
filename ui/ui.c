@@ -47,8 +47,8 @@ static const ui_row_t rows_signal[] = {
     { ROW_HEADER, HDR_OUTPUT,       "OUTPUT",         NULL },
     { ROW_SET,    UI_SET_DISPLAY,   "Display",        "TEAR-FREE waits for whole frames; LOWEST DELAY shows them sooner and may tear." },
     { ROW_RES,    UI_SET_OUT_W,     "Resolution",     "The screen's resolution; AUTO uses the screen's own. A new mode is undone after 10 s unless you press OK." },
-    { ROW_RATE,   UI_SET_OUT_MILLIHZ, "Refresh rate", "Frames per second sent to the screen; AUTO follows the camera. A new rate is undone after 10 s unless you press OK." },
-    { ROW_SET,    UI_SET_VSYNC_LOCK, "Refresh Sync",  "Holds the screen's refresh in step with the camera for a steady, lower delay; turn it off if the screen flickers or blanks." },
+    { ROW_RATE,   UI_SET_OUT_MILLIHZ, "Refresh rate", "Frames per second sent to the screen; AUTO follows the camera. Undone after 10 s unless you press OK." },
+    { ROW_SET,    UI_SET_VSYNC_LOCK, "Refresh Sync",  "Keeps the screen in step with the camera for a steady, lower delay. Turn it off if the screen flickers." },
     { ROW_ACTION, ACT_DETAILS,      "Signal details", "Shows the signal level, the lock, how much each antenna is used, and the drops." },
 };
 

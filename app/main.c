@@ -83,7 +83,7 @@ static pthread_mutex_t osd_m;                                   // the menu buff
 static volatile int osd_gen, out_gen, mode_gen;   // menu buffers re-made; the mode list changed; the mode changed
 static volatile int cur_w, cur_h, cur_mhz;         // the mode in use (for the menu)
 static mp_sel_t user_sel;                          // the wish (0 = automatic), as last applied
-static int cli_sel, mode_by_std = 1, menu_cap_w = 1920, menu_cap_h = 1080, max_clock_khz;
+static int cli_sel, mode_by_std = 1, menu_cap_w = 1920, menu_cap_h = 1080, max_clock_khz, auto_max_w = 2560, auto_max_h = 1600;
 static volatile int ui_list_read;                  // the menu just read the list: its next out_apply is its stored mode
 static volatile int hp_pending, hp_from_event, redetect_req;    // a hot-plug to handle; it came from the kernel; re-detect asked
 static int redetect_done_gen = -1;                 // (re-detect at most once per screen change)
@@ -136,6 +136,10 @@ static volatile int64_t vl_ref[VL_REFS]; static volatile unsigned vl_ref_w, vl_k
 static vlock_t vk; static unsigned vl_ref_r; static int vl_ready;
 static volatile int vl_mode;                       // 0 off, 1 while a picture is locked, 2 also on the snow
 static int vl_env = -1, can_lock;                  // AA_VSYNC_LOCK as given (-1: not given); the board can do it
+// Refresh Sync in the menu only with AA_VSYNC_LOCK_MENU=1 (a developer option): on the one monitor it was looked at
+// (ASUS VG27AQ5A, 2026-11-28) it made the picture and the menu flicker. Without it the row is hidden and a stored
+// "vsync_lock: 1" is not applied; AA_VSYNC_LOCK in the environment still turns the lock on for a run.
+static int lock_menu(void) { const char *e = getenv("AA_VSYNC_LOCK_MENU"); return e && atoi(e) == 1; }
 static void vl_ref_push(int kind, int64_t t) {
     if (kind != vl_kind) { vl_kind = kind; vl_ref_w += VL_REFS; vl_kind_from = vl_ref_w; }   // (a jump of a whole ring: the step starts over)
     vl_ref[vl_ref_w % VL_REFS] = t; __atomic_store_n(&vl_ref_w, vl_ref_w + 1, __ATOMIC_RELEASE);
@@ -188,8 +192,10 @@ static void vl_tick(uint32_t seq, int64_t v0) {
 }
 // the camera's field rate for choosing a mode: as measured while a picture is locked (within 0.3 % of the standard's),
 // else the standard's (59.94 / 50 Hz)
+static volatile int engine_up;                     // aa_start() has run (aa_get_status() needs the engine)
 static int cam_mhz(void) {
     const int nom = field_pal ? 50000 : 59940;
+    if (!engine_up) return nom;
     aa_status_t st; aa_get_status(&st);
     if (st.locked && vk.Fh > 0) { const int m = (int)lround(1e12 / vk.Fh); if (abs(m - nom) * 333 < nom) return m; }
     return nom;
@@ -200,7 +206,7 @@ static void show_buffer(int b, int vis, int w) {   // (display thread) b on scre
     const int r = w ? drmout_plane_show_src(&out, b, w, vis) : drmout_plane_show(&out, b, vis);
     if (r == 0) { pthread_mutex_lock(&disp_m); if (b != scr) prev_scr = scr; scr = b; pthread_mutex_unlock(&disp_m); plane_vis = vis; plane_w = w ? w : AA_COLS; }
 }
-static mp_ctx_t mode_ctx(void) { const mp_ctx_t c = {cam_mhz(), lowlat, mode_by_std, max_clock_khz}; return c; }
+static mp_ctx_t mode_ctx(void) { const mp_ctx_t c = {cam_mhz(), lowlat, mode_by_std, max_clock_khz, auto_max_w, auto_max_h}; return c; }
 static int pick_mode(const mp_sel_t *sel, struct drm_mode_modeinfo *m) {
     const mp_ctx_t c = mode_ctx();
     pthread_mutex_lock(&modes_m);
@@ -222,6 +228,30 @@ static void log_screen(const char *what) {
     fprintf(stderr, "app: display: %s: %s, %d modes, preferred %s%dx%d at %.3f Hz\n", what, d, out.nmodes, p < 0 ? "none, " : "",
             p < 0 ? 0 : out.modes[p].hdisplay, p < 0 ? 0 : out.modes[p].vdisplay, p < 0 ? 0.0 : drmout_mode_mhz(&out.modes[p]) / 1000.0);
 }
+// The modeset away from core 0. The display thread runs on core 0 at real-time priority above the tracking thread;
+// a modeset that changes the HDMI pixel clock much (1440p <-> 1080p, 60 <-> 120 Hz) keeps its caller busy in the
+// kernel for 60 .. 140 ms (measured on the box: 150 .. 360 blocks dropped by the receiver per such change, none for a
+// change of 0.1 %), and on core 0 that starves the tracker. So for the modeset the thread moves to cores 1..3 at normal
+// priority, and back after it. AA_MODESET_CPUS: the cores for it as digits (default "12": not core 3 either, the USB
+// reader's); "0": as before (for comparing).
+static void modeset_away(int away) {
+    static cpu_set_t aff; static int pol, saved; static struct sched_param sp;
+    const char *cpus = getenv("AA_MODESET_CPUS") ? getenv("AA_MODESET_CPUS") : "12";
+    if (!strcmp(cpus, "0")) return;
+    if (away) {
+        if (pthread_getaffinity_np(pthread_self(), sizeof aff, &aff) || pthread_getschedparam(pthread_self(), &pol, &sp)) return;
+        saved = 1;
+        cpu_set_t set; CPU_ZERO(&set);
+        for (const char *c = cpus; *c; c++) if (*c >= '0' && *c <= '3') CPU_SET(*c - '0', &set);
+        struct sched_param z; memset(&z, 0, sizeof z);
+        pthread_setschedparam(pthread_self(), SCHED_OTHER, &z);
+        pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    } else if (saved) {
+        saved = 0;
+        pthread_setaffinity_np(pthread_self(), sizeof aff, &aff);
+        pthread_setschedparam(pthread_self(), pol, &sp);
+    }
+}
 // a mode in place of the one in use, with everything that follows it: the menu buffers (their size and scaling), the
 // picture's placement (aspect), the flip timing, the display lock. The receiver goes on meanwhile. 0 = set, -1 = the
 // one before is kept.
@@ -230,10 +260,12 @@ static int apply_mode(const struct drm_mode_modeinfo *m) {
     if (!use_plane && out.mode_set && (m->hdisplay != out.w || m->vdisplay != out.h)) { fprintf(stderr, "app: display: no size change without the planes (AR_NOPLANE)\n"); return -1; }
     const int64_t t0 = now_ns();
     vlk_release(&vk, 1);
+    modeset_away(1);
     pthread_mutex_lock(&osd_m);                       // (the menu thread copies into the menu buffers under it)
     const int r = drmout_set_mode(&out, m);
     const int og = out.oplane ? drmout_osd_resize(&out, menu_cap_w, menu_cap_h) : 0;
     pthread_mutex_unlock(&osd_m);
+    modeset_away(0);
     if (og) osd_gen++;
     if (use_plane) show_buffer(scr, plane_vis, plane_w == AA_COLS ? 0 : plane_w);
     for (uint32_t x = 0; x < out.w && x < 4096; x++) xmap[x] = (int)((uint64_t)x * AA_COLS / out.w);
@@ -705,7 +737,7 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_GAIN:       aa_set_gain(v == UI_AUTO ? -1 : 16 + 4 * v); break;      // levels 1..10 = gain 20..56
         case UI_SET_NO_SIGNAL:  aa_set_no_signal(v); break;
         case UI_SET_DISPLAY:    menu_lowlat = v != 0; if (have_out && !user_sel.mhz) repick_request(); break;   // (AUTO's rate suits the Display setting)
-        case UI_SET_VSYNC_LOCK: if (vl_env < 0 && can_lock) vl_mode = v ? 1 : 0; break;   // (AA_VSYNC_LOCK wins for the run)
+        case UI_SET_VSYNC_LOCK: if (vl_env < 0 && can_lock && lock_menu()) vl_mode = v ? 1 : 0; break;   // (AA_VSYNC_LOCK wins for the run)
         case UI_SET_FINE_TUNE:  aa_set_lo_offset(-3000 + (v == UI_AUTO ? 0 : v * 1000)); break;
         case UI_SET_STANDARD:   aa_set_standard(v); break;                     // 0 auto, 1 NTSC, 2 PAL
         case UI_SET_SEARCH_BANDS: search_n = v ? 48 : UI_BANDS * 8; break;                // 48 = the common bands A B E F R L
@@ -787,7 +819,7 @@ static void ui_fill(ui_state_t *s) {
     s->can_force_antenna = aa_can_force_antenna();
     // the display mode
     s->out_modes_gen = out_gen; s->out_w = have_out ? cur_w : 0; s->out_h = have_out ? cur_h : 0; s->out_millihz = have_out ? cur_mhz : 0;
-    s->can_vsync_lock = can_lock; s->display_hint = display_hint();
+    s->can_vsync_lock = can_lock && lock_menu(); s->display_hint = display_hint();
 }
 // The menu's display modes (SIGNAL > Resolution / Refresh rate): the screen's modes as the kernel validated them
 // (the link and the display controller can carry them), filtered and one per size and rate (app/modepick.c). Called
@@ -827,7 +859,7 @@ static const char *display_hint(void) {
     if (!lowlat && !mp_in_class(disp, cam, 1) && !mp_in_class(disp, cam, 2) && !mp_in_class(disp, cam, 3) && !mp_in_class(disp, cam, 4)) {
         snprintf(b, sizeof b, "Judder: screen %s Hz, camera %s Hz", rs, rc); return b;
     }
-    if (lowlat && !vl_mode && can_lock) return "A tear line drifts by; Refresh Sync holds it";
+    if (lowlat && !vl_mode && can_lock && lock_menu()) return "A tear line drifts by; Refresh Sync holds it";
     return "";
 }
 
@@ -1065,13 +1097,16 @@ int main(int argc, char **argv) {
     // other standard is locked), or the menu's (SIGNAL > Resolution / Refresh rate). -W / -H (both) and -R (Hz, e.g.
     // 59.94) hold a size and / or a rate for this run, over the menu's stored mode. AA_MODE_BY_STD=0: the automatic
     // rate is the screen's own (its preferred mode, else the first of the size) and does not follow the standard.
-    // AA_MAX_PIXCLK_KHZ: no modes above this pixel clock (594000). AA_MENU_MAX=WxH: the menu buffer's largest size
+    // AA_MAX_PIXCLK_KHZ: no modes above this pixel clock (594000). AA_AUTO_MAX=WxH: the automatic choice's largest size
+    // (2560x1600, 0 = none: at 3840x2160 every commit lands a refresh late on this box, measured; the menu and -W/-H
+    // still offer it). AA_MENU_MAX=WxH: the menu buffer's largest size
     // (1920x1080; 0 = the screen's), beyond it scaled up by the menu plane.
     if ((W > 0) != (H > 0)) fprintf(stderr, "app: -W and -H go together: the size is automatic\n");
     if (W > 0 && H > 0) { user_sel.w = W; user_sel.h = H; cli_sel = 1; }
     if (HZ > 0) { user_sel.mhz = (int)lround(HZ * 1000); cli_sel = 1; }
     mode_by_std = !(getenv("AA_MODE_BY_STD") && !atoi(getenv("AA_MODE_BY_STD")));
     max_clock_khz = getenv("AA_MAX_PIXCLK_KHZ") ? atoi(getenv("AA_MAX_PIXCLK_KHZ")) : 0;
+    if (getenv("AA_AUTO_MAX")) { int a = 0, b = 0; if (sscanf(getenv("AA_AUTO_MAX"), "%dx%d", &a, &b) == 2 && a > 0 && b > 0) { auto_max_w = a; auto_max_h = b; } else auto_max_w = auto_max_h = 0; }
     if (getenv("AA_MENU_MAX")) { int a = 0, b = 0; if (sscanf(getenv("AA_MENU_MAX"), "%dx%d", &a, &b) == 2 && a > 0 && b > 0) { menu_cap_w = a; menu_cap_h = b; } else menu_cap_w = menu_cap_h = 0; }
     {   // the menu buffers' lock: the display thread (real-time) may wait on the idle-class menu thread's copy, which
         // then runs at the display thread's priority until it lets go
@@ -1081,6 +1116,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "AnalogAscention %s on %s\n", AA_VERSION, aa_board.name);
     if (!headless && drmout_open(&out, aa_board.drm_card) == 0) {
         out_open = 1;
+        out.primary_off = getenv("AA_PRIMARY_OFF") && atoi(getenv("AA_PRIMARY_OFF")) > 0;
         if (out.connected) log_screen("screen");
         startup_identity_check();
         if (!out.connected) fprintf(stderr, "app: no picture until a screen is connected\n");
@@ -1093,6 +1129,7 @@ int main(int argc, char **argv) {
     cfg.poll = app_poll;
     const aa_sink_t sink = {on_field, on_line, NULL};
     if (aa_start(&cfg, &sink)) { fprintf(stderr, "app: the engine did not start\n"); return 1; }
+    engine_up = 1;
     pthread_t ft, ut, kt, vt, wt;
     vl_init();
     pthread_create(&ft, NULL, display_thread, NULL);

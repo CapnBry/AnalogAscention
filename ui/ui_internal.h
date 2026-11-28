@@ -192,6 +192,10 @@ int  out_rate_list(const ui_t *ui, int w, int h, int *mhz);     /* rates at WxH 
 void out_effective(const ui_t *ui, int *w, int *h, int *mhz);   /* stored mode, AUTO where the display lacks it */
 void out_res_label(int w, int h, char *buf, int n);             /* "2560x1440", "AUTO" */
 void out_rate_label(int mhz, char *buf, int n);                 /* "60 Hz", "59.94 Hz", "AUTO" */
+
+/* help line (ui_draw.c) */
+const char *ui_help_text(const ui_t *ui, const ui_row_t *r, char *buf, int n);
+int  ui_help_lines(ui_t *ui, int screen_h, const char *help);   /* lines needed; the menu has room for 2 */
 void ui_chan_id(const ui_t *ui, int khz, char *buf, int n);       /* "F1", or "5741" off the table */
 
 #endif

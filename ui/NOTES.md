@@ -9,7 +9,7 @@
 2. compiles the library for aarch64 (`build/arm/*.o`, `build/arm/libaaui.a`) and an aarch64 `ui_test`;
 3. runs `build/ui_test OUTDIR test_ref_hashes.txt` (OUTDIR defaults to `./out`): behaviour checks,
    PNG renders, draw timings, theme checks. It also checks that every default-look render is
-   pixel-identical to `test_ref_hashes.txt` (FNV-1a hashes of the UI surface, 82 renders);
+   pixel-identical to `test_ref_hashes.txt` (FNV-1a hashes of the UI surface, 84 renders);
 4. if `qemu-aarch64-static` is installed, runs the aarch64 `ui_test` too (renders go to `build/out_arm`).
 
 `check_asan.sh` runs the test again under AddressSanitizer and UBSan.
@@ -21,8 +21,8 @@ To link into the receiver, compile `ui.c ui_draw.c osd.c settings.c chan.c stbtt
 default look is changed on purpose, copy `OUTDIR/render_hashes.txt` over it after checking the PNGs.
 
 Result of the last run (an x86-64 desktop PC, Linux):
-- 539 checks, 0 failed, on x86-64. The same 539 checks pass for the aarch64 build under qemu-user,
-  including the 82 default-look hashes, so the aarch64 renders are pixel-identical too.
+- 546 checks, 0 failed, on x86-64. The same 546 checks pass for the aarch64 build under qemu-user,
+  including the 84 default-look hashes, so the aarch64 renders are pixel-identical too.
 - No compiler warnings on either architecture. ASan and UBSan report nothing.
 - Full `ui_draw` with the glyph cache warm: 0.05 to 0.58 ms at 1280x720 and 0.13 to 1.26 ms at
   1920x1080 before themes. The run after themes measured 0.11 to 1.1 ms and 0.12 to 2.4 ms; that
@@ -49,7 +49,7 @@ Result of the last run (an x86-64 desktop PC, Linux):
 | `ui_test.c` | the test program (white-box: it includes `ui_internal.h`) |
 | `test_ref_hashes.txt` | reference hashes of the 50 default-look renders |
 | `build.sh`, `check_asan.sh` | build scripts |
-| `out/` | renders from the last run (scenes 24–31 are the recordings and player screens, 32–33 the REC mark, 34 the play-failure message, 35 the panel just opened, 36–39 the display-mode rows, edit, confirm box and Signal details): `WxH_NN_scene.png`, 34 scenes at 1280x720 and 1920x1080, 4 at 1024x600; `1280x720_theme2_*.png` in the test theme; `render_hashes.txt` |
+| `out/` | renders from the last run (scenes 24–31 are the recordings and player screens, 32–33 the REC mark, 34 the play-failure message, 35 the panel just opened, 36–40 the display-mode rows, edit, confirm box, Signal details and the Refresh Sync help): `WxH_NN_scene.png`, 34 scenes at 1280x720 and 1920x1080, 4 at 1024x600; `1280x720_theme2_*.png` in the test theme; `render_hashes.txt` |
 
 ## Themes
 
@@ -373,7 +373,7 @@ Behaviour
   write fails, it is retried 2 s later. `ui_free` writes anything still pending. Unknown keys and
   invalid values in the file are ignored (defaults are kept). Fine tune and Gain store AUTO as -99
   (`UI_AUTO`). DVR quality stores 4, 6 or 8.
-- Help lines are one plain sentence per row (in `ui.c`). Aspect has one per value.
+- Help lines are one plain sentence per row (in `ui.c`). Aspect has one per value. The help area holds two lines; `ui_test` checks that every help text (each row, each Aspect value, the Back to HD question, the display-mode failure message) wraps into at most two lines at surface heights 600, 720 and 1080. The menu width is fixed in design units, so only the font rounding differs between sizes.
 
 ## Not verified
 

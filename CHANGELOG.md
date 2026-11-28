@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0-beta1 (2026-11-28, pre-release)
+
+A first pre-release, tested on one Caddx Ascent VRX Pro. What ran on that box and what did not: "Status" in
+`README.md`.
 
 The first version as a project of its own, split out of the research tree it was developed in.
 
@@ -12,7 +15,7 @@ The first version as a project of its own, split out of the research tree it was
   own test that renders every screen.
 - Reference application (`app/`): HDMI output through two DRM planes at 59.94 Hz for NTSC (50 Hz for PAL), three
   picture buffers committed before each vblank (no bursts of dropped or repeated fields), SIGNAL > Display LOWEST
-  DELAY and SIGNAL > Refresh Sync (the display held in step with the camera; opt-in), front keys, recording and
+  DELAY, Refresh Sync (the display held in step with the camera; experimental, see below), front keys, recording and
   playback (H.264 in fragmented MP4 through Rockchip MPP and RGA, optional at build time), digital silence on the
   HDMI sound output.
 - Radio image (`firmware/`): one patch against Open8030 `61f4dc7`; `build.sh` builds it from a fresh clone, Open8030's
@@ -23,8 +26,9 @@ The first version as a project of its own, split out of the research tree it was
   receiver; hot-plug (kernel events, and the screen's identity over DDC for a re-plug the kernel missed, with a
   re-detect through sysfs); the menu buffer at most 1920x1080, scaled up by its plane; zoom cropped for the screen's
   shape. The display lock works in any mode (it could hold itself at a wrong camera period and never get in step: seen
-  at 1440p), at 120 Hz in flip mode too, logs and lets go when it cannot pull in, and is switched from the menu. All of
-  this display-mode work is written and tested on the PC (`make apptest`), not yet run on a box.
+  at 1440p), at 120 Hz in flip mode too, logs and lets go when it cannot pull in (experimental: see below). Tested on the
+  box on 2026-11-28 with a 1440p monitor and the capture stick (all modes, re-plugging); a start with no screen was
+  not tried.
 - Antenna: SIGNAL > Antenna holds chain A or B (or AUTO, diversity) without restarting the stream; the radio image
   says in its frames that it can (feature level 1), and the row is hidden with an image that cannot.
 - Quiet by default: the status line and the demodulator's debug messages only with `-v` / `AA_VERBOSE=1`; lock
@@ -41,4 +45,7 @@ The first version as a project of its own, split out of the research tree it was
 - CI (`build`: tests, static and DVR cross builds) and a release workflow that makes a draft release (off until
   turned on); `docs/RELEASING.md`.
 
+- Refresh Sync is experimental: off by default and not in the menu (`AA_VSYNC_LOCK_MENU=1` shows the row,
+  `AA_VSYNC_LOCK=1` turns it on for a run), as it makes the picture and the menu flicker on the one monitor it was
+  looked at with (ASUS VG27AQ5A).
 Known gaps: see "Status" and "Limitations" in `README.md`. Tested on one Ascent VRX Pro.

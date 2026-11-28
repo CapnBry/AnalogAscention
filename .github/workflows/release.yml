@@ -85,6 +85,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           awk -v v="$V" '/^## / { p = index($0, "## " v) == 1; next } p' CHANGELOG.md > notes.md
-          gh release create "$GITHUB_REF_NAME" --draft --title "AnalogAscention $V" --notes-file notes.md \
+          pre=; case $V in *-*) pre=--prerelease ;; esac    # a version with a label (0.1.0-beta1): a pre-release
+          gh release create "$GITHUB_REF_NAME" --draft $pre --title "AnalogAscention $V" --notes-file notes.md \
               "analogascention-$V.tar.gz" analogascention.img "analogascention-$V-aarch64-dvr" \
               "analogascention-$V-aarch64-static" "analogascention-$V-fpvos-addon.tar.gz" SHA256SUMS

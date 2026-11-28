@@ -25,6 +25,8 @@ typedef struct {
     int connected, master, card_index; uint32_t conn_type, conn_type_id;
     char conn_name[32];                                    // sysfs name, e.g. "card0-HDMI-A-1"
     unsigned char edid_id[10]; int have_edid; char sink_name[16];   // EDID bytes 8..17 and the monitor name
+    int primary_off; uint32_t pplane;                      // take the (black) primary plane off after each modeset; its id
+    uint32_t fbw, fbh; int obw, obh;                       // the primary and menu buffers' allocated sizes (kept for smaller modes)
 } drmout_t;
 // Open the card and find the connector (the first connected one, else the first HDMI one), with a forced probe (the
 // kernel reads the screen again: GETCONNECTOR with no mode array, as DRM master). No mode is set. 0 = done (also with

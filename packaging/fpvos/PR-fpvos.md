@@ -1,7 +1,7 @@
 # AnalogAscention: an analog 5.8 GHz receiver mode for the VRX Pro, as an optional package
 
 *Text for the fpvOS pull request (https://github.com/gehee/fpvOS). Before it is opened: the AnalogAscention
-repository is public, its v0.1.0 release exists, the tarball's hash is in the package (`docs/RELEASING.md`, part
+repository is public, its v0.1.0-beta1 pre-release exists, the tarball's hash is in the package (`docs/RELEASING.md`, part
 3), the branch is made again with `packaging/fpvos/fpvos-pr.sh` on a fork, and the tests of `BOX-TESTS.md` have
 run. Replace the bracketed parts then; delete this paragraph.*
 
@@ -21,7 +21,7 @@ It is its own project, consumed here as a package: nothing of its code is copied
 Two commits, so the second can be dropped:
 
 1. **`br-external/package/analogascention/`** (`Config.in`, `analogascention.mk`, `analogascention.hash`) and its
-   `source` line in `br-external/Config.in`. A generic package: it downloads the v0.1.0 release (the source tarball
+   `source` line in `br-external/Config.in`. A generic package: it downloads the v0.1.0-beta1 pre-release (the source tarball
    and the analog radio image, both hashed), builds the receiver against fpvOS's `rockchip-mpp` (recording and
    playback), and installs:
 

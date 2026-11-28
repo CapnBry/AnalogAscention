@@ -24,8 +24,49 @@ a second SD card.
    ```
 
    (`OVERRIDE_SRCDIR` because no release exists yet; with one, the package downloads it and these two lines go.)
-3. Flash the image to the second card with balenaEtcher (or `dd`, fpvOS's `docs/INSTALL.md`). The owner's card is
-   not in the reader while this happens.
+3. Flash the image to the second card, on Windows, as in "The second card, on Windows" below. The owner's card is
+   never in the PC's card reader while this happens.
+
+## The second card, on Windows (step by step)
+
+The owner's own card stays as it is throughout: it is not written, not formatted, and not even in the PC while the
+test card is made.
+
+1. **Put the owner's card away first.** If it is in the VRX Pro, leave it there and leave the box off (or take it
+   out and put it in its case, marked "OWN"). It is not put into the PC's reader at any point of this procedure.
+2. **The image file.** The build leaves it in its output directory, `output/ascent-vrx-pro/images/` of the fpvOS
+   clone (built in WSL: reachable from Windows as `\\wsl.localhost\<distribution>\<path to the clone>\output\...`):
+   `fpvos-vrxpro-2026.11.beta1+g7ebe44a3.img.xz` (63 MB compressed, 1.1 GB once written; built on 2026-11-27 from
+   fpvOS `35d3ab6` with the `analogascention` branch, kestrel-gnd `e3abff56` with the row, and AnalogAscention
+   `7d22f94`; the name carries fpvOS's version, `2026.11.beta1+g7ebe44a3`: it is a test image, not an fpvOS
+   release). Copy it to a folder on the PC (Explorer, or PowerShell `Copy-Item`) and check it, in PowerShell:
+
+   ```powershell
+   Get-FileHash .\fpvos-vrxpro-2026.11.beta1+g7ebe44a3.img.xz -Algorithm SHA256
+   # must be 8fafc432b74a00bb80ff1502da2417cfb92cd60b5ee69294602d89d4c8882abd
+   ```
+
+3. **Only the test card in the reader.** No other SD card, no USB stick plugged in. Insert the new card (2 GB or
+   more; it will be erased completely).
+4. **Make sure which disk it is**, in PowerShell:
+
+   ```powershell
+   Get-Disk | Format-Table Number, FriendlyName, BusType, Size, PartitionStyle
+   ```
+
+   The card is the one with BusType `SD` or `USB` and the card's size (a 32 GB card shows about 29.7 GB). The PC's
+   own disks are `NVMe` / `SATA` / `RAID`. If two disks could be the card, stop and take the other one out.
+5. **Flash with balenaEtcher** (https://etcher.balena.io/, as fpvOS's `docs/INSTALL.md` says): Flash from file:
+   the `.img.xz` (no need to unpack it); Select target: the card, with the size seen in step 4 - Etcher hides the
+   system disks, do not tick "Show hidden"; Flash! Etcher writes and then verifies the card.
+6. **Windows will offer to format the card** ("You need to format the disk in drive X: before you can use it") for
+   the Linux partitions it cannot read: always **Cancel**. Formatting would erase the test image (never the owner's
+   card, which is not in the PC).
+7. Take the card out, write "TEST" on it (a sticker on the card's back, not over its contacts).
+8. **At the box:** box off; the owner's card out, into its case marked "OWN"; the TEST card in; box on. fpvOS's first
+   boot on a new card takes longer (it extends the partitions and makes the recordings partition, and may restart
+   once).
+9. **Afterwards:** box off; TEST card out; the owner's card back in; box on: his fpvOS exactly as it was.
 
 ## Part A: the owner's own card, no reboot (about 30 minutes)
 

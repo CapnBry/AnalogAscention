@@ -25,7 +25,9 @@ static double rate_score(int mhz, int cam, int lowlat) {
     if (!lowlat) for (int k = 2; k <= 4; k++) if (mp_in_class(mhz, cam, k)) return 1e6 * k + labs((long)mhz - (long)k * cam);
     return 1e8 + 1e6 * fabs(log((double)mhz / cam));
 }
+static int auto_ok(const mp_ctx_t *c, int w, int h) { return (c->auto_max_w <= 0 || w <= c->auto_max_w) && (c->auto_max_h <= 0 || h <= c->auto_max_h); }
 static int has_size(const struct drm_mode_modeinfo *m, int n, int w, int h, const mp_ctx_t *c, int cam, int k) {
+    if (k && !auto_ok(c, w, h)) return 0;                              // (k: an automatic choice)
     for (int i = 0; i < n; i++)
         if (m[i].hdisplay == w && m[i].vdisplay == h && mp_usable(&m[i], c) && (!k || mp_in_class(mp_mhz(&m[i]), cam, k))) return 1;
     return 0;
@@ -50,10 +52,12 @@ static int auto_size(const struct drm_mode_modeinfo *m, int n, const mp_ctx_t *c
             for (int s = 0; s < 3; s++) if (cand[s][0] && has_size(m, n, cand[s][0], cand[s][1], c, cam, k)) { *w = cand[s][0]; *h = cand[s][1]; *cam_used = cam; return 0; }
             int bi = -1;                                               // any other size with one, largest first
             for (int i = 0; i < n; i++)
-                if (mp_usable(&m[i], c) && mp_in_class(mp_mhz(&m[i]), cam, k) && (bi < 0 || m[i].hdisplay * m[i].vdisplay > m[bi].hdisplay * m[bi].vdisplay)) bi = i;
+                if (mp_usable(&m[i], c) && auto_ok(c, m[i].hdisplay, m[i].vdisplay) && mp_in_class(mp_mhz(&m[i]), cam, k) && (bi < 0 || m[i].hdisplay * m[i].vdisplay > m[bi].hdisplay * m[bi].vdisplay)) bi = i;
             if (bi >= 0) { *w = m[bi].hdisplay; *h = m[bi].vdisplay; *cam_used = cam; return 0; }
         }
-    int i = pref >= 0 && mp_usable(&m[pref], c) ? pref : -1;
+    int i = pref >= 0 && mp_usable(&m[pref], c) && auto_ok(c, m[pref].hdisplay, m[pref].vdisplay) ? pref : -1;
+    for (int j = 0; j < n && i < 0; j++) if (mp_usable(&m[j], c) && auto_ok(c, m[j].hdisplay, m[j].vdisplay)) i = j;
+    if (i < 0 && pref >= 0 && mp_usable(&m[pref], c)) i = pref;
     for (int j = 0; j < n && i < 0; j++) if (mp_usable(&m[j], c)) i = j;
     if (i < 0) return -1;
     *w = m[i].hdisplay; *h = m[i].vdisplay; *cam_used = c->cam_mhz;
@@ -74,10 +78,10 @@ int mp_pick(const struct drm_mode_modeinfo *m, int n, const mp_sel_t *sel, const
     if (!(w > 0 && h > 0) && sel && sel->mhz > 0) {                   // a rate with the size automatic: the first size that has it,
         const int pref = mp_preferred(m, n);                           // in the automatic order (preferred, 1080p, 720p, largest)
         const int cand[3][2] = {{pref >= 0 ? m[pref].hdisplay : 0, pref >= 0 ? m[pref].vdisplay : 0}, {1920, 1080}, {1280, 720}};
-        for (int s = 0; s < 3; s++) if (cand[s][0]) { const int i = rate_at(m, n, cand[s][0], cand[s][1], c, sel->mhz); if (i >= 0) return i; }
+        for (int s = 0; s < 3; s++) if (cand[s][0] && auto_ok(c, cand[s][0], cand[s][1])) { const int i = rate_at(m, n, cand[s][0], cand[s][1], c, sel->mhz); if (i >= 0) return i; }
         int bi = -1;
         for (int i = 0; i < n; i++)
-            if (mp_usable(&m[i], c) && rate_at(m, n, m[i].hdisplay, m[i].vdisplay, c, sel->mhz) == i && (bi < 0 || m[i].hdisplay * m[i].vdisplay > m[bi].hdisplay * m[bi].vdisplay)) bi = i;
+            if (mp_usable(&m[i], c) && auto_ok(c, m[i].hdisplay, m[i].vdisplay) && rate_at(m, n, m[i].hdisplay, m[i].vdisplay, c, sel->mhz) == i && (bi < 0 || m[i].hdisplay * m[i].vdisplay > m[bi].hdisplay * m[bi].vdisplay)) bi = i;
         return bi;
     }
     if (w > 0 && h > 0) { if (!has_size(m, n, w, h, c, 0, 0)) return -1; }

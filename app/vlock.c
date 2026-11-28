@@ -3,7 +3,8 @@
 // The display lock. Per refresh, just after the vblank:
 //  - the camera's field period Fh: a regression of the reference times over the last 2 s, the periods between two
 //    references counted against the standard's nominal period (so a wrong estimate can never hold itself: the count
-//    is right for any camera within 25 % of the nominal rate), kept only within 1 % of the nominal;
+//    is right for any camera within 25 % of the nominal rate), kept only within 1 % of the nominal and only from a
+//    window that fits (at most a tenth of the references 1.5 ms off the line: not across the picture's locking);
 //  - N = the display's refreshes per field (1; 2 for 119.88 / 120 Hz in flip mode; the lowest-delay mode needs 1);
 //  - the phase error: each of the last 15 references gives a wanted vblank instant (flip: the field complete
 //    margin_flip + lead before it; lowest delay: the top row scanned out margin after it was written); the wanted
@@ -17,7 +18,7 @@
 //  - a large error is pulled in the way that is quicker with the limits (lengthening and shortening move the phase
 //    at different speeds when the rate difference is not 0);
 //  - refused (logged once, unlocked) when the mode cannot follow the camera: not the camera's rate or a multiple, a
-//    multiple in the lowest-delay mode, or a rate difference beyond 70 % of the limits;
+//    multiple in the lowest-delay mode, or a rate difference beyond 70 % of the limits for 2 s;
 //  - self-check: pulling in for 5 s without the error shrinking by 30 % is logged once with what was seen (lines at
 //    their limit, how much of what the writes asked the vblank really moved, the display's measured frame), then the
 //    lock lets go and tries again 30 s later.
@@ -92,8 +93,19 @@ static void est_period(vlock_t *v, double Fnom) {
     }
     if (cnt < 30 || x < 30) return;
     const double den = cnt * sxx - sx * sx; if (den <= 0) return;
-    const double F = (cnt * sxy - sx * sy) / den;
-    if (fabs(F / Fnom - 1) < 0.01) v->Fh = F;
+    const double F = (cnt * sxy - sx * sy) / den, b = (sy - F * sx) / cnt;
+    // a window with a phase jump in it (the picture locking after the snow: seen on the box, the estimate 0.3 % off
+    // and the lock refusing for a second or two) fits badly: not taken. The references' own jitter is ~0.3 ms (sd),
+    // and a few come late by milliseconds (blocks delayed): more than a tenth of them 1.5 ms off the line is a jump.
+    prev = t0; x = 0; int far = 0;
+    for (int k = 0; k < cnt; k++) {
+        const int64_t t = v->ref[(v->nref - 1 - (unsigned)k) % VLK_HIST];
+        if (k) x += lround((double)(prev - t) / Fnom);
+        prev = t;
+        if (fabs((double)(t0 - t) - (b + F * (double)x)) > 1.5e6) far++;
+    }
+    v->fit_far = far;
+    if (far * 10 <= cnt && fabs(F / Fnom - 1) < 0.01) v->Fh = F;
 }
 static int cmp_d(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 void vlk_step(vlock_t *v, const vlk_in_t *in) {
@@ -145,10 +157,14 @@ void vlk_step(vlock_t *v, const vlk_in_t *in) {
     }
     const double Fs = v->Fh / N, r = Fs - Pm;
     if (r > 0.7 * v->dmax * Lt || -r > 0.7 * v->dmin * Lt) {
+        // (only when it lasts 2 s: an estimate still settling after the picture locked looked like this on the box)
+        if (!v->far_since) v->far_since = in->v0;
+        if (in->v0 - v->far_since < 2000000000LL) { v->d_eff = v->taken ? v->d : 0; return; }
         refuse(v, "Refresh Sync off: the rate is too far from the camera's", "app: display lock: off: the screen's frame differs from the camera's field%s by %+.2f lines; the lock moves it by at most +%d / -%d",
                N > 1 ? " share" : "", r / Lt, v->dmax, v->dmin);
         v->d_eff = v->taken ? v->d : 0; return;
     }
+    v->far_since = 0;
     if (v->state == VLK_REFUSED) { v->state = VLK_IDLE; v->said_refused = 0; v->note[0] = 0; }
     v->N = N; v->r_ns = r;
     if (!v->taken) {

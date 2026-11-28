@@ -118,8 +118,8 @@ report: a `ui/` change).
 ## Display mode, hot-plug and the lock in any mode (2026-11-27)
 
 Written after a day on the box with a monitor instead of the capture stick (ASUS VG27AQ5A: 2560x1440 at 59.951 Hz
-native, 1080p at 60 / 100 / 120, 720p60); **nothing below has run on the box yet** (it was in use): built for aarch64,
-the logic tested on the PC (`make apptest`); the box tests are still to run.
+native, 1080p at 60 / 100 / 120, 720p60); the logic tested on the PC (`make apptest`), then on the box on 2026-11-28
+with a camera (results at the end of this section; the box scripts are in the project's session notes of 2026-11-27).
 
 **What the box showed.** (1) The kernel kept the stick's EDID and modes for an hour after the cable went to the
 monitor: a restart of the receiver (a forced probe, `GETCONNECTOR` with no mode array, as DRM master) and `detect` in
@@ -163,8 +163,8 @@ status line showed as "camera field" in that 1440p run would settle it: ~16 230 
 - Self-check: pulling in for 5 s without the error shrinking by 30 % logs once what was seen (lines at their limit,
   how much of what the writes asked the vblank intervals really moved, the display's frame measured at the mode's
   length, Fh against nominal, N, rate term, integral), then lets go and tries again 30 s later.
-- On / off at run time: the menu's SIGNAL > Refresh Sync (shown when the board has the hook and `/dev/mem` opened), or
-  `AA_VSYNC_LOCK` for one run (wins over the menu). Released before every mode change and set up for the new mode.
+- On / off at run time: the menu's SIGNAL > Refresh Sync (shown only with `AA_VSYNC_LOCK_MENU=1` since 2026-11-28, see
+  below, and when the board has the hook and `/dev/mem` opened), or `AA_VSYNC_LOCK` for one run (wins over the menu). Released before every mode change and set up for the new mode.
 
 Model (`app/tests/vlock_sim.c`: camera field 16 682.3 us, references with 0.3 ms Gaussian jitter and 0.5 % of them
 2 ms late, writes land in the frame being scanned out, 60 s; pull-in = when the true error last left 0.5 ms; the rest
@@ -187,7 +187,7 @@ over the last 30 s, true error without jitter):
 **Choosing the mode** (`app/modepick.c`; `make apptest` checks it against the monitor's, the stick's, a 4K TV's and a
 1366x768 TV's lists). Only what the kernel lists (it has already dropped what the link or the display controller
 cannot carry), progressive, at most 594 MHz (`AA_MAX_PIXCLK_KHZ`), 4096 x 2304, 47 Hz or more. Automatic: the
-screen's preferred size if it has a mode within 0.2 % of the camera's rate there (59.94 / 60 for NTSC, 50 for PAL),
+screen's preferred size (if not above 2560x1600, `AA_AUTO_MAX`: measured below) if it has a mode within 0.2 % of the camera's rate there (59.94 / 60 for NTSC, 50 for PAL),
 else 1920x1080, else 1280x720, else the largest size that has one, else (PAL) the same for 59.94 / 60, else (flip) a
 multiple, else the preferred mode; at that size the rate nearest the camera's (59.94 before 60.00; measured while a
 picture is locked). The monitor gets 2560x1440 at 59.951, PAL 1920x1080 at 50; the stick 1920x1080 at 59.94. `-W -H
@@ -220,6 +220,47 @@ mainline dw-hdmi reads the EDID on every forced probe while connected, so the st
 it until it sees the connector disconnected (an HPD low it missed); a forced probe from DRM alone cannot refresh it.
 The forced probe also needs DRM master (since Linux 5.x, others get the cached state): the receiver now logs when it
 is not master.
+
+**On the box (2026-11-28, camera on, the monitor above; measured).**
+
+- Automatic choice: 2560x1440 at 59.951 Hz; video plane 720x576 -> 1920x1440 at (320, 0); the menu plane (Smart0)
+  took a 1920x1080 buffer scaled to 2560x1440 and to 3840x2160. VOP2 frame register 0x05C90005 at 1440p, 0x04650005
+  at 1080p (as predicted), the driver's 0x02EE0005 back after every run.
+- Every one of the menu's 15 modes (2160p 50 / 59.94 / 60, 1440p 59.951 / 120 / 144, 1080p 50 / 59.94 / 60 / 100 /
+  119.88 / 120, 720p 50 / 59.94 / 60) set at run time in 110 .. 370 ms with the receiver running; back to the
+  automatic mode after it; `-W 1280 -H 720` kept over a stored mode.
+- **3840x2160: every commit lands a refresh late** (1149 of 1150 in 17 s; 0 dropped, 0 repeated: a steady picture a
+  refresh, 16.7 ms, later than at 1440p and below, where none is late). Not bandwidth: the same with the primary plane
+  off (`AA_PRIMARY_OFF=1`), without the menu plane, with a 2 ms commit lead. So the automatic choice takes no size
+  above 2560x1600 (`AA_AUTO_MAX`; a 4K screen gets 1080p); the menu and `-W -H` still offer 2160p.
+- Cost (60 s per run, flip, lock off): tracker 78.6 % of core 0 at both 720p and 1440p (82 % at 2160p), the three
+  workers 59 .. 64 %, 0 dropped blocks after start-up in every mode; an uncapped 2560x1440 menu buffer: tracker 83 %
+  and 21 blocks dropped at start (the cap stays). The DDC watch: 0.5 % of a core, no difference in drops with it off.
+  Channel panel redraw 25 .. 41 ms of CPU at the capped 1920x1080, 12 .. 16 ms at 720p (idle class).
+- Display lock (60 s each, `AA_VSYNC_LOCK=1`, flip unless noted): in step at 720p59.94, 1080p59.94, 1080p60,
+  1080p120 (every second refresh, 0 dropped in 3693), 1440p59.951, 1440p lowest delay, 720p lowest delay; refused at
+  1080p120 lowest delay; error at exit within +-0.15 ms; 0 .. 2 dropped fields a minute. The old build at 1440p was in
+  step this time (camera field 16 682 us): its failure depends on the start (the estimate's fixed point), so this
+  neither confirms nor refutes the diagnosis above. Found and fixed on the box: right after the picture locked, the new
+  period estimate briefly took a window across the snow-to-picture jump and the lock logged a refusal for a second
+  (now such windows are not taken, and that refusal needs 2 s).
+- Also found and fixed: the receiver crashed at start (the mode choice asked the engine for its status before the
+  engine ran); the HDMI sound stopped for good at the first mode change (the kernel stops the stream, EBADFD; now
+  prepared again).
+- Mode changes cost the receiver dropped blocks: a modeset that changes the pixel clock much keeps its caller busy in
+  the kernel, and the display thread is on core 0 above the tracker: 150 .. 360 blocks per change. The modeset now
+  runs from cores 1-2 at normal priority (`AA_MODESET_CPUS`, "0" = as before): a rate change 0 blocks, a resolution
+  change still 40 .. 80 (17 .. 30 ms; not the buffers: the primary and menu buffers are now kept for smaller modes,
+  which changed nothing there), while the screen is resyncing to the new mode anyway. Menu open / close, the forced
+  probe and the DDC watch: 0.
+- Menu (keys through the hook): Resolution and Refresh rate apply, the confirm box keeps or reverts after 10 s, Refresh
+  Sync switches the lock on and off at run time; the hint line shows the lock's reason.
+- **By eye on the monitor (the owner, 2026-11-28):** the menu sharp enough at 1440p, resolution changes fine; Refresh
+  Sync "adds some flicker to the view, and the flicker has the UI's part like glitching". The monitor has variable
+  refresh, which may react to the frame length moving line by line; not looked into. So Refresh Sync is experimental:
+  off by default and out of the menu (`AA_VSYNC_LOCK_MENU=1` shows the row again, `AA_VSYNC_LOCK=1` turns it on for a
+  run). All the lock's numbers in this document are inside-the-box measurements (time stamps and vblank times), not
+  what a screen shows.
 
 ## Further reductions: candidates (2026-11-27)
 

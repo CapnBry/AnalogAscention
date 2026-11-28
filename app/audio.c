@@ -88,10 +88,16 @@ static void *audio_thread(void *arg) {
         struct snd_xferi x; memset(&x, 0, sizeof x); x.buf = au.buf; x.frames = au.period;
         if (ioctl(au.fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x) == 0) { errs = 0; continue; }
         if (errno == EINTR) continue;
-        if (errno == EPIPE || errno == ESTRPIPE) { ioctl(au.fd, SNDRV_PCM_IOCTL_PREPARE); continue; }
-        if (++errs == 1) fprintf(stderr, "audio: write: %s\n", strerror(errno));
-        if (errs >= 50) { fprintf(stderr, "audio: giving up\n"); break; }
-        usleep(200000);
+        // EBADFD: the stream was stopped under us (SETUP). Seen on the box at every display mode change (the HDMI
+        // output's sound is re-set up with the new mode): prepared again, it starts with the next write.
+        const int e = errno;
+        if ((e == EPIPE || e == ESTRPIPE || e == EBADFD) && ioctl(au.fd, SNDRV_PCM_IOCTL_PREPARE) == 0) {
+            static int said; if (e == EBADFD && !said) { said = 1; fprintf(stderr, "audio: the stream was stopped (a display mode change?): started again\n"); }
+            errs = 0; continue;
+        }
+        if (++errs == 1) fprintf(stderr, "audio: write: %s\n", strerror(e));
+        if (errs == 50) fprintf(stderr, "audio: still failing (%s); trying every 2 s\n", strerror(e));
+        usleep(errs >= 50 ? 2000000 : 200000);
     }
     return NULL;
 }

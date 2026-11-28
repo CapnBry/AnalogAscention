@@ -428,6 +428,7 @@ static void out_setup(ui_t *ui)
 }
 static void sc_menu_output(ui_t *ui) { out_setup(ui); open_menu(ui); menu_goto(ui, 2, ROW_RES, UI_SET_OUT_W); tick(ui); }
 static void sc_menu_res_edit(ui_t *ui) { sc_menu_output(ui); key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_DOWN); tick(ui); }
+static void sc_menu_vsync(ui_t *ui) { out_setup(ui); open_menu(ui); menu_goto(ui, 2, ROW_SET, UI_SET_VSYNC_LOCK); tick(ui); }
 static void sc_display_confirm(ui_t *ui) { sc_menu_res_edit(ui); key(ui, UI_KEY_OK); adv(ui, 3200); }
 static void sc_details_output(ui_t *ui)
 {
@@ -480,6 +481,7 @@ static const struct { const char *name; scene_fn fn; } scenes[] = {
     { "37_menu_resolution_edit", sc_menu_res_edit },
     { "38_display_confirm", sc_display_confirm },
     { "39_signal_details_output", sc_details_output },
+    { "40_menu_refresh_sync_help", sc_menu_vsync },
 };
 #define NSCENES (int)(sizeof scenes / sizeof scenes[0])
 
@@ -1027,6 +1029,37 @@ static void test_display(const char *dir)
     unlink(path);
 }
 
+/* every help line fits the menu's two help lines at every size the menu is drawn at */
+static void test_help_fits(void)
+{
+    ui_t *ui = fresh(NULL);
+    static const int heights[] = { 600, 720, 1080 };
+    char buf[160];
+    int bad = 0, n = 0;
+    for (int pass = 0; pass < 6; pass++) {
+        /* variants: plain, each Aspect value, Back to HD armed, the display-mode failure message */
+        ui->v.hd_armed = pass == 4;
+        ui->v.out_msg = pass == 5;
+        ui->val[UI_SET_ASPECT] = pass < 3 ? pass : 0;
+        for (int t = 0; t < UI_NTABS; t++)
+            for (int i = 0; i < ui_tabs[t].nrows; i++) {
+                const ui_row_t *r = &ui_tabs[t].rows[i];
+                if (r->kind == ROW_HEADER) continue;
+                const char *help = ui_help_text(ui, r, buf, sizeof buf);
+                for (unsigned k = 0; k < sizeof heights / sizeof heights[0]; k++) {
+                    int lines = ui_help_lines(ui, heights[k], help);
+                    n++;
+                    if (lines > 2) {
+                        bad++;
+                        printf("  help of %s needs %d lines at height %d: %s\n", r->label, lines, heights[k], help);
+                    }
+                }
+            }
+    }
+    CHECK(bad == 0 && n > 100, "every help line fits in two lines at 600, 720 and 1080 (%d of %d too long)", bad, n);
+    ui_free(ui);
+}
+
 static void test_followups(void)
 {
     /* rec_play fails: stay on the list with a message for 3 s */
@@ -1516,6 +1549,8 @@ int main(int argc, char **argv)
     test_recordings();
     printf("follow-up checks\n");
     test_followups();
+    printf("help line checks\n");
+    test_help_fits();
     printf("display mode checks\n");
     test_display(dir);
 

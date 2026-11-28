@@ -29,6 +29,8 @@ typedef struct {
     int64_t ref[VLK_HIST]; unsigned nref; int kind;   // kind: 0 lowest delay (top row written), 1 flip (field complete)
     double vw[VLK_NE]; int nvw, vw_w;                  // the wanted vblank instants of the last references
     double Fh;                                         // the camera's field period (ns; nominal until measured)
+    int fit_far;                                       // references far off the last fit (a phase jump: not taken)
+    int64_t far_since;                                 // the rate difference out of the limits since (debounce), 0 = not
     int N;                                             // display refreshes per camera field (1; 2 at 119.88 / 120 Hz)
     // control
     int state, taken, d, d_eff, restore_pending, said_in, said_refused, dir; double I, e_med, r_ns;

@@ -35,8 +35,9 @@ from the CPU use above, nobody has tried it.
    properties `zpos`, `pixel blend mode`, `COLOR_ENCODING`, `COLOR_RANGE`; connector properties `brightness`,
    `contrast`, `saturation`, `hue`). `app/drmprops.c` is a small tool that lists what a board offers. The mode is
    chosen from the sink's list by `app/modepick.c` (native size at the camera's rate where offered, else 1080p, else
-   720p; at most 594 MHz, `AA_MAX_PIXCLK_KHZ`, and the display controller's 4096 x 2304: change these for another
-   SoC), or from the menu. The menu buffer is at most 1920x1080 and scaled by its plane; a plane that cannot scale
+   720p; at most 594 MHz, `AA_MAX_PIXCLK_KHZ`, and the display controller's 4096 x 2304; automatically at most
+   2560x1600, `AA_AUTO_MAX`, because the RK3568 commits a refresh late at 3840x2160: change these for another SoC),
+   or from the menu. The menu buffer is at most 1920x1080 and scaled by its plane; a plane that cannot scale
    gets a screen-sized buffer. Hot-plug: the kernel's uevents work everywhere; the board file's `display` hooks
    (optional) add `sink_id` (the screen's EDID identity read straight over DDC: catches a re-plug the kernel missed)
    and `redetect` (make the kernel read the screen again; sysfs status `off` + `detect` on the VRX Pro).

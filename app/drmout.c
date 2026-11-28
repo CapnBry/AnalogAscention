@@ -175,12 +175,43 @@ static int setcrtc(drmout_t *o, uint32_t fb, const struct drm_mode_modeinfo *m) 
     struct drm_mode_crtc sc = {.crtc_id = o->crtc, .fb_id = fb, .set_connectors_ptr = (uintptr_t)&o->conn, .count_connectors = 1, .mode = *m, .mode_valid = 1};
     return xioctl(o->fd, DRM_IOCTL_MODE_SETCRTC, &sc);
 }
+// The primary plane only shows the black primary buffer (the picture and the menu are planes of their own), yet it is
+// scanned out at the screen's size: 0.9 GB/s at 1440p60, 2 GB/s at 2160p60. Off after a modeset (o->primary_off):
+// the CRTC's background is black too. The plane is the one that scans our primary buffer.
+static void primary_plane_off(drmout_t *o) {
+    struct drm_set_client_cap cap = {.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1};
+    xioctl(o->fd, DRM_IOCTL_SET_CLIENT_CAP, &cap);
+    if (!o->pplane) {
+        struct drm_mode_get_plane_res pr = {0}; uint32_t planes[32];
+        if (xioctl(o->fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr) || pr.count_planes > 32) return;
+        pr.plane_id_ptr = (uintptr_t)planes;
+        if (xioctl(o->fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pr)) return;
+        for (uint32_t i = 0; i < pr.count_planes && !o->pplane; i++) {
+            struct drm_mode_get_plane gp = {.plane_id = planes[i]};
+            if (!xioctl(o->fd, DRM_IOCTL_MODE_GETPLANE, &gp) && gp.crtc_id == o->crtc && gp.fb_id == o->fb) o->pplane = planes[i];
+        }
+        if (!o->pplane) { fprintf(stderr, "drm: primary plane not found: left on\n"); o->primary_off = 0; return; }
+    }
+    struct drm_mode_set_plane sp = {.plane_id = o->pplane};
+    if (xioctl(o->fd, DRM_IOCTL_MODE_SETPLANE, &sp)) { fprintf(stderr, "drm: primary plane %u off: %s (left on)\n", o->pplane, strerror(errno)); o->primary_off = 0; }
+}
 int drmout_set_mode(drmout_t *o, const struct drm_mode_modeinfo *m) {
     if (!o->crtc) return -1;
     if (o->mode_set && drmout_same_timing(m, &o->mode)) return 0;
     const int resize = !o->fb || m->hdisplay != o->w || m->vdisplay != o->h;
     if (!resize) {
         if (setcrtc(o, o->fb, m)) { fprintf(stderr, "drm: mode %ux%u at %.3f Hz: %s\n", m->hdisplay, m->vdisplay, drmout_mode_mhz(m) / 1000.0, strerror(errno)); return -1; }
+    } else if (o->fb && m->hdisplay <= o->fbw && m->vdisplay <= o->fbh) {
+        // smaller than the primary buffer we have: that one is kept (black; the mode scans its top left). A new one
+        // for each size cost the receiver ~45 dropped blocks per change on the box (allocating and freeing ~10 MB).
+        if (o->plane) drmout_plane_off(o);                     // (the planes are placed for the old size: off for the change)
+        if (o->oplane) { struct drm_mode_set_plane sp = {.plane_id = o->oplane}; xioctl(o->fd, DRM_IOCTL_MODE_SETPLANE, &sp); }
+        if (setcrtc(o, o->fb, m)) {
+            fprintf(stderr, "drm: mode %ux%u at %.3f Hz: %s\n", m->hdisplay, m->vdisplay, drmout_mode_mhz(m) / 1000.0, strerror(errno));
+            if (o->mode_set && setcrtc(o, o->fb, &o->mode)) fprintf(stderr, "drm: and the mode before: %s\n", strerror(errno));
+            return -1;
+        }
+        o->w = m->hdisplay; o->h = m->vdisplay;
     } else {
         dbuf_t nb;
         if (dbuf_new(o, m->hdisplay, m->vdisplay, XR24, &nb)) { fprintf(stderr, "drm: no %ux%u buffer: %s\n", m->hdisplay, m->vdisplay, strerror(errno)); return -1; }
@@ -195,9 +226,10 @@ int drmout_set_mode(drmout_t *o, const struct drm_mode_modeinfo *m) {
         dbuf_t old = {o->fb, o->handle, o->pitch, o->size, o->px};
         dbuf_free(o, &old);
         o->fb = nb.fb; o->handle = nb.handle; o->pitch = nb.pitch; o->size = nb.size; o->px = nb.px;
-        o->w = m->hdisplay; o->h = m->vdisplay;
+        o->w = m->hdisplay; o->h = m->vdisplay; o->fbw = o->w; o->fbh = o->h;
     }
     o->mode = *m; o->mode_set = 1;
+    if (o->primary_off) primary_plane_off(o);
     fprintf(stderr, "drm: %ux%u at %.3f Hz (pixel clock %u kHz, %u x %u total) on %s\n", o->w, o->h, drmout_mode_mhz(m) / 1000.0, m->clock, m->htotal, m->vtotal, o->conn_name);
     return 0;
 }
@@ -216,7 +248,7 @@ void drmout_close(drmout_t *o) {
         int offered = 0;                                       // (only if the screen there now offers it)
         for (int i = 0; i < o->nmodes; i++) if (drmout_same_timing(&o->modes[i], &o->orig_mode)) offered = 1;
         dbuf_t t = {0}; uint32_t fb = o->fb;
-        if (offered && (o->orig_mode.hdisplay > o->w || o->orig_mode.vdisplay > o->h)) { if (dbuf_new(o, o->orig_mode.hdisplay, o->orig_mode.vdisplay, XR24, &t) == 0) fb = t.fb; else offered = 0; }
+        if (offered && (o->orig_mode.hdisplay > o->fbw || o->orig_mode.vdisplay > o->fbh)) { if (dbuf_new(o, o->orig_mode.hdisplay, o->orig_mode.vdisplay, XR24, &t) == 0) fb = t.fb; else offered = 0; }
         if (offered) {
             if (o->oplane) { struct drm_mode_set_plane sp = {.plane_id = o->oplane}; xioctl(o->fd, DRM_IOCTL_MODE_SETPLANE, &sp); }
             if (o->plane) drmout_plane_off(o);
@@ -393,15 +425,22 @@ static void menu_size(const drmout_t *o, int cap_w, int cap_h, int *w, int *h) {
 }
 static void osd_free(drmout_t *o) {
     for (int b = 0; b < 2; b++) { dbuf_t d = {o->ofb[b], o->ohandle[b], o->opitch, o->osize, o->opx[b]}; dbuf_free(o, &d); o->ofb[b] = o->ohandle[b] = 0; o->opx[b] = NULL; }
-    o->ow = o->oh = 0;
+    o->ow = o->oh = o->obw = o->obh = 0;
 }
+// menu buffers of w x h: the ones there if they are as large (cleared; the plane shows their top left w x h), else new
 static int osd_alloc(drmout_t *o, int w, int h) {
+    if (o->opx[0] && w <= o->obw && h <= o->obh) {
+        for (int b = 0; b < 2; b++) memset(o->opx[b], 0, o->osize);
+        o->ow = w; o->oh = h;
+        return 0;
+    }
+    osd_free(o);
     for (int b = 0; b < 2; b++) {
         dbuf_t d;
         if (dbuf_new(o, w, h, AR24, &d)) { osd_free(o); return -1; }
         o->ofb[b] = d.fb; o->ohandle[b] = d.handle; o->opitch = d.pitch; o->osize = d.size; o->opx[b] = d.px;
     }
-    o->ow = w; o->oh = h;
+    o->ow = w; o->oh = h; o->obw = w; o->obh = h;
     return 0;
 }
 static int osd_set(drmout_t *o, uint32_t plane, int b) {
@@ -413,7 +452,7 @@ static int osd_set(drmout_t *o, uint32_t plane, int b) {
 static int osd_fit(drmout_t *o, uint32_t plane, int cap_w, int cap_h) {
     int w, h; menu_size(o, cap_w, cap_h, &w, &h);
     for (int pass = 0; pass < 2; pass++) {
-        if ((w != o->ow || h != o->oh) && (osd_free(o), osd_alloc(o, w, h))) return -1;
+        if ((w != o->ow || h != o->oh) && osd_alloc(o, w, h)) return -1;
         if (osd_set(o, plane, 0) == 0) return 0;
         if (w == (int)o->w && h == (int)o->h) { fprintf(stderr, "drm: menu plane %u: %s\n", plane, strerror(errno)); return -1; }
         fprintf(stderr, "drm: menu plane %u does not take %dx%d scaled to %ux%u (%s): at the screen's size\n", plane, w, h, o->w, o->h, strerror(errno));

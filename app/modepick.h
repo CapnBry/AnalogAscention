@@ -15,6 +15,8 @@ typedef struct {
     int by_std;           // 1: the automatic rate is the one nearest the camera's; 0 (AA_MODE_BY_STD=0): the sink's
                           // preferred mode's, else the first listed of that size (the behaviour before the standard)
     int max_clock_khz;    // pixel clocks above this are not used (0: 594000, HDMI 2.0, the most this box's port does)
+    int auto_max_w, auto_max_h;   // the automatic choice takes no size above this (0 = no limit; the menu and -W/-H may):
+                                  // on the VRX Pro every commit at 3840x2160 lands a refresh late (measured 2026-11-28)
 } mp_ctx_t;
 
 int mp_mhz(const struct drm_mode_modeinfo *m);                         // refresh in millihertz

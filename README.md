@@ -7,11 +7,11 @@ NTSC colour, the picture on HDMI, the menu, recording) is software on the box's 
 box's normal HD mode: on [fpvOS](https://github.com/gehee/fpvOS) on a Caddx Ascent VRX Pro, switched in and out from
 the menu.
 
-Version 0.1.0, pre-release. Licence: GPL-3.0-or-later (`LICENSE`); third-party parts: `docs/THIRD_PARTY.md`.
+Version 0.1.0-beta1, a pre-release (tested on one unit). Licence: GPL-3.0-or-later (`LICENSE`); third-party parts: `docs/THIRD_PARTY.md`.
 
 ## Status
 
-On the one unit it was developed on (2026-11-27):
+On the one unit it was developed on (2026-11-28):
 
 | | State |
 |---|---|
@@ -24,8 +24,8 @@ On the one unit it was developed on (2026-11-27):
 | Antenna hold (SIGNAL > Antenna: A / B), NTSC / PAL override (CHANNEL > Standard) | work; at 1 m holding one antenna makes no measurable difference |
 | SYSTEM > Back to HD, `analogascention-ctl start` / `stop` | work (with an earlier version of the script; the current one is desk-tested, see below) |
 | SIGNAL > Display: LOWEST DELAY | works but opt-in: lower delay, a tear line wanders through the picture |
-| SIGNAL > Refresh Sync (holds the HDMI refresh in step with the camera) | opt-in. The previous implementation was measured with a camera (latency below); it has since been rewritten (`app/vlock.c`): the new one is written, simulated on the PC (`make apptest`), not yet run on a box |
-| Display mode chosen from the screen (native size at the camera's rate, else 1080p, else 720p), SIGNAL > Resolution / Refresh rate, changes at run time, hot-plug (also a re-plug the kernel missed), Refresh Sync in any mode (120 Hz in flip mode too) | written 2026-11-27, not yet run on a box (the box runs the previous build); tested on the PC only (`make apptest`) |
+| Refresh Sync (holds the HDMI refresh in step with the camera) | **experimental, off, not in the menu** (`AA_VSYNC_LOCK=1` turns it on for a run; `AA_VSYNC_LOCK_MENU=1` shows the menu row). In step in every mode tried on the box (2026-11-28, inside-the-box measurements), but on the one monitor it was looked at with (ASUS VG27AQ5A, which has variable refresh) it makes the picture and the menu flicker |
+| Display mode chosen from the screen (native size at the camera's rate, else 1080p, else 720p), SIGNAL > Resolution / Refresh rate, changes at run time, hot-plug (also a re-plug the kernel missed) | works on the box (2026-11-28, a 1440p monitor and the capture stick): the automatic choice, all 15 modes set from the menu at run time with the 10 s confirm / revert, CPU and dropped blocks the same at 720p and 1440p; re-plugging (slow and fast swaps monitor <-> capture stick both ways, the same screen out and in, the monitor off and on) works. Not tried: a start with no screen connected. 3840x2160 shows every picture a refresh late, so the automatic choice never takes it (the menu still offers it) |
 | Picture settings (brightness ... negative), aspect, front keys | wired; not recorded as checked on a screen; the keys only through the test hook |
 | Current `analogascention-ctl`, start-up mode (`S75analogascention`), `install-addon.sh` | untested on a box; 208 checks against a fake fpvOS pass |
 | Radio config made on the box from fpvOS's own at each start | untested on a box; same JSON as the tested one when made from fpvOS 2026.10.beta4's file |
@@ -122,9 +122,9 @@ The radio image's SHA-256 is `bec5f9a91733e9d144030eecc89690b725dd3d291e8c4304c3
 
 Measured **inside the box**: from the moment the radio sampled the last part of a picture line to the moment the
 display controller sends that line out of the HDMI port, from the receiver's own time stamps and the display's
-vblank times (`docs/LATENCY.md`), with the previous build's display path (1280x720 at 59.94 Hz, the previous
-display lock). The camera's delay before it and the screen's after it come on top; a glass-to-glass measurement
-has not been made yet.
+vblank times (`docs/LATENCY.md`), with the build of 2026-11-26 (1280x720 at 59.94 Hz, the previous display lock).
+The camera's delay before it and the screen's after it come on top; a glass-to-glass measurement has not been made
+yet. Refresh Sync, which gives the two lower figures below, is experimental and off by default (see Status).
 
 | Display (SIGNAL > Display, Refresh Sync) | Capture to HDMI out, with a camera |
 |---|---|
@@ -143,7 +143,8 @@ The receiver's own processing is about 2 ms of that; the rest is waiting for the
 - **PAL untested**, recording included.
 - **One unit tested.** Needs about three fast CPU cores: a box with a weaker host (the regular Ascent VRX, for
   example) is expected to be too slow.
-- Not yet shown with a real monitor: Refresh Sync; not yet pressed by hand: the front keys.
+- Refresh Sync flickers on the one monitor it was looked at with (experimental, off); the front keys have not yet
+  been pressed by hand.
 
 ## What is in here
 

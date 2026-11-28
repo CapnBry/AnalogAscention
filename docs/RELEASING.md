@@ -125,6 +125,10 @@ On the release page: the six assets; `analogascention.img`'s line in `SHA256SUMS
 
 ### 2.6 By hand (the same as the workflow)
 
+The first one, v0.1.0-beta1, was made this way, on the PC (WSL, Ubuntu 24.04, the same tools as the workflow's
+runner), so that the assets could be checked before anything was uploaded, rather than trusting a workflow that
+had never run. A version with a label (`0.1.0-beta1`) is a GitHub pre-release (`--prerelease`).
+
 ```sh
 V=$(cat VERSION)
 firmware/build.sh /tmp/o8030-release                       # radio image, checked

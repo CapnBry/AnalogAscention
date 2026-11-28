@@ -42,8 +42,8 @@ playback (linked against `librockchip_mpp.so.1`); without MPP it is built static
 
 ### Where the source comes from
 
-The package downloads two assets of the release `v0.1.0` of https://github.com/abdukir/AnalogAscention: the
-source (`analogascention-0.1.0.tar.gz`, made by `git archive`) and the radio image (`analogascention.img`; it is not
+The package downloads two assets of the release `v0.1.0-beta1` of https://github.com/abdukir/AnalogAscention: the
+source (`analogascention-0.1.0-beta1.tar.gz`, made by `git archive`) and the radio image (`analogascention.img`; it is not
 in git because it is built with Open8030's own RISC-V toolchain, see `firmware/README.md`), both checked against
 `analogascention.hash`. A later release changes the version line and the hash file only.
 
@@ -120,8 +120,8 @@ pulled cable leaves the old file rather than half a new one.
 
 ## 3. The launcher row in kestrel-gnd
 
-`kestrel-gnd-analog-receiver-row.patch` (one commit, against kestrel-gnd `e3abff56`, the commit fpvOS pins on
-2026-11-27; 39 added lines in four files; rebased from `3bd50d1`, where it had item id 17, which Link Profile has
+`kestrel-gnd-analog-receiver-row.patch` (one commit, against kestrel-gnd `73df162`, the commit fpvOS pins on
+2026-11-28; 39 added lines in four files; rebased from `3bd50d1`, where it had item id 17, which Link Profile has
 taken since: now 18) adds one action row, RADIO > Analog Receiver, right after VRX Radio Firmware, linked or not. The row is
 listed only when `/usr/sbin/analogascention-ctl` is installed (checked once per kestrel-gnd start). Enter runs
 
@@ -139,7 +139,7 @@ Where it goes: a pull request to kestrel-gnd (`PR-kestrel.md`), as fpvOS's rules
 fpvOS then takes it by moving its pin. For a test image before that: `git am` it in a kestrel-gnd checkout and
 build fpvOS with `KESTREL_OVERRIDE_SRCDIR` pointing there (`BOX-TESTS.md`).
 
-Checked: it applies to `e3abff56`, and the two changed source files compile (`g++ -std=c++17 -fsyntax-only -Wall`,
+Checked: it applies to `73df162`, and the two changed source files compile (`g++ -std=c++17 -fsyntax-only -Wall`,
 on a PC, without warnings from the new lines). Not checked: a build for the box, the row on screen, Enter on the
 box. If `analogascention-ctl start` fails before it touches HD (a missing file), kestrel-gnd keeps running and the
 row keeps saying STARTING; the reason is in what `analogascention-ctl start` prints when run by hand. The patch
