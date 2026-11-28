@@ -28,7 +28,7 @@ On the one unit it was developed on (2026-11-28):
 | Display mode chosen from the screen (native size at the camera's rate, else 1080p, else 720p), SIGNAL > Resolution / Refresh rate, changes at run time, hot-plug (also a re-plug the kernel missed) | works on the box (2026-11-28, a 1440p monitor and the capture stick): the automatic choice, all 15 modes set from the menu at run time with the 10 s confirm / revert, CPU and dropped blocks the same at 720p and 1440p; re-plugging (slow and fast swaps monitor <-> capture stick both ways, the same screen out and in, the monitor off and on) works. Not tried: a start with no screen connected. 3840x2160 shows every picture a refresh late, so the automatic choice never takes it (the menu still offers it) |
 | Picture settings (brightness ... negative), aspect, front keys | wired; not recorded as checked on a screen; the keys only through the test hook |
 | fpvOS image with the package and the menu row (fpvOS's main branch of 2026-11-28) | **booted on the box** (2026-11-28): HD menu up, RADIO > Analog Receiver listed and starting the analog mode, the picture locked; a start at boot through `S75analogascention` (Start-up: REMEMBER) once, analog picture 12.5 s after power. Not yet on this image: the HD link with an air unit, Back to HD, the row's DISARM FIRST / STOP RECORDING FIRST, the start-up mode across a power cut, the missing-image fallback, recording (`packaging/fpvos/BOX-TESTS.md` part B) |
-| Started from that menu row the receiver inherited the menu's real-time scheduling (SCHED_FIFO 10): one damaged picture each second | **fixed** in this version (the receiver and `analogascention-ctl` go back to normal scheduling; the kestrel-gnd row spawns with it); checked on the box with a start as the row makes it: 0 glitches in 120 s, 0 dropped fields |
+| Started from that menu row the receiver inherited the menu's real-time scheduling (SCHED_FIFO 10): one damaged picture each second | **fixed** in this version (the receiver and `analogascention-ctl` go back to normal scheduling; the kestrel-gnd row spawns with it); checked on the box with a start as the row makes it (0 glitches in 120 s, 0 dropped fields), and by eye on the image with the fix, started from the real menu row (2026-11-28): no damaged frame |
 | Current `analogascention-ctl`, start-up mode (`S75analogascention`), `install-addon.sh` | the start from the row and one start at boot on the box (above); the rest: 278 checks against a fake fpvOS |
 | Radio config made on the box from fpvOS's own at each start | works on the box (the image above: the analog picture locked with the config made from its `bb_config_gnd_open8030.json`) |
 | Buildroot package for fpvOS | builds (Buildroot 2025.11.3, inside fpvOS's tree), in the image above |
@@ -85,7 +85,16 @@ Every menu screen is also rendered, without a picture, by the menu library's tes
 
 ## Install (users, on fpvOS)
 
-From a release (once there is one): download `analogascention-VERSION-fpvos-addon.tar.gz`, copy it to the box and
+**To try it now (VRX Pro):** flash the temporary test image of the
+[v0.1.0-beta1 pre-release](https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta1),
+[`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta1.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta1/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta1.img.xz),
+as you would an fpvOS release ([fpvOS's install guide](https://github.com/gehee/fpvOS/blob/main/docs/INSTALL.md)),
+boot, then RADIO > Analog Receiver. It is fpvOS at `fe52988` (a development snapshot, not an fpvOS release) with
+this package and the menu row, built by this project, **not an official fpvOS build**; it goes once an fpvOS release
+has the feature. Booted on one VRX Pro with a clean analog picture from the menu row; the HD link with an air unit
+and the other items in the release notes are not confirmed on it.
+
+On an fpvOS card you already run, from a release: download `analogascention-VERSION-fpvos-addon.tar.gz`, copy it to the box and
 unpack it there, then:
 
 ```sh

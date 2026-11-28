@@ -40,10 +40,10 @@ has Back to HD.
 
 - Applies to `73df162`; both changed files compile on a PC (`g++ -std=c++17 -fsyntax-only -Wall`, no warning from
   the new lines), and kestrel-gnd builds with it for the VRX Pro inside a complete fpvOS image (Buildroot 2025.11.3).
-- On the box (one VRX Pro, 2026-11-28, that image without the scheduling change): the row is listed in RADIO and
-  Enter switches to the analog receiver. That is where the inherited SCHED_FIFO 10 showed; the change is checked on
-  the box with a start made the way the row makes it (no stall in 120 s), and builds, but this exact binary has not
-  been on a screen yet.
+- On the box (one VRX Pro, 2026-11-28): with an image without the scheduling change the row was listed in RADIO
+  and Enter switched to the analog receiver, and that is where the inherited SCHED_FIFO 10 showed. An image with
+  this commit was then flashed and booted on the same box: Enter on the row started the analog receiver with a
+  clean picture (no stall).
 - Not yet tried: DISARM FIRST, STOP RECORDING FIRST, and kestrel-gnd coming back after Back to HD on that image
   (AnalogAscention's `packaging/fpvos/BOX-TESTS.md` B4, B5, B7); I will report them here.
 

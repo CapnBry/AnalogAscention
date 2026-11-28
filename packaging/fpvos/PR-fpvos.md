@@ -82,7 +82,9 @@ On real hardware, one Caddx Ascent VRX Pro:
   real-time into the kernel's real-time limit (`sched: RT throttling activated`): a damaged picture once a
   second, 3 % of the fields dropped. The receiver and `analogascention-ctl` now put themselves back in the normal
   class, and the kestrel-gnd row spawns with ordinary scheduling. Checked on the box with a start made as the row
-  makes it: no glitch in 120 s, no dropped field.
+  makes it: no glitch in 120 s, no dropped field; then an image of this branch with the fix was flashed and
+  booted on the same box (2026-11-28), and the analog mode started from the row gave a clean picture (no damaged
+  frame).
 - Before, on fpvOS 2026.10.beta4 with the receiver installed by hand: the analog receiver itself with a real
   camera (NTSC colour, auto search, channel change, recording and playback, HDMI at 59.94 Hz without dropped
   fields; every display mode and re-plugging the screen), and switching HD -> analog -> HD with an earlier
