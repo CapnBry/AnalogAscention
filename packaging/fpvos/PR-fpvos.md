@@ -1,7 +1,7 @@
 # AnalogAscention: an analog 5.8 GHz receiver mode for the VRX Pro, as an optional package
 
-*Text for the fpvOS pull request (https://github.com/gehee/fpvOS), opened as a draft until the rest of the box
-tests below has run. Everything after the line is the pull request's text; `KESTREL_PR` is replaced by the kestrel-gnd
+*Text for the fpvOS pull request (https://github.com/gehee/fpvOS), opened as a draft until an image of the branch
+had been booted on a box (done 2026-11-28; now ready for review). Everything after the line is the pull request's text; `KESTREL_PR` is replaced by the kestrel-gnd
 pull request's address when it is opened.*
 
 ---
@@ -84,16 +84,16 @@ On real hardware, one Caddx Ascent VRX Pro:
   class, and the kestrel-gnd row spawns with ordinary scheduling. Checked on the box with a start made as the row
   makes it: no glitch in 120 s, no dropped field; then an image of this branch with the fix was flashed and
   booted on the same box (2026-11-28), and the analog mode started from the row gave a clean picture (no damaged
-  frame).
+  frame). On that image the owner also used HD with his air unit (the link works) and switched from HD to analog
+  and back to HD, both ways, without a problem.
 - Before, on fpvOS 2026.10.beta4 with the receiver installed by hand: the analog receiver itself with a real
   camera (NTSC colour, auto search, channel change, recording and playback, HDMI at 59.94 Hz without dropped
   fields; every display mode and re-plugging the screen), and switching HD -> analog -> HD with an earlier
   version of `analogascention-ctl`.
 
-**Not yet run on this image** (AnalogAscention's `packaging/fpvos/BOX-TESTS.md` part B; this stays a draft until
-it has): the HD link with an air unit; Back to HD from the receiver's menu; the row's DISARM FIRST and STOP
-RECORDING FIRST; the start-up mode across a power cut and an orderly reboot, and ALWAYS HD; the fallback to HD when
-the analog image is missing; recording, in HD and in analog mode.
+**Not yet run on this image** (AnalogAscention's `packaging/fpvos/BOX-TESTS.md` part B): the row's DISARM FIRST
+and STOP RECORDING FIRST; the start-up mode across a power cut and an orderly reboot, and ALWAYS HD; the fallback to
+HD when the analog image is missing; recording, in HD and in analog mode. I will report them here.
 
 Built and checked offline: the image's package files and modes, every library the receiver needs present,
 kestrel-gnd carrying the row, `S75analogascention` after `S60ar8030` and `S70kestrel`; the package alone (`make
