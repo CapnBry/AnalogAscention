@@ -1,4 +1,4 @@
-From c0f3f6bd6645367b709d8b949f8bf4271e9b3c7b Mon Sep 17 00:00:00 2001
+From 38e314b3a7cf9eb6b3e3bc69284d43ccb7c3a461 Mon Sep 17 00:00:00 2001
 From: abdukir <16440445+abdukir@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 18:11:10 +0300
 Subject: [PATCH] RADIO > Analog Receiver: AnalogAscention's analog 5.8 GHz
@@ -159,5 +159,5 @@ index 197e0ea..88c05b4 100644
              }
          }
 -- 
-2.43.0
+2.55.0.windows.3
 

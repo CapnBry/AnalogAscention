@@ -39,7 +39,7 @@ test card is made.
    clone (built in WSL: reachable from Windows as `\\wsl.localhost\<distribution>\<path to the clone>\output\...`):
    `fpvos-vrxpro-2026.11.beta1+g9c8285f5.img.xz` (63 MB compressed, 1.1 GB once written; built on 2026-11-28 from
    fpvOS `fe52988` with the `analogascention` branch, kestrel-gnd `73df162` with the row, and AnalogAscention
-   `ab13224` (0.1.0-beta1, with the scheduling fix); the name carries fpvOS's version, `2026.11.beta1+g9c8285f5`: it is a test image, not an fpvOS
+   `f7a9278` (0.1.0-beta1, with the scheduling fix); the name carries fpvOS's version, `2026.11.beta1+g9c8285f5`: it is a test image, not an fpvOS
    release). Copy it to a folder on the PC (Explorer, or PowerShell `Copy-Item`) and check it, in PowerShell:
 
    ```powershell
