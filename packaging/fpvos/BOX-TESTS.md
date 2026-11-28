@@ -23,7 +23,8 @@ a second SD card.
    ./build.sh                                           # about 30 GB of disk; output/ascent-vrx-pro/images/
    ```
 
-   (`OVERRIDE_SRCDIR` because no release exists yet; with one, the package downloads it and these two lines go.)
+   (The image of 2026-11-28 was built so, from the release commit. With the v0.1.0-beta1 release on GitHub the
+   package can download it instead: the `ANALOGASCENTION_OVERRIDE_SRCDIR` line and `firmware/build.sh` go.)
 3. Flash the image to the second card, on Windows, as in "The second card, on Windows" below. The owner's card is
    never in the PC's card reader while this happens.
 
@@ -103,6 +104,18 @@ happens on the TEST card; at the end the owner's card goes back in.
 | B12 | set Start-up: ALWAYS HD, go to analog, power cycle | comes up in HD |
 | B13 | REMEMBER, analog mode, then on ssh `mv /lib/firmware/analogascention.img /root/`; power cycle | comes up in HD; `/var/log/analogascention-boot.log` names the missing image; then `mv /root/analogascention.img /lib/firmware/` |
 | B14 | fpvOS's own functions after all this: HD link, DVR in HD, WiFi AP if used | as before |
+
+**The logs are in RAM**: fpvOS's `/var/log` is a link to `/tmp`, a tmpfs, so every power cycle or reboot clears
+them. Before each power cycle (after B8, B9, B13, and after anything unexpected) save them to the recordings
+partition, which a PC reads afterwards:
+
+```sh
+dmesg > /tmp/dmesg.txt; cp /root/boxtest.log /tmp/ 2>/dev/null
+cd /tmp && tar czf /media/dvr/aa-logs-$(date +%H%M%S).tar.gz $(ls *.log* *.txt)
+```
+
+They hold `analogascention.log` (+ `.prev`), `analogascention-boot.log`, `ar8030-boot.log`, `kestrel-gnd.log`
+(+ `.prev`, `.first`), the kernel log and `boxtest.log`.
 
 Afterwards: power off, TEST card out, the owner's card back in, power on: the owner's fpvOS as it was.
 
