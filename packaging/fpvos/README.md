@@ -47,9 +47,8 @@ source (`analogascention-0.1.0-beta1.tar.gz`, made by `git archive`) and the rad
 in git because it is built with Open8030's own RISC-V toolchain, see `firmware/README.md`), both checked against
 `analogascention.hash`. A later release changes the version line and the hash file only.
 
-Until that release exists (and the repository is public), the tarball has no hash yet: `analogascention.mk` lets it
-through (`BR_NO_CHECK_HASH_FOR`, removed at release, `docs/RELEASING.md`), and nothing can be downloaded. Build a
-local checkout instead:
+Both hashes are in `analogascention.hash` (the tarball's since the release, `docs/RELEASING.md` part 3). To build
+a local checkout instead of the release:
 
 ```sh
 cd /path/to/AnalogAscention && firmware/build.sh      # the radio image, into firmware/
@@ -93,7 +92,7 @@ only this package and what it depends on were built (`make analogascention`), no
 
 | Build | Result |
 |---|---|
-| fpvOS's `analogascention` branch (made by `fpvos-pr.sh` from fpvOS `35d3ab6`, 2026-11-27), with MPP, local checkout; and `make ascentvrxpro_defconfig` there | builds `libdrm`, `rockchip-mpp`, then the receiver: dynamic, `NEEDED librockchip_mpp.so.1`; the four files installed, no radio config |
+| fpvOS's `analogascention` branch (made by `fpvos-pr.sh` from fpvOS `fe52988`, 2026-11-28), with MPP, local checkout; and `make ascentvrxpro_defconfig` there | builds `libdrm`, `rockchip-mpp`, then the receiver: dynamic, `NEEDED librockchip_mpp.so.1`; the four files installed, no radio config |
 | in an external tree of its own, without MPP, local checkout (`ANALOGASCENTION_OVERRIDE_SRCDIR`) | builds; static aarch64 binary; the four files installed; image SHA-256 as built (`04095dd7...` then; the current image is `bec5f9a9...`, see the download row) |
 | in its own external tree next to fpvOS's (for `rockchip-mpp`), with MPP | as the first row; built with `-DAA_DVR -I.../staging/usr/include/rockchip` |
 | download (a local web server standing in for the release: both assets fetched from `ANALOGASCENTION_SITE`) | the image's hash is checked (`analogascention.img: OK`), the tarball is let through; builds and installs as above; licence files hashed by `legal-info` |

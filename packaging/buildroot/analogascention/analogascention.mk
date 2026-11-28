@@ -20,9 +20,6 @@ ANALOGASCENTION_VERSION ?= 0.1.0-beta1
 ANALOGASCENTION_SITE ?= https://github.com/abdukir/AnalogAscention/releases/download/v$(ANALOGASCENTION_VERSION)
 ANALOGASCENTION_LICENSE = GPL-3.0-or-later, GPL-2.0-or-later (radio link client), OFL-1.1 (font), MIT or Public Domain (stb_truetype)
 ANALOGASCENTION_LICENSE_FILES = LICENSE ui/font/OFL-ChakraPetch.txt ui/third_party/LICENSE-stb.txt
-# Until the v$(ANALOGASCENTION_VERSION) release exists there is no tarball to
-# hash: this line goes when its hash is in analogascention.hash.
-BR_NO_CHECK_HASH_FOR += $(ANALOGASCENTION_SOURCE)
 
 ifeq ($(ANALOGASCENTION_OVERRIDE_SRCDIR),)
 # from ANALOGASCENTION_SITE, next to the source

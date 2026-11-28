@@ -36,14 +36,14 @@ test card is made.
    out and put it in its case, marked "OWN"). It is not put into the PC's reader at any point of this procedure.
 2. **The image file.** The build leaves it in its output directory, `output/ascent-vrx-pro/images/` of the fpvOS
    clone (built in WSL: reachable from Windows as `\\wsl.localhost\<distribution>\<path to the clone>\output\...`):
-   `fpvos-vrxpro-2026.11.beta1+g7ebe44a3.img.xz` (63 MB compressed, 1.1 GB once written; built on 2026-11-27 from
-   fpvOS `35d3ab6` with the `analogascention` branch, kestrel-gnd `e3abff56` with the row, and AnalogAscention
-   `7d22f94`; the name carries fpvOS's version, `2026.11.beta1+g7ebe44a3`: it is a test image, not an fpvOS
+   `fpvos-vrxpro-2026.11.beta1+gf996ea46.img.xz` (63 MB compressed, 1.1 GB once written; built on 2026-11-28 from
+   fpvOS `fe52988` with the `analogascention` branch, kestrel-gnd `73df162` with the row, and AnalogAscention
+   `cb45c63` (0.1.0-beta1); the name carries fpvOS's version, `2026.11.beta1+gf996ea46`: it is a test image, not an fpvOS
    release). Copy it to a folder on the PC (Explorer, or PowerShell `Copy-Item`) and check it, in PowerShell:
 
    ```powershell
-   Get-FileHash .\fpvos-vrxpro-2026.11.beta1+g7ebe44a3.img.xz -Algorithm SHA256
-   # must be 8fafc432b74a00bb80ff1502da2417cfb92cd60b5ee69294602d89d4c8882abd
+   Get-FileHash .\fpvos-vrxpro-2026.11.beta1+gf996ea46.img.xz -Algorithm SHA256
+   # must be 841a522a488d7ab7a2a2437a01f0e7ffd8eb54036191455021bc61c8e652786a
    ```
 
 3. **Only the test card in the reader.** No other SD card, no USB stick plugged in. Insert the new card (2 GB or

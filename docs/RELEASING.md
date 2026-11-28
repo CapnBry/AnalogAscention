@@ -6,8 +6,8 @@ runs them by itself (the release workflow is off until it is turned on, see 2.4)
 
 ## 1. First publication
 
-The repository's home: https://github.com/abdukir/AnalogAscention, private at first. On 2026-11-27 the first
-commit was made locally (steps 1 to 3); creating the repository and pushing (step 4) is the owner's.
+The repository's home: https://github.com/abdukir/AnalogAscention, public. The first commit was made on 2026-11-27;
+the first release, v0.1.0-beta1 (a pre-release), on 2026-11-28, with its assets built by hand (2.6).
 
 1. **Identity.** Commits carry the author's name and e-mail. Set them for this repository only, so that the
    global identity of the PC does not end up in the history; GitHub's no-reply address (Settings > Emails) keeps
@@ -148,13 +148,13 @@ gh release create v$V --draft --title "AnalogAscention $V" --notes-file notes.md
    (`sha256  <hash>  analogascention-X.Y.Z.tar.gz`), and the three lines from "Until the v..." to
    `BR_NO_CHECK_HASH_FOR` out of `analogascention.mk`. Check it in Buildroot (`make analogascention-dirclean
    analogascention-source` with the package, no `OVERRIDE_SRCDIR`): both downloads say `OK`. Commit:
-   `git commit -am "Buildroot package: the X.Y.Z tarball's hash"`.
+   `git commit -am "Buildroot package: the X.Y.Z tarball's hash"`. (For 0.1.0-beta1 this was done before the push:
+   the assets were built on the PC from the tagged commit, so the hash was known; the tag stays on the release commit.)
 2. **fpvOS** (once the repository is public): a fork of https://github.com/gehee/fpvOS, then
    `packaging/fpvos/fpvos-pr.sh /path/to/the/fork` makes the branch (two commits, from this repository's package
    files); push it to the fork and open the pull request with `packaging/fpvos/PR-fpvos.md` as its text.
 3. **kestrel-gnd:** the launcher row is its own pull request to https://github.com/gehee/kestrel-gnd
    (`packaging/fpvos/PR-kestrel.md`; the commit is `packaging/fpvos/kestrel-gnd-analog-receiver-row.patch`, made
-   with `git format-patch`: on a branch of a fork, `git am` it, then `git commit --amend --no-edit --reset-author`, as
-   it carries a placeholder author). fpvOS takes it by moving its kestrel pin.
+   with `git format-patch`: on a branch of a fork, `git am` it). fpvOS takes it by moving its kestrel pin.
 4. A later release: the version line and the hash file of the fpvOS package change, nothing else
    (`fpvos-pr.sh` again, or the two lines by hand).
