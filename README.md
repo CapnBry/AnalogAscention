@@ -85,15 +85,14 @@ Every menu screen is also rendered, without a picture, by the menu library's tes
 
 ## Install (users, on fpvOS)
 
-**To try it now (VRX Pro):** flash the temporary test image of the
-[v0.1.0-beta1 pre-release](https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta1),
-[`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta1.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta1/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta1.img.xz),
+**To try it now (VRX Pro):** flash the test image of the
+[v0.1.0-beta2 pre-release](https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta2),
+[`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta2.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta2/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta2.img.xz),
 as you would an fpvOS release ([fpvOS's install guide](https://github.com/gehee/fpvOS/blob/main/docs/INSTALL.md)),
 boot, then RADIO > Analog Receiver. It is fpvOS at `fe52988` (a development snapshot, not an fpvOS release) with
 this package and the menu row, built by this project, **not an official fpvOS build**; it goes once an fpvOS release
-has the feature. On one VRX Pro: HD with an air unit, analog from the menu row with a clean picture, and Back to HD
-from the receiver's menu work (a few seconds each way); the row's refusals, the start-up mode across a power cut and recording are not yet
-confirmed on it.
+has the feature. Its tested state and known issues are in the release notes. Something wrong in analog mode:
+SYSTEM > Diagnostic capture, then attach the `.zip` from the card to an issue.
 
 On an fpvOS card you already run, from a release: download `analogascention-VERSION-fpvos-addon.tar.gz`, copy it to the box and
 unpack it there, then:
