@@ -289,6 +289,10 @@ static void colour_setup(const drmout_t *o) {
     set_prop(o, o->plane, DRM_MODE_OBJECT_PLANE, "COLOR_ENCODING", c && !strcmp(c, "709") ? 1 : 0);
     set_prop(o, o->plane, DRM_MODE_OBJECT_PLANE, "COLOR_RANGE", r && !strcmp(r, "limited") ? 0 : 1);
     if (q) set_prop(o, o->conn, DRM_MODE_OBJECT_CONNECTOR, "quant_range", !strcmp(q, "limit") ? 1 : !strcmp(q, "full") ? 2 : 0);
+    // The picture settings are the decoder's (aa_set_picture); the connector's own controls go to neutral, since a
+    // value set by version 0.1.0 (which used them) stays in the kernel across a restart. (Absent on other boards: fine.)
+    static const char *const bcsh[4] = {"brightness", "contrast", "saturation", "hue"};
+    for (int i = 0; i < 4; i++) set_prop(o, o->conn, DRM_MODE_OBJECT_CONNECTOR, bcsh[i], 50);
 }
 // Where the picture goes on the screen, from the mode in use (square pixels): analog video is 4:3, so it gets the
 // largest 4:3 rectangle, centred (on a 1280 x 720 output: 960 x 720 with black bars left and right; 2560 x 1440: 1920

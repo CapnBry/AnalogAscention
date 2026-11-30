@@ -208,6 +208,17 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
         // against more than 21 IRE over white) are then still two-valued. Around the sync pulse and in the
         // vertical interval: 56 IRE below blanking .. 58 IRE above the tip, which is always single-valued.
         pl->ylo[0] = (float)(d->Sc - d->k3_lo * G); pl->yhi[0] = (float)(d->Sc - d->k3_hi * G);
+        {   // OSD lettering (field report 2026-11-29, ARDSP_OSDFIX, 1 = on, the default; 0 = as before): levels for the
+            // two-candidate rule in pass 3b. 20 IRE below blanking, and 80 IRE (white side). Only above a C/N of
+            // ARDSP_OSDFIX_CN dB (12; the plan's envelope-ripple estimate): far below it, noise dips taken for strokes
+            // made more white specks (synthetic, 9 dB estimated: 1.3 -> 1.6 % of the pixels).
+            static int osdfix = -1; static float rip_max = 0;
+            if (osdfix < 0) {
+                osdfix = getenv("ARDSP_OSDFIX") ? atoi(getenv("ARDSP_OSDFIX")) != 0 : 1;
+                rip_max = (float)pow(10.0, -((getenv("ARDSP_OSDFIX_CN") ? atof(getenv("ARDSP_OSDFIX_CN")) : 12.0) + 3.0) / 20.0);
+            }
+            pl->osdfix = osdfix && !(d->ripple > rip_max); pl->osd_b20 = (float)(d->Sc - 0.5 * G); pl->osd_w30 = (float)(d->Sc - 3.0 * G);
+        }
         pl->ylo[1] = (float)(d->Sc - (2.4 - d->yup) * G); pl->yhi[1] = (float)(d->Sc + (1.45 + d->yup) * G);
         pl->ylo[2] = pl->f_lo; pl->yhi[2] = pl->f_hi;
         // Only with a fresh vertical anchor (its pulses were seen in the last ~15 fields): with a stale one the
@@ -1080,10 +1091,22 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
                 // the edge's overshoot, and an overshoot lies beyond the level the edge goes TO. Going by distance
                 // alone, the black outline -> white stroke edges of OSD lettering came out even (over white by 31 IRE
                 // against beyond black by 23) and noise decided: pieces of the strokes went black ("chopped" digits).
+                // OSDFIX (field report 2026-11-29; synthetic OSD at 125 - 160 IRE, deviation 2.0 - 2.2 MHz / 40 IRE:
+                // the thin strokes of a high OSD white flickered black): in the picture zone, a candidate 20+ IRE
+                // below blanking is only an overshoot next to white; with neither neighbour whiter than 80 IRE nor
+                // itself 20+ IRE below blanking, and not on a porch (3.2 us after / 0.8 us before a sync zone, where
+                // the sync's own edge strays in), the whiter candidate is kept.
+                const int ofx = pl->osdfix && zn[q] == 0;
+                if (ofx && alt > pl->osd_b20 && lo > pl->osd_w30 && hi < pl->osd_b20) {
+                    const float tq = tm[q]; int porch = 0;
+                    for (int k = 0; k < nsz && !porch; k++) porch = (tq >= zt1[k] && tq - zt1[k] < 1280.0f) || (tq <= zt0[k] && zt0[k] - tq < 320.0f);
+                    if (!porch) continue;
+                }
                 if (edgedir && h0 && h1 && d0 > 0 && d1 > 0) {
                     const float dir = r1 - r0;
-                    if (dir < -0.8f * Gp && d0 < 1.6f * Gp) continue;                       // towards white: beyond white
-                    if (dir > 0.8f * Gp && d1 < 1.6f * Gp) { f1[W_(q)] = alt; continue; }   // towards black: beyond black
+                    // (OSDFIX, picture zone: the overshoot candidate only when it is at most twice as far as the other)
+                    if (dir < -0.8f * Gp && d0 < 1.6f * Gp && (!ofx || d0 <= 2.0f * d1)) continue;                       // towards white: beyond white
+                    if (dir > 0.8f * Gp && d1 < 1.6f * Gp && (!ofx || d1 <= 2.0f * d0)) { f1[W_(q)] = alt; continue; }   // towards black: beyond black
                 }
                 if (d1 < d0) f1[W_(q)] = alt;
             }

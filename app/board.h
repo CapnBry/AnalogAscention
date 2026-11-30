@@ -43,6 +43,8 @@ typedef struct {
     const char *radio_image;         /* name shown on the menu's INFO rows */
     const aa_frame_length_t *frame_length;   /* display frame length control, or NULL */
     const aa_display_hooks_t *display;       /* display identity / re-detect, or NULL */
+    int auto_max_w, auto_max_h;      /* the automatic display mode takes no size above this (0 = the application's own
+                                        limit, 2560x1600); the menu and -W / -H still offer every mode */
     const char *audio_dev;           /* the HDMI output's PCM playback device (kernel PCM, e.g. /dev/snd/pcmC0D0p), fed
                                         silence (app/audio.c); NULL = none */
 } aa_board_t;

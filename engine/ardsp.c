@@ -48,6 +48,13 @@ struct ardsp {
     uint8_t fieldc[ARDSP_MAX_FIELD_LINES][ARDSP_COLS];   // 360 (Cb, Cr) pairs per row
     int16_t fcs[ARDSP_MAX_FIELD_LINES][ARDSP_COLS / 2];  // running chroma per 4-pixel cell (U, V), 1/16 level
     int colour, vsign; float sat, core, hue_c, hue_s, bur_re, bur_im, bur_amp; double burst_us;
+    // picture (ardsp_set_picture): asked for by any thread, taken over by the tracker at its next line (pic_apply)
+    ardsp_picture_t pic, pic_req; volatile int pic_gen_req; int pic_gen, pic_pal, legacy, knee_kn;
+    double black_ire_legacy, hue_legacy, black_g, span_g, setup_ire; float sat_legacy, cg_u, cg_v; double hue_user, burst_cal, wknee; int clut_std;
+    // the standard decode's burst lock (burst_lock): loop phase (rad), turn per line, amplitude (projection on the
+    // loop), line of the last burst, the line before's burst; burst window (us after the line start) and its envelope
+    int bl_on, pal_sw, benv_n; double bl_ph, bl_om; float bl_A; uint64_t bl_line; float bl_prev_re, bl_prev_im; uint64_t bl_prev_line;
+    float bw0, bw1, benv[20];
     // stats / options
     uint64_t s_samples, s_lines, s_hsync, s_coast, s_broad, s_hlost, s_vresync, s_vshift; int last_field_lines;
     int dbg, fullline; FILE *lf; double hofs, gain, black_ire, pgain; float last_corr, last_vfrac; int last_found;
@@ -56,6 +63,7 @@ struct ardsp {
     int vsmooth;                                 // v3 front end: light smoothing of the video path
     float dci, dcq, dcx[2][2], iq_a, iq_b; double iq_r, iq_x; int iqbal; int dc_off; double hic;      // hic: relative extra length of every 16th sample interval                  // running I/Q DC offset (removed before the discriminator)
     ardsp_field_cb fcb; ardsp_line_cb lcb; void *user;
+    int8_t tnr8[256];                 // tnr[] for differences -128 .. 127 (index + 128), for the NEON line loop
 };
 
 static inline int64_t prof_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
@@ -114,6 +122,151 @@ static inline int32_t atan2_u(float y, float x) {
     return (int32_t)(r * (32768.0f / 3.14159274f));
 }
 
+// ---------------------------------------------------------------- picture settings and the colour reference
+// The picture settings in force (ardsp_set_picture): the luma curve knee[] (from the line's linear value, 0 = black and
+// 255 = white, to the output byte; knee_inv[] is its inverse for the colour table), the black level and the white in
+// sync heights, the colour gains and the hue. Run by the tracker when a new setting came in or the standard changed
+// (and once at the start). LEGACY with no adjustments gives exactly the tables and numbers of version 0.1.0.
+static void pic_apply(ardsp_t *d) {
+    const ardsp_picture_t *p = &d->pic;
+    const int legacy = p->mode == ARDSP_PIC_LEGACY;
+#define CLAMP_(v, lo, hi) ((v) < (lo) ? (lo) : (v) > (hi) ? (hi) : (v))
+    const int ub = CLAMP_(p->brightness, -30, 30), uc = CLAMP_(p->contrast, 50, 150), us_ = CLAMP_(p->saturation, 0, 200);
+    const int uh = CLAMP_(p->hue, -30, 30), ug = CLAMP_(p->gamma, -5, 5), hl = CLAMP_(p->highlights, 0, 2);
+#undef CLAMP_
+    const int neutral_y = !ub && uc == 100 && !ug, neutral_c = us_ == 100 && uc == 100;
+    const double con = uc / 100.0, sat = us_ / 100.0, ge = pow(2.0, -ug / 10.0);
+    d->legacy = legacy;
+    // Luma table: y = the line's linear value, 0 = black, 255 = white (100 IRE / 700 mV), up to 383 (150 %).
+    // Highlights. The standard puts white at 100 IRE; FPV signals go above it: cameras' highlights at 105 - 110 IRE,
+    // the flight controller's OSD lettering at 120 IRE (its chip's brightest white level; 120 - 121 IRE measured on the
+    // recordings). Cut at 100 IRE all of that is one white; so by default the curve is straight up to K and then rolls
+    // off towards 255 (K + (255 - K)(1 - e^-((y - K) / (255 - K))), the slope continuous at K), with K = 255 - 10 e =
+    // 227.8 (89 IRE with setup): 100 IRE at 245, 110 IRE at 251, 120 IRE at 254 - white close to the top, the
+    // super-whites still apart, as studio coding keeps headroom above 100 IRE. 0: straight, cut at 100 IRE; 2: K = 180,
+    // 100 IRE at 227. ARDSP_WKNEE sets K by hand. LEGACY: 0.1.0's knee (from 160, ARDSP_KNEE).
+    // Then gamma (y^(2^(-g/10)) between black and white), contrast (a gain around black) and brightness (an offset).
+    static const double kk[3] = {255.0, 255.0 - 10.0 * 2.718281828459045, 180.0};
+    const double wk = d->wknee > 0 ? d->wknee : kk[hl];
+    for (int y = 0; y < 384; y++) {
+        double o = legacy ? (d->knee_kn && y > 160 ? 160.0 + 75.0 * tanh((y - 160) / 75.0) : (double)y)
+                          : y <= wk || wk >= 255 ? (double)y : wk + (255.0 - wk) * (1.0 - exp(-(y - wk) / (255.0 - wk)));
+        if (legacy && neutral_y) { d->knee[y] = (uint8_t)(o > 255 ? 255 : o + 0.5); continue; }   // (exactly 0.1.0's table)
+        if (ug) o = 255.0 * pow((o > 255 ? 255 : o) / 255.0, ge);
+        o = o * con + ub;
+        d->knee[y] = (uint8_t)(o < 0 ? 0 : o > 255 ? 255 : o + 0.5);
+    }
+    for (int o = 0, y = 0; o < 256; o++) { while (y < 383 && d->knee[y] < o) y++; d->knee_inv[o] = (uint8_t)(y > 255 ? 255 : y); }
+    d->clut_k8 = 0;                                              // (the colour table, if used, is made again for the new curve)
+    // black and white. Sync = 40 IRE (NTSC) / 300 mV (PAL); white is 100 IRE / 700 mV above blanking, so 2.5 / 2.33 sync
+    // heights; black is blanking plus the setup (NTSC-M: 7.5 IRE, SMPTE 170M; NTSC-J and PAL: none), and the luma
+    // between black and white is spread over 0..255 (full range, as the display plane is set up)
+    const double wg = d->pal ? 7.0 / 3.0 : 2.5;
+    const double setup = p->setup < 0 ? (d->pal ? 0.0 : 7.5) : p->setup / 10.0;
+    if (legacy) { d->black_ire = d->black_ire_legacy; d->setup_ire = d->black_ire_legacy; }
+    else { d->black_g = setup / 100.0 * wg; d->span_g = wg - d->black_g; d->setup_ire = setup; }
+    // colour
+    if (legacy) {
+        d->sat = neutral_c ? d->sat_legacy : (float)(d->sat_legacy * sat * con);
+        const double hue = (d->hue_legacy + uh) * M_PI / 180; d->hue_c = (float)cos(hue); d->hue_s = (float)sin(hue);
+    } else {
+        // chroma / burst times the burst's amplitude in % of white (20 IRE; 150 of 700 mV) is U and V in % of white
+        // (scaled like the luma when there is setup: SMPTE 170M scales the whole signal above it by 0.925, not the
+        // burst); then Cb = (B - Y) / 1.772 and Cr = (R - Y) / 1.402 at 255 per 100 %, with U = 0.492111 (B - Y),
+        // V = 0.877283 (R - Y). The burst is -U: hence the signs.
+        const double bp = d->pal ? 150.0 / 7.0 : 20.0, cg = bp * 255.0 / (100.0 - setup) * sat * con;
+        d->cg_u = (float)(-cg / (1.772 * 0.492111)); d->cg_v = (float)(-cg / (1.402 * 0.877283));
+        // (PAL: phase errors cancel between the lines, they only cost a little saturation: no hue, no calibration)
+        d->hue_user = d->pal ? 0.0 : (uh + d->burst_cal) * M_PI / 180;
+    }
+}
+
+// The standard decode's colour reference for this line (a = line start, us = samples per microsecond). The burst is
+// measured on its plateau (the window follows the burst's envelope, learnt from the signal) and followed by a
+// second-order loop: phase and the turn per line. Against the receiver's clock the camera's subcarrier is never
+// exactly 3.579545 MHz (two crystals, some ppm each: 20 ppm turns the burst by 1.6 degrees a line), and a plain mean over
+// lines, as LEGACY has it, lags behind such a turning burst (40 - 70 degrees with the camera of the recordings, its
+// length cut to 0.45 - 0.6). The loop has no lag for any steady turn. Amplitude: the bursts projected on the loop's
+// phase, averaged (automatic colour control). PAL: the burst lies 45 degrees to one side of -U or the other (the V
+// switch): the side gives the line's switch, the loop follows the axis. Returns 1 when the line can have colour, with
+// the reference's phasor scaled by 1 / amplitude in *kr, *ki (hue applied), as the LEGACY path makes them, for the
+// picture's middle (pic_mid_us after the line start), and in *dk the turn over a quarter of the picture (pic_w_us wide).
+static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_mid_us, double pic_w_us, float *kr, float *ki, float *dk) {
+    double sr = 0, si = 0; int bc = 0;
+    // (no burst taken for 600 lines although the loop had one: the learnt window may be the cause - back to the
+    // default window, from which the envelope is learnt again)
+    if (d->bl_on && d->s_lines - d->bl_line > 600 && (d->bw0 != 5.75f || d->bw1 != 7.1f)) { d->bw0 = 5.75f; d->bw1 = 7.1f; d->benv_n = 0; }
+    for (int64_t k = a + (int64_t)(d->bw0 * us), ke = a + (int64_t)(d->bw1 * us); k < ke; k++) {
+        const int r = R(k); if (d->rb[r].ok) { sr += d->rb[r].cu; si += d->rb[r].cv; bc++; }
+    }
+    const uint64_t n = d->s_lines;
+    if (bc >= 6 && synced) {
+        const float br = (float)(sr / bc), bi = (float)(si / bc), am = sqrtf(br * br + bi * bi);
+        if (am > 0.5f * d->bur_amp || d->bur_amp < 0.02f) {                // a line with a burst (not the vertical interval)
+            const double ph = atan2(bi, br), gap = (double)(n - d->bl_line);
+            double e = 0;
+            if (!d->bl_on || gap > 60) {                                    // (re)start the loop on this burst
+                d->bl_ph = ph; d->bl_om = 0; d->bl_A = am; d->bl_on = 1; d->pal_sw = 1;
+                if (d->pal && n - d->bl_prev_line == 1) d->bl_ph = atan2(bi + d->bl_prev_im, br + d->bl_prev_re);   // (PAL: between two lines' bursts)
+            } else {
+                const double pred = d->bl_ph + d->bl_om * gap;
+                e = remainder(ph - pred, 2 * M_PI);
+                if (d->pal) { d->pal_sw = e > 0 ? -1 : 1; e += d->pal_sw * (M_PI / 4); }   // (burst at -45 deg: V not inverted)
+                // gains: phase 0.06 a line (as the 0.1.0 mean), turn critically damped; noise of 5 degrees a line in the
+                // recordings leaves about 1 degree on the reference
+                d->bl_ph = remainder(pred + 0.06 * e, 2 * M_PI); d->bl_om += 0.0009 * e;
+                d->bl_A += 0.06f * ((float)(am * cos(e)) - d->bl_A);
+            }
+            d->bl_line = n;
+            // the burst's envelope, every fourth burst line: each 0.25 us from 4.5 us projected on this line's burst,
+            // averaged; every 64th time the window is set to the plateau: between the half-amplitude points, less 0.65 us
+            // on each side (the workers' colour box is 1.04 us wide, and the burst has a rise time of its own)
+            if ((n & 3) == 0) {
+                const float ur = br / am, ui = bi / am;
+                for (int j = 0; j < 20; j++) {
+                    float s = 0; int c = 0;
+                    for (int64_t k = a + (int64_t)((4.5 + 0.25 * j) * us), ke = a + (int64_t)((4.75 + 0.25 * j) * us); k < ke; k++) {
+                        const ardsp_smp_t *q = &d->rb[R(k)]; if (q->ok) { s += q->cu * ur + q->cv * ui; c++; }
+                    }
+                    if (c) d->benv[j] += (s / (float)c - d->benv[j]) * (1.0f / 32);
+                }
+                if (++d->benv_n % 64 == 0 && d->benv_n >= 256) {
+                    int jm = 0; for (int j = 1; j < 20; j++) if (d->benv[j] > d->benv[jm]) jm = j;
+                    const float pk = d->benv[jm], h = 0.5f * pk;
+                    int lo = jm, hi = jm;
+                    while (lo > 0 && d->benv[lo - 1] > h) lo--;
+                    while (hi < 19 && d->benv[hi + 1] > h) hi++;
+                    if (pk > 0.3f * d->bl_A && lo > 0 && hi < 19) {
+                        // (bin j covers 4.5 + 0.25 j .. + 0.25: its centre 4.625 + 0.25 j; the crossing interpolated)
+                        const float t0 = 4.625f + 0.25f * (lo - 1) + 0.25f * (h - d->benv[lo - 1]) / (d->benv[lo] - d->benv[lo - 1]);
+                        const float t1 = 4.625f + 0.25f * hi + 0.25f * (d->benv[hi] - h) / (d->benv[hi] - d->benv[hi + 1]);
+                        float w0 = t0 + 0.65f, w1 = t1 - 0.65f;
+                        // (at least 1 us: the measurement below needs 6 valid samples, 8.4 to the us. A 0.5 us window
+                        // held 4 at most: no burst line was ever accepted again, the envelope that set it was never
+                        // measured again, and the colour killer kept the picture black and white for good - seen on the
+                        // box, 2026-11-30, the window learnt at 6.00 .. 6.50 us within the first second)
+                        if (w1 - w0 < 1.0f) { const float m = 0.5f * (t0 + t1); w0 = m - 0.5f; w1 = m + 0.5f; }
+                        if (w0 > 4.8f && w1 < 9.0f) { d->bw0 = w0; d->bw1 = w1; }
+                    }
+                }
+            }
+        }
+        d->bl_prev_re = br; d->bl_prev_im = bi; d->bl_prev_line = n;
+        d->bur_amp += 0.06f * (am - d->bur_amp);
+        d->bur_re = d->bl_A * (float)cos(d->bl_ph); d->bur_im = d->bl_A * (float)sin(d->bl_ph);   // (for the statistics)
+    }
+    // colour killer: a burst followed for a while (within the last 60 lines) whose projection on the loop is at least
+    // half its length (on noise, or a black-and-white camera, the projection averages out)
+    if (!d->bl_on || n - d->bl_line > 60 || d->bur_amp < 0.04f || d->bl_A < 0.5f * d->bur_amp) return 0;
+    // the chroma of a cell is the mean of this line and the line before (half a line's turn back), at the picture's
+    // middle (the turn from the burst to there): the reference is turned the same way
+    const double L = d->line_len / us, tb = 0.5 * (d->bw0 + d->bw1);
+    const double phu = d->bl_ph + d->bl_om * ((pic_mid_us - tb) / L - 0.5) - d->hue_user;
+    *kr = (float)(cos(phu) / d->bl_A); *ki = (float)(sin(phu) / d->bl_A);
+    *dk = (float)(d->bl_om * 0.25 * pic_w_us / L);                    // (the turn over a quarter of the picture's width)
+    return 1;
+}
+
 ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user) {
     ardsp_t *d = calloc(1, sizeof *d);
     if (!d) return NULL;
@@ -130,15 +283,11 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->nozone = getenv("ARDSP_NOZONE") != NULL;
     d->linedbg = getenv("ARDSP_LINEDBG") != NULL;
     d->blankstale = getenv("ARDSP_BLANKSTALE") != NULL;
-    // Highlights: straight up to 160, then a soft knee (white, 250, comes out near 222; 150 IRE near 232), as the
-    // reference receiver shows them. ARDSP_KNEE=0: straight, clipped at 255.
+    // Highlights of the LEGACY look: straight up to 160, then a soft knee (white, 250, comes out near 222; 150 IRE
+    // near 232), as the reference receiver showed them. ARDSP_KNEE=0: straight, clipped at 255. (The curve itself is
+    // made by pic_apply.)
     {
-        const int kn = getenv("ARDSP_KNEE") ? atoi(getenv("ARDSP_KNEE")) : 1;
-        for (int y = 0; y < 384; y++) {
-            double o = !kn ? (double)y : y <= 160 ? (double)y : 160.0 + 75.0 * tanh((y - 160) / 75.0);
-            d->knee[y] = (uint8_t)(o > 255 ? 255 : o + 0.5);
-        }
-        for (int o = 0, y = 0; o < 256; o++) { while (y < 383 && d->knee[y] < o) y++; d->knee_inv[o] = (uint8_t)(y > 255 ? 255 : y); }
+        d->knee_kn = getenv("ARDSP_KNEE") ? atoi(getenv("ARDSP_KNEE")) : 1;
         d->clut_on = getenv("ARDSP_NOCLUT") == NULL; d->clut_k8 = 0;
         // Noise reduction over time, as every capture device does it: where a pixel differs little from what the
         // field before showed there (both fields hold the same picture rows), it moves only part of the way; from
@@ -155,6 +304,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
                 if (df != 0 && oi == 0) oi = df < 0 ? -1 : 1;                    // always creep towards the new value
                 d->tnr[i] = (int16_t)(a > 127 ? df : oi < -128 ? -128 : oi > 127 ? 127 : oi);   // (past +-127: all of it, no test in the pixel loop)
             }
+            for (int i = 0; i < 256; i++) d->tnr8[i] = (int8_t)d->tnr[i + 128];   // (-128 .. 127: all within an int8)
         }
     }
     if (getenv("ARDSP_STEPDBG")) d->stepdbg = atoll(getenv("ARDSP_STEPDBG"));
@@ -170,7 +320,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     if (getenv("ARDSP_LINES")) d->lf = fopen(getenv("ARDSP_LINES"), "w");
     d->hofs = getenv("ARDSP_HOFS") ? atof(getenv("ARDSP_HOFS")) : 0;       // 0 = standard (9.4 / 10.5 us)
     d->gain = getenv("ARDSP_GAIN") ? atof(getenv("ARDSP_GAIN")) : 1.0;
-    d->black_ire = getenv("ARDSP_BLACK") ? atof(getenv("ARDSP_BLACK")) : 2.8;   // IRE above blanking shown as 0: with 0 the picture was 7 - 10 levels brighter than the reference receiver over the whole range
+    d->black_ire_legacy = getenv("ARDSP_BLACK") ? atof(getenv("ARDSP_BLACK")) : 2.8;   // LEGACY: IRE above blanking shown as 0 (with 0 the picture was 7 - 10 levels brighter than the reference receiver over the whole range)
     d->pgain = getenv("ARDSP_PGAIN") ? atof(getenv("ARDSP_PGAIN")) : 0.004;
     d->tfix = getenv("ARDSP_TFIX") ? atoi(getenv("ARDSP_TFIX")) : 0; d->useedge = getenv("ARDSP_USEEDGE") != NULL;
     d->dc_off = getenv("ARDSP_NODC") != NULL;
@@ -186,11 +336,24 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->iq_r = 1.0733; d->iq_x = 0.0738;                         // measured: I/Q power ratio, correlation
     { const double g = sqrt(d->iq_r), cc = sqrt(1.0 - d->iq_x * d->iq_x); d->iq_a = (float)(g / cc - 1.0); d->iq_b = (float)(-d->iq_x / cc); }
     d->sweep = getenv("ARDSP_SWEEP") != NULL && atoi(getenv("ARDSP_SWEEP")) != 0;   // the radio runs the measurement-step program
-    d->sat = getenv("ARDSP_SAT") ? (float)atof(getenv("ARDSP_SAT")) : d->sweep ? 0.64f : 0.80f;
+    // LEGACY colour trim (against the reference receiver; see docs/COLOUR.md for what it made up for)
+    d->sat_legacy = getenv("ARDSP_SAT") ? (float)atof(getenv("ARDSP_SAT")) : d->sweep ? 0.64f : 0.80f;
     d->vsign = getenv("ARDSP_VSIGN") ? atoi(getenv("ARDSP_VSIGN")) : 1;
     d->core = getenv("ARDSP_CORE") ? (float)atof(getenv("ARDSP_CORE")) : 6.0f;
-    { double hue = (getenv("ARDSP_HUE") ? atof(getenv("ARDSP_HUE")) : d->sweep ? -8.5 : -6.5) * M_PI / 180; d->hue_c = (float)cos(hue); d->hue_s = (float)sin(hue); }
+    d->hue_legacy = getenv("ARDSP_HUE") ? atof(getenv("ARDSP_HUE")) : d->sweep ? -8.5 : -6.5;
     d->burst_us = getenv("ARDSP_BURST") ? atof(getenv("ARDSP_BURST")) : 5.3;
+    d->bw0 = 5.75f; d->bw1 = 7.1f;                              // standard decode's burst window until the burst's envelope is known
+    // A turn of the colour at the burst's level (STANDARD, NTSC; degrees): 0 - the burst is the reference. (The burst sits
+    // at blanking, 1.1 MHz from the receiver's LO; whether the notch there turns it against the picture's colour can
+    // only be measured with colour bars or an LO sweep, docs/COLOUR.md. Not taken from any camera.)
+    d->burst_cal = getenv("ARDSP_BURSTCAL") ? atof(getenv("ARDSP_BURSTCAL")) : 0.0;
+    d->wknee = getenv("ARDSP_WKNEE") ? atof(getenv("ARDSP_WKNEE")) : 0.0;     // (> 0: STANDARD's highlight knee point by hand, pic_apply)
+    // the level table (tr_s / tg) in STANDARD: an expert switch, off - its shape was fitted against captures of one camera
+    d->clut_std = getenv("ARDSP_CLUT") && atoi(getenv("ARDSP_CLUT")) != 0;
+    d->pic.setup = -1; d->pic.contrast = 100; d->pic.saturation = 100; d->pic.highlights = 1;
+    d->pic.mode = getenv("ARDSP_PICMODE") ? atoi(getenv("ARDSP_PICMODE")) : ARDSP_PIC_STANDARD;
+    d->pic_req = d->pic; d->pic_pal = d->pal;
+    pic_apply(d);
     memset(d->fieldc, 128, sizeof d->fieldc);
     d->vsmooth = getenv("ARDSP_VSMOOTH") ? atoi(getenv("ARDSP_VSMOOTH")) : 2;   // 2: five-tap luma filter (frame_v3.inc), 1: [1 2 1], 0: none (subcarrier subtracted)
     d->hic = getenv("ARDSP_HIC") ? atof(getenv("ARDSP_HIC")) : 0.31;
@@ -518,6 +681,17 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
         // against more than 21 IRE over white) are then still two-valued. Around the sync pulse and in the
         // vertical interval: 56 IRE below blanking .. 58 IRE above the tip, which is always single-valued.
         pl->ylo[0] = (float)(d->Sc - d->k3_lo * G); pl->yhi[0] = (float)(d->Sc - d->k3_hi * G);
+        {   // OSD lettering (field report 2026-11-29, ARDSP_OSDFIX, 1 = on, the default; 0 = as before): levels for the
+            // two-candidate rule in pass 3b. 20 IRE below blanking, and 80 IRE (white side). Only above a C/N of
+            // ARDSP_OSDFIX_CN dB (12; the plan's envelope-ripple estimate): far below it, noise dips taken for strokes
+            // made more white specks (synthetic, 9 dB estimated: 1.3 -> 1.6 % of the pixels).
+            static int osdfix = -1; static float rip_max = 0;
+            if (osdfix < 0) {
+                osdfix = getenv("ARDSP_OSDFIX") ? atoi(getenv("ARDSP_OSDFIX")) != 0 : 1;
+                rip_max = (float)pow(10.0, -((getenv("ARDSP_OSDFIX_CN") ? atof(getenv("ARDSP_OSDFIX_CN")) : 12.0) + 3.0) / 20.0);
+            }
+            pl->osdfix = osdfix && !(d->ripple > rip_max); pl->osd_b20 = (float)(d->Sc - 0.5 * G); pl->osd_w30 = (float)(d->Sc - 3.0 * G);
+        }
         pl->ylo[1] = (float)(d->Sc - (2.4 - d->yup) * G); pl->yhi[1] = (float)(d->Sc + (1.45 + d->yup) * G);
         pl->ylo[2] = pl->f_lo; pl->yhi[2] = pl->f_hi;
         // Only with a fresh vertical anchor (its pulses were seen in the last ~15 fields): with a stale one the
@@ -1390,10 +1564,22 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
                 // the edge's overshoot, and an overshoot lies beyond the level the edge goes TO. Going by distance
                 // alone, the black outline -> white stroke edges of OSD lettering came out even (over white by 31 IRE
                 // against beyond black by 23) and noise decided: pieces of the strokes went black ("chopped" digits).
+                // OSDFIX (field report 2026-11-29; synthetic OSD at 125 - 160 IRE, deviation 2.0 - 2.2 MHz / 40 IRE:
+                // the thin strokes of a high OSD white flickered black): in the picture zone, a candidate 20+ IRE
+                // below blanking is only an overshoot next to white; with neither neighbour whiter than 80 IRE nor
+                // itself 20+ IRE below blanking, and not on a porch (3.2 us after / 0.8 us before a sync zone, where
+                // the sync's own edge strays in), the whiter candidate is kept.
+                const int ofx = pl->osdfix && zn[q] == 0;
+                if (ofx && alt > pl->osd_b20 && lo > pl->osd_w30 && hi < pl->osd_b20) {
+                    const float tq = tm[q]; int porch = 0;
+                    for (int k = 0; k < nsz && !porch; k++) porch = (tq >= zt1[k] && tq - zt1[k] < 1280.0f) || (tq <= zt0[k] && zt0[k] - tq < 320.0f);
+                    if (!porch) continue;
+                }
                 if (edgedir && h0 && h1 && d0 > 0 && d1 > 0) {
                     const float dir = r1 - r0;
-                    if (dir < -0.8f * Gp && d0 < 1.6f * Gp) continue;                       // towards white: beyond white
-                    if (dir > 0.8f * Gp && d1 < 1.6f * Gp) { f1[W_(q)] = alt; continue; }   // towards black: beyond black
+                    // (OSDFIX, picture zone: the overshoot candidate only when it is at most twice as far as the other)
+                    if (dir < -0.8f * Gp && d0 < 1.6f * Gp && (!ofx || d0 <= 2.0f * d1)) continue;                       // towards white: beyond white
+                    if (dir > 0.8f * Gp && d1 < 1.6f * Gp && (!ofx || d1 <= 2.0f * d0)) { f1[W_(q)] = alt; continue; }   // towards black: beyond black
                 }
                 if (d1 < d0) f1[W_(q)] = alt;
             }
@@ -1630,12 +1816,302 @@ static void finish_field(ardsp_t *d) {
     d->field_line = 0;
 }
 
+// NEON in the tracker (aarch64; -DARDSP_SCALAR or -DARDSP_TRK_SCALAR: the plain C, as every other machine builds).
+// Same rule as the workers' (docs/LATENCY.md, "NEON in the worker"): every NEON loop does per element the same
+// operations in the same order as the box's build compiles the plain C next to it, so the picture does not change.
+#if defined(V3_NEON) && !defined(ARDSP_TRK_SCALAR)
+#define TRK_NEON 1
+// The luma of a line (emit_line_body's pixel loop, the usual case: no wrap in the ring, no column statistics),
+// 16 pixels at a time. Per pixel the plain loop takes the samples ip = pos >> 16 and ip + 1 and makes
+// yi = (int)(b8 - v0 k8 - (v1 - v0) kf frac), which gcc compiles for the box as fma(v0 - v1, frac * kf, fms(b8, k8, v0)):
+// the same here. 1: the line's samples, vv and ok, out of the interleaved ring into two arrays; 2: per 16 pixels the
+// samples' local indices (a 16-sample window holds them all while a pixel is under 0.93 samples), vv and ok by table
+// look-up, yi clamped to 0 .. 383; 3: the luma curve knee[] by table look-up; 4: the stand-ins (the pixel keeps the
+// field before's value without data or where a filled-in value disagrees with it), the noise filter (tnr8[]: tnr[] for
+// the differences -128 .. 127, the whole difference outside), the store. Returns the pixels without data ("bad").
+static __attribute__((noinline)) int trk_luma(const ardsp_smp_t *restrict sp, const uint32_t pos0, const uint32_t step,
+                                              const float k8, const float b8, const float kf, const uint8_t *restrict knee,
+                                              const int8_t *restrict t8, const int tnr_on, const int holekeep, uint8_t *restrict px) {
+    float V[ARDSP_COLS + 48] __attribute__((aligned(16))); uint16_t O[ARDSP_COLS + 48] __attribute__((aligned(16)));
+    uint16_t Y[ARDSP_COLS] __attribute__((aligned(16))); uint8_t OK[ARDSP_COLS] __attribute__((aligned(16))), HK[ARDSP_COLS] __attribute__((aligned(16)));
+    uint8_t NV[ARDSP_COLS] __attribute__((aligned(16)));
+    // 1. (ld3 of 64-bit words, two samples: (vt, vv), (cu, cv), (ps, pc | ok << 16))
+    const int ns = (int)(((uint64_t)pos0 + (uint64_t)step * (ARDSP_COLS - 16)) >> 16) + 16;
+    for (int s = 0; s < ns; s += 4) {
+        const uint64x2x3_t p = vld3q_u64((const uint64_t *)(const void *)(sp + s)), q = vld3q_u64((const uint64_t *)(const void *)(sp + s + 2));
+        vst1q_f32(V + s, vuzp2q_f32(vreinterpretq_f32_u64(p.val[0]), vreinterpretq_f32_u64(q.val[0])));
+        vst1_u16(O + s, vshrn_n_u32(vuzp2q_u32(vreinterpretq_u32_u64(p.val[2]), vreinterpretq_u32_u64(q.val[2])), 16));
+    }
+    // 2.
+    {
+        const uint32x4_t vs = vdupq_n_u32(step), m16 = vdupq_n_u32(0xffff);
+        const uint32x4_t j0 = vmulq_u32((uint32x4_t){0, 1, 2, 3}, vs), j1 = vaddq_u32(j0, vshlq_n_u32(vs, 2)), j2 = vaddq_u32(j1, vshlq_n_u32(vs, 2)), j3 = vaddq_u32(j2, vshlq_n_u32(vs, 2));
+        const float32x4_t vk8 = vdupq_n_f32(k8), vb8 = vdupq_n_f32(b8), vkf = vdupq_n_f32(kf);
+        static const uint8_t pat[4][16] = {{0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3}, {4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7},
+                                           {8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11}, {12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15}};
+        static const uint8_t pat2[2][16] = {{0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7}, {8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15}};
+        const uint8x16_t b4 = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3}, b2 = {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
+        const uint8x16_t P0 = vld1q_u8(pat[0]), P1 = vld1q_u8(pat[1]), P2 = vld1q_u8(pat[2]), P3 = vld1q_u8(pat[3]), Q0 = vld1q_u8(pat2[0]), Q1 = vld1q_u8(pat2[1]);
+        const uint16x8_t c383 = vdupq_n_u16(383), c2 = vdupq_n_u16(2);
+        uint32_t pos = pos0;
+        for (int x = 0; x < ARDSP_COLS; x += 16, pos += 16 * step) {
+            const int i0 = (int)(pos >> 16);
+            const uint32x4_t fr = vdupq_n_u32(pos & 0xffff);
+            const uint32x4_t q0 = vaddq_u32(fr, j0), q1 = vaddq_u32(fr, j1), q2 = vaddq_u32(fr, j2), q3 = vaddq_u32(fr, j3);   // (pixel's pos - i0 << 16)
+            const uint8x16_t li = vcombine_u8(vmovn_u16(vcombine_u16(vshrn_n_u32(q0, 16), vshrn_n_u32(q1, 16))), vmovn_u16(vcombine_u16(vshrn_n_u32(q2, 16), vshrn_n_u32(q3, 16))));
+            const uint8x16x4_t Vt = vld1q_u8_x4((const uint8_t *)(V + i0));
+            const uint8x16x2_t Ot = vld1q_u8_x2((const uint8_t *)(O + i0));
+            const uint8x16_t l4 = vshlq_n_u8(li, 2), l2 = vshlq_n_u8(li, 1);
+            int32x4_t y[4];
+#define TRK_Y(k, P, q) {                                                                                                   \
+                const uint8x16_t ix = vaddq_u8(vqtbl1q_u8(l4, P), b4);                                                    \
+                const float32x4_t v0 = vreinterpretq_f32_u8(vqtbl4q_u8(Vt, ix)), v1 = vreinterpretq_f32_u8(vqtbl4q_u8(Vt, vaddq_u8(ix, vdupq_n_u8(4)))); \
+                float32x4_t fk = vmulq_f32(vcvtq_f32_u32(vandq_u32(q, m16)), vkf); V3_KEEP(fk);                           \
+                float32x4_t dv = vsubq_f32(v0, v1); V3_KEEP(dv);                                                          \
+                y[k] = vcvtq_s32_f32(vfmaq_f32(vfmsq_f32(vb8, vk8, v0), dv, fk)); }
+            TRK_Y(0, P0, q0) TRK_Y(1, P1, q1) TRK_Y(2, P2, q2) TRK_Y(3, P3, q3)
+#undef TRK_Y
+            vst1q_u16(Y + x, vminq_u16(vcombine_u16(vqmovun_s32(y[0]), vqmovun_s32(y[1])), c383));      // (clamped to 0 .. 383)
+            vst1q_u16(Y + x + 8, vminq_u16(vcombine_u16(vqmovun_s32(y[2]), vqmovun_s32(y[3])), c383));
+            uint8x8_t ok8[2], hk8[2];
+            for (int h = 0; h < 2; h++) {
+                const uint8x16_t ix = vaddq_u8(vqtbl1q_u8(l2, h ? Q1 : Q0), b2);
+                const uint16x8_t o0 = vreinterpretq_u16_u8(vqtbl2q_u8(Ot, ix)), o1 = vreinterpretq_u16_u8(vqtbl2q_u8(Ot, vaddq_u8(ix, vdupq_n_u8(2))));
+                ok8[h] = vmovn_u16(vtstq_u16(o0, o1));                                   // ok0 & ok1
+                hk8[h] = vmovn_u16(vtstq_u16(vorrq_u16(o0, o1), c2));                    // (ok0 | ok1) & 2: filled in
+            }
+            vst1q_u8(OK + x, vcombine_u8(ok8[0], ok8[1])); vst1q_u8(HK + x, vcombine_u8(hk8[0], hk8[1]));
+        }
+    }
+    // 3. knee[0 .. 383]: the low byte looked up in the first 256 and in the last 128 entries, the high byte picks
+    {
+        const uint8x16x4_t K0 = vld1q_u8_x4(knee), K1 = vld1q_u8_x4(knee + 64), K2 = vld1q_u8_x4(knee + 128), K3 = vld1q_u8_x4(knee + 192);
+        const uint8x16x4_t K4 = vld1q_u8_x4(knee + 256), K5 = vld1q_u8_x4(knee + 320);
+        const uint8x16_t c64 = vdupq_n_u8(64), c128 = vdupq_n_u8(128), c192 = vdupq_n_u8(192);
+        for (int x = 0; x < ARDSP_COLS; x += 16) {
+            const uint16x8_t ya = vld1q_u16(Y + x), yb = vld1q_u16(Y + x + 8);
+            const uint8x16_t lo = vcombine_u8(vmovn_u16(ya), vmovn_u16(yb)), hi = vcombine_u8(vshrn_n_u16(ya, 8), vshrn_n_u16(yb, 8));
+            uint8x16_t n0 = vqtbl4q_u8(K0, lo);
+            n0 = vqtbx4q_u8(n0, K1, vsubq_u8(lo, c64)); n0 = vqtbx4q_u8(n0, K2, vsubq_u8(lo, c128)); n0 = vqtbx4q_u8(n0, K3, vsubq_u8(lo, c192));
+            const uint8x16_t n1 = vqtbx4q_u8(vqtbl4q_u8(K4, lo), K5, vsubq_u8(lo, c64));
+            vst1q_u8(NV + x, vbslq_u8(vceqzq_u8(hi), n0, n1));
+        }
+    }
+    // 4.
+    uint8x16_t cnt = vdupq_n_u8(0);
+    {
+        const uint8x16_t hkv = vdupq_n_u8((uint8_t)(holekeep > 255 ? 255 : holekeep)), hkon = vdupq_n_u8(holekeep ? 0xff : 0);
+        const uint8x16_t c64 = vdupq_n_u8(64), c128 = vdupq_n_u8(128), c127 = vdupq_n_u8(127), c192 = vdupq_n_u8(192);
+        const uint8_t *const tu = (const uint8_t *)t8;
+        const uint8x16x4_t T0 = vld1q_u8_x4(tu), T1 = vld1q_u8_x4(tu + 64), T2 = vld1q_u8_x4(tu + 128), T3 = vld1q_u8_x4(tu + 192);
+        for (int x = 0; x < ARDSP_COLS; x += 16) {
+            const uint8x16_t nv = vld1q_u8(NV + x), old = vld1q_u8(px + x), ok = vld1q_u8(OK + x);
+            uint8x16_t o = nv;
+            if (tnr_on) {
+                const uint8x16_t in = vandq_u8(vcleq_u8(vqsubq_u8(nv, old), c127), vcleq_u8(vqsubq_u8(old, nv), c128));   // nv - old in -128 .. 127
+                const uint8x16_t ti = vaddq_u8(vsubq_u8(nv, old), c128);
+                uint8x16_t t = vqtbl4q_u8(T0, ti);
+                t = vqtbx4q_u8(t, T1, vsubq_u8(ti, c64)); t = vqtbx4q_u8(t, T2, vsubq_u8(ti, c128)); t = vqtbx4q_u8(t, T3, vsubq_u8(ti, c192));
+                o = vbslq_u8(in, vaddq_u8(old, t), nv);
+            }
+            const uint8x16_t keep = vandq_u8(vandq_u8(vld1q_u8(HK + x), hkon), vcgtq_u8(vabdq_u8(nv, old), hkv));
+            vst1q_u8(px + x, vbslq_u8(vbicq_u8(ok, keep), o, old));
+            cnt = vsubq_u8(cnt, ok);                                              // (one per pixel with data: ok is 0xff)
+        }
+    }
+    return ARDSP_COLS - (int)vaddlvq_u8(cnt);
+}
+// The colour speckle filter (emit_line_body, ARDSP_CSM on): cells 0 .. 175, eight at a time, all in 16-bit integers as
+// the plain loop has them (no value leaves the int16 range: cells 0 .. 255, the running values 0 .. 4080), with the
+// same rounding (rounding shifts: (x + 2^(n-1)) >> n). Cells without data (-1000) are left alone, as are their pc[]
+// and fcs[]. Returns the first cell left to the plain loop.
+static __attribute__((noinline)) int trk_csm(const int16_t *restrict cu_, const int16_t *restrict cv_, uint8_t *restrict pc, int16_t *restrict fcs) {
+    const int16x8_t inval = vdupq_n_s16(-1000), c2 = vdupq_n_s16(2), c20 = vdupq_n_s16(20), c56 = vdupq_n_s16(56), m1 = vdupq_n_s16(-1);
+    const uint16x8_t cff = vdupq_n_u16(0xff);
+    int i = 0;
+    for (; i + 8 <= ARDSP_COLS / 4 - 4; i += 8) {
+        const int16x8_t u = vld1q_s16(cu_ + i), v = vld1q_s16(cv_ + i);
+        const int16x8_t ul = i ? vld1q_s16(cu_ + i - 1) : vextq_s16(inval, u, 7), vl = i ? vld1q_s16(cv_ + i - 1) : vextq_s16(inval, v, 7);
+        const int16x8_t ur = vld1q_s16(cu_ + i + 1), vr = vld1q_s16(cv_ + i + 1);
+        const uint16x8_t ok = vmvnq_u16(vceqq_s16(u, inval)), okl = vmvnq_u16(vceqq_s16(ul, inval)), okr = vmvnq_u16(vceqq_s16(ur, inval));
+        // with the neighbours on the line: (left + 2 this + right + 2) >> 2, a neighbour without data replaced by this cell
+        const int16x8_t su = vshrq_n_s16(vaddq_s16(vaddq_s16(vbslq_s16(okl, ul, u), vbslq_s16(okr, ur, u)), vaddq_s16(vshlq_n_s16(u, 1), c2)), 2);
+        const int16x8_t sv = vshrq_n_s16(vaddq_s16(vaddq_s16(vbslq_s16(okl, vl, v), vbslq_s16(okr, vr, v)), vaddq_s16(vshlq_n_s16(v, 1), c2)), 2);
+        // with the fields before: the running value (16 x finer), started from the output when it is 0, 0
+        int16x8x2_t s = vld2q_s16(fcs + 2 * i);
+        uint16x8x2_t w = vld2q_u16((uint16_t *)(void *)(pc + 4 * i));               // (pc[4i] | pc[4i + 1] << 8, and the same again)
+        const uint16x8_t z = vandq_u16(vceqzq_s16(s.val[0]), vceqzq_s16(s.val[1]));
+        int16x8_t s0 = vbslq_s16(z, vreinterpretq_s16_u16(vshlq_n_u16(vandq_u16(w.val[0], cff), 4)), s.val[0]);
+        int16x8_t s1 = vbslq_s16(z, vreinterpretq_s16_u16(vshlq_n_u16(vshrq_n_u16(w.val[0], 8), 4)), s.val[1]);
+        const int16x8_t du = vsubq_s16(vshlq_n_s16(su, 4), s0), dv = vsubq_s16(vshlq_n_s16(sv, 4), s1);
+        const int16x8_t ch = vshrq_n_s16(vaddq_s16(vabsq_s16(du), vabsq_s16(dv)), 4);
+        // -sh: -3 below 20, -2 below 56, else -1
+        const int16x8_t nsh = vaddq_s16(m1, vaddq_s16(vreinterpretq_s16_u16(vcltq_s16(ch, c56)), vreinterpretq_s16_u16(vcltq_s16(ch, c20))));
+        s0 = vaddq_s16(s0, vrshlq_s16(du, nsh)); s1 = vaddq_s16(s1, vrshlq_s16(dv, nsh));
+        const uint8x8x2_t nuv = vzip_u8(vqmovun_s16(vrshrq_n_s16(s0, 4)), vqmovun_s16(vrshrq_n_s16(s1, 4)));
+        const uint16x8_t nw = vreinterpretq_u16_u8(vcombine_u8(nuv.val[0], nuv.val[1]));
+        w.val[0] = vbslq_u16(ok, nw, w.val[0]); w.val[1] = vbslq_u16(ok, nw, w.val[1]);
+        vst2q_u16((uint16_t *)(void *)(pc + 4 * i), w);
+        s.val[0] = vbslq_s16(ok, s0, s.val[0]); s.val[1] = vbslq_s16(ok, s1, s.val[1]);
+        vst2q_s16(fcs + 2 * i, s);
+    }
+    return i;
+}
+// The chroma of a line's 180 cells (emit_line_body, NTSC: STANDARD's loop, with or without the level table, and
+// LEGACY's with it, which gcc compiles alike), the arithmetic four cells at a time. 1: the cells' samples out of the ring one by one (this line's and
+// the one a line earlier: chroma and data flags), the table entries for each cell's brightness; 2: per four cells the
+// plain loop's operations as the box's build has them: the two-line mean ((a + b) x 0.5), the products with the
+// reference as fused multiply-adds (ci kr - cr ki as -(cr ki - ci kr), its sign then taken into the gain), the level
+// table's rotation the same way (clut_c NULL: no table, no rotation), the coring on fv'^2 + fu'^2 (fused), +128.5,
+// truncation, 0 .. 255. ks[4]: the reference for each quarter of the line (LEGACY: the same four times). Writes cu_[],
+// cv_[] (-1000 = no data).
+static __attribute__((noinline)) void trk_chroma(const ardsp_smp_t *restrict rb, const int64_t base, uint32_t pos, const uint32_t step2, const int Lr,
+                                                const float ks[4][2], const float gu, const float gv, const float core2,
+                                                const float *restrict clut_c, const float *restrict clut_s, const uint8_t *restrict px,
+                                                int16_t *restrict cu_, int16_t *restrict cv_) {
+    enum { NC = ARDSP_COLS / 4 };
+    float C[2 * NC] __attribute__((aligned(16))), P[2 * NC] __attribute__((aligned(16))), G[NC] __attribute__((aligned(16))), S[NC] __attribute__((aligned(16)));
+    float KR[NC + 4] __attribute__((aligned(16))), KI[NC + 4] __attribute__((aligned(16)));
+    uint32_t F1[NC] __attribute__((aligned(16))), F2[NC] __attribute__((aligned(16)));
+    uint8_t BQ[NC + 12] __attribute__((aligned(16)));
+    const int table = clut_c != NULL;
+    if (table) for (int c = 0; c < NC; c += 4) {                       // each cell's brightness: (sum of its 4 pixels) >> 4
+        const uint32x4_t sm = vpaddlq_u16(vpaddlq_u8(vld1q_u8(px + 4 * c)));
+        vst1_lane_u32((uint32_t *)(void *)(BQ + c), vreinterpret_u32_u8(vmovn_u16(vcombine_u16(vshrn_n_u32(sm, 4), vdup_n_u16(0)))), 0);
+    }
+    for (int s = 0; s < 4; s++) {                                      // (each quarter overwrites the spill of the one before)
+        const float32x4_t kr = vdupq_n_f32(ks[s][0]), ki = vdupq_n_f32(ks[s][1]);
+        for (int c = s * (NC / 4); c < s * (NC / 4) + 48 && c + 4 <= NC + 4; c += 4) { vst1q_f32(KR + c, kr); vst1q_f32(KI + c, ki); }
+    }
+    for (int c = 0; c < NC; c++, pos += step2) {
+        const int64_t i = base + (pos >> 16);
+        const ardsp_smp_t *const p = &rb[R(i)], *const q = &rb[R(i - Lr)];
+        memcpy(C + 2 * c, &p->cu, 8); memcpy(P + 2 * c, &q->cu, 8);
+        F1[c] = p->ok ? ~0u : 0; F2[c] = q->ok ? ~0u : 0;
+        if (table) { G[c] = clut_c[BQ[c]]; S[c] = clut_s[BQ[c]]; }
+    }
+    const float32x4_t half = vdupq_n_f32(0.5f), vgu = vdupq_n_f32(gu), ngv = vdupq_n_f32(-gv), vc2 = vdupq_n_f32(core2), c1285 = vdupq_n_f32(128.5f);
+    const int32x4_t z = vdupq_n_s32(0), c255 = vdupq_n_s32(255), c128 = vdupq_n_s32(128), cnone = vdupq_n_s32(-1000);
+    for (int c = 0; c < NC; c += 4) {
+        const float32x4x2_t a = vld2q_f32(C + 2 * c), b = vld2q_f32(P + 2 * c);
+        const uint32x4_t f2 = vld1q_u32(F2 + c);
+        float32x4_t sr = vaddq_f32(a.val[0], b.val[0]), si = vaddq_f32(a.val[1], b.val[1]); V3_KEEP(sr); V3_KEEP(si);
+        float32x4_t mr = vmulq_f32(sr, half), mi = vmulq_f32(si, half); V3_KEEP(mr); V3_KEEP(mi);
+        const float32x4_t cr = vbslq_f32(f2, mr, a.val[0]), ci = vbslq_f32(f2, mi, a.val[1]);
+        const float32x4_t kr = vld1q_f32(KR + c), ki = vld1q_f32(KI + c);
+        float32x4_t t1 = vmulq_f32(cr, ki), t2 = vmulq_f32(ci, ki); V3_KEEP(t1); V3_KEEP(t2);
+        float32x4_t fv = vmulq_f32(vfmsq_f32(t1, ci, kr), ngv), fu = vmulq_f32(vfmaq_f32(t2, cr, kr), vgu); V3_KEEP(fv); V3_KEEP(fu);
+        float32x4_t fv2 = fv, fu2 = fu;
+        if (table) {
+            const float32x4_t gc = vld1q_f32(G + c), gs = vld1q_f32(S + c);
+            float32x4_t t3 = vmulq_f32(fv, gc), t4 = vmulq_f32(fv, gs); V3_KEEP(t3); V3_KEEP(t4);
+            fv2 = vfmaq_f32(t3, fu, gs); fu2 = vnegq_f32(vfmsq_f32(t4, fu, gc));
+        }
+        float32x4_t sq = vmulq_f32(fv2, fv2); V3_KEEP(sq);
+        const uint32x4_t on = vcgeq_f32(vfmaq_f32(sq, fu2, fu2), vc2);       // (else: no colour, 128)
+        const int32x4_t u = vbslq_s32(on, vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(fu2, c1285)), z), c255), c128);
+        const int32x4_t v = vbslq_s32(on, vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(fv2, c1285)), z), c255), c128);
+        vst1_s16(cu_ + c, vmovn_s32(vbslq_s32(vld1q_u32(F1 + c), u, cnone))); vst1_s16(cv_ + c, vmovn_s32(v));
+    }
+}
+// freerun(): one snow line (the usual case: no wrap, a pixel under a sample). As the plain loops: every sample's grey
+// value (int)(128 + (mid - vv) k), clamped (gcc: fma(128, mid - vv, k), vectorised; the same here), in sample order with
+// a sample without data taking its stand-in a little earlier (131, 257 samples back) or keeping the value before it -
+// sixteen samples at a time where all have data, one by one (the plain loop's code) where not -, then each pixel's
+// sample by table look-up within a 16-sample window (li[], i0[]: per pixel and per 16 pixels, made for the fixed step).
+static __attribute__((noinline)) void trk_snow(const ardsp_smp_t *restrict sp, const int nv, const float mid, const float k,
+                                              const uint8_t *restrict li, const uint16_t *restrict i0, uint8_t *restrict px) {
+    uint8_t tv[ARDSP_COLS + 32] __attribute__((aligned(16))), okm[ARDSP_COLS + 32] __attribute__((aligned(16))), vf[ARDSP_COLS + 32] __attribute__((aligned(16)));
+    const float32x4_t vmid = vdupq_n_f32(mid), vk = vdupq_n_f32(k), c128 = vdupq_n_f32(128.0f);
+    const uint32x4_t okbits = vdupq_n_u32(0xffff0000u);
+    for (int s = 0; s < nv; s += 8) {
+        uint16x4_t t[2], o[2];
+        for (int h = 0; h < 2; h++) {
+            const uint64x2x3_t p = vld3q_u64((const uint64_t *)(const void *)(sp + s + 4 * h)), q = vld3q_u64((const uint64_t *)(const void *)(sp + s + 4 * h + 2));
+            float32x4_t dv = vsubq_f32(vmid, vuzp2q_f32(vreinterpretq_f32_u64(p.val[0]), vreinterpretq_f32_u64(q.val[0]))); V3_KEEP(dv);
+            t[h] = vqmovun_s32(vcvtq_s32_f32(vfmaq_f32(c128, dv, vk)));                     // (below 0: 0)
+            o[h] = vmovn_u32(vtstq_u32(vuzp2q_u32(vreinterpretq_u32_u64(p.val[2]), vreinterpretq_u32_u64(q.val[2])), okbits));
+        }
+        vst1_u8(tv + s, vqmovn_u16(vcombine_u16(t[0], t[1])));                                // (above 255: 255)
+        vst1_u8(okm + s, vmovn_u16(vcombine_u16(o[0], o[1])));
+    }
+    int last = 110;
+    for (int s = 0; s < nv; s += 16) {
+        const uint8x16_t ok = vld1q_u8(okm + s);
+        if (s + 16 <= nv && vminvq_u8(ok)) { vst1q_u8(vf + s, vld1q_u8(tv + s)); last = tv[s + 15]; continue; }
+        for (int j = s; j < s + 16 && j < nv; j++) {
+            if (okm[j]) last = tv[j];
+            else {
+                const ardsp_smp_t *p = sp + j - 131;                 // (inside a capture pause: noise from a little earlier)
+                if (!p->ok) p = sp + j - 257;
+                if (p->ok) { const int v = (int)(128.0f + (mid - p->vv) * k); last = v < 0 ? 0 : v > 255 ? 255 : v; }
+            }
+            vf[j] = (uint8_t)last;
+        }
+    }
+    for (int b = 0; b < ARDSP_COLS / 16; b++) vst1q_u8(px + 16 * b, vqtbl1q_u8(vld1q_u8(vf + i0[b]), vld1q_u8(li + 16 * b)));
+}
+// acquire(): n samples (n a multiple of 4) of one folded line into the consecutive bins pf[0 ..], pc[0 ..], four bins at
+// a time: each bin gets its sample added (where it has data) in the same order as the plain loop adds them.
+static __attribute__((noinline)) int trk_fold(const ardsp_smp_t *restrict p, const int n, float *restrict pf, int *restrict pc) {
+    const uint32x4_t okbits = vdupq_n_u32(0xffff0000u);
+    for (int j = 0; j < n; j += 4) {
+        const uint64x2x3_t a = vld3q_u64((const uint64_t *)(const void *)(p + j)), b = vld3q_u64((const uint64_t *)(const void *)(p + j + 2));
+        const float32x4_t vt = vuzp1q_f32(vreinterpretq_f32_u64(a.val[0]), vreinterpretq_f32_u64(b.val[0]));
+        const uint32x4_t m = vtstq_u32(vuzp2q_u32(vreinterpretq_u32_u64(a.val[2]), vreinterpretq_u32_u64(b.val[2])), okbits);
+        const float32x4_t f = vld1q_f32(pf + j);
+        vst1q_f32(pf + j, vbslq_f32(m, vaddq_f32(f, vt), f));
+        vst1q_s32(pc + j, vsubq_s32(vld1q_s32(pc + j), vreinterpretq_s32_u32(m)));
+    }
+    return n;
+}
+// track(): the template correlation, four lags at a time (lanes), each lag as the box's build makes it (gcc vectorises
+// the plain loop over the taps): four partial sums of every fourth tap (fused multiply-adds), added pairwise
+// ((s0 + s1) + (s2 + s3)), then the last TL % 4 taps one by one (with TL <= 3: those alone, from 0). cl[] gets nc
+// rounded up to 4 lags (seg[] has room behind the window; the extra lags are not used).
+static __attribute__((noinline)) void trk_corr(const float *restrict seg, const float *restrict T, const int TLn, const int nc, float *restrict cl) {
+    const int nq = TLn > 3 ? TLn >> 2 : 0, j0 = nq << 2;
+    for (int i = 0; i < nc; i += 4) {
+        float32x4_t r = vdupq_n_f32(0);
+        const float *const x = seg + i;
+        if (nq) {
+            float32x4_t a0 = r, a1 = r, a2 = r, a3 = r;
+            for (int k = 0; k < 4 * nq; k += 4) {
+                const float32x4_t t = vld1q_f32(T + k);
+                a0 = vfmaq_f32(a0, vld1q_f32(x + k), t); a1 = vfmaq_f32(a1, vld1q_f32(x + k + 1), t);
+                a2 = vfmaq_f32(a2, vld1q_f32(x + k + 2), t); a3 = vfmaq_f32(a3, vld1q_f32(x + k + 3), t);
+            }
+            r = vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3));
+        }
+        for (int j = j0; j < TLn; j++) r = vfmaq_f32(r, vld1q_f32(x + j), vdupq_n_f32(T[j]));
+        vst1q_f32(cl + i, r);
+    }
+}
+// track(): the search window out of the ring (no wrap inside it): vt where there is data, else 0, and the data flags.
+// Four samples more may be written (seg[], segok[] have room).
+static __attribute__((noinline)) void trk_seg(const ardsp_smp_t *restrict sp, const int n, float *restrict seg, uint8_t *restrict segok) {
+    const uint32x4_t okbits = vdupq_n_u32(0xffff0000u);
+    for (int j = 0; j < n; j += 4) {
+        const uint64x2x3_t p = vld3q_u64((const uint64_t *)(const void *)(sp + j)), q = vld3q_u64((const uint64_t *)(const void *)(sp + j + 2));
+        const uint32x4_t vt = vuzp1q_u32(vreinterpretq_u32_u64(p.val[0]), vreinterpretq_u32_u64(q.val[0]));
+        const uint32x4_t m = vtstq_u32(vuzp2q_u32(vreinterpretq_u32_u64(p.val[2]), vreinterpretq_u32_u64(q.val[2])), okbits);
+        vst1q_f32(seg + j, vreinterpretq_f32_u32(vandq_u32(vt, m)));
+        const uint8x8_t f = vmovn_u16(vcombine_u16(vmovn_u32(vshrq_n_u32(m, 31)), vdup_n_u16(0)));
+        vst1_lane_u32((uint32_t *)(void *)(segok + j), vreinterpret_u32_u8(f), 0);
+    }
+}
+#endif
+
 static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced);
 static void emit_line(ardsp_t *d, int64_t a, int64_t b, int synced) {
     if (d->prof) { int64_t t0 = prof_ns(); emit_line_body(d, a, b, synced); d->p_emit += prof_ns() - t0; } else emit_line_body(d, a, b, synced);
 }
 static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     d->s_lines++;
+    {   // new picture settings (ardsp_set_picture), or the standard changed (the black level and white follow it)
+        const int gen = __atomic_load_n(&d->pic_gen_req, __ATOMIC_ACQUIRE);
+        if (gen != d->pic_gen || d->pic_pal != d->pal) { d->pic = d->pic_req; d->pic_gen = gen; d->pic_pal = d->pal; pic_apply(d); }
+    }
     double L = (double)(b - a), us = 1e-6 * d->fs;
     int cnt; double lmean = wmean(d, a, b, &cnt);
     // A sync edge in the middle of the line: only the vertical interval has those (equalising and broad pulses come
@@ -1802,8 +2278,18 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     if (d->fullline) { a0 = -6.0 * us; w = L; }
     int c3; double bl = vmean(d, a + (int64_t)(d->Ls + 1.0 * us), a + (int64_t)(d->Ls + 3.4 * us), &c3);
     if (c3 >= 8) { d->Bv = d->bv_init ? d->Bv + 0.3f * ((float)bl - d->Bv) : (float)bl; d->bv_init = 1; }
-    float black = d->Bv - (float)(d->black_ire / 40.0 * g);
-    float inv_span = (float)(1023.0 * d->gain / (2.5 * (g > 0.5 ? g : 0.5)));
+    // black: the back porch (blanking, clamped per line) plus the black level; white: 100 IRE / 700 mV above blanking,
+    // from the sync height (pic_apply). (LEGACY: 2.8 IRE above blanking, white at 102.8 IRE, both standards.)
+    float black, inv_span;
+    if (d->legacy) {
+        black = d->Bv - (float)(d->black_ire / 40.0 * g);
+        inv_span = (float)(1023.0 * d->gain / (2.5 * (g > 0.5 ? g : 0.5)));
+    } else {
+        inv_span = (float)(1023.0 * d->gain / (d->span_g * (g > 0.5 ? g : 0.5)));
+        // (half an output level higher: the pixel loop truncates, so STANDARD's levels come out rounded; LEGACY
+        // truncates as 0.1.0 did, half a level dark)
+        black = d->Bv - (float)(d->black_g * g) + 0.5f * 1023.0f / (255.0f * inv_span);
+    }
     uint8_t *px = d->field[row];
     int bad = 0;
     uint8_t oldl[ARDSP_COLS];                                     // the field before, for the speck filter below
@@ -1824,6 +2310,11 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             fprintf(stderr, NL);
         }
         const int r0 = R(base);
+#ifdef TRK_NEON
+        if (r0 + span < RING && !d->coldbg && holekeep >= 0 && step < 61000)   // (the usual case: no wrap inside the line)
+            bad = trk_luma(d->rb + r0, pos, step, k8, b8, kf, knee, d->tnr8, tnr_on, holekeep, px);
+        else
+#endif
         if (r0 + span < RING) {                                             // the usual case: no wrap inside the line
             const ardsp_smp_t *sp_ = d->rb + r0;
             for (int x = 0; x < ARDSP_COLS; x++, pos += step) {
@@ -1873,31 +2364,46 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         d->s_despeck += (uint64_t)nrep;
     }
     if (d->colour) {
-        // Colour burst: mean chroma phasor on the back porch. Against the absolute-time reference its phase is the
-        // same on every line (NTSC), so it is averaged over many lines; the picture's chroma divided by it gives
-        // U and V directly (burst = -U, 20 IRE).
         uint8_t *pc = d->fieldc[row];
-        double sr = 0, si = 0; int bc = 0;
-        for (int64_t k = a + (int64_t)(d->burst_us * us), ke = a + (int64_t)((d->burst_us + 1.8) * us); k < ke; k++) {
-            int r = R(k); if (d->rb[r].ok) { sr += d->rb[r].cu; si += d->rb[r].cv; bc++; }
-        }
-        if (d->coldbg == 2 && row >= 30 && row < 250) fprintf(stderr, "bur %llu %d %d %.4f %.4f %.3f" NL, (unsigned long long)d->s_lines, row, bc, bc ? sr / bc : 0.0, bc ? si / bc : 0.0, black);
-        if (bc >= 8 && synced) {
-            float br = (float)(sr / bc), bi = (float)(si / bc), am = sqrtf(br * br + bi * bi);
-            if (am > 0.5f * d->bur_amp || d->bur_amp < 0.02f) {            // a line with a burst (not the vertical interval)
-                d->bur_re += 0.06f * (br - d->bur_re); d->bur_im += 0.06f * (bi - d->bur_im);
+        // This line's colour reference: kr + j ki = the burst's phasor / its length squared, the hue turned in; gu, gv:
+        // output levels per unit of chroma / burst. use: the line gets colour (even rows; an odd row shares the row
+        // above's). STANDARD: burst_lock(). PAL (STANDARD): U from the sum of this line and the one before, V from
+        // their difference times the line's V switch (phase errors cancel: they become a small loss of saturation).
+        float kr = 0, ki = 0, gu = 0, gv = 0, dk = 0; int use;
+        const int pal_dec = !d->legacy && d->pal;
+        if (d->legacy) {
+            // LEGACY (0.1.0). Colour burst: mean chroma phasor on the back porch. Against the absolute-time reference
+            // its phase is the same on every line (NTSC), so it is averaged over many lines; the picture's chroma
+            // divided by it gives U and V directly (burst = -U, 20 IRE). (It turns slowly when the camera's subcarrier
+            // is off against the receiver's clock, and the mean lags behind: docs/COLOUR.md.)
+            double sr = 0, si = 0; int bc = 0;
+            for (int64_t k = a + (int64_t)(d->burst_us * us), ke = a + (int64_t)((d->burst_us + 1.8) * us); k < ke; k++) {
+                int r = R(k); if (d->rb[r].ok) { sr += d->rb[r].cu; si += d->rb[r].cv; bc++; }
             }
-            d->bur_amp += 0.06f * (am - d->bur_amp);
+            if (d->coldbg == 2 && row >= 30 && row < 250) fprintf(stderr, "bur %llu %d %d %.4f %.4f %.3f" NL, (unsigned long long)d->s_lines, row, bc, bc ? sr / bc : 0.0, bc ? si / bc : 0.0, black);
+            if (bc >= 8 && synced) {
+                float br = (float)(sr / bc), bi = (float)(si / bc), am = sqrtf(br * br + bi * bi);
+                if (am > 0.5f * d->bur_amp || d->bur_amp < 0.02f) {            // a line with a burst (not the vertical interval)
+                    d->bur_re += 0.06f * (br - d->bur_re); d->bur_im += 0.06f * (bi - d->bur_im);
+                }
+                d->bur_amp += 0.06f * (am - d->bur_amp);
+            }
+            float bn = d->bur_re * d->bur_re + d->bur_im * d->bur_im;
+            // (colour killer: a real burst has the same phase on every line, so the averaged phasor is as long as the
+            // averaged length; on noise or a black-and-white camera it is a fifth of it. No colour then: grey.)
+            use = !(row & 1) && bn > 1e-4f && d->bur_amp > 0.04f && bn > 0.25f * d->bur_amp * d->bur_amp;
+            if (use) {
+                // C / B, rotated by the hue setting; Cb = 128 - 51.4 Re, Cr = 128 - 36.4 Im (burst amplitude = 20 IRE),
+                // times 255/219 because the luma is written full range
+                kr = (d->bur_re * d->hue_c + d->bur_im * d->hue_s) / bn; ki = (d->bur_im * d->hue_c - d->bur_re * d->hue_s) / bn;
+                gu = -51.4f * 1.164f * d->sat; gv = -36.4f * 1.164f * d->sat * (float)d->vsign;
+            }
+        } else {
+            use = burst_lock(d, a, us, synced, (a0 + 0.5 * w) / us, w / us, &kr, &ki, &dk) && !(row & 1);
+            gu = d->cg_u; gv = d->cg_v * (float)(pal_dec ? d->pal_sw : d->vsign);
         }
-        float bn = d->bur_re * d->bur_re + d->bur_im * d->bur_im;
         if (row & 1) { /* the odd line shares the even line's chroma */ }
-        // (colour killer: a real burst has the same phase on every line, so the averaged phasor is as long as the
-        // averaged length; on noise or a black-and-white camera it is a fifth of it. No colour then: grey.)
-        else if (bn > 1e-4f && d->bur_amp > 0.04f && bn > 0.25f * d->bur_amp * d->bur_amp) {
-            // C / B, rotated by the hue setting; Cb = 128 - 51.4 Re, Cr = 128 - 36.4 Im (burst amplitude = 20 IRE),
-            // times 255/219 because the luma is written full range
-            float kr = (d->bur_re * d->hue_c + d->bur_im * d->hue_s) / bn, ki = (d->bur_im * d->hue_c - d->bur_re * d->hue_s) / bn;
-            const float gu = -51.4f * 1.164f * d->sat, gv = -36.4f * 1.164f * d->sat * (float)d->vsign;
+        else if (use) {
             const double fl0 = floor(a0); const int64_t base = a + (int64_t)fl0;
             uint32_t pos = (uint32_t)((a0 - fl0) * 65536.0) + (uint32_t)(w / ARDSP_COLS * 65536.0);
             const uint32_t step2 = (uint32_t)(w / ARDSP_COLS * 4 * 65536.0);
@@ -1911,28 +2417,93 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             // the level whose frequency lies 3.7 MHz from the LO - hue -44 deg .. +21 deg across it, saturation
             // down to 0.55 in its middle. The table is that measurement (frequency from the LO in MHz, rotation to
             // apply, gain to apply); it is tied to frequency, not to picture level, so it follows the signal.
+            // (Device calibration. The cause, as far as it is understood: the receiver has a notch at its LO, and where
+            // the carrier sits fsc = 3.58 MHz from it one of the subcarrier's first FM sidebands falls into the notch -
+            // the demodulated subcarrier loses up to half its amplitude and turns. The table's resonance sits at 3.66
+            // MHz from the LO. STANDARD takes the table relative to its value at the burst's own level (blanking): the
+            // burst went through the same path, so only the change from there is the receiver's; what the table has
+            // at blanking was the match to the reference receiver. Not for PAL: its subcarrier is 4.43 MHz.)
             {
                 const float k8c = inv_span * (255.0f / 1023.0f);
-                if (d->clut_on && (fabsf(black - d->clut_black) > 0.03f || fabsf(k8c - d->clut_k8) > 0.01f * k8c)) {
+                if (d->clut_on && !pal_dec && (d->legacy || d->clut_std) && (fabsf(black - d->clut_black) > 0.03f || fabsf(k8c - d->clut_k8) > 0.01f * k8c)) {
                     static const float tf[16] = {-1.60f, -2.59f, -2.78f, -2.93f, -3.08f, -3.23f, -3.36f, -3.49f, -3.66f, -3.80f, -3.95f, -4.10f, -4.27f, -4.40f, -4.51f, -5.60f};
                     static const float tr_b[16] = {-15.0f, -27.6f, -34.5f, -37.3f, -39.6f, -42.0f, -43.0f, -27.5f, -6.5f, 15.0f, 23.7f, 14.0f, 3.0f, 0.0f, 0.0f, 0.0f};
                     // the same for the measurement-step receive (sweep mode): its path turns the colour 1 - 18 deg less
                     static const float tr_s[16] = {-15.8f, -25.4f, -28.3f, -32.2f, -35.5f, -41.9f, -46.3f, -35.0f, -16.3f, 3.4f, 9.5f, -1.5f, -14.0f, -17.5f, -18.0f, -18.0f};   // (measured with the I/Q balance correction on; the first sweep-mode table, without it, was 8 - 24 deg off after it)
                     const float *const tr = d->sweep ? tr_s : tr_b;
                     static const float tg[16] = {0.85f, 0.80f, 0.83f, 0.83f, 0.87f, 0.98f, 1.15f, 1.70f, 2.00f, 1.62f, 1.08f, 0.75f, 0.62f, 0.58f, 0.56f, 0.56f};
-                    for (int bq = 0; bq < 64; bq++) {
-                        const float f = black - (float)d->knee_inv[4 * bq + 2] / k8c;
-                        int k = 0; while (k < 14 && f < tf[k + 1]) k++;
-                        float w = (tf[k] - f) / (tf[k] - tf[k + 1]); w = w < 0 ? 0 : w > 1 ? 1 : w;
-                        const float rot = (tr[k] + (tr[k + 1] - tr[k]) * w) * (float)(M_PI / 180), g = tg[k] + (tg[k + 1] - tg[k]) * w;
-                        d->clut_c[bq] = g * cosf(rot); d->clut_s[bq] = g * sinf(rot);
+                    if (d->legacy) {
+                        for (int bq = 0; bq < 64; bq++) {
+                            const float f = black - (float)d->knee_inv[4 * bq + 2] / k8c;
+                            int k = 0; while (k < 14 && f < tf[k + 1]) k++;
+                            float w = (tf[k] - f) / (tf[k] - tf[k + 1]); w = w < 0 ? 0 : w > 1 ? 1 : w;
+                            const float rot = (tr[k] + (tr[k + 1] - tr[k]) * w) * (float)(M_PI / 180), g = tg[k] + (tg[k + 1] - tg[k]) * w;
+                            d->clut_c[bq] = g * cosf(rot); d->clut_s[bq] = g * sinf(rot);
+                        }
+                    } else {
+                        float r0 = 0, g0 = 1;
+                        for (int bq = -1; bq < 64; bq++) {                 // (bq -1: the burst's level, blanking)
+                            const float f = bq < 0 ? d->Bv : black - (float)d->knee_inv[4 * bq + 2] / k8c;
+                            int k = 0; while (k < 14 && f < tf[k + 1]) k++;
+                            float w = (tf[k] - f) / (tf[k] - tf[k + 1]); w = w < 0 ? 0 : w > 1 ? 1 : w;
+                            const float rot = (tr[k] + (tr[k + 1] - tr[k]) * w) * (float)(M_PI / 180), g = tg[k] + (tg[k + 1] - tg[k]) * w;
+                            if (bq < 0) { r0 = rot; g0 = g; continue; }
+                            d->clut_c[bq] = g / g0 * cosf(rot - r0); d->clut_s[bq] = g / g0 * sinf(rot - r0);
+                        }
                     }
                     d->clut_black = black; d->clut_k8 = k8c;
                 }
             }
-            const int clut = d->clut_on;
+            const int clut = d->clut_on && !pal_dec && (d->legacy || d->clut_std);   // (STANDARD: ARDSP_CLUT=1 only)
             int16_t cu_[ARDSP_COLS / 4 + 2], cv_[ARDSP_COLS / 4 + 2];        // this line's U, V per 4-pixel cell; -1000 = no data
-            for (int x = 0; x < ARDSP_COLS; x += 4, pos += step2) {
+            // (STANDARD: along the line the reference follows the burst's turn - it turns with the camera's subcarrier
+            // against the receiver's clock - in four pieces, each quarter of the picture with its own reference turned
+            // by dk from the next: within 0.4 degree at 300 Hz off. LEGACY: one reference for the line, its own loop.)
+            float ks[4][2]; int xseg = 0, sgi = 0;
+            for (int j = 0; j < 4; j++) {
+                const float t_ = dk * ((float)j - 1.5f), c_ = 1.0f - 0.5f * t_ * t_;        // (e^(j t), |t| < 0.04)
+                ks[j][0] = kr * c_ - ki * t_; ks[j][1] = ki * c_ + kr * t_;
+            }
+#ifdef TRK_NEON
+            if (!pal_dec && (clut || !d->legacy)) {                         // (the two loops below, NTSC: STANDARD's, LEGACY's with the level table)
+                float kl[4][2];
+                for (int j = 0; j < 4; j++) { kl[j][0] = kr; kl[j][1] = ki; }
+                trk_chroma(d->rb, base, pos, step2, Lr, (const float (*)[2])(d->legacy ? kl : ks), gu, gv, core2,
+                           clut ? d->clut_c : NULL, clut ? d->clut_s : NULL, px, cu_, cv_);
+            } else
+#endif
+            if (pal_dec) for (int x = 0; x < ARDSP_COLS; x += 4, pos += step2) {      // (PAL: no level table)
+                if (x == xseg) { kr = ks[sgi][0]; ki = ks[sgi][1]; sgi++; xseg += ARDSP_COLS / 4; }
+                const int r = R(base + (pos >> 16)), r2 = R(base + (pos >> 16) - Lr);
+                cu_[x >> 2] = -1000;
+                if (!d->rb[r].ok) continue;
+                float cr = d->rb[r].cu, ci = d->rb[r].cv, dr = cr, di = ci;           // (no line before: this line alone)
+                if (d->rb[r2].ok) { const float pr = d->rb[r2].cu, pi_ = d->rb[r2].cv; dr = 0.5f * (cr - pr); di = 0.5f * (ci - pi_); cr = 0.5f * (cr + pr); ci = 0.5f * (ci + pi_); }
+                float fu = gu * (cr * kr + ci * ki), fv = gv * (di * kr - dr * ki);
+                if (fu * fu + fv * fv < core2) fu = fv = 0;
+                int u = (int)(128.5f + fu), v = (int)(128.5f + fv);
+                u = u < 0 ? 0 : u > 255 ? 255 : u; v = v < 0 ? 0 : v > 255 ? 255 : v;
+                cu_[x >> 2] = (int16_t)u; cv_[x >> 2] = (int16_t)v;
+            }
+            else if (!d->legacy) for (int x = 0; x < ARDSP_COLS; x += 4, pos += step2) {
+                if (x == xseg) { kr = ks[sgi][0]; ki = ks[sgi][1]; sgi++; xseg += ARDSP_COLS / 4; }
+                int r = R(base + (pos >> 16)), r2 = R(base + (pos >> 16) - Lr);
+                cu_[x >> 2] = -1000;
+                if (!d->rb[r].ok) continue;
+                float cr = d->rb[r].cu, ci = d->rb[r].cv;
+                if (d->rb[r2].ok) { cr = 0.5f * (cr + d->rb[r2].cu); ci = 0.5f * (ci + d->rb[r2].cv); }
+                float fu = gu * (cr * kr + ci * ki), fv = gv * (ci * kr - cr * ki);
+                if (clut) {
+                    const int bq = (px[x] + px[x + 1] + px[x + 2] + px[x + 3]) >> 4;
+                    const float gc = d->clut_c[bq], gs = d->clut_s[bq], f0 = fu;
+                    fu = gc * f0 - gs * fv; fv = gs * f0 + gc * fv;
+                }
+                if (fu * fu + fv * fv < core2) fu = fv = 0;
+                int u = (int)(128.5f + fu), v = (int)(128.5f + fv);
+                u = u < 0 ? 0 : u > 255 ? 255 : u; v = v < 0 ? 0 : v > 255 ? 255 : v;
+                cu_[x >> 2] = (int16_t)u; cv_[x >> 2] = (int16_t)v;
+            }
+            else for (int x = 0; x < ARDSP_COLS; x += 4, pos += step2) {          // (LEGACY: 0.1.0's loop as it was)
                 int r = R(base + (pos >> 16)), r2 = R(base + (pos >> 16) - Lr);
                 cu_[x >> 2] = -1000;
                 if (!d->rb[r].ok) continue;
@@ -1958,7 +2529,11 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             // field, down to a tenth), three to one for a moderate change, new value at once for a large one
             // (something coloured moved). ARDSP_CSM=0: as before (3 : 1 always, no neighbours).
             const int nc = ARDSP_COLS / 4, csm = d->csm;
-            for (int i = 0; i < nc; i++) {
+            int i0 = 0;
+#ifdef TRK_NEON
+            if (csm) i0 = trk_csm(cu_, cv_, pc, d->fcs[row]);
+#endif
+            for (int i = i0; i < nc; i++) {
                 if (cu_[i] == -1000) continue;
                 int u = cu_[i], v = cv_[i];
                 if (csm) {
@@ -2017,13 +2592,24 @@ static void track(ardsp_t *d) {
     int nc = (int)(hi - lo + 1); if (nc > 256) nc = 256;
     static float seg[TMAX + 260]; static uint8_t segok[TMAX + 260];
     int64_t base = lo - d->TPRE; int segn = nc + d->TL, nvalid = 0;
+#ifdef TRK_NEON
+    if (R(base) + segn <= RING) trk_seg(d->rb + R(base), segn, seg, segok);
+    else
+#endif
     for (int j = 0; j < segn; j++) { int r = R(base + j); seg[j] = d->rb[r].ok ? d->rb[r].vt : 0; segok[j] = d->rb[r].ok != 0; }
     for (int j = 0; j < d->TL; j++) nvalid += segok[nc / 2 + j];
     double cv[256], best = -1e30; int bi = 0;
     const float *const T = d->T; const int TLn = d->TL;
+#ifdef TRK_NEON
+    float cl[256 + 4]; trk_corr(seg, T, TLn, nc, cl);
+#endif
     for (int i = 0; i < nc; i++) {
+#ifdef TRK_NEON
+        const float c = cl[i];
+#else
         const float *x = seg + i; float c = 0;
         for (int j = 0; j < TLn; j++) c += T[j] * x[j];
+#endif
         double cc = c - 0.10 * d->cref * fabs((double)(lo + i) - ctr) / W;
         cv[i] = cc;
         if (cc > best) { best = cc; bi = i; }
@@ -2032,7 +2618,8 @@ static void track(ardsp_t *d) {
     // that ends a USB frame: up to 40 % of the template window. The missing samples count as zero = neutral.)
     int found = nvalid > d->TL * 0.5 && (d->cref <= 0 || best > 0.35 * d->cref);
     d->last_found = found; d->last_corr = d->cref > 0 ? (float)(best / d->cref) : 0;
-    if (!found && getenv("ARDSP_FOUNDDBG") && d->s_lines > 3000 && d->s_lines < 3200 && !invbi) fprintf(stderr, "notfound line %llu: valid %d of %d, best/cref %.2f, bi %d of %d" NL, (unsigned long long)d->s_lines, nvalid, d->TL, d->cref > 0 ? best / d->cref : 0.0, bi, nc);
+    static int founddbg = -1; if (founddbg < 0) founddbg = getenv("ARDSP_FOUNDDBG") != NULL;   // (read once: getenv walks the environment, it was on every line without a sync pulse)
+    if (!found && founddbg && d->s_lines > 3000 && d->s_lines < 3200 && !invbi) fprintf(stderr, "notfound line %llu: valid %d of %d, best/cref %.2f, bi %d of %d" NL, (unsigned long long)d->s_lines, nvalid, d->TL, d->cref > 0 ? best / d->cref : 0.0, bi, nc);
     double start;
     if (found) {
         double frac = 0;
@@ -2146,10 +2733,18 @@ static void track(ardsp_t *d) {
         // (with a pause inside the window - line-synchronous capture has one in every line - the samples that are
         // there still refine their part of the template; the level is then taken against the template itself)
         int64_t k0 = m0 - d->TPRE; double mm = 0, mo = 0; int nv_ = 0;
-        for (int j = 0; j < d->TL; j++) { int r = R(k0 + j); if (!d->rb[r].ok) continue; mm += d->rb[r].vt; mo += d->rb[r].vt - d->T[j]; nv_++; }
+        // (the samples with data in the template's window first - from the search window's flags, which hold it -;
+        // their sums only where they are used: the template is refined only on lines with the window complete, with
+        // line-synchronous capture a few in a hundred)
+        {
+            const int o_ = (int)(m0 - lo);
+            if (o_ >= 0 && o_ + d->TL <= segn) for (int j = 0; j < d->TL; j++) nv_ += segok[o_ + j];
+            else for (int j = 0; j < d->TL; j++) nv_ += d->rb[R(k0 + j)].ok != 0;
+        }
         static int tpart = -1; if (tpart < 0) tpart = getenv("ARDSP_TPART") ? atoi(getenv("ARDSP_TPART")) : 0;   // off: with line-locked sampling the same template samples are missing on every line, the rest drifted away from them and the lock was lost every 15 s
         const int okall = nv_ == d->TL || (tpart && nv_ > d->TL * 0.6 && d->s_lines > 4000);
         if (okall && !invbi && use && !(d->tfix && d->s_lines > (uint64_t)d->tfix)) {
+            for (int j = 0; j < d->TL; j++) { int r = R(k0 + j); if (!d->rb[r].ok) continue; mm += d->rb[r].vt; mo += d->rb[r].vt - d->T[j]; }
             mm = nv_ == d->TL ? mm / d->TL : mo / nv_;
             if (d->s_lines & 1) for (int j = 0; j < d->TL; j++) { const ardsp_smp_t *p_ = &d->rb[R(k0 + j)]; if (p_->ok) d->T[j] = 0.94f * d->T[j] + 0.06f * (p_->vt - (float)mm); }
             if (d->tdump) for (int j = 0; j < d->TL; j++) { const ardsp_smp_t *p_ = &d->rb[R(k0 + j)]; if (p_->ok) d->Tv[j] = 0.98f * d->Tv[j] + 0.02f * p_->vv; }
@@ -2319,7 +2914,14 @@ static void acquire(ardsp_t *d) {
             for (int m = 0; m < n; ) {                               // (in pieces that do not cross the ring's end)
                 const int r = R(a + x0 + m), seg = n - m < RING - r ? n - m : RING - r;
                 const ardsp_smp_t *const p = d->rb + r;
-                for (int j = 0; j < seg; j++) {
+                int j = 0;
+#ifdef TRK_NEON
+                {   // (the bins up to Li - 1, unclamped)
+                    const int nn = Li - (b0 + m) < seg ? Li - (b0 + m) : seg;
+                    if (nn >= 4) j = trk_fold(p, nn & ~3, pf + b0 + m, pc + b0 + m);
+                }
+#endif
+                for (; j < seg; j++) {
                     if (!p[j].ok) continue;
                     const int bin = b0 + m + j < Li ? b0 + m + j : Li - 1;
                     pf[bin] += p[j].vt; pc[bin]++;
@@ -2363,7 +2965,8 @@ static void acquire(ardsp_t *d) {
         // rate - the capture's own pauses do - is not a sync pulse)
         double blank = 0; for (int j = 0; j < w; j++) blank += P[(bi + j) % Li];
         blank /= w;
-        if (tip - all < (getenv("ARDSP_ACQMIN") ? atof(getenv("ARDSP_ACQMIN")) : 1.5) || blank - all < 0.8) {   // (1.0 / 0.6 still let the leak of a transmitter 180 MHz away lock now and then: a picture far below the FM threshold)
+        static int acqmin_set; static double acqmin; if (!acqmin_set) { acqmin = getenv("ARDSP_ACQMIN") ? atof(getenv("ARDSP_ACQMIN")) : 1.5; acqmin_set = 1; }   // (read once: an attempt every 3.7 ms on noise)
+        if (tip - all < acqmin || blank - all < 0.8) {   // (1.0 / 0.6 still let the leak of a transmitter 180 MHz away lock now and then: a picture far below the FM threshold)
             if (d->dbg && d->acq_fail == 0) fprintf(stderr, "dbg: no sync pulse in the folded line (%.2f MHz above the mean): not video\n", tip - all);
             if (++d->acq_fail >= 8) { d->acq_fail = 0; d->state = ST_BOOT; d->bc = d->bs = 0; d->bn = 0; d->boot_try++; }
             else d->acq_from = d->n;
@@ -2390,6 +2993,13 @@ static void acquire(ardsp_t *d) {
     }
     d->bootchk_done = 0;
     d->pal = bs;                       // (only now: a failed attempt on noise set it at random, and the status said PAL)
+    {   // The PAL / NTSC switch by measured line length starts from this choice (ARDSP_STDRESET, 1 = the default; 0 =
+        // as before: the average of the lock before - another channel or another camera - carried over and could undo
+        // the choice: 3 fields of the old standard after every lock loss or channel change, field report 2026-11-29).
+        static int stdreset = -1;
+        if (stdreset < 0) stdreset = getenv("ARDSP_STDRESET") ? atoi(getenv("ARDSP_STDRESET")) != 0 : 1;
+        if (stdreset && d->avg_n > 0) { d->avg_line_us = bs ? 64.0 : 63.5556; d->avg_n = 0; }
+    }
     // (A template of just porches and pulse would not see the picture's edges, which pull the measured position
     // by a few tenths of a sample; tried, but it does not hold its place: ARDSP_TPRE=1.4 ARDSP_TLEN=10.4.)
     {
@@ -2476,6 +3086,20 @@ void ardsp_set_standard(ardsp_t *d, int mode) { d->std_req = mode == 1 || mode =
 void ardsp_set_sharpness(ardsp_t *d, int level) { static const double g[4] = {0.70, 0.78, 0.85, 1.0}; (void)d; v3_set_l5(g[level < 0 ? 0 : level > 3 ? 3 : level]); }
 void ardsp_set_noise_reduction(ardsp_t *d, int on) { d->tnr_on = on != 0; }
 void ardsp_set_colour(ardsp_t *d, int on) { d->colour = on != 0; }
+void ardsp_set_picture(ardsp_t *d, const ardsp_picture_t *p) {
+    d->pic_req = *p;                                                        // (taken over by the tracker at its next line)
+    __atomic_add_fetch(&d->pic_gen_req, 1, __ATOMIC_RELEASE);
+}
+void ardsp_colour_info(const ardsp_t *d, ardsp_colour_t *ci) {
+    const double lus = d->avg_line_us > 60 ? d->avg_line_us : 63.5556;
+    ci->mode = d->pic.mode; ci->setup_ire = d->setup_ire;
+    ci->locked = !d->legacy && d->bl_on && d->bl_A >= 0.5f * d->bur_amp && d->bur_amp >= 0.04f;
+    ci->sc_hz = d->legacy ? 0 : d->bl_om / (2 * M_PI * lus * 1e-6);
+    // burst amplitude in the colour path against half the sync height: the workers' high-pass has a gain of 1.234 at
+    // 3.58 MHz and the product with the subcarrier halves a tone (PAL: 1.33 at 4.43 MHz is not exact; NTSC figure)
+    ci->chroma_gain = d->g > 0.3 ? (d->legacy ? d->bur_amp : d->bl_A) / (1.234 * d->g / 4) : 0;
+    ci->win0_us = d->legacy ? d->burst_us : d->bw0; ci->win1_us = d->legacy ? d->burst_us + 1.8 : d->bw1;
+}
 // Without a lock there are no line starts, so no picture lines come out and the screen would keep its last picture.
 // What an analog receiver shows then is the demodulator's output on a free-running raster: black-and-white snow.
 // Same here: lines of the nominal length cut from the sample stream wherever they fall, brightness straight from
@@ -2502,6 +3126,15 @@ static void freerun(ardsp_t *d, int64_t i) {
         const int nv = (int)(((uint64_t)step * (ARDSP_COLS - 1)) >> 16) + 1, r0 = R(base);
         if (step < 65536 && r0 >= 257 && r0 + nv <= RING) {        // (the usual case: no wrap around the ring's end)
             const ardsp_smp_t *const sp = d->rb + r0;
+#ifdef TRK_NEON
+            static uint8_t pix_li[ARDSP_COLS]; static uint16_t pix_i0[ARDSP_COLS / 16]; static uint32_t pix_lstep;   // (per pixel: its sample in its block's window)
+            if (pix_lstep != step) {
+                uint32_t pos = 0;
+                for (int x = 0; x < ARDSP_COLS; x++, pos += step) { if (!(x & 15)) pix_i0[x >> 4] = (uint16_t)(pos >> 16); pix_li[x] = (uint8_t)((pos >> 16) - pix_i0[x >> 4]); }
+                pix_lstep = step;
+            }
+            trk_snow(sp, nv, mid, k, pix_li, pix_i0, px);
+#else
             int16_t tv[ARDSP_COLS + 4]; uint8_t vf[ARDSP_COLS + 4];
 #pragma GCC unroll 4
             for (int s = 0; s < nv; s++) {                           // (no test inside: the independent conversions overlap)
@@ -2521,6 +3154,7 @@ static void freerun(ardsp_t *d, int64_t i) {
             static uint16_t pix_s[ARDSP_COLS]; static uint32_t pix_step;   // sample of each pixel (the step is fixed)
             if (pix_step != step) { uint32_t pos = 0; for (int x = 0; x < ARDSP_COLS; x++, pos += step) pix_s[x] = (uint16_t)(pos >> 16); pix_step = step; }
             for (int x = 0; x < ARDSP_COLS; x++) px[x] = vf[pix_s[x]];
+#endif
         } else {                                                     // (the general case, per pixel)
             uint32_t pos = 0; int last = 110;
             for (int x = 0; x < ARDSP_COLS; x++, pos += step) {
@@ -2625,6 +3259,7 @@ void ardsp_consume(ardsp_t *d, int64_t start, int n) {
         if (d->state != ST_BOOT) { lose_lock(d, "retune"); d->s_hlost--; }
         else { d->bc = d->bs = 0; d->bn = 0; d->bootchk_done = 0; }   // (a boot under way: its statistics so far are the old channel's)
         d->boot_try = 0; d->bur_amp = 0; d->bur_re = d->bur_im = 0; d->bv_init = 0; d->tip_n = 0;
+        d->bl_on = 0; d->benv_n = 0; memset(d->benv, 0, sizeof d->benv); d->bw0 = 5.75f; d->bw1 = 7.1f;   // (maybe another camera)
     }
     if (d->std_req != d->std_force) {                                       // the standard was set (menu)
         d->std_force = d->std_req;

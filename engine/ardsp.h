@@ -47,7 +47,7 @@ typedef struct { int have; uint64_t hi; uint32_t raw_last; double t_next; int mo
 typedef struct { float vt, vv, cu, cv, ps; uint16_t pc, ok; } ardsp_smp_t;
 int ardsp_frame_v3(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, uint32_t endstamp, ardsp_smp_t *out, int cap);
 // The same in two parts, for several demod threads: plan() in frame order (cheap), work() anywhere.
-typedef struct { int nl, m_pre, m_main, dI, dQ, vsmooth, chroma, lev_ok; uint32_t kn; float gk[8], f_lo, f_hi; int32_t a2thr, a2rec; int dbg_m, fill, qa, qb, edgedir; float g; int nsz; float zlo[2], zhi[2], ylo[3], yhi[3], zt0[16], zt1[16]; int32_t Ct, over, bright; float tr0, fstep; int64_t t0; int64_t nxt[256]; } ardsp_v3plan_t;
+typedef struct { int nl, m_pre, m_main, dI, dQ, vsmooth, chroma, lev_ok; uint32_t kn; float gk[8], f_lo, f_hi; int32_t a2thr, a2rec; int dbg_m, fill, qa, qb, edgedir; float g; int nsz; float zlo[2], zhi[2], ylo[3], yhi[3], zt0[16], zt1[16]; int32_t Ct, over, bright; float tr0, fstep; int64_t t0; int64_t nxt[256]; int osdfix; float osd_b20, osd_w30; } ardsp_v3plan_t;
 typedef struct ardsp_v3scratch ardsp_v3scratch_t;
 ardsp_v3scratch_t *ardsp_v3_scratch_new(void);
 int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, uint32_t endstamp, ardsp_v3plan_t *pl, int cap);
@@ -103,4 +103,23 @@ void ardsp_set_standard(ardsp_t *d, int mode);
 void ardsp_set_sharpness(ardsp_t *d, int level);
 void ardsp_set_noise_reduction(ardsp_t *d, int on);
 void ardsp_set_colour(ardsp_t *d, int on);
+// The picture: how luma and colour are made from the composite signal (docs/COLOUR.md). STANDARD (the only mode the
+// menu has) decodes by the standard: black from the back porch plus the setup, white = 100 IRE (NTSC) / 700 mV (PAL)
+// from the sync height, colour against the line's own burst (phase locked to it, amplitude from it: ACC), the BT.601
+// full-range matrix. LEGACY is version 0.1.0's look, for comparing old recordings only (environment ARDSP_PICMODE=2).
+// The adjustments, neutral values in brackets: setup -1 = by the standard (NTSC 7.5 IRE, PAL 0), else tenths of IRE
+// (0, 75) [-1]; brightness -30..30 output levels added [0]; contrast 50..150 % gain around black, luma and colour [100];
+// saturation 0..200 % [100]; hue -30..30 degrees, NTSC [0]; gamma -5..5, the luma curve's exponent 2^(-gamma / 10) [0];
+// highlights 0 = clipped at 100 IRE, 1 = rolled off above it (100 IRE at 245, 120 IRE at 254), 2 = rolled off more
+// (100 IRE at 227) [1]. May be called from any thread; the tracker takes it over at its next line. Costs nothing per
+// pixel or line: the luma curve is a table, the colour gains and the hue per-line constants made when it changes.
+enum { ARDSP_PIC_STANDARD = 0, ARDSP_PIC_LEGACY = 2 };
+typedef struct { int mode, setup, brightness, contrast, saturation, hue, gamma, highlights; } ardsp_picture_t;
+void ardsp_set_picture(ardsp_t *d, const ardsp_picture_t *p);
+// Colour diagnostics (the tracker's view of the burst): subcarrier against the receiver's clock (Hz; the camera's and
+// the radio's crystals), burst amplitude against half the sync height in the colour path (1.0 = a chain that is flat
+// from low frequencies to the subcarrier and a camera with a standard burst), the burst window in use (us after the
+// line start), the black level in use (IRE above blanking).
+typedef struct { double sc_hz, chroma_gain, win0_us, win1_us, setup_ire; int locked, mode; } ardsp_colour_t;
+void ardsp_colour_info(const ardsp_t *d, ardsp_colour_t *ci);
 #endif

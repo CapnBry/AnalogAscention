@@ -24,6 +24,7 @@
 #include <sys/resource.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 #include "../engine/aa_engine.h"
@@ -50,6 +51,7 @@ static volatile int parity_flip, bob_off = 1, pic_mirror, pic_flip;      // mirr
 static volatile int dvr_pause_on_loss, sig_locked = 1;                   // DVR setting "when signal is lost: pause"
 static volatile int field_pal;                     // the standard of the fields coming in (without a lock: NTSC snow,
                                                    // while the status may still say PAL from the last lock)
+static uint8_t *diag_pic; static volatile int diag_pic_want, diag_pic_lines;   // diagnostic capture: one field's luma
 
 // ---- picture buffers and the display thread -------------------------------------------------------------------
 // Flip mode. Three buffers: the one on screen (scr), the one committed for the coming vblank (queued), and the
@@ -83,7 +85,7 @@ static pthread_mutex_t osd_m;                                   // the menu buff
 static volatile int osd_gen, out_gen, mode_gen;   // menu buffers re-made; the mode list changed; the mode changed
 static volatile int cur_w, cur_h, cur_mhz;         // the mode in use (for the menu)
 static mp_sel_t user_sel;                          // the wish (0 = automatic), as last applied
-static int cli_sel, mode_by_std = 1, menu_cap_w = 1920, menu_cap_h = 1080, max_clock_khz, auto_max_w = 2560, auto_max_h = 1600;
+static int cli_sel, mode_by_std = 1, menu_cap_w = 1280, menu_cap_h = 720, max_clock_khz, auto_max_w = 2560, auto_max_h = 1600;
 static volatile int ui_list_read;                  // the menu just read the list: its next out_apply is its stored mode
 static volatile int hp_pending, hp_from_event, redetect_req;    // a hot-plug to handle; it came from the kernel; re-detect asked
 static int redetect_done_gen = -1;                 // (re-detect at most once per screen change)
@@ -553,6 +555,9 @@ static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_
     const int64_t tf0 = aa_lat_on ? aa_lat_ns() : 0;                // (AA_LATDBG: when the field came)
     int fa = pal ? first_active_pal : first_active_ntsc, vis = pal ? 286 : 240;
     field_pal = pal;
+    if (__atomic_load_n(&diag_pic_want, __ATOMIC_ACQUIRE) && diag_pic && lines > 0 && lines <= AA_MAX_FIELD_LINES) {   // (once, on request: 0.2 MB)
+        memcpy(diag_pic, l, (size_t)lines * AA_COLS); diag_pic_lines = lines; __atomic_store_n(&diag_pic_want, 0, __ATOMIC_RELEASE);
+    }
     // the recorder gets every field whatever the display does (also in the lowest-delay mode, and with no display)
     if (dvr_rec_active() && lines >= fa + vis && (sig_locked || !dvr_pause_on_loss))
         dvr_rec_field(l + (size_t)fa * AA_COLS, AA_COLS, aa_field_chroma() + (size_t)fa * AA_COLS, AA_COLS, vis);
@@ -713,19 +718,186 @@ static void record_toggle(int mbit) {
     else if (dvr_rec_start(mbit, field_pal)) fprintf(stderr, "app: recording did not start\n");
 }
 
+// ---- diagnostic capture (SYSTEM > Diagnostic capture) ---------------------------------------------------------
+// One .zip in the card's DVR folder that a tester attaches to a bug report:
+//   info.txt     version, box, display, the engine's state before and after the capture (levels, line period,
+//                standard, gain, C/N, line-synchronous parameters), the menu's settings, the tail of the log;
+//   stream.aar3  about 1 s of the radio's sample stream as the radio sent it (the "rec" debug hook's format:
+//                build/rxfile replays it through the demodulator on a PC, e.g. with other settings or a fixed build);
+//   field.pgm    the last field's luma as this receiver decoded it (rows doubled), to compare with the replay.
+// The stream goes into memory first: the engine's reader thread copies each frame (about 18 MB/s, a memcpy per frame,
+// no file I/O on the stream's path) into a buffer touched beforehand. Then this thread, in the idle class, writes the
+// file: about 18 MB, a few seconds on an SD card, after the capture, so the card's writes never overlap the captured
+// second. ZIP entries are "stored" (raw samples are noise to a compressor; no zlib needed); GitHub takes .zip files
+// of up to 25 MB, and AA_DIAG_FRAMES (default 2600 frames, 1 s) must stay below about 3500 for that.
+static ui_t *g_ui;                                 // (the menu, below)
+static volatile int diag_st;                       // as ui_state_t.diag: 0, 1 capturing, 2 writing, 3 saved, -1 failed
+static char diag_msg[64];                          // the file's name, or why it failed
+static char diag_settings[3072];                   // the menu's settings when OK was pressed (taken on the menu thread)
+static uint32_t crc_tab[256];
+static uint32_t crc32_add(uint32_t c, const uint8_t *p, size_t n) {
+    if (!crc_tab[1]) for (uint32_t i = 0; i < 256; i++) { uint32_t x = i; for (int k = 0; k < 8; k++) x = x & 1 ? 0xEDB88320u ^ (x >> 1) : x >> 1; crc_tab[i] = x; }
+    c = ~c;
+    while (n--) c = crc_tab[(c ^ *p++) & 0xff] ^ (c >> 8);
+    return ~c;
+}
+typedef struct { const char *name; const uint8_t *d; size_t n; uint32_t crc, off; } zent_t;
+static void put16(uint8_t *p, unsigned v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put32(uint8_t *p, uint32_t v) { put16(p, v & 0xffff); put16(p + 2, v >> 16); }
+// a ZIP of stored entries; 0 = written (and synced)
+static int zip_write(FILE *f, zent_t *e, int ne, const struct tm *tm) {
+    const unsigned dt = (unsigned)(tm->tm_hour << 11 | tm->tm_min << 5 | tm->tm_sec / 2);
+    const unsigned dd = (unsigned)((tm->tm_year - 80) << 9 | (tm->tm_mon + 1) << 5 | tm->tm_mday);
+    uint8_t h[46]; uint32_t off = 0;
+    for (int i = 0; i < ne; i++) {
+        const size_t nl = strlen(e[i].name);
+        e[i].crc = crc32_add(0, e[i].d, e[i].n); e[i].off = off;
+        memset(h, 0, sizeof h);
+        put32(h, 0x04034b50u); put16(h + 4, 10); put16(h + 10, dt); put16(h + 12, dd);
+        put32(h + 14, e[i].crc); put32(h + 18, (uint32_t)e[i].n); put32(h + 22, (uint32_t)e[i].n); put16(h + 26, (unsigned)nl);
+        if (fwrite(h, 1, 30, f) != 30 || fwrite(e[i].name, 1, nl, f) != nl || (e[i].n && fwrite(e[i].d, 1, e[i].n, f) != e[i].n)) return -1;
+        off += (uint32_t)(30 + nl + e[i].n);
+    }
+    const uint32_t cd = off;
+    for (int i = 0; i < ne; i++) {
+        const size_t nl = strlen(e[i].name);
+        memset(h, 0, sizeof h);
+        put32(h, 0x02014b50u); put16(h + 4, 20); put16(h + 6, 10); put16(h + 12, dt); put16(h + 14, dd);
+        put32(h + 16, e[i].crc); put32(h + 20, (uint32_t)e[i].n); put32(h + 24, (uint32_t)e[i].n); put16(h + 28, (unsigned)nl);
+        put32(h + 42, e[i].off);
+        if (fwrite(h, 1, 46, f) != 46 || fwrite(e[i].name, 1, nl, f) != nl) return -1;
+        off += (uint32_t)(46 + nl);
+    }
+    memset(h, 0, 22);
+    put32(h, 0x06054b50u); put16(h + 8, (unsigned)ne); put16(h + 10, (unsigned)ne); put32(h + 12, off - cd); put32(h + 16, cd);
+    if (fwrite(h, 1, 22, f) != 22 || fflush(f)) return -1;
+    return fsync(fileno(f));
+}
+static long mem_avail_kb(void) {
+    FILE *f = fopen("/proc/meminfo", "r"); char ln[128]; long v = -1;
+    while (f && fgets(ln, sizeof ln, f)) if (sscanf(ln, "MemAvailable: %ld", &v) == 1) break;
+    if (f) fclose(f);
+    return v;
+}
+// the last `max` bytes of a file, appended to b at *o (from the start of a line)
+static void tail_into(char *b, size_t n, size_t *o, const char *path, size_t max) {
+    if (*o + 2 >= n) return;
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    if (!f) { const int k = snprintf(b + *o, n - *o, "(%s: not readable)\n", path ? path : "-"); if (k > 0) *o += (size_t)k; if (*o >= n) *o = n - 1; return; }
+    fseek(f, 0, SEEK_END); const long len = ftell(f); long from = len > (long)max ? len - (long)max : 0;
+    fseek(f, from, SEEK_SET);
+    size_t k = fread(b + *o, 1, n - *o - 1 > max ? max : n - *o - 1, f); fclose(f);
+    size_t s = 0; if (from > 0) while (s < k && b[*o + s] != '\n') s++;           // (from the next whole line)
+    if (s && s < k) { memmove(b + *o, b + *o + s + 1, k - s - 1); k -= s + 1; }
+    *o += k; b[*o] = 0;
+}
+static void *diag_thread(void *arg) {
+    (void)arg;
+    { struct sched_param sp; memset(&sp, 0, sizeof sp); pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp); }
+    const char *why = NULL; char name[80] = "", path[600] = "", tmp[640] = "";
+    const int frames = getenv("AA_DIAG_FRAMES") ? atoi(getenv("AA_DIAG_FRAMES")) : 2600;
+    const size_t ninfo = 128 * 1024; char *info = malloc(ninfo); size_t o = 0;
+    uint8_t *pgm = NULL; size_t npgm = 0;
+    const time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+    struct statvfs vf;
+    const long avail = mem_avail_kb();
+    if (!info) why = "out of memory";
+    else if (!aa_board.dvr_path || statvfs(aa_board.dvr_path, &vf)) why = "no card";
+    else if ((uint64_t)vf.f_bavail * vf.f_frsize < (64u << 20)) why = "the card is full";
+    else if (avail >= 0 && avail < (long)((size_t)frames * 8128 / 1024) + 100 * 1024) why = "not enough free memory";
+    if (!why) {
+        snprintf(name, sizeof name, "AnalogAscention_diag_%04d%02d%02d_%02d%02d%02d.zip", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+        snprintf(path, sizeof path, "%s/%s", aa_board.dvr_path, name); snprintf(tmp, sizeof tmp, "%s.part", path);
+#define DI(...) do { if (o < ninfo) { const int k_ = snprintf(info + o, ninfo - o, __VA_ARGS__); if (k_ > 0) o += (size_t)k_; if (o > ninfo) o = ninfo; } } while (0)
+        struct utsname un; memset(&un, 0, sizeof un); uname(&un);
+        double up = 0; { FILE *uf = fopen("/proc/uptime", "r"); if (uf) { if (fscanf(uf, "%lf", &up) != 1) up = 0; fclose(uf); } }
+        DI("AnalogAscention diagnostic capture\nversion: %s\nboard: %s\nlocal time: %04d-%02d-%02d %02d:%02d:%02d\n", AA_VERSION, aa_board.name ? aa_board.name : "-",
+           tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+        DI("kernel: %s %s %s %s\nuptime: %.0f s\nmemory available: %ld kB\n", un.sysname, un.release, un.version, un.machine, up, avail);
+        {   // the radio image the receiver was started with: size and CRC-32 (the release's image is in firmware/)
+            char ip[300]; snprintf(ip, sizeof ip, "%s/%s", getenv("AA_FWDIR") ? getenv("AA_FWDIR") : "/lib/firmware", aa_board.radio_image ? aa_board.radio_image : "analogascention.img");
+            FILE *f = fopen(ip, "rb"); uint32_t c = 0; size_t tot = 0; uint8_t blk[4096]; size_t k;
+            while (f && (k = fread(blk, 1, sizeof blk, f)) > 0) { c = crc32_add(c, blk, k); tot += k; }
+            if (f) { fclose(f); DI("radio image: %s, %zu bytes, CRC-32 %08x\n", ip, tot, c); } else DI("radio image: %s not readable\n", ip);
+        }
+        DI("display: screen %d, %dx%d at %.3f Hz, %s, refresh sync %d; fields in %lu, dropped %lu, flips %lu, refreshes without a new field %lu\n",
+           have_out, cur_w, cur_h, cur_mhz / 1000.0, lowlat ? "lowest delay" : "tear-free", vl_mode, fields_in, fields_dropped, flips, refr_repeat);
+        DI("dvr: recording %d, playing %d\ncapture: %d frames asked\n", dvr_rec_active(), playing, frames);
+        DI("--- engine before the capture\n"); if (o < ninfo) o += (size_t)aa_diag_info(info + o, ninfo - o);
+    }
+    // the capture itself (and one field's luma from the same moment)
+    const uint8_t *raw = NULL; size_t nraw = 0;
+    if (!why) {
+        if (!diag_pic) diag_pic = malloc((size_t)AA_MAX_FIELD_LINES * AA_COLS);
+        if (diag_pic) __atomic_store_n(&diag_pic_want, 1, __ATOMIC_RELEASE);
+        if (aa_diag_start(frames)) why = "not enough free memory";
+        else {
+            int r = 0;
+            for (int t = 0; t < 100 + frames / 100 && (r = aa_diag_poll(&raw, &nraw)) == 0; t++) usleep(50000);   // (5 s + the capture)
+            if (r != 1) { why = "no sample stream from the radio"; aa_diag_release(); raw = NULL; }
+        }
+    }
+    if (!why) {
+        DI("capture: %zu bytes\n--- engine after the capture\n", nraw); if (o < ninfo) o += (size_t)aa_diag_info(info + o, ninfo - o);
+        DI("--- settings (the menu's, when OK was pressed)\n%s", diag_settings);
+        const char *lp = getenv("AA_LOG") ? getenv("AA_LOG") : "/var/log/analogascention.log";
+        DI("--- %s (the last 48 kB)\n", lp); tail_into(info, ninfo, &o, lp, 48 * 1024);
+        DI("--- /var/log/ar8030-boot.log (the last 8 kB)\n"); tail_into(info, ninfo, &o, "/var/log/ar8030-boot.log", 8 * 1024);
+#undef DI
+        const int pl = __atomic_load_n(&diag_pic_want, __ATOMIC_ACQUIRE) ? 0 : diag_pic_lines;   // (no field came: none)
+        if (pl > 0 && (pgm = malloc(32 + (size_t)pl * 2 * AA_COLS)) != NULL) {
+            npgm = (size_t)sprintf((char *)pgm, "P5\n%d %d\n255\n", AA_COLS, pl * 2);
+            for (int r = 0; r < pl; r++) for (int k = 0; k < 2; k++) { memcpy(pgm + npgm, diag_pic + (size_t)r * AA_COLS, AA_COLS); npgm += AA_COLS; }
+        }
+        __atomic_store_n(&diag_pic_want, 0, __ATOMIC_RELEASE);
+        diag_st = 2;
+        zent_t e[3] = {{"info.txt", (const uint8_t *)info, o, 0, 0}, {"stream.aar3", raw, nraw, 0, 0}, {"field.pgm", pgm, npgm, 0, 0}};
+        FILE *f = fopen(tmp, "wb");
+        if (!f) why = "the card could not be written";
+        else {
+            const int w = zip_write(f, e, pgm ? 3 : 2, &tm);
+            if (fclose(f) || w || rename(tmp, path)) { why = "the card could not be written"; unlink(tmp); }
+        }
+        aa_diag_release();
+    }
+    __atomic_store_n(&diag_pic_want, 0, __ATOMIC_RELEASE);
+    free(pgm); free(info);
+    if (why) { snprintf(diag_msg, sizeof diag_msg, "%s", why); diag_st = -1; fprintf(stderr, "app: diagnostic capture failed: %s\n", why); }
+    else { snprintf(diag_msg, sizeof diag_msg, "%s", name); diag_st = 3; fprintf(stderr, "app: diagnostic capture saved: %s (%zu bytes of stream)\n", path, nraw); }
+    return NULL;
+}
+static void diag_request(void) {                   // (menu thread, from ops_action)
+    if (diag_st == 1 || diag_st == 2) return;
+    size_t o = 0;
+    for (int id = 0; id < UI_SET_COUNT && o < sizeof diag_settings; id++) {
+        const char *k = ui_setting_key(id);
+        if (k && g_ui) { const int n = snprintf(diag_settings + o, sizeof diag_settings - o, "%s=%d\n", k, ui_get(g_ui, id)); if (n > 0) o += (size_t)n; }
+    }
+    diag_msg[0] = 0; diag_st = 1;
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &at, diag_thread, NULL)) { snprintf(diag_msg, sizeof diag_msg, "could not start"); diag_st = -1; }
+    pthread_attr_destroy(&at);
+}
+
 // ---- the menu (ui/) ------------------------------------------------------------------------------------------
-static ui_t *g_ui;
 static int chan_khz[UI_BANDS * 8], search_n = UI_BANDS * 8;        // the channel table, in the UI's order
 static void ops_tune(void *u, int khz) { (void)u; aa_tune(khz); fprintf(stderr, "app: tune %d MHz\n", khz / 1000); }
+// The picture: the adjustments are the decoder's (aa_set_picture: a table and per-line constants, no cost per pixel;
+// the recordings get them too). The HDMI connector's own brightness / contrast / saturation / hue stay at neutral
+// (drmout.c sets them at start: they outlive the program). The standard decode is the only mode; ARDSP_PICMODE=2
+// (environment) gives version 0.1.0's look, for comparing old recordings.
+static aa_picture_t pic = {0, -1, 0, 100, 100, 0, 0, 1};
 static void ops_setting(void *u, int id, int v) {
     (void)u;
+    if (!pic.mode && getenv("ARDSP_PICMODE")) pic.mode = atoi(getenv("ARDSP_PICMODE"));
     switch (id) {
-        // brightness, contrast, saturation and hue are done by the display hardware (connector properties, 0..100,
-        // 50 neutral; hue: 2 units = 1 degree): no CPU
-        case UI_SET_BRIGHTNESS: drmout_conn_prop(&out, "brightness", (uint64_t)v); break;
-        case UI_SET_CONTRAST:   drmout_conn_prop(&out, "contrast", (uint64_t)v); break;
-        case UI_SET_SATURATION: drmout_conn_prop(&out, "saturation", (uint64_t)v); break;
-        case UI_SET_HUE:        { int h = 50 + v * 5 / 3; drmout_conn_prop(&out, "hue", (uint64_t)(h < 0 ? 0 : h > 100 ? 100 : h)); break; }
+        case UI_SET_BLACK_LEVEL: pic.setup = v; aa_set_picture(&pic); break;
+        case UI_SET_GAMMA:       pic.gamma = v; aa_set_picture(&pic); break;
+        case UI_SET_HIGHLIGHTS:  pic.highlights = v; aa_set_picture(&pic); break;
+        case UI_SET_BRIGHTNESS:  pic.brightness = v; aa_set_picture(&pic); break;
+        case UI_SET_CONTRAST:    pic.contrast = v; aa_set_picture(&pic); break;
+        case UI_SET_SATURATION:  pic.saturation = v; aa_set_picture(&pic); break;
+        case UI_SET_HUE:         pic.hue = v; aa_set_picture(&pic); break;
         case UI_SET_SHARPNESS:  aa_set_sharpness(v); break;
         case UI_SET_NOISE_REDUCTION: aa_set_noise_reduction(v); break;
         case UI_SET_COLOUR:     aa_set_colour(v); break;
@@ -751,6 +923,7 @@ static void ops_action(void *u, int id) {
         case UI_ACT_SEARCH_START:  aa_search_start(chan_khz, search_n); break;
         case UI_ACT_SEARCH_CANCEL: aa_search_cancel(); break;
         case UI_ACT_RECORD_TOGGLE: record_toggle(g_ui ? ui_get(g_ui, UI_SET_DVR_QUALITY) : 6); break;
+        case UI_ACT_DIAG_CAPTURE:  diag_request(); break;
         case UI_ACT_BACK_TO_HD:
             fprintf(stderr, "app: back to HD requested\n");
             dvr_rec_stop();                             // (an open recording would otherwise be handed to the programs started next)
@@ -820,6 +993,7 @@ static void ui_fill(ui_state_t *s) {
     // the display mode
     s->out_modes_gen = out_gen; s->out_w = have_out ? cur_w : 0; s->out_h = have_out ? cur_h : 0; s->out_millihz = have_out ? cur_mhz : 0;
     s->can_vsync_lock = can_lock && lock_menu(); s->display_hint = display_hint();
+    s->can_diag = aa_board.dvr_path != NULL; s->diag = diag_st; s->diag_msg = diag_msg;
 }
 // The menu's display modes (SIGNAL > Resolution / Refresh rate): the screen's modes as the kernel validated them
 // (the link and the display controller can carry them), filtered and one per size and rate (app/modepick.c). Called
@@ -880,7 +1054,8 @@ static void osd_dump(void) {
 // debug hook "cmd", /tmp/analogascention-cmd holding one line:  tune MHZ | rate MILLIHERTZ (display refresh, same size) |
 // mode W H MILLIHERTZ (0 = automatic) | modes (the menu's list) | probe (a hot-plug) | redetect | lock 0/1/2 | display
 // (its figures) | aspect 0..2 | antenna 0..2 | prop NAME VALUE |
-// osddump | scan | scanprint | keys | rec (start / stop) | list | play [N] | playstop | pause 0/1 | seek SECONDS | pos
+// osddump | scan | scanprint | keys | rec (start / stop) | list | play [N] | playstop | pause 0/1 | seek SECONDS | pos |
+// diag (SYSTEM > Diagnostic capture, as from the menu; the settings part is then taken on this, the menu's, thread too)
 static void cmd_if_asked(void) {
     FILE *f = fopen(AA_HOOK "cmd", "r");
     if (!f) return;
@@ -904,8 +1079,21 @@ static void cmd_if_asked(void) {
     else if (!strncmp(ln, "display", 7)) display_report("app: display");
     else if (sscanf(ln, "aspect %d", &a) == 1) { drmout_aspect(&out, a); fprintf(stderr, "app: aspect %d\n", a); }
     else if (sscanf(ln, "antenna %d", &a) == 1) { aa_set_antenna(a); fprintf(stderr, "app: antenna %d (radio can hold one: %d)\n", a, aa_can_force_antenna()); }
+    // (picture tests: the decoder's settings directly, the menu not told: "pic BRIGHTNESS CONTRAST SATURATION HUE GAMMA
+    // BLACK HIGHLIGHTS" in the menu's units - black -1 / 0 / 75 - and "sharp N", "colour N"; the menu's own values come
+    // back with its next change or a restart)
+    else if (!strncmp(ln, "pic ", 4)) {
+        aa_picture_t p = pic;
+        if (sscanf(ln + 4, "%d %d %d %d %d %d %d", &p.brightness, &p.contrast, &p.saturation, &p.hue, &p.gamma, &p.setup, &p.highlights) == 7) {
+            aa_set_picture(&p);
+            fprintf(stderr, "app: picture brightness %d contrast %d %% saturation %d %% hue %d gamma %d black %d highlights %d\n", p.brightness, p.contrast, p.saturation, p.hue, p.gamma, p.setup, p.highlights);
+        }
+    }
+    else if (sscanf(ln, "sharp %d", &a) == 1) { aa_set_sharpness(a); fprintf(stderr, "app: sharpness %d\n", a); }
+    else if (sscanf(ln, "colour %d", &a) == 1) { aa_set_colour(a); fprintf(stderr, "app: colour %d\n", a); }
     else if (sscanf(ln, "prop %63s %d", name, &b) == 2) { const int r = drmout_conn_prop(&out, name, (uint64_t)b); fprintf(stderr, "app: %s = %d -> %d\n", name, b, r); }
     else if (!strncmp(ln, "osddump", 7)) osd_dump();
+    else if (!strncmp(ln, "diag", 4)) { diag_request(); fprintf(stderr, "app: diagnostic capture asked\n"); }
     else if (!strncmp(ln, "rec", 3)) { record_toggle(6); fprintf(stderr, "app: recording %s\n", dvr_rec_active() ? "on" : "off"); }
     else if (!strncmp(ln, "playstop", 8)) play_stop();
     else if (sscanf(ln, "seek %d", &a) == 1) { dvr_play_seek(a); showpos = 1; }
@@ -1121,13 +1309,16 @@ int main(int argc, char **argv) {
     // rate is the screen's own (its preferred mode, else the first of the size) and does not follow the standard.
     // AA_MAX_PIXCLK_KHZ: no modes above this pixel clock (594000). AA_AUTO_MAX=WxH: the automatic choice's largest size
     // (2560x1600, 0 = none: at 3840x2160 every commit lands a refresh late on this box, measured; the menu and -W/-H
-    // still offer it). AA_MENU_MAX=WxH: the menu buffer's largest size
-    // (1920x1080; 0 = the screen's), beyond it scaled up by the menu plane.
+    // still offer it). AA_MENU_MAX=WxH: the menu buffer's largest size (1280x720 since 2026-11-30: at 1920x1080 each
+    // redraw's 8.3 MB copy into the visible menu buffer cost thousands of dropped blocks and display drops a minute;
+    // 1280x720 none, measured on the box)
+    // (0 = the screen's), beyond it scaled up by the menu plane.
     if ((W > 0) != (H > 0)) fprintf(stderr, "app: -W and -H go together: the size is automatic\n");
     if (W > 0 && H > 0) { user_sel.w = W; user_sel.h = H; cli_sel = 1; }
     if (HZ > 0) { user_sel.mhz = (int)lround(HZ * 1000); cli_sel = 1; }
     mode_by_std = !(getenv("AA_MODE_BY_STD") && !atoi(getenv("AA_MODE_BY_STD")));
     max_clock_khz = getenv("AA_MAX_PIXCLK_KHZ") ? atoi(getenv("AA_MAX_PIXCLK_KHZ")) : 0;
+    if (aa_board.auto_max_w > 0 && aa_board.auto_max_h > 0) { auto_max_w = aa_board.auto_max_w; auto_max_h = aa_board.auto_max_h; }   // (the board's cap)
     if (getenv("AA_AUTO_MAX")) { int a = 0, b = 0; if (sscanf(getenv("AA_AUTO_MAX"), "%dx%d", &a, &b) == 2 && a > 0 && b > 0) { auto_max_w = a; auto_max_h = b; } else auto_max_w = auto_max_h = 0; }
     if (getenv("AA_MENU_MAX")) { int a = 0, b = 0; if (sscanf(getenv("AA_MENU_MAX"), "%dx%d", &a, &b) == 2 && a > 0 && b > 0) { menu_cap_w = a; menu_cap_h = b; } else menu_cap_w = menu_cap_h = 0; }
     {   // the menu buffers' lock: the display thread (real-time) may wait on the idle-class menu thread's copy, which

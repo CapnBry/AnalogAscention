@@ -42,10 +42,10 @@ enum ui_setting_id {
     UI_SET_FINE_TUNE,       /* UI_AUTO, or -3..+3 MHz                                       AUTO */
     UI_SET_SEARCH_BANDS,    /* 0 all 88 channels, 1 the 48 common ones (bands A B E F R L)   0 */
     UI_SET_STANDARD,        /* 0 auto, 1 NTSC, 2 PAL                                         0 */
-    UI_SET_BRIGHTNESS,      /* 0..100                                                        50 */
-    UI_SET_CONTRAST,        /* 0..100                                                        50 */
-    UI_SET_SATURATION,      /* 0..100                                                        50 */
-    UI_SET_HUE,             /* -30..+30                                                      0 */
+    UI_SET_BRIGHTNESS,      /* -30..+30 output levels, steps of 5                            0 */
+    UI_SET_CONTRAST,        /* 50..150 %, steps of 10                                        100 */
+    UI_SET_SATURATION,      /* 0..200 %, steps of 10 (0 = black and white)                   100 */
+    UI_SET_HUE,             /* -30..+30 degrees, steps of 5; NTSC only (the row hides on PAL) 0 */
     UI_SET_SHARPNESS,       /* 0 off, 1 low, 2 medium, 3 high                                2 */
     UI_SET_NOISE_REDUCTION, /* 0 off, 1 on                                                   1 */
     UI_SET_COLOUR,          /* 0 off (black and white), 1 on                                 1 */
@@ -70,6 +70,10 @@ enum ui_setting_id {
     UI_SET_OUT_H,           /* display mode: height, 0 = auto                                0 */
     UI_SET_OUT_MILLIHZ,     /* display mode: refresh rate in mHz (59940 = 59.94 Hz), 0 = auto 0 */
     UI_SET_VSYNC_LOCK,      /* Refresh Sync: 0 off, 1 on (hold the screen's refresh in step with the camera)  0 */
+    UI_SET_BLACK_LEVEL,     /* the camera's black (setup): -1 auto (NTSC 7.5 IRE, PAL 0), 0 = 0 IRE, 75 = 7.5 IRE  -1 */
+    UI_SET_GAMMA,           /* -5..+5: the luma curve's exponent 2^(-g/10) (+ lighter mid-tones)  0 */
+    UI_SET_HIGHLIGHTS,      /* above 100 IRE: 0 cut, 1 rolled off, 2 rolled off more         1 */
+    UI_SET_PIC_SLOT,        /* the preset slot the Save / Load rows use: 1..3                1 */
     UI_SET_COUNT
 };
 
@@ -78,8 +82,10 @@ enum ui_action_id {
     UI_ACT_SEARCH_CANCEL,
     UI_ACT_RECORD_TOGGLE,
     UI_ACT_BACK_TO_HD,
-    UI_ACT_RESET_PICTURE     /* sent after the library has put the PICTURE settings back to their
+    UI_ACT_RESET_PICTURE,    /* sent after the library has put the PICTURE settings back to their
                                 defaults (each changed one is also reported through ops->setting) */
+    UI_ACT_DIAG_CAPTURE      /* SYSTEM > Diagnostic capture: save a short raw capture and the receiver's state for a
+                                bug report (the row shows only with ui_state_t.can_diag; progress in .diag) */
 };
 
 int  ui_get(const ui_t *ui, int id);
@@ -137,6 +143,9 @@ typedef struct {                       /* live state from the receiver, passed t
     int out_w, out_h, out_millihz;     /* display mode in use (0 = unknown); shown as the AUTO rows' hint and in Signal details */
     const char *display_hint;          /* one line shown under the Display row, NULL or "" = none */
     int can_vsync_lock;                /* 1 shows the Refresh Sync row */
+    int can_diag;                      /* 1 shows SYSTEM > Diagnostic capture */
+    int diag;                          /* its progress: 0 not asked, 1 capturing, 2 writing to the card, 3 saved, -1 failed */
+    const char *diag_msg;              /* with 3: the file's name; with -1: why, a few words; NULL = none */
 } ui_state_t;
 
 /* Loads settings (missing/unreadable file = defaults), calls ops->setting once for every saved

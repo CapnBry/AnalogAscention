@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.1.0-beta2 (2026-11-30, pre-release)
+
+The second pre-release, for testers. Tested on the PC (all tests below) and in the specific checks on the one Caddx
+Ascent VRX Pro that `docs/` names; the colour controls are verified on the HDMI capture by measurement only. Not
+verified: PAL with a real PAL camera; the receiver's load with the new tracker on the box over a long run. Not fixed:
+the OSD defect seen with a BetaFPV Air / C03 camera, and the dropouts seen with PAL.
+
+- Picture: decoded by the TV standard and nothing else - no number taken from one camera or another receiver. Black at
+  blanking plus the setup (Black level AUTO: 7.5 IRE NTSC, 0 PAL), white at 100 IRE from the sync height, highlights
+  above it rolled off (100 IRE at 245, the OSD's 120 IRE at 254), colour against every line's own burst (0.1.0
+  averaged the burst over lines and lagged behind it by 40 - 70 degrees whenever the camera's subcarrier is a few ppm
+  off the receiver's clock, which it always is: colours turned with the camera, and above about 250 Hz off they
+  went), the colour's amplitude from the burst's plateau, BT.601 full range. PAL: V switch decoded (0.1.0 lost the V
+  axis). PICTURE tab: Brightness -30..30, Contrast 50..150 %, Saturation 0..200 %, Hue (NTSC), Gamma, Black level,
+  Highlights, Sharpness, Noise reduction, Colour, and three preset slots (Save to slot / Load slot). All in the
+  decoder's tables and per-line constants: no cost per pixel, no delay, the recordings get it too; the HDMI
+  connector's own controls (0.1.0's only path, which testers saw do nothing at their screens' native modes) are set to
+  neutral. 0.1.0's look is only an environment switch now (ARDSP_PICMODE=2). `docs/COLOUR.md`, `make colourtest`.
+- Status line: `sc` (the camera's subcarrier against the receiver's clock, Hz) and `cg` (burst against the sync).
+- Colour: a fix to the burst lock's gate (`burst_lock`).
+- From field reports of 2026-11-29: the camera's OSD lettering decoded with levels for both its dark and its white
+  side (`ARDSP_OSDFIX`, on by default, only above 12 dB C/N; `0` as before); the PAL / NTSC choice no longer carries
+  the previous lock's average over a channel change or lock loss, which showed 3 fields of the old standard
+  (`ARDSP_STDRESET`, on by default; `0` as before).
+- SYSTEM > Diagnostic capture: saves 1 s of the raw radio signal and the receiver's state to the card
+  (`/media/dvr`) as one `.zip`, to attach to a bug report.
+- Display: AUTO stops at 1920x1080 on the VRX Pro (2560x1440's 241.5 MHz HDMI link was unreliable on the tested
+  monitor; 1440p stays in the menu); the menu is drawn at most at 1280x720 and scaled by its plane, which removes
+  the glitches every menu update caused at high resolutions. With both, 0 dropped blocks at high resolution where
+  0.1.0-beta1 dropped about 1400 in 200 s at 1440p. Refresh Sync stays hidden (experimental).
+- Tracker in NEON: 55 % fewer instructions.
+- Settings file version 3 (older files are read; Vivid / Legacy picture modes are gone from the menu).
+
 ## 0.1.0-beta1 (2026-11-28, pre-release)
 
 A first pre-release, tested on one Caddx Ascent VRX Pro. What ran on that box and what did not: "Status" in

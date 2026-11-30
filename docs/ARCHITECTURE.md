@@ -56,7 +56,7 @@ then.
 
 - `drmout.c`: one NV12 plane for the picture (three buffers: on screen, committed, being filled; or lines written
   into the visible buffer for the lowest delay), scaled and placed by the display hardware (4:3, stretched, zoom, from
-  the mode in use); one ARGB8888 plane above it for the menu (at most 1920x1080, scaled up beyond); the connector
+  the mode in use); one ARGB8888 plane above it for the menu (at most 1280x720, scaled up beyond: a 1920x1080 menu buffer's redraw copies cost dropped blocks and display drops, measured 2026-11-30); the connector
   probed for real (as DRM master), its EDID identity; a mode change at run time (a new primary buffer for a new size).
   Brightness, contrast, saturation and hue are properties of the HDMI connector.
 - `modepick.c`: the display mode from the screen's list (native size at the camera's rate, else 1080p, else 720p;

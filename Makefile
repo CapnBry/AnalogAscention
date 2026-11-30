@@ -3,6 +3,7 @@
 #   make                 the application (build/analogascention), statically linked
 #   make tools           build/rxfile for this machine: replays a raw stream recording through the demodulator
 #   make test            the menu library's own test (renders every screen, checks the key logic)
+#   make colourtest      the colour decoder against synthetic colour bars
 #   make BOARD=name      another board file from app/boards/
 CROSS   ?= aarch64-linux-gnu-
 CC      := $(CROSS)gcc
@@ -53,7 +54,13 @@ apptest:
 	$(HOSTCC) -O2 -Wall -Wextra -o build/modepick_test app/tests/modepick_test.c app/modepick.c -lm && build/modepick_test
 	$(HOSTCC) -O2 -Wall -Wextra -o build/vlock_sim app/tests/vlock_sim.c -lm && build/vlock_sim
 
+# the colour decoder against the standard: synthetic 75 % colour bars (NTSC with and without setup, PAL; the camera's
+# subcarrier off by up to 300 Hz) through the tracker, measured against full-range BT.601 (engine/tests/colourbars.c)
+colourtest:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -o build/colourbars engine/tests/colourbars.c engine/ardsp.c engine/aa_latdbg.c -lm && build/colourbars
+
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest clean
+.PHONY: all splice tools test apptest colourtest clean

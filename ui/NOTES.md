@@ -347,7 +347,7 @@ Behaviour
 - The Band, Channel and Frequency rows tune live through ops->tune while being stepped; ESC tunes
   the old cell back. Changing Band keeps the channel number. LEFT/RIGHT step Frequency by 10 MHz
   while it is edited and do nothing in other edit rows.
-- Reset picture sets the 11 PICTURE settings back to their defaults (ops->setting for each one that
+- Reset picture sets the 14 PICTURE settings (Black level, Gamma and Highlights included; not the preset slot or the slots) back to their defaults (ops->setting for each one that
   changed), then sends UI_ACT_RESET_PICTURE.
 - Back to HD: the first OK arms it, showing "PRESS OK AGAIN" in warning yellow and a help line. A
   second OK within 5 s sends UI_ACT_BACK_TO_HD. ESC, moving to another row or changing tab disarms

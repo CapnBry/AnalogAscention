@@ -251,7 +251,7 @@ static void open_menu(ui_t *ui)
 static void sc_menu_picture_edit(ui_t *ui)
 {
     open_menu(ui); key(ui, UI_KEY_RIGHT);
-    for (int i = 0; i < 7; i++) key(ui, UI_KEY_DOWN);
+    for (int i = 0; i < 10; i++) key(ui, UI_KEY_DOWN);     /* (Aspect, as in the design's picture) */
     key(ui, UI_KEY_OK); tick(ui);
 }
 static void sc_menu_channel(ui_t *ui) { st.recording = 1; st.rec_seconds = 42; open_menu(ui); tick(ui); }
@@ -429,6 +429,11 @@ static void out_setup(ui_t *ui)
 static void sc_menu_output(ui_t *ui) { out_setup(ui); open_menu(ui); menu_goto(ui, 2, ROW_RES, UI_SET_OUT_W); tick(ui); }
 static void sc_menu_res_edit(ui_t *ui) { sc_menu_output(ui); key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_DOWN); tick(ui); }
 static void sc_menu_vsync(ui_t *ui) { out_setup(ui); open_menu(ui); menu_goto(ui, 2, ROW_SET, UI_SET_VSYNC_LOCK); tick(ui); }
+static void sc_menu_diag_saved(ui_t *ui)
+{
+    st.can_diag = 1; open_menu(ui); menu_goto(ui, 4, ROW_ACTION, ACT_DIAG);
+    st.diag = 3; st.diag_msg = "AnalogAscention_diag_20261129_075348.zip"; tick(ui);
+}
 static void sc_display_confirm(ui_t *ui) { sc_menu_res_edit(ui); key(ui, UI_KEY_OK); adv(ui, 3200); }
 static void sc_details_output(ui_t *ui)
 {
@@ -482,6 +487,7 @@ static const struct { const char *name; scene_fn fn; } scenes[] = {
     { "38_display_confirm", sc_display_confirm },
     { "39_signal_details_output", sc_details_output },
     { "40_menu_refresh_sync_help", sc_menu_vsync },
+    { "41_menu_system_diag_saved", sc_menu_diag_saved },
 };
 #define NSCENES (int)(sizeof scenes / sizeof scenes[0])
 
@@ -503,7 +509,9 @@ static void test_behaviour(const char *dir)
                                                 i != UI_SET_OUT_W && i != UI_SET_OUT_H && i != UI_SET_OUT_MILLIHZ;
     CHECK(count('S') == nsaved, "ui_new setting calls %d, want %d", count('S'), nsaved);
     CHECK(count('T') == 1 && last_tune() == 5740000, "ui_new tune calls %d (%d)", count('T'), last_tune());
-    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 50 && ui_get(ui, UI_SET_FINE_TUNE) == UI_AUTO && ui_get(ui, UI_SET_DVR_QUALITY) == 6, "defaults");
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_CONTRAST) == 100 && ui_get(ui, UI_SET_SATURATION) == 100 &&
+          ui_get(ui, UI_SET_GAMMA) == 0 && ui_get(ui, UI_SET_HIGHLIGHTS) == 1 && ui_get(ui, UI_SET_PIC_SLOT) == 1 && ui_get(ui, UI_SET_BLACK_LEVEL) == -1 &&
+          ui_get(ui, UI_SET_FINE_TUNE) == UI_AUTO && ui_get(ui, UI_SET_DVR_QUALITY) == 6, "defaults");
 
     /* start screen for 2 s */
     tick(ui);
@@ -612,52 +620,103 @@ static void test_behaviour(const char *dir)
     CHECK(ui->tab == 4, "RIGHT stops at the last tab");
     for (int i = 0; i < 3; i++) key(ui, UI_KEY_LEFT);
     CHECK(ui->tab == 1 && ui->sel[1] == 0, "PICTURE tab, Brightness");
-    /* edit, step live, ESC restores */
+    /* edit, step live (5 levels a step), ESC restores */
     clear_calls();
     key(ui, UI_KEY_OK);
     CHECK(ui->editing, "OK edits");
     key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP);
-    CHECK(count_set(UI_SET_BRIGHTNESS) == 3 && last_set(UI_SET_BRIGHTNESS) == 53 && ui_get(ui, UI_SET_BRIGHTNESS) == 53, "brightness steps live to 53");
+    CHECK(count_set(UI_SET_BRIGHTNESS) == 3 && last_set(UI_SET_BRIGHTNESS) == 15 && ui_get(ui, UI_SET_BRIGHTNESS) == 15, "brightness steps live by 5 to +15");
+    for (int i = 0; i < 5; i++) key(ui, UI_KEY_UP);
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 30, "brightness stops at +30");
     key(ui, UI_KEY_LEFT);
     CHECK(ui->tab == 1 && ui->editing, "LEFT ignored while editing");
     key(ui, UI_KEY_ESC);
-    CHECK(!ui->editing && last_set(UI_SET_BRIGHTNESS) == 50 && ui_get(ui, UI_SET_BRIGHTNESS) == 50, "ESC restores brightness 50");
+    CHECK(!ui->editing && last_set(UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_BRIGHTNESS) == 0, "ESC restores brightness 0");
     key(ui, UI_KEY_ESC);
     CHECK(ui_screen(ui) == UI_SCREEN_CHANNELS, "ESC in the menu goes back to the channel panel");
     key(ui, UI_KEY_OK);       /* cursor is still on MENU */
     CHECK(ui_screen(ui) == UI_SCREEN_MENU && ui->tab == 1, "menu reopens on the same tab");
     key(ui, UI_KEY_OK); key(ui, UI_KEY_UP); key(ui, UI_KEY_OK);
-    CHECK(!ui->editing && ui_get(ui, UI_SET_BRIGHTNESS) == 51, "OK keeps 51");
-    /* headers are skipped, rows wrap */
-    for (int i = 0; i < 6; i++) key(ui, UI_KEY_DOWN);
-    CHECK(ui->sel[1] == 6, "on Colour (%d)", ui->sel[1]);
+    CHECK(!ui->editing && ui_get(ui, UI_SET_BRIGHTNESS) == 5, "OK keeps +5");
+    /* contrast and saturation in % (steps of 10) */
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN);
+    CHECK(ui_get(ui, UI_SET_CONTRAST) == 90 && last_set(UI_SET_CONTRAST) == 90, "contrast 100 -> 90 %%");
+    for (int i = 0; i < 9; i++) key(ui, UI_KEY_DOWN);
+    CHECK(ui_get(ui, UI_SET_CONTRAST) == 50, "contrast stops at 50 %%");
+    key(ui, UI_KEY_ESC);
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+    for (int i = 0; i < 25; i++) key(ui, UI_KEY_DOWN);
+    CHECK(ui_get(ui, UI_SET_SATURATION) == 0 && last_set(UI_SET_SATURATION) == 0, "saturation down to 0 %% (black and white)");
+    for (int i = 0; i < 25; i++) key(ui, UI_KEY_UP);
+    CHECK(ui_get(ui, UI_SET_SATURATION) == 200, "saturation up to 200 %%");
+    key(ui, UI_KEY_ESC);
+    CHECK(ui_get(ui, UI_SET_SATURATION) == 100 && ui_get(ui, UI_SET_CONTRAST) == 100, "ESC restores 100 %%");
+    /* black level: AUTO, 0 IRE, 7.5 IRE; highlights */
+    for (int i = 0; i < 3; i++) key(ui, UI_KEY_DOWN);
+    CHECK(ui->sel[1] == 5 && ui_tabs[1].rows[5].id == UI_SET_BLACK_LEVEL, "on Black level (%d)", ui->sel[1]);
+    key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN);
+    CHECK(ui_get(ui, UI_SET_BLACK_LEVEL) == 0 && last_set(UI_SET_BLACK_LEVEL) == 0, "black level: DOWN from AUTO is 0 IRE");
     key(ui, UI_KEY_DOWN);
-    CHECK(ui->sel[1] == 8, "header skipped: on Aspect (%d)", ui->sel[1]);
-    key(ui, UI_KEY_UP);
-    CHECK(ui->sel[1] == 6, "header skipped going up (%d)", ui->sel[1]);
+    CHECK(ui_get(ui, UI_SET_BLACK_LEVEL) == 75, "then 7.5 IRE");
+    key(ui, UI_KEY_ESC);
+    CHECK(ui_get(ui, UI_SET_BLACK_LEVEL) == -1, "ESC restores AUTO");
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN);
+    CHECK(ui->sel[1] == 6 && ui_get(ui, UI_SET_HIGHLIGHTS) == 2 && last_set(UI_SET_HIGHLIGHTS) == 2, "highlights: DOWN from ROLL OFF is STRONG");
+    key(ui, UI_KEY_ESC);
     for (int i = 0; i < 6; i++) key(ui, UI_KEY_UP);
+    /* headers are skipped, rows wrap */
+    for (int i = 0; i < 9; i++) key(ui, UI_KEY_DOWN);
+    CHECK(ui->sel[1] == 9, "on Colour (%d)", ui->sel[1]);
+    key(ui, UI_KEY_DOWN);
+    CHECK(ui->sel[1] == 11, "header skipped: on Aspect (%d)", ui->sel[1]);
+    key(ui, UI_KEY_UP);
+    CHECK(ui->sel[1] == 9, "header skipped going up (%d)", ui->sel[1]);
+    for (int i = 0; i < 9; i++) key(ui, UI_KEY_UP);
     CHECK(ui->sel[1] == 0, "first row");
     key(ui, UI_KEY_UP);
     CHECK(ui->sel[1] == ui_tabs[1].nrows - 1, "UP wraps to the last row");
     key(ui, UI_KEY_DOWN);
     CHECK(ui->sel[1] == 0, "DOWN wraps to the first row");
     /* aspect: list order 4:3, 16:9, ZOOM; UP = the value drawn above */
-    for (int i = 0; i < 7; i++) key(ui, UI_KEY_DOWN);
+    for (int i = 0; i < 10; i++) key(ui, UI_KEY_DOWN);
     key(ui, UI_KEY_OK);
     key(ui, UI_KEY_UP);
     CHECK(ui_get(ui, UI_SET_ASPECT) == 2, "UP from 4:3 is ZOOM");
     key(ui, UI_KEY_DOWN); key(ui, UI_KEY_DOWN);
     CHECK(ui_get(ui, UI_SET_ASPECT) == 1, "DOWN twice is 16:9");
     key(ui, UI_KEY_OK);
-    /* reset picture */
-    clear_calls();
+    /* presets: slot 2 gets the picture (brightness +5), loading it gives it back, an empty slot says so */
     for (int i = 0; i < 4; i++) key(ui, UI_KEY_DOWN);
-    CHECK(ui_tabs[1].rows[ui->sel[1]].kind == ROW_ACTION, "on Reset picture");
+    CHECK(ui_tabs[1].rows[ui->sel[1]].id == UI_SET_PIC_SLOT, "header skipped: on Preset slot (%d)", ui->sel[1]);
+    key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+    CHECK(ui_get(ui, UI_SET_PIC_SLOT) == 2, "slot 2");
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+    CHECK(ui->slots.used[1] && ui->slots.val[1][UI_SET_BRIGHTNESS] == 5 && ui->slots.val[1][UI_SET_SATURATION] == 100 && ui->slot_msg == 1,
+          "Save to slot 2");
+    key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP);   /* (to Negative ... Colour) */
+    for (int i = 0; i < 8; i++) key(ui, UI_KEY_UP);
+    CHECK(ui->sel[1] == 0, "back on Brightness (%d)", ui->sel[1]);
+    key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == -10, "brightness changed to -10");
+    for (int i = 0; i < 16; i++) key(ui, UI_KEY_DOWN);
+    CHECK(ui_tabs[1].rows[ui->sel[1]].id == ACT_SLOT_LOAD && ui_tabs[1].rows[ui->sel[1]].kind == ROW_ACTION, "on Load slot (%d)", ui->sel[1]);
+    clear_calls();
     key(ui, UI_KEY_OK);
-    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 50 && ui_get(ui, UI_SET_ASPECT) == 0 && has_action(UI_ACT_RESET_PICTURE) &&
-          last_set(UI_SET_BRIGHTNESS) == 50 && last_set(UI_SET_ASPECT) == 0, "reset picture");
-    /* numeric with AUTO: fine tune */
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 5 && last_set(UI_SET_BRIGHTNESS) == 5 && count('S') == 1 && ui->slot_msg == 2, "Load slot 2 gives +5 back (one setting call)");
+    key(ui, UI_KEY_UP); key(ui, UI_KEY_UP);
+    key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+    CHECK(ui_get(ui, UI_SET_PIC_SLOT) == 3, "slot 3");
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+    CHECK(ui->slot_msg == 3 && ui_get(ui, UI_SET_BRIGHTNESS) == 5, "slot 3 is empty: nothing changes");
+    /* reset picture (the slots stay) */
+    clear_calls();
+    key(ui, UI_KEY_DOWN);
+    CHECK(ui_tabs[1].rows[ui->sel[1]].kind == ROW_ACTION && ui_tabs[1].rows[ui->sel[1]].id == ACT_RESET, "on Reset picture");
+    key(ui, UI_KEY_OK);
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_ASPECT) == 0 && has_action(UI_ACT_RESET_PICTURE) &&
+          last_set(UI_SET_BRIGHTNESS) == 0 && last_set(UI_SET_ASPECT) == 0 && ui->slots.used[1] && ui_get(ui, UI_SET_PIC_SLOT) == 3, "reset picture, slots kept");
     key(ui, UI_KEY_LEFT);
+    /* numeric with AUTO: fine tune */
     for (int i = 0; i < 3; i++) key(ui, UI_KEY_DOWN);
     key(ui, UI_KEY_OK);
     key(ui, UI_KEY_DOWN);
@@ -710,7 +769,7 @@ static void test_behaviour(const char *dir)
     for (int i = 0; i < 3; i++) key(ui, UI_KEY_LEFT);
     CHECK(ui->tab == 1 && ui->sel[1] == 0, "PICTURE reopens on Brightness, not on Reset picture");
     key(ui, UI_KEY_OK); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_OK);
-    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 52, "brightness 52");
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 10, "brightness +10");
     unlink(path);
     adv(ui, 1500);
     CHECK(access(path, F_OK) != 0, "not written before 2 s");
@@ -721,14 +780,51 @@ static void test_behaviour(const char *dir)
         char buf[4096] = { 0 };
         size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
         if (f) fclose(f);
-        CHECK(n > 0 && strstr(buf, "brightness: 52\n") && strstr(buf, "frequency_mhz: 5658\n"), "file content");
+        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 3\n") && strstr(buf, "slot2_used: 1\n") &&
+              strstr(buf, "slot2_brightness_levels: 5\n") && !strstr(buf, "slot3_used") && !strstr(buf, "slot1_used") &&
+              strstr(buf, "frequency_mhz: 5658\n"), "file content");
     }
     ui_free(ui);
     clear_calls();
     ui = ui_new(&ops, NULL, path);
-    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 52 && ui_get(ui, UI_SET_FREQ_MHZ) == 5658 && last_tune() == 5658000 &&
-          last_set(UI_SET_BRIGHTNESS) == 52, "settings reloaded");
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 10 && ui_get(ui, UI_SET_FREQ_MHZ) == 5658 && last_tune() == 5658000 &&
+          last_set(UI_SET_BRIGHTNESS) == 10 && ui->slots.used[1] && !ui->slots.used[0] && ui->slots.val[1][UI_SET_BRIGHTNESS] == 5 &&
+          ui->slots.val[1][UI_SET_CONTRAST] == 100, "settings and slot 2 reloaded");
     ui_free(ui);
+
+    /* a settings file of version 0.1.0: its picture adjustments (0..100 for the display hardware, against 0.1.0's
+       look) are left out, the picture starts at STANDARD; everything else is taken over */
+    {
+        FILE *f = fopen(path, "w");
+        if (f) { fputs("# AnalogAscention settings\nfrequency_mhz: 5800\nbrightness: 70\ncontrast: 60\nsaturation: 80\nhue: 12\naspect: 2\n", f); fclose(f); }
+        clear_calls();
+        ui = ui_new(&ops, NULL, path);
+        CHECK(ui_get(ui, UI_SET_FREQ_MHZ) == 5800 && ui_get(ui, UI_SET_ASPECT) == 2 &&
+              ui_get(ui, UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_CONTRAST) == 100 && ui_get(ui, UI_SET_SATURATION) == 100 &&
+              ui_get(ui, UI_SET_HUE) == 0 && ui_get(ui, UI_SET_BLACK_LEVEL) == -1, "0.1.0 file: picture at the standard decode, the rest kept");
+        ui_free(ui);
+    }
+    /* a settings file of version 2 (the first colour rework): its adjustments converted to this version's units and steps */
+    {
+        FILE *f = fopen(path, "w");
+        if (f) { fputs("# AnalogAscention settings\nsettings_version: 2\npic_brightness: 12\npic_contrast: -20\npic_saturation: 15\npic_hue: 7\npicture_mode: 1\nblack_level: 0\n", f); fclose(f); }
+        ui = ui_new(&ops, NULL, path);
+        CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 10 && ui_get(ui, UI_SET_CONTRAST) == 80 && ui_get(ui, UI_SET_SATURATION) == 130 &&
+              ui_get(ui, UI_SET_HUE) == 5 && ui_get(ui, UI_SET_BLACK_LEVEL) == 0, "version 2 file converted (%d %d %d %d)", ui_get(ui, UI_SET_BRIGHTNESS),
+              ui_get(ui, UI_SET_CONTRAST), ui_get(ui, UI_SET_SATURATION), ui_get(ui, UI_SET_HUE));
+        ui_free(ui);
+    }
+    /* the Hue row: NTSC only (with a PAL picture locked it is hidden) */
+    {
+        ui = fresh(NULL); go_live(ui);
+        const ui_row_t *hr = NULL;
+        for (int i = 0; i < ui_tabs[1].nrows; i++) if (ui_tabs[1].rows[i].kind == ROW_SET && ui_tabs[1].rows[i].id == UI_SET_HUE) hr = &ui_tabs[1].rows[i];
+        CHECK(hr && ui_row_visible(ui, hr), "Hue row shown with NTSC");
+        st.pal = 1; adv(ui, 200);
+        CHECK(hr && !ui_row_visible(ui, hr), "Hue row hidden with a PAL picture");
+        st.pal = 0; adv(ui, 200);
+        ui_free(ui);
+    }
 
     /* NO SIGNAL after 0.5 s, also in the menu, not on the search screen; lock back shows the banner */
     ui = fresh(NULL);
@@ -1036,10 +1132,14 @@ static void test_help_fits(void)
     static const int heights[] = { 600, 720, 1080 };
     char buf[160];
     int bad = 0, n = 0;
-    for (int pass = 0; pass < 6; pass++) {
-        /* variants: plain, each Aspect value, Back to HD armed, the display-mode failure message */
+    for (int pass = 0; pass < 10; pass++) {
+        /* variants: plain, each Aspect value, Back to HD armed, the display-mode failure message, the diagnostic
+           capture's four states (with the longest message each can show) */
+        static const int dg[10] = { 0, 0, 0, 0, 0, 0, 1, 2, 3, -1 };
         ui->v.hd_armed = pass == 4;
         ui->v.out_msg = pass == 5;
+        ui->v.diag = dg[pass];
+        snprintf(ui->v.diag_msg, sizeof ui->v.diag_msg, "%s", pass == 8 ? "AnalogAscention_diag_20261129_075348.zip" : pass == 9 ? "the card could not be written" : "");
         ui->val[UI_SET_ASPECT] = pass < 3 ? pass : 0;
         for (int t = 0; t < UI_NTABS; t++)
             for (int i = 0; i < ui_tabs[t].nrows; i++) {
@@ -1057,6 +1157,38 @@ static void test_help_fits(void)
             }
     }
     CHECK(bad == 0 && n > 100, "every help line fits in two lines at 600, 720 and 1080 (%d of %d too long)", bad, n);
+    ui_free(ui);
+}
+
+/* SYSTEM > Diagnostic capture: hidden unless the receiver can, one OK = one request, none while one runs */
+static void test_diag(void)
+{
+    ui_t *ui = fresh(NULL);
+    open_menu(ui);
+    const ui_row_t *dr = NULL;
+    for (int i = 0; i < ui_tabs[4].nrows; i++) if (ui_tabs[4].rows[i].kind == ROW_ACTION && ui_tabs[4].rows[i].id == ACT_DIAG) dr = &ui_tabs[4].rows[i];
+    CHECK(dr && !ui_row_visible(ui, dr), "Diagnostic capture hidden without st.can_diag");
+    st.can_diag = 1; tick(ui);
+    CHECK(dr && ui_row_visible(ui, dr), "Diagnostic capture shown with st.can_diag");
+    menu_goto(ui, 4, ROW_ACTION, ACT_DIAG);
+    const ui_row_t *r = &ui_tabs[4].rows[ui->sel[4]];
+    CHECK(ui->tab == 4 && r->kind == ROW_ACTION && r->id == ACT_DIAG, "cursor on Diagnostic capture");
+    clear_calls();
+    key(ui, UI_KEY_OK);
+    CHECK(has_action(UI_ACT_DIAG_CAPTURE) && count('A') == 1, "OK asks for a capture");
+    st.diag = 1; tick(ui); key(ui, UI_KEY_OK);
+    CHECK(count('A') == 1, "OK while it captures does nothing");
+    st.diag = 2; tick(ui); key(ui, UI_KEY_OK);
+    CHECK(count('A') == 1, "OK while it writes does nothing");
+    st.diag = 3; st.diag_msg = "AnalogAscention_diag_20261129_075348.zip"; tick(ui);
+    char buf[160]; const char *h = ui_help_text(ui, r, buf, sizeof buf);
+    CHECK(strstr(h, "AnalogAscention_diag_20261129_075348.zip") != NULL, "the help line names the saved file (%s)", h);
+    key(ui, UI_KEY_OK);
+    CHECK(count('A') == 2 && ui_screen(ui) == UI_SCREEN_MENU, "OK after a saved one takes another");
+    st.diag = -1; st.diag_msg = "no card"; tick(ui);
+    h = ui_help_text(ui, r, buf, sizeof buf);
+    CHECK(strstr(h, "no card") != NULL, "the help line says why it failed (%s)", h);
+    st.diag = 0; st.diag_msg = NULL; st.can_diag = 0;
     ui_free(ui);
 }
 
@@ -1549,6 +1681,8 @@ int main(int argc, char **argv)
     test_recordings();
     printf("follow-up checks\n");
     test_followups();
+    printf("diagnostic capture checks\n");
+    test_diag();
     printf("help line checks\n");
     test_help_fits();
     printf("display mode checks\n");

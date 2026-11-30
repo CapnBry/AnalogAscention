@@ -112,4 +112,7 @@ const aa_board_t aa_board = {
     .frame_length = &vop2_frame_length,
     .display = &vrx_display,
     .audio_dev = "/dev/snd/pcmC0D0p",                       /* card 0 "rockchip,hdmi" (card 1 is the RK809 codec) */
+    /* AUTO stops at 1920x1080 (TV timings, 148.5 MHz): 2560x1440 at 241.5 MHz was unreliable on the tested monitor
+       (no picture after one start, noise lines after another; 2026-11-30); the menu still offers it */
+    .auto_max_w = 1920, .auto_max_h = 1080,
 };

@@ -555,6 +555,12 @@ static void row_value(dc_t *c, const ui_row_t *r, char *buf, int n, uint32_t *co
         switch (r->id) {
         case ACT_SEARCH: snprintf(buf, (size_t)n, "OK: START"); break;
         case ACT_RESET:  snprintf(buf, (size_t)n, "OK: RESET"); break;
+        case ACT_SLOT_SAVE: if (v->slot_msg == 1) { snprintf(buf, (size_t)n, "SAVED TO %d", ui->val[UI_SET_PIC_SLOT]); *col = C_DATA; } else snprintf(buf, (size_t)n, "OK: SAVE"); break;
+        case ACT_SLOT_LOAD:
+            if (v->slot_msg == 2) { snprintf(buf, (size_t)n, "LOADED %d", ui->val[UI_SET_PIC_SLOT]); *col = C_DATA; }
+            else if (v->slot_msg == 3) { snprintf(buf, (size_t)n, "SLOT %d IS EMPTY", ui->val[UI_SET_PIC_SLOT]); *col = C_WARN; }
+            else snprintf(buf, (size_t)n, "OK: LOAD");
+            break;
         case ACT_RECORD: snprintf(buf, (size_t)n, v->rec ? "OK: STOP" : "OK: START"); break;
         case ACT_DETAILS: snprintf(buf, (size_t)n, ui->details ? "OK: HIDE" : "OK: SHOW"); break;
         case ACT_RECORDINGS:
@@ -564,6 +570,15 @@ static void row_value(dc_t *c, const ui_row_t *r, char *buf, int n, uint32_t *co
         case ACT_BACK_HD:
             if (v->hd_armed) { snprintf(buf, (size_t)n, "PRESS OK AGAIN"); *col = C_WARN; }
             else snprintf(buf, (size_t)n, "OK: SWITCH");
+            break;
+        case ACT_DIAG:
+            switch (v->diag) {
+            case 1:  snprintf(buf, (size_t)n, "CAPTURING"); *col = C_WARN; break;
+            case 2:  snprintf(buf, (size_t)n, "WRITING"); *col = C_WARN; break;
+            case 3:  snprintf(buf, (size_t)n, "SAVED \xC2\xB7 OK: AGAIN"); break;
+            case -1: snprintf(buf, (size_t)n, "FAILED \xC2\xB7 OK: AGAIN"); *col = C_WARN; break;
+            default: snprintf(buf, (size_t)n, "OK: SAVE"); break;
+            }
             break;
         }
         break;
@@ -673,6 +688,12 @@ const char *ui_help_text(const ui_t *ui, const ui_row_t *r, char *buf, int n)
     if (v->out_msg) help = "That display mode could not be set; the screen stays as it was.";
     else if (r->kind == ROW_ACTION && r->id == ACT_BACK_HD && v->hd_armed)
         help = "Press OK again within 5 seconds to switch to HD; ESC or an arrow cancels.";
+    else if (r->kind == ROW_ACTION && r->id == ACT_DIAG && v->diag) {
+        if (v->diag == 1) help = "Capturing the radio signal (1 s); the picture goes on as usual.";
+        else if (v->diag == 2) help = "Writing the capture to the card; this takes a few seconds.";
+        else if (v->diag == 3) { snprintf(buf, (size_t)n, "Saved %s in the DVR folder of the card: attach it to your bug report.", v->diag_msg[0] ? v->diag_msg : "the .zip"); help = buf; }
+        else { snprintf(buf, (size_t)n, "Not saved: %s.", v->diag_msg[0] ? v->diag_msg : "the card could not be written"); help = buf; }
+    }
     if (r->kind == ROW_INFO && r->id == INFO_ABOUT && help && !strncmp(help, DEF_PRODUCT, strlen(DEF_PRODUCT))) {
         snprintf(buf, (size_t)n, "%s%s", ui->th_product, help + strlen(DEF_PRODUCT));
         help = buf;

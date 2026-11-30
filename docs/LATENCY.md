@@ -780,6 +780,45 @@ until measured: if time fell with the count, the three workers (2.35 cores) woul
 went from 91 / 93 / 81 % to 59 / 59 / 66 % of a core, core 3 from 99.6 % to 90 % busy. The per-pass profile and
 the replay timings on the box have not been measured yet.
 
+### NEON in the tracker (2026-11-30)
+
+The tracking thread (`engine/ardsp.c` outside the spliced worker, core 0, ~78-80 % of it with a picture) under the
+same rule: the picture must not change, every NEON loop does per element what the box's build compiles the plain C
+next to it to (fused multiply-adds, gcc's own 4-lane reduction of the correlation), `V3_KEEP()` against regrouping.
+`-DARDSP_SCALAR` or `-DARDSP_TRK_SCALAR` (the workers' NEON, the tracker's plain C) builds the plain loops.
+
+Profile before (aarch64 instructions, the tracker alone replayed from the demodulator's output of `ls12`, STANDARD
+without the level table): 49.8 k a line. The luma pixel loop ~48 %, the colour speckle filter and the colour cells
+~12 % and ~10 % (even rows only), the template correlation 8 %, the template-window sums (made on every line, used on a
+few) 4 %, the search-window copy 3 %, the rest decisions. Without a signal: the snow lines 42 %, acquisition attempts
+(one every 3.65 ms) 36 %, the boot statistics' cos / sin 17.5 %.
+
+- Luma: 16 pixels at a time; the line's samples de-interleaved, each pixel's two by table look-up in a 16-sample
+  window, the luma curve and the noise filter by table look-up (TBL / TBX).
+- Colour cells (NTSC: STANDARD with and without the level table, LEGACY), four at a time; the speckle filter eight at a
+  time in 16-bit integers with the same rounding.
+- Correlation four lags at a time, each as gcc's loop; the search window's copy; the template-window sums only on the
+  lines that use them. Snow lines and the acquisition fold in NEON. `getenv()` out of the per-line and per-attempt paths.
+
+| aarch64 instructions (qemu; `ls12`, whole) | before | after | change |
+|---|---|---|---|
+| a line, STANDARD (default) | 49.8 k | 22.4 k | -55 % |
+| a line, LEGACY | 52.0 k | 23.4 k | -55 % |
+| a snow line (`noise1`, measured on the tree of 2026-11-30 morning) | 28.7 k | 13.9 k | -52 % |
+
+Correctness: full pipeline (rxfile) on `ls12`, `ls8`, `ls9` and `noise1`, STANDARD with the defaults and LEGACY
+(`ARDSP_PICMODE=2 ARDSP_OSDFIX=0 ARDSP_STDRESET=0`), x86 and qemu-aarch64, plus the aarch64 `-DARDSP_SCALAR` and
+`-DARDSP_TRK_SCALAR` builds: all raw fields, the line log, the debug messages and the statistics byte-identical to the
+tree without the change. Two candidate changes were dropped because the box's fast-math build then compiled a plain
+loop differently (one colour cell one level off in a few fields): a resumed search in the level table, and a shortcut
+in the vertical-interval test.
+
+**Estimate, not measured:** in-order core, table look-ups of several cycles, the same memory traffic from the ring:
+by the workers' ratio (-44 % instructions gave about -31 % CPU) the tracking stage should take 32 .. 43 % less time,
+the tracking thread about 45 .. 58 % of core 0 with a picture (from ~79 %), about 30 % on the snow (from 44 %). To be
+measured on the box: replay timing (`RX_TIMING`) and live per-thread CPU, old and new alternating (the A/B
+scripts are kept with the session notes, outside the repository).
+
 ## 3. GPU
 
 What the box has (measured, fpvOS 2026.10 on kernel 6.12.69):

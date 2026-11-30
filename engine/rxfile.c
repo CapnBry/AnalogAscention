@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Part of AnalogAscention.
 // rxfile: run ardsp (v3) over a raw stream recording (the receiver's /tmp/analogascention-rec hook, see aa_engine.c);
-// write fields as PGM (line-doubled) and print stats.
+// write fields as PGM (line-doubled; RX_COLOR: PPM, RX_RAW: the field's own luma and chroma) and print stats.
 //   rxfile REC.bin OUTPREFIX [max_fields_to_write] [skip_fields]
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +19,13 @@ static void on_field(void *u, const uint8_t *luma, int lines, int pal, double li
     (void)u; (void)parity; (void)pal; (void)line_us;
     if (written >= maxw || (int)no <= skip) return;
     char name[512];
+    if (getenv("RX_RAW")) {                            // raw field: u32 rows, luma rows x 720, chroma rows x 720 (Cb Cr pairs, even rows)
+        snprintf(name, sizeof name, "%s_f%03llu.fld", prefix, (unsigned long long)no);
+        FILE *f = fopen(name, "wb"); if (!f) return;
+        const uint32_t nr = (uint32_t)lines; fwrite(&nr, 4, 1, f);
+        fwrite(luma, 1, (size_t)lines * ARDSP_COLS, f); fwrite(ardsp_field_chroma(gd), 1, (size_t)lines * ARDSP_COLS, f);
+        fclose(f); written++; return;
+    }
     if (getenv("RX_COLOR")) {                          // colour PPM (BT.601), line-doubled
         const uint8_t *ch = ardsp_field_chroma(gd);
         snprintf(name, sizeof name, "%s_f%03llu.ppm", prefix, (unsigned long long)no);
@@ -59,6 +66,15 @@ int main(int argc, char **argv) {
     // locked with sync edges measured and levels found, the receiver's "picture" flag) with the frame number and the
     // stream time in lines of 63.556 us since the first frame; RX_MARK = frame number whose time is printed too.
     if (getenv("RX_STD")) ardsp_set_standard(d, atoi(getenv("RX_STD")));
+#ifndef RX_NO_PIC                                  // (built against an ardsp.c without the picture settings: -DRX_NO_PIC)
+    // RX_PIC=mode[,setup,brightness,contrast,saturation,hue,gamma,highlights]: the picture settings (ardsp_set_picture; mode 0 standard,
+    // 2 legacy; setup -1 = by the standard, else tenths of IRE; contrast and saturation in %; defaults 0,-1,0,100,100,0,0,1)
+    if (getenv("RX_PIC")) {
+        ardsp_picture_t p = {0, -1, 0, 100, 100, 0, 0, 1};
+        sscanf(getenv("RX_PIC"), "%d,%d,%d,%d,%d,%d,%d,%d", &p.mode, &p.setup, &p.brightness, &p.contrast, &p.saturation, &p.hue, &p.gamma, &p.highlights);
+        ardsp_set_picture(d, &p);
+    }
+#endif
     const int retune_at = getenv("RX_RETUNE") ? atoi(getenv("RX_RETUNE")) : -1, mark = getenv("RX_MARK") ? atoi(getenv("RX_MARK")) : -1;
     const int locklog = getenv("RX_LOCKLOG") != NULL;
     const int timing = getenv("RX_TIMING") != NULL; double t_push = 0;   // RX_TIMING: the tracking stage's time per stream second
@@ -116,6 +132,13 @@ int main(int argc, char **argv) {
            (unsigned long long)st.coasted, (unsigned long long)st.broad, (unsigned long long)st.fields, st.last_field_lines,
            st.pal ? "PAL" : "NTSC", st.line_us, (unsigned long long)st.hlost, (unsigned long long)st.vresync);
     printf("burst amplitude %.3f MHz\n", st.burst_mhz);
+#ifndef RX_NO_PIC
+    if (getenv("RX_COLINFO")) {          // (a line of its own, only on request: the regression scripts compare the lines above)
+        ardsp_colour_t ci; ardsp_colour_info(d, &ci);
+        printf("colour: mode %d, burst locked %d, subcarrier %+.1f Hz against the receiver, chroma gain %.3f, burst window %.2f .. %.2f us, black %.1f IRE\n",
+               ci.mode, ci.locked, ci.sc_hz, ci.chroma_gain, ci.win0_us, ci.win1_us, ci.setup_ire);
+    }
+#endif
     printf("levels: sync %.2f MHz, 40 IRE = %.2f MHz, wrap %.2f MHz, Ct %.2f Cv %.2f, lev_ok %d; cpu %.2f s for %llu samples (%.1f MS/s)\n",
            st.sync_mhz, st.gap_mhz, st.wrap_mhz, st.ct_mhz, st.cv_mhz, st.lev_ok, cpu, (unsigned long long)total, total / cpu / 1e6);
     return 0;

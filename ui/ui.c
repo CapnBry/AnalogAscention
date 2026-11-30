@@ -22,10 +22,13 @@ static const ui_row_t rows_channel[] = {
 };
 
 static const ui_row_t rows_picture[] = {
-    { ROW_SET,    UI_SET_BRIGHTNESS,      "Brightness",      "Makes the whole picture lighter or darker." },
-    { ROW_SET,    UI_SET_CONTRAST,        "Contrast",        "Spreads or squeezes the range between dark and light." },
-    { ROW_SET,    UI_SET_SATURATION,      "Saturation",      "How strong the colours are." },
-    { ROW_SET,    UI_SET_HUE,             "Hue",             "Turns all colours a little one way or the other." },
+    { ROW_SET,    UI_SET_BRIGHTNESS,      "Brightness",      "Lifts or lowers the whole picture, 5 levels a step; 0 is the camera's own." },
+    { ROW_SET,    UI_SET_CONTRAST,        "Contrast",        "Stretches or squeezes dark to light, and the colour with it; 100 % is the camera's own." },
+    { ROW_SET,    UI_SET_SATURATION,      "Saturation",      "How strong the colours are: 100 % is what the camera sends, 0 % is black and white." },
+    { ROW_SET,    UI_SET_HUE,             "Hue",             "Turns all colours: + towards green, - towards magenta; 0 follows the colour burst." },
+    { ROW_SET,    UI_SET_GAMMA,           "Gamma",           "Lighter (+) or darker (-) mid-tones; black and white stay where they are." },
+    { ROW_SET,    UI_SET_BLACK_LEVEL,     "Black level",     "The camera's black: AUTO is 7.5 IRE on NTSC, 0 on PAL. 0 IRE if shadows look crushed." },
+    { ROW_SET,    UI_SET_HIGHLIGHTS,      "Highlights",      "Above white: ROLL OFF keeps detail in bright parts and OSD text, CUT AT 100 clips them." },
     { ROW_SET,    UI_SET_SHARPNESS,       "Sharpness",       "Sharpens edges; the higher settings also show more noise." },
     { ROW_SET,    UI_SET_NOISE_REDUCTION, "Noise reduction", "Smooths the grain of a weak picture at the cost of some detail." },
     { ROW_SET,    UI_SET_COLOUR,          "Colour",          "OFF shows black and white, which can look cleaner on a weak signal." },
@@ -34,7 +37,11 @@ static const ui_row_t rows_picture[] = {
     { ROW_SET,    UI_SET_MIRROR,          "Mirror",          "Swaps left and right, for a camera that is mounted mirrored." },
     { ROW_SET,    UI_SET_FLIP,            "Flip",            "Turns the picture upside down." },
     { ROW_SET,    UI_SET_NEGATIVE,        "Negative",        "Swaps light and dark." },
-    { ROW_ACTION, ACT_RESET,              "Reset picture",   "Puts every setting on this tab back to its starting value." },
+    { ROW_HEADER, 0,                      "PRESETS",         NULL },
+    { ROW_SET,    UI_SET_PIC_SLOT,        "Preset slot",     "Which of the three presets Save and Load use." },
+    { ROW_ACTION, ACT_SLOT_SAVE,          "Save to slot",    "Keeps brightness ... colour above in the chosen slot, for this camera or this light." },
+    { ROW_ACTION, ACT_SLOT_LOAD,          "Load slot",       "Sets brightness ... colour above from the chosen slot." },
+    { ROW_ACTION, ACT_RESET,              "Reset picture",   "Puts every setting on this tab back to its starting value; the slots stay." },
 };
 
 static const ui_row_t rows_signal[] = {
@@ -68,6 +75,7 @@ static const ui_row_t rows_system[] = {
     { ROW_SET,    UI_SET_LOOK,      "Look",         "The colour theme; this version has the fpvOS look only." },
     { ROW_SET,    UI_SET_MENU_SIDE, "Menu side",    "Puts the menu and the channel panel on the left or the right edge." },
     { ROW_SET,    UI_SET_DEBUG_LOG, "Debug log",    "Writes a log file for reporting problems." },
+    { ROW_ACTION, ACT_DIAG,         "Diagnostic capture", "Saves 1 s of the raw radio signal and the receiver's state to the card as one .zip, for a bug report." },
     { ROW_HEADER, 0,                "INFO",         NULL },
     { ROW_INFO,   INFO_ABOUT,       "About",        "AnalogAscention, an analog 5.8 GHz receiver. Free software, GPL-3.0." },
     { ROW_INFO,   INFO_IMAGE,       "Radio image",  "The radio firmware in use; it is loaded into memory only, nothing is flashed." },
@@ -87,6 +95,8 @@ int ui_row_visible(const ui_t *ui, const ui_row_t *r)
     if (r->kind == ROW_ACTION && r->id == ACT_RECORDINGS) return ui->ops.rec_count && ui->ops.rec_info;
     if (r->kind == ROW_SET && r->id == UI_SET_ANTENNA) return ui->st.can_force_antenna;  /* needs radio support */
     if (r->kind == ROW_SET && r->id == UI_SET_VSYNC_LOCK) return ui->st.can_vsync_lock;
+    if (r->kind == ROW_SET && r->id == UI_SET_HUE) return !(ui->st.pal && ui->st.locked);   /* PAL: no hue (phase errors cancel) */
+    if (r->kind == ROW_ACTION && r->id == ACT_DIAG) return ui->st.can_diag;
     if (r->kind == ROW_RES || r->kind == ROW_RATE || (r->kind == ROW_HEADER && r->id == HDR_OUTPUT))
         return ui->ops.out_modes && ui->ops.out_apply;
     return 1;
@@ -100,7 +110,7 @@ static void menu_safe_rows(ui_t *ui)
 {
     for (int t = 0; t < UI_NTABS; t++) {
         const ui_row_t *r = &ui_tabs[t].rows[ui->sel[t]];
-        if (r->kind == ROW_ACTION && (r->id == ACT_SEARCH || r->id == ACT_RESET)) ui->sel[t] = 0;
+        if (r->kind == ROW_ACTION && (r->id == ACT_SEARCH || r->id == ACT_RESET || r->id == ACT_SLOT_SAVE || r->id == ACT_SLOT_LOAD)) ui->sel[t] = 0;
     }
 }
 
@@ -245,7 +255,8 @@ ui_t *ui_new(const ui_ops_t *ops, void *user, const char *settings_path)
     }
     ui_set_theme(ui, NULL);
     set_defaults(ui->val);
-    set_load(ui->path, ui->val);
+    for (int n = 0; n < UI_SLOTS; n++) set_defaults(ui->slots.val[n]);
+    set_load(ui->path, ui->val, &ui->slots);
     for (int t = 0; t < UI_NTABS; t++) ui->sel[t] = first_selectable(t);
     ui->state = ST_START;
     ui->rec_n = -1;
@@ -265,7 +276,7 @@ ui_t *ui_new(const ui_ops_t *ops, void *user, const char *settings_path)
 void ui_free(ui_t *ui)
 {
     if (!ui) return;
-    if (ui->save_pending) set_save(ui->path, ui->val);
+    if (ui->save_pending) set_save(ui->path, ui->val, &ui->slots);
     osd_free(ui->osd);
     free(ui->recs);
     free(ui->path);
@@ -279,7 +290,7 @@ int ui_save_now(ui_t *ui)
         ui->save_pending = 0;
         return 0;
     }
-    int r = set_save(ui->path, ui->val);
+    int r = set_save(ui->path, ui->val, &ui->slots);
     if (r == 0) ui->save_pending = 0;
     return r;
 }
@@ -510,6 +521,29 @@ static void edit_cancel(ui_t *ui, const ui_row_t *r)
                ui->val[UI_SET_CHANNEL] != ui->edit_old_ch) {
         tune(ui, ui->edit_old, ui->edit_old_band, ui->edit_old_ch);
     }
+}
+
+/* picture presets: the chosen slot gets the picture settings it holds (ui_slot_ids), or gives them back */
+static void slot_msg(ui_t *ui, int m) { ui->slot_msg = m; ui->slot_msg_until = ui->now + MSG_MS; }
+static void slot_save(ui_t *ui)
+{
+    const int n = ui->val[UI_SET_PIC_SLOT] - 1;
+    if (n < 0 || n >= UI_SLOTS) return;
+    for (int m = 0; m < UI_SLOT_N; m++) ui->slots.val[n][ui_slot_ids[m]] = ui->val[ui_slot_ids[m]];
+    ui->slots.used[n] = 1;
+    mark_change(ui);
+    slot_msg(ui, 1);
+}
+static void slot_load(ui_t *ui)
+{
+    const int n = ui->val[UI_SET_PIC_SLOT] - 1;
+    if (n < 0 || n >= UI_SLOTS) return;
+    if (!ui->slots.used[n]) { slot_msg(ui, 3); return; }
+    for (int m = 0; m < UI_SLOT_N; m++) {
+        const int id = ui_slot_ids[m], v = ui->slots.val[n][id];
+        if (set_valid(id, v) && v != ui->val[id]) set_value(ui, id, v);
+    }
+    slot_msg(ui, 2);
 }
 
 static void reset_picture(ui_t *ui)
@@ -765,9 +799,14 @@ static void key_menu(ui_t *ui, ui_key_t key)
             switch (r->id) {
             case ACT_SEARCH: search_start(ui); break;
             case ACT_RESET:  reset_picture(ui); break;
+            case ACT_SLOT_SAVE: slot_save(ui); break;
+            case ACT_SLOT_LOAD: slot_load(ui); break;
             case ACT_RECORD: rec_toggle(ui); break;
             case ACT_DETAILS: ui->details = !ui->details; break;
             case ACT_RECORDINGS: rec_open(ui); break;
+            case ACT_DIAG:                              /* (one at a time: OK does nothing while one runs) */
+                if (ui->st.diag != 1 && ui->st.diag != 2) { ui->st.diag = 1; ui->st.diag_msg = NULL; ui->diag_msg[0] = 0; action(ui, UI_ACT_DIAG_CAPTURE); }
+                break;
             case ACT_BACK_HD:
                 if (ui->hd_armed && (int)(ui->now - ui->hd_until) < 0) {
                     ui->hd_armed = 0;
@@ -1000,6 +1039,8 @@ static void copy_state(ui_t *ui, const ui_state_t *st)
     ui->st.version = ui->version;
     snprintf(ui->display_hint, sizeof ui->display_hint, "%s", st->display_hint ? st->display_hint : "");
     ui->st.display_hint = ui->display_hint;
+    snprintf(ui->diag_msg, sizeof ui->diag_msg, "%s", st->diag_msg ? st->diag_msg : "");
+    ui->st.diag_msg = ui->diag_msg;
     if (ui->st.n_found < 0) ui->st.n_found = 0;
     if (ui->st.n_found > 8) ui->st.n_found = 8;
     ui->have_st = 1;
@@ -1108,6 +1149,7 @@ int ui_tick(ui_t *ui, const ui_state_t *st, unsigned now_ms)
             ui->dirty = 1;
         }
     }
+    if (ui->slot_msg && (int)(now_ms - ui->slot_msg_until) >= 0) { ui->slot_msg = 0; if (ui->state == ST_MENU) ui->dirty = 1; }
     if (ui->rl_msg && (int)(now_ms - ui->rl_msg_until) >= 0) {
         ui->rl_msg = 0;
         if (ui->state == ST_RECORDINGS) ui->dirty = 1;
@@ -1209,6 +1251,8 @@ void ui_build_view(ui_t *ui)
         memcpy(v->radio_image, ui->radio_image, sizeof v->radio_image);
         memcpy(v->version, ui->version, sizeof v->version);
         v->hd_armed = ui->hd_armed;
+        v->slot_msg = ui->slot_msg;
+        if (s->can_diag) { v->diag = s->diag; memcpy(v->diag_msg, ui->diag_msg, sizeof v->diag_msg); }
     }
     if (ui->state == ST_RECORDINGS) {
         v->del_armed = ui->del_armed;

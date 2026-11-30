@@ -37,7 +37,7 @@ from the CPU use above, nobody has tried it.
    chosen from the sink's list by `app/modepick.c` (native size at the camera's rate where offered, else 1080p, else
    720p; at most 594 MHz, `AA_MAX_PIXCLK_KHZ`, and the display controller's 4096 x 2304; automatically at most
    2560x1600, `AA_AUTO_MAX`, because the RK3568 commits a refresh late at 3840x2160: change these for another SoC),
-   or from the menu. The menu buffer is at most 1920x1080 and scaled by its plane; a plane that cannot scale
+   or from the menu. The menu buffer is at most 1280x720 (AA_MENU_MAX) and scaled by its plane; a plane that cannot scale
    gets a screen-sized buffer. Hot-plug: the kernel's uevents work everywhere; the board file's `display` hooks
    (optional) add `sink_id` (the screen's EDID identity read straight over DDC: catches a re-plug the kernel missed)
    and `redetect` (make the kernel read the screen again; sysfs status `off` + `detect` on the VRX Pro).
@@ -80,7 +80,8 @@ All in `engine/ardsp.c` / `engine/frame_v3.inc` unless noted:
 | Constant | Value | How it was found |
 |---|---|---|
 | I/Q imbalance of the sample tap | I 3.6 % larger, 4.2 degrees off quadrature; tracked while running | statistics of the raw samples |
-| Hue and saturation against brightness (`tr_s`, `tg`) | a table over the frequency offset from the LO | block-by-block comparison with a reference receiver |
+| Hue and saturation against brightness (`tr_s`, `tg`) | a table over the frequency offset from the LO | block-by-block comparison with a reference receiver; used relative to the burst's level (`docs/COLOUR.md`) |
+| Colour turn at the burst's level (`ARDSP_BURSTCAL`) | +15 degrees | provisional, from 0.1.0's tuned look; measure with an LO sweep or colour bars (`docs/COLOUR.md`) |
 | LO offset | 3 MHz below the channel (`aa_config_t.lo_offset_khz`) | best picture; the receiver has a notch at its LO |
 | Gain value range and step | about 1.05 dB per count, usable 20 .. 60 | amplitude against setting |
 | Radio timing: one register read = 46 CPU cycles at 400 MHz, 22.4 MS/s native sample rate | exact | cycle-counter stamps in the stream |

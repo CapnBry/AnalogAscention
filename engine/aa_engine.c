@@ -128,6 +128,32 @@ static void rt_prio(int prio) {
 }
 // USB reader thread: read a frame, copy its lines into the next block and plan it (time base, level statistics)
 static FILE *volatile rec_f; static volatile int rec_left;   // raw recording: file, frames to go
+// Diagnostic capture into memory (aa_diag_start(), the menu's SYSTEM > Diagnostic capture): the same records as the
+// "rec" hook, appended by this thread to a buffer touched beforehand (no page faults, no file I/O on the stream's
+// path). diag_state: 0 none, 1 capturing, 2 complete. diag_m guards the buffer against a release while a frame is
+// being copied (taken here only while a capture is on).
+static pthread_mutex_t diag_m = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *diag_buf; static size_t diag_cap, diag_len; static volatile int diag_state, diag_left;
+static double diag_t0, diag_t1;
+// one raw-recording record header (rxfile's format): "AAR3", sequence, lines, end and start stamps, header word 5,
+// stream mode | burst index << 8 | receive chain << 16, header word 7
+static void rec_header(uint32_t hdr[8], const uint8_t *p, uint32_t seq, uint32_t nl) {
+    hdr[0] = 0x33524141u; hdr[1] = seq; hdr[2] = nl; hdr[3] = le32(p + 12); hdr[4] = le32(p + 16); hdr[5] = le32(p + 20);
+    hdr[6] = p[24] | (uint32_t)p[25] << 8 | (uint32_t)p[26] << 16; hdr[7] = le32(p + 28);
+}
+static void diag_frame(const uint8_t *p, uint32_t seq, uint32_t nl) {
+    pthread_mutex_lock(&diag_m);
+    if (diag_state == 1 && diag_buf) {
+        const size_t need = 32 + 32 * (size_t)nl;
+        if (diag_len + need <= diag_cap) {
+            uint32_t hdr[8]; rec_header(hdr, p, seq, nl);
+            memcpy(diag_buf + diag_len, hdr, 32); memcpy(diag_buf + diag_len + 32, p + 46, 32 * (size_t)nl);
+            diag_len += need;
+        }
+        if (--diag_left <= 0 || diag_len + 32 + 32 * 253 > diag_cap) { diag_t1 = now_s(); __atomic_store_n(&diag_state, 2, __ATOMIC_RELEASE); }
+    }
+    pthread_mutex_unlock(&diag_m);
+}
 static void *reader(void *arg) {
     (void)arg; pin(3); rt_prio(10);
     static uint8_t buf[16384];
@@ -153,10 +179,11 @@ static void *reader(void *arg) {
         if (nl < 2 || nl > 253 || len < 46 + 32 * (size_t)nl) continue;
         if (rec_f) {                                                 // raw recording on request (hook "rec", below)
             // (before the queue test: a recording holds the stream as the radio sent it, also frames this receiver drops)
-            uint32_t hdr[8] = {0x33524141u, seq, nl, le32(p + 12), le32(p + 16), le32(p + 20), p[24] | (uint32_t)p[25] << 8 | (uint32_t)p[26] << 16, le32(p + 28)};
+            uint32_t hdr[8]; rec_header(hdr, p, seq, nl);
             fwrite(hdr, 4, 8, rec_f); fwrite(p + 46, 32, nl, rec_f);
             if (--rec_left <= 0) { FILE *t_ = rec_f; rec_f = NULL; fclose(t_); rename(AA_HOOK "rec.tmp", AA_HOOK "rec.bin"); }
         }
+        if (__atomic_load_n(&diag_state, __ATOMIC_ACQUIRE) == 1) diag_frame(p, seq, nl);   // (also before the queue test)
         uint64_t hs = head_seq;
         // Behind (the queue is full): this frame is dropped before it touches the time base; the hole it leaves
         // is filled with empty samples when the next frame is taken (pl.fill), so the timing stays exact.
@@ -678,13 +705,14 @@ static void *tracker(void *arg) {
             ardsp_stats_t st; ardsp_stats(dsp, &st);
             double dt = now - tl;
             unsigned depth = (unsigned)(head_seq - tail_seq);
-            fprintf(stderr, "%6.1fs %s %s | %.2f MS/s, lost %llu drop %llu q %u | hsync %.0f%% fields/s %.1f (%d) line %.3f us | sync %.2f 40IRE %.2f wrap %.2f lev %d | hlost %llu vresync %llu vshift %llu | amp %.0f clip %.0f%% gain %d C/N %.0f dB burst %.2f | holes %d at %+.2f pokes %d len %d | gaps %llu (%llu us) | chain B %.0f%% | lsync %d\n",
+            ardsp_colour_t ci_; ardsp_colour_info(dsp, &ci_);       // (subcarrier against our clock, burst against the sync)
+            fprintf(stderr, "%6.1fs %s %s | %.2f MS/s, lost %llu drop %llu q %u | hsync %.0f%% fields/s %.1f (%d) line %.3f us | sync %.2f 40IRE %.2f wrap %.2f lev %d | hlost %llu vresync %llu vshift %llu | amp %.0f clip %.0f%% gain %d C/N %.0f dB burst %.2f sc %+.0f Hz cg %.2f | holes %d at %+.2f pokes %d len %d | gaps %llu (%llu us) | chain B %.0f%% | lsync %d\n",
                     now - t0, st.locked ? "LOCK" : "----", st.pal ? "PAL " : "NTSC",
                     (st.samples - prev.samples) / dt / 1e6, (unsigned long long)r_lost,
                     (unsigned long long)r_dropped, depth,
                     st.lines > prev.lines ? 100.0 * (st.hsyncs - prev.hsyncs) / (double)(st.lines - prev.lines) : 0,
                     (st.fields - prev.fields) / dt, st.last_field_lines, st.line_us, st.sync_mhz, st.gap_mhz, st.wrap_mhz,
-                    st.lev_ok, (unsigned long long)st.hlost, (unsigned long long)st.vresync, (unsigned long long)st.vshift, st.amp, st.clip_pct, cur_gain, st.cn_db, st.burst_mhz, sweep_holes, sweep_err, sweep_pokes, sweep_cur, (unsigned long long)r_gaps, (unsigned long long)r_gap_us, r_frames > pv_frames ? 100.0 * (double)(r_antb - pv_antb) / (double)(r_frames - pv_frames) : 0.0, lsync_sent);
+                    st.lev_ok, (unsigned long long)st.hlost, (unsigned long long)st.vresync, (unsigned long long)st.vshift, st.amp, st.clip_pct, cur_gain, st.cn_db, st.burst_mhz, ci_.sc_hz, ci_.chroma_gain, sweep_holes, sweep_err, sweep_pokes, sweep_cur, (unsigned long long)r_gaps, (unsigned long long)r_gap_us, r_frames > pv_frames ? 100.0 * (double)(r_antb - pv_antb) / (double)(r_frames - pv_frames) : 0.0, lsync_sent);
             prev = st; tl = now; pv_frames = r_frames; pv_antb = r_antb;
         }
     }
@@ -770,6 +798,15 @@ void aa_set_gain(int gain) { fixed_gain = gain; if (scan.active) scan.old_gain =
 void aa_set_sharpness(int level) { ardsp_set_sharpness(dsp, level); }
 void aa_set_noise_reduction(int on) { ardsp_set_noise_reduction(dsp, on); }
 void aa_set_colour(int on) { ardsp_set_colour(dsp, on); }
+void aa_set_picture(const aa_picture_t *p) {
+    const ardsp_picture_t q = {p->mode, p->setup, p->brightness, p->contrast, p->saturation, p->hue, p->gamma, p->highlights};
+    if (dsp) ardsp_set_picture(dsp, &q);
+}
+void aa_colour_info(aa_colour_info_t *ci) {
+    ardsp_colour_t c; memset(&c, 0, sizeof c);
+    if (dsp) ardsp_colour_info(dsp, &c);
+    ci->sc_hz = c.sc_hz; ci->chroma_gain = c.chroma_gain; ci->setup_ire = c.setup_ire; ci->burst_locked = c.locked;
+}
 void aa_set_no_signal(int mode) { ardsp_set_nosignal(dsp, mode); }
 void aa_set_standard(int mode) { ardsp_set_standard(dsp, mode); }
 void aa_set_antenna(int mode) { ant_want = mode >= 0 && mode <= 2 ? mode : 0; }
@@ -784,6 +821,73 @@ void aa_get_status(aa_status_t *o) {
     o->locked = st.solid && st.lev_ok; o->pal = st.pal; o->antenna = last_ant; o->cn_db = st.cn_db;
     o->amplitude = st.amp; o->clip_pct = st.clip_pct; o->gain = cur_gain;
     o->frames = r_frames; o->frames_lost = r_lost; o->blocks_dropped = r_dropped; o->lock_losses = st.hlost; o->fields = st.fields;
+}
+
+// ---- diagnostic capture (see the reader) ----------------------------------------------------------------------
+int aa_diag_start(int frames) {
+    if (frames < 1 || frames > 40000 || __atomic_load_n(&diag_state, __ATOMIC_ACQUIRE) != 0) return -1;
+    const size_t cap = (size_t)frames * (32 + 32 * 253);            // (a frame has at most 253 stream lines)
+    uint8_t *b = malloc(cap);
+    if (!b) return -1;
+    memset(b, 0, cap);                                               // every page touched here, not in the reader
+    pthread_mutex_lock(&diag_m);
+    diag_buf = b; diag_cap = cap; diag_len = 0; diag_left = frames; diag_t0 = now_s(); diag_t1 = 0;
+    __atomic_store_n(&diag_state, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&diag_m);
+    return 0;
+}
+int aa_diag_poll(const uint8_t **buf, size_t *len) {
+    const int s = __atomic_load_n(&diag_state, __ATOMIC_ACQUIRE);
+    if (s == 0) return -1;
+    if (s == 1) return 0;
+    if (buf) *buf = diag_buf;
+    if (len) *len = diag_len;
+    return 1;
+}
+void aa_diag_release(void) {
+    pthread_mutex_lock(&diag_m);
+    __atomic_store_n(&diag_state, 0, __ATOMIC_RELEASE);
+    free(diag_buf); diag_buf = NULL; diag_cap = diag_len = 0;
+    pthread_mutex_unlock(&diag_m);
+}
+// The engine's state as text, for a bug report: what the demodulator measured (levels, line period, standard, lock),
+// the radio side (mode, gain, amplitude, C/N, chain), the line-synchronous parameters as sent, the counters, and the
+// ARDSP_* / AA_* variables in the environment. One "key: values" line per subject.
+extern char **environ;
+int aa_diag_info(char *b, size_t n) {
+    ardsp_stats_t st; ardsp_stats(dsp, &st);
+    double lt = 0, lper = 0; int lfl = -1, lpal = 0; const int ltn = ardsp_line_timing(dsp, &lt, &lper, &lfl, &lpal);
+    float hfl = 0; int hval = 0, hpal = 0; double hpos = 0; const int holes = ardsp_hole(dsp, &hfl, &hval, &hpal, &hpos);
+    const int lat = getenv("AA_LSYNC_LAT") ? atoi(getenv("AA_LSYNC_LAT")) : 697, latoff = getenv("AA_LSYNC_OFF") ? atoi(getenv("AA_LSYNC_OFF")) : 30;
+    const double at_us = getenv("AA_LSYNC_AT") ? atof(getenv("AA_LSYNC_AT")) : 2.2;
+    const int nlines = getenv("AA_LSYNC_N") ? atoi(getenv("AA_LSYNC_N")) : 6;
+    size_t o = 0;
+#define DI(...) do { if (o < n) { const int k_ = snprintf(b + o, n - o, __VA_ARGS__); if (k_ > 0) o += (size_t)k_; } } while (0)
+    DI("time: %.3f s since the engine's clock start (capture %.3f .. %.3f)\n", now_s(), diag_t0, diag_t1);
+    DI("radio: stream mode %d, image feature level %d, sweep receive %d (step %d ticks, holes %d, last at field line %.2f valid %d), workers %d\n",
+       stream_mode, fw_level, sweep_ok, sweep_cur, holes, hfl, hval, n_workers);
+    DI("tuning: %d kHz, LO offset %d kHz\n", cur_khz, lo_off_khz);
+    DI("level: gain %d (fixed %d), amplitude %.1f, clip %.2f %%, C/N %.1f dB, last chain %s, chain B share %.1f %% of %llu frames, antenna mode %d\n",
+       cur_gain, fixed_gain, st.amp, st.clip_pct, st.cn_db, last_ant ? "B" : "A", r_frames ? 100.0 * (double)r_antb / (double)r_frames : 0.0,
+       (unsigned long long)r_frames, ant_want);
+    DI("lock: locked %d, solid %d, levels found %d, standard %s, line %.4f us, last field %d lines, hsync %.2f %% of %llu lines, coasted %llu, broad %llu\n",
+       st.locked, st.solid, st.lev_ok, st.pal ? "PAL" : "NTSC", st.line_us, st.last_field_lines, st.lines ? 100.0 * (double)st.hsyncs / (double)st.lines : 0.0,
+       (unsigned long long)st.lines, (unsigned long long)st.coasted, (unsigned long long)st.broad);
+    DI("levels: sync tip %.3f MHz, 40 IRE %.3f MHz, wrap %.3f MHz, Ct %.3f MHz, Cv %.3f MHz, burst %.3f MHz\n",
+       st.sync_mhz, st.gap_mhz, st.wrap_mhz, st.ct_mhz, st.cv_mhz, st.burst_mhz);
+    DI("tracker: fields %llu, hlost %llu, vresync %llu, vshift %llu, samples %llu\n", (unsigned long long)st.fields, (unsigned long long)st.hlost,
+       (unsigned long long)st.vresync, (unsigned long long)st.vshift, (unsigned long long)st.samples);
+    DI("line timing (for the radio): counter %d, period %.3f cycles (%.4f us), field line %d, %s\n", ltn, lper, lper / 400.0, lfl, lpal ? "PAL" : "NTSC");
+    DI("lsync: thread %d, sent %d, pause at %.2f us after the sync edge, lattice %d cycles offset %d, %d video lines per frame\n",
+       have_lsync_th, lsync_sent, at_us, lat, latoff, nlines);
+    DI("stream: frames %llu, lost %llu, dropped %llu, filled %llu, gaps %llu (%llu us), bytes %llu\n", (unsigned long long)r_frames,
+       (unsigned long long)r_lost, (unsigned long long)r_dropped, (unsigned long long)r_filled, (unsigned long long)r_gaps,
+       (unsigned long long)r_gap_us, (unsigned long long)r_bytes);
+    DI("env:");
+    for (char **e = environ; e && *e; e++) if (!strncmp(*e, "ARDSP_", 6) || !strncmp(*e, "AA_", 3) || !strncmp(*e, "ANALOGRX_", 9)) DI(" %s", *e);
+    DI("\n");
+#undef DI
+    return (int)(o < n ? o : n);
 }
 
 int aa_search_start(const int *khz, int n) {

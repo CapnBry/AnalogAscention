@@ -12,6 +12,7 @@
  */
 #ifndef AA_ENGINE_H
 #define AA_ENGINE_H
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -69,7 +70,19 @@ int  aa_can_force_antenna(void);          /* 1 = the loaded radio image can hold
 void aa_set_sharpness(int level);         /* 0 soft .. 3 crisp (2) */
 void aa_set_noise_reduction(int on);
 void aa_set_colour(int on);
-void aa_set_no_signal(int mode);          /* without a lock: 0 = snow, 1 = black, 2 = keep the last picture */
+/* The picture (docs/COLOUR.md; the fields as ardsp_picture_t in ardsp.h): mode 0 = STANDARD (decoded by the TV
+ * standard: black from the back porch plus the setup, white from the sync height, colour against the line's own burst),
+ * 2 = LEGACY (0.1.0's look; for comparing old recordings, not in the menu); setup -1 = by the standard (NTSC 7.5 IRE,
+ * PAL 0) or tenths of IRE; brightness -30..30 levels; contrast 50..150 %; saturation 0..200 %; hue -30..30 degrees
+ * (NTSC); gamma -5..5; highlights 0 cut at 100 IRE, 1 rolled off (default), 2 rolled off more. All of it in the
+ * decoder at no cost per pixel, so recordings get it too. */
+typedef struct { int mode, setup, brightness, contrast, saturation, hue, gamma, highlights; } aa_picture_t;
+void aa_set_picture(const aa_picture_t *p);
+/* The colour decoder's view of the signal: subcarrier against the receiver's clock (Hz), the burst amplitude against
+ * half the sync height in the colour path (1.0 = flat chain, standard burst), burst lock, black level in use (IRE). */
+typedef struct { double sc_hz, chroma_gain, setup_ire; int burst_locked; } aa_colour_info_t;
+void aa_colour_info(aa_colour_info_t *ci);
+void aa_set_no_signal(int mode);         /* without a lock: 0 = snow, 1 = black, 2 = keep the last picture */
 void aa_set_standard(int mode);           /* 0 = automatic NTSC / PAL, 1 = NTSC only, 2 = PAL only */
 const uint8_t *aa_field_chroma(void);
 
@@ -99,6 +112,19 @@ int  aa_search_start(const int *khz, int n);        /* n <= AA_SEARCH_MAX; the e
 void aa_search_cancel(void);
 void aa_search_get(aa_search_t *s);
 void aa_search_print(void);                         /* debug: the measured table to stderr */
+
+/* Diagnostic capture, for bug reports: the next `frames` stream frames exactly as the radio sends them (about 2600
+ * frames = 1 s = 18 MB with a picture), copied into memory by the engine's reader thread; the format is the raw
+ * recording that build/rxfile replays (records "AAR3", see engine/rxfile.c). aa_diag_start allocates and touches the
+ * buffer first (frames x 8 KB, call it from a thread that may take a few tens of ms): 0 = capturing, -1 = one is
+ * already held, or no memory. aa_diag_poll: 1 = complete (*buf, *len valid until aa_diag_release), 0 = capturing,
+ * -1 = none. aa_diag_release frees it (also cancels one that is still capturing). aa_diag_info writes the engine's
+ * state as text (levels, line period, standard, gain, C/N, line-synchronous parameters, counters, ARDSP_* / AA_*
+ * variables) and returns its length. */
+int  aa_diag_start(int frames);
+int  aa_diag_poll(const uint8_t **buf, size_t *len);
+void aa_diag_release(void);
+int  aa_diag_info(char *buf, size_t n);
 
 /* Debug hooks: files AA_HOOK "name" (/tmp/analogascention-name) that the engine (rec, req, gain) and the reference
  * application (cmd, key, snap, ...) look for while they run, a few times a second. Only with AA_DEBUG_HOOKS=1 in the

@@ -22,6 +22,7 @@ typedef struct {
     const char *unit;           /* appended to numeric labels */
     int sign;                   /* show '+' on positive numbers */
     int picture;                /* reset by "Reset picture" */
+    int step;                   /* numbers: the step of one key press (0 = 1) */
 } ui_setdesc_t;
 
 extern const ui_setdesc_t ui_setdesc[UI_SET_COUNT];
@@ -30,14 +31,19 @@ int  set_valid(int id, int v);
 int  set_step(int id, int v, int up);          /* UP moves to the value drawn above the current one */
 void set_label(int id, int v, char *buf, int n);
 void set_defaults(int *val);
-int  set_load(const char *path, int *val);      /* 0 = loaded */
-int  set_save(const char *path, const int *val);/* 0 = written */
+/* picture presets: UI_SLOTS slots of the UI_SLOT_N picture settings listed in ui_slot_ids */
+#define UI_SLOTS 3
+#define UI_SLOT_N 10
+extern const int ui_slot_ids[UI_SLOT_N];
+typedef struct { int val[UI_SLOTS][UI_SET_COUNT]; unsigned char used[UI_SLOTS]; } ui_slots_t;
+int  set_load(const char *path, int *val, ui_slots_t *sl);        /* 0 = loaded; sl may be NULL */
+int  set_save(const char *path, const int *val, const ui_slots_t *sl);   /* 0 = written */
 
 /* ------------------------------------------------------------------ menu rows (ui.c) */
 
 enum { ROW_HEADER, ROW_SET, ROW_BAND, ROW_CHAN, ROW_FREQ, ROW_ACTION, ROW_INFO, ROW_RES, ROW_RATE };
 enum { HDR_PLAIN, HDR_OUTPUT };      /* id of a ROW_HEADER: HDR_OUTPUT is shown only with the display-mode ops */
-enum { ACT_SEARCH, ACT_RESET, ACT_RECORD, ACT_BACK_HD, ACT_DETAILS, ACT_RECORDINGS };
+enum { ACT_SEARCH, ACT_RESET, ACT_RECORD, ACT_BACK_HD, ACT_DETAILS, ACT_RECORDINGS, ACT_DIAG, ACT_SLOT_SAVE, ACT_SLOT_LOAD };
 enum { INFO_FORMAT, INFO_SPACE, INFO_ABOUT, INFO_IMAGE, INFO_TEMP };
 
 typedef struct { int kind, id; const char *label; const char *help; } ui_row_t;
@@ -92,6 +98,8 @@ typedef struct {
     int rl_msg, rec_mark;
     int out_w, out_h, out_mhz, oc_active, oc_secs, out_msg;
     char display_hint[96];
+    int diag; char diag_msg[64];
+    int slot_msg;
 } ui_view_t;
 
 struct ui {
@@ -168,6 +176,10 @@ struct ui {
     int out_msg;                       /* "this mode could not be set" in the help line */
     unsigned out_msg_until;
     char display_hint[96];
+    char diag_msg[64];                 /* copy of st.diag_msg */
+    ui_slots_t slots;                  /* picture presets (saved with the settings) */
+    int slot_msg;                      /* 1 saved, 2 loaded, 3 empty: shown in the row for MSG_MS */
+    unsigned slot_msg_until;
 
     ui_view_t v, drawn;
     int dirty;
