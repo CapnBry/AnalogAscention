@@ -200,14 +200,62 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
     pl->nsz = 0;
     {
         const double G = d->g, span = 5.8 * G < 11.0 ? 5.8 * G : 11.0;
-        pl->zlo[0] = (float)(d->Sc - 5.45 * G); pl->zhi[0] = pl->zlo[0] + (float)span;     // picture
+        // Reach of the ranges (field report 2026-11-30; ARDSP_OSDWIN: bit 1 the reach, bit 2 the learned white extent;
+        // 3 = both, the default; 0 = as before). The ranges were multiples of G, while the aliases they must keep apart
+        // are fixed in MHz (11.2 for two samples, 7.47 for three). With a small deviation (G = 1.19 MHz measured on a
+        // BetaFPV VTX, 1.9 on the owner's) the picture's ranges then ended at 178 / 144 IRE although the aliases
+        // allowed 320 / 210, and that source's OSD white (175 IRE, up to 190 at the strokes) came out black. Now each
+        // range reaches from its black end as far white-ward as its alias allows, and never less far than before (for
+        // G of about 1.87 and more nothing changes): two samples 11.2 MHz from 0.2 MHz + 18 IRE above the sync tip,
+        // three samples 7.47 MHz from the tip; without zones the same from that range's top (1.1 x 40 IRE above it).
+        // Where a three-sample step cannot reach that far with one candidate (G above ~1.45 for an OSD white of 150
+        // IRE), the source's own white extent decides: the workers note, on every 32nd stream line, whether the whitest
+        // two-sample step outside the sync zones lies beyond 145 / 160 / 175 / 190 IRE (those steps are unique over
+        // 11.2 MHz); where one of these is passed on 0.4 % of the lines or more (OSD lettering: 2 % on the BetaFPV
+        // source; the owner's three recordings, camera white and OSD: 0.07 % at most), the three-sample ranges reach 30
+        // IRE beyond it, at most as far as the two-sample ones. What lies beyond the alias there has two candidates,
+        // settled by the neighbours in pass 3b as at the range's other end. Taken back after ~2 s without (20 counts
+        // of 2000 lines); forgotten with the levels (lock lost, another channel).
+        static int osdwin = -1;
+        if (osdwin < 0) osdwin = getenv("ARDSP_OSDWIN") ? atoi(getenv("ARDSP_OSDWIN")) : 3;
+        const double P3d = V3_FS_MHZ / 3.0;
+        double zb = 5.45 * G, yb = d->k3_lo * G;                                       // picture: how far below Sc
+        if (osdwin & 1) { if (11.0 - 0.44 * G > zb) zb = 11.0 - 0.44 * G; if (P3d - 0.01 > yb) yb = P3d - 0.01; }
+        double wr = 0;                                                                 // learned reach below Sc (MHz)
+        static const float wire[4] = {145, 160, 175, 190};
+        pl->wl = NULL;
+        for (int j = 0; j < 4; j++) pl->wt[j] = (float)(d->Sc - (1.0 + wire[j] / 40.0) * G);
+        if (osdwin & 2) {
+            uint32_t c[5]; for (int j = 0; j < 5; j++) c[j] = __atomic_load_n(&d->wl[j], __ATOMIC_RELAXED);
+            if (!pl->lev_ok) { d->wl_hit = -1; d->wl_hold = 0; memcpy(d->wl_seen, c, sizeof c); }
+            else {
+                pl->wl = d->wl;
+                const uint32_t n = c[4] - d->wl_seen[4];
+                if (n >= 2000) {
+                    int hit = -1;
+                    for (int j = 0; j < 4; j++) if ((uint64_t)(c[j] - d->wl_seen[j]) * 250u >= n) hit = j;
+                    const int was = d->wl_hit;
+                    if (hit >= d->wl_hit) { d->wl_hit = hit; d->wl_hold = 0; }
+                    else if (++d->wl_hold >= 20) { d->wl_hit = hit; d->wl_hold = 0; }
+                    if (d->dbg && d->wl_hit != was)
+                        fprintf(stderr, "dbg: white extent %d -> %d IRE (lines beyond 145 / 160 / 175 / 190 IRE: %.2f / %.2f / %.2f / %.2f %% of %u)" NL,
+                                was >= 0 ? (int)wire[was] : 0, d->wl_hit >= 0 ? (int)wire[d->wl_hit] : 0, 100.0 * (c[0] - d->wl_seen[0]) / n,
+                                100.0 * (c[1] - d->wl_seen[1]) / n, 100.0 * (c[2] - d->wl_seen[2]) / n, 100.0 * (c[3] - d->wl_seen[3]) / n, n);
+                    memcpy(d->wl_seen, c, sizeof c);
+                }
+                if (d->wl_hit >= 0) wr = (1.0 + (wire[d->wl_hit] + 30.0) / 40.0) * G;
+            }
+        }
+        if (wr > yb) yb = wr < zb ? wr : zb;
+        pl->zlo[0] = (float)(d->Sc - zb); pl->zhi[0] = pl->zlo[0] + (float)span;            // picture
         pl->zlo[1] = (float)(d->Sc + d->ztop * G - span); pl->zhi[1] = (float)(d->Sc + d->ztop * G); // sync, vertical interval
         // Steps over three or more native samples can only tell frequencies 7.47 MHz (157 IRE) or less apart, so
         // for them the range is cut down to what can really occur at that place. Picture: 4 IRE above the sync
         // tip's level .. 44 IRE over white; only the extremes of edge overshoot (deeper than 13 IRE below blanking
         // against more than 21 IRE over white) are then still two-valued. Around the sync pulse and in the
-        // vertical interval: 56 IRE below blanking .. 58 IRE above the tip, which is always single-valued.
-        pl->ylo[0] = (float)(d->Sc - d->k3_lo * G); pl->yhi[0] = (float)(d->Sc - d->k3_hi * G);
+        // vertical interval: 56 IRE below blanking .. 58 IRE above the tip, which is always single-valued. (The
+        // picture's white end reaches further with ARDSP_OSDWIN, above.)
+        pl->ylo[0] = (float)(d->Sc - yb); pl->yhi[0] = (float)(d->Sc - d->k3_hi * G);
         {   // OSD lettering (field report 2026-11-29, ARDSP_OSDFIX, 1 = on, the default; 0 = as before): levels for the
             // two-candidate rule in pass 3b. 20 IRE below blanking, and 80 IRE (white side). Only above a C/N of
             // ARDSP_OSDFIX_CN dB (12; the plan's envelope-ripple estimate): far below it, noise dips taken for strokes
@@ -221,6 +269,15 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
         }
         pl->ylo[1] = (float)(d->Sc - (2.4 - d->yup) * G); pl->yhi[1] = (float)(d->Sc + (1.45 + d->yup) * G);
         pl->ylo[2] = pl->f_lo; pl->yhi[2] = pl->f_hi;
+        if (osdwin & 1) {   // no zones (one range for all): the same from its top, 1.1 x 40 IRE above the tip
+            const double top = d->r_hi * G;
+            if (10.8 - top > d->r_lo * G) pl->f_lo = (float)(d->Sc + top + 0.4 - 11.2);
+            if (P3d - 0.01 - top > d->r_lo * G) pl->ylo[2] = (float)(d->Sc + top + 0.01 - P3d);
+        }
+        if (wr > 0) {       // (and the learned white extent, at most as far as its two-sample range)
+            const double w2 = wr < d->Sc - pl->f_lo ? wr : d->Sc - pl->f_lo;
+            if (d->Sc - w2 < pl->ylo[2]) pl->ylo[2] = (float)(d->Sc - w2);
+        }
         // Only with a fresh vertical anchor (its pulses were seen in the last ~15 fields): with a stale one the
         // vertical interval would be taken for picture, its pulses cut off by the picture range and never found again.
         if (pl->lev_ok && !d->nozone && d->state == ST_TRACK && d->pll_fast == 0 && d->pll_age > 400 && d->line_len > 100
@@ -961,6 +1018,8 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
     pz[0].r = pz[0].i = pz[0].w = pz[0].e = 0;
     struct v3rstate rs = {0, 0, 1, 0, 0};                          // resampler (pass 6)
     const float l5a = v3_l5a, l5b = v3_l5b, l5c = v3_l5c;          // luma filter (pass 4)
+    uint32_t *const wl = pl->wl, wlc[4] = {0, 0, 0, 0}; uint32_t wln = 0;   // white-extent statistic (see the plan)
+    const float wt0 = pl->wt[0], wt1 = pl->wt[1], wt2 = pl->wt[2], wt3 = pl->wt[3];
     for (; rs.m < pl->m_pre; rs.m++) out[rs.m] = none;
     for (int L0 = 0; L0 < nl; L0 += V3_CL) {
         const int L1 = L0 + V3_CL < nl ? L0 + V3_CL : nl, e = 15 * L1, fin = L1 == nl;
@@ -1211,6 +1270,12 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
                 }
             }
         }
+        if (wl)                                                    // white-extent statistic (see the plan): every 32nd line's
+            for (int L = (L0 + 31) & ~31; L < L1; L += 32) {       // whitest two-sample step outside the sync zones
+                float mn = 1e30f;
+                for (int q = 15 * L + 1; q < 15 * L + 15; q++) if (kk[q] == 2 && zn[q] != 1 && f1[W_(q)] < mn) mn = f1[W_(q)];
+                if (mn < 1e29f) { wln++; wlc[0] += mn < wt0; wlc[1] += mn < wt1; wlc[2] += mn < wt2; wlc[3] += mn < wt3; }
+            }
         V3P(3);
         // ---- pass 4 (needs the step after)
         if (L0 == 0) {
@@ -1287,6 +1352,10 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
             v3p6_resample(sc, pl, &rs, n, fin && avail == n ? INT_MAX : avail, i4, segc, lines, out);
         }
         V3P(6);
+    }
+    if (wln) {                                                     // the white-extent statistic, to the plan
+        __atomic_fetch_add(&wl[4], wln, __ATOMIC_RELAXED);
+        for (int j = 0; j < 4; j++) if (wlc[j]) __atomic_fetch_add(&wl[j], wlc[j], __ATOMIC_RELAXED);
     }
     if (v3prof_on) v3prof_frames++;
     return rs.m;

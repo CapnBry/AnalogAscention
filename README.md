@@ -7,7 +7,7 @@ NTSC colour, the picture on HDMI, the menu, recording) is software on the box's 
 box's normal HD mode: on [fpvOS](https://github.com/gehee/fpvOS) on a Caddx Ascent VRX Pro, switched in and out from
 the menu.
 
-Version 0.1.0-beta2, a pre-release (tested on one unit). Licence: GPL-3.0-or-later (`LICENSE`); third-party parts: `docs/THIRD_PARTY.md`.
+Version 0.1.0-beta3, a pre-release (tested on one unit). Licence: GPL-3.0-or-later (`LICENSE`); third-party parts: `docs/THIRD_PARTY.md`.
 
 ## Status
 
@@ -86,8 +86,8 @@ Every menu screen is also rendered, without a picture, by the menu library's tes
 ## Install (users, on fpvOS)
 
 **To try it now (VRX Pro):** flash the test image of the
-[v0.1.0-beta2 pre-release](https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta2),
-[`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta2.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta2/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta2.img.xz),
+[v0.1.0-beta3 pre-release](https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta3),
+[`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta3.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta3/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta3.img.xz),
 as you would an fpvOS release ([fpvOS's install guide](https://github.com/gehee/fpvOS/blob/main/docs/INSTALL.md)),
 boot, then RADIO > Analog Receiver. It is fpvOS at `fe52988` (a development snapshot, not an fpvOS release) with
 this package and the menu row, built by this project, **not an official fpvOS build**; it goes once an fpvOS release

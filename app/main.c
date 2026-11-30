@@ -855,8 +855,10 @@ static void *diag_thread(void *arg) {
         FILE *f = fopen(tmp, "wb");
         if (!f) why = "the card could not be written";
         else {
-            const int w = zip_write(f, e, pgm ? 3 : 2, &tm);
-            if (fclose(f) || w || rename(tmp, path)) { why = "the card could not be written"; unlink(tmp); }
+            int w = zip_write(f, e, pgm ? 3 : 2, &tm);
+            if (fflush(f) || fsync(fileno(f))) w = -1;          // (the data on the card before the rename: a card taken out
+            if (fclose(f) || w || rename(tmp, path)) { why = "the card could not be written"; unlink(tmp); }   // right after SAVED keeps a whole file)
+            else { const int dfd = open(aa_board.dvr_path, O_RDONLY | O_DIRECTORY); if (dfd >= 0) { (void)fsync(dfd); close(dfd); } }   // (the rename too)
         }
         aa_diag_release();
     }

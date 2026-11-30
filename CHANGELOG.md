@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.0-beta3 (2026-11-30, pre-release)
+
+The OSD fix for BetaFPV Air / C03 cameras, confirmed by a tester on his BetaFPV quad with the test build of this
+version. Still open: DVR recordings are clamped to 16..235 while tagged full range (players show crushed blacks and
+clipped whites); dropouts with PAL; PAL untested with a real PAL camera; a slow Back to HD seen once on the test card.
+
+- OSD of BetaFPV Air / C03 cameras on BetaFPV AIO flight controllers (field report and diagnostic captures of
+  2026-11-30): that VTX runs a small deviation (40 IRE = 1.19 MHz, the owner's 1.90) and the OSD white sits at 175 IRE
+  (strokes up to 190; the camera's white about 110). The FM step decision's ranges were multiples of the deviation and
+  ended at 178 IRE (two-sample steps) and 144 IRE (three-sample steps), so the lettering's white was read as its
+  alias, blacker than black: black bars, flicker, rainbow colour. The ranges now reach as far as the aliases allow
+  (fixed in MHz), and where that is not enough (larger deviations) the source's own white extent, learned from the
+  unambiguous steps, widens the three-sample range (`ARDSP_OSDWIN`, 3 = both, the default; 0 as before). Glyph pixels
+  decoded black on the tester's captures: 30 % / 27 % -> 0; the owner's recordings: byte-identical output. Worker cost
+  +0.08 % instructions. Confirmed on the tester's BetaFPV quad.
+- SYSTEM > Diagnostic capture always finishes its file as a complete `.zip` (written, synced, then renamed).
+
 ## 0.1.0-beta2 (2026-11-30, pre-release)
 
 The second pre-release, for testers. Tested on the PC (all tests below) and in the specific checks on the one Caddx
