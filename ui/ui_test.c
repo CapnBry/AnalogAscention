@@ -1454,8 +1454,8 @@ static void test_followups(void)
             log_before_mark |= ui_tabs[3].rows[i].id == UI_SET_RXLOG && ui_tabs[3].rows[i + 1].id == UI_SET_REC_MARK;
         CHECK(has_div && has_weak && has_hold && log_before_mark, "reception test rows in SIGNAL, Reception log before Recording mark in DVR");
         ui = fresh(NULL);
-        CHECK(ui_get(ui, UI_SET_DIVERSITY) == 0 && ui_get(ui, UI_SET_WEAK_ASSIST) == 0 && ui_get(ui, UI_SET_FADE_HOLD) == 0 && ui_get(ui, UI_SET_RXLOG) == 1,
-              "reception tests default: FRAME, assist OFF, hold OFF, log WITH DVR");
+        CHECK(ui_get(ui, UI_SET_DIVERSITY) == 2 && ui_get(ui, UI_SET_WEAK_ASSIST) == 0 && ui_get(ui, UI_SET_FADE_HOLD) == 0 && ui_get(ui, UI_SET_RXLOG) == 1,
+              "reception tests default: PER LINE, assist OFF, hold OFF, log WITH DVR");
         CHECK(!strcmp(ui_setting_key(UI_SET_DIVERSITY), "diversity") && !strcmp(ui_setting_key(UI_SET_WEAK_ASSIST), "weak_assist") &&
               !strcmp(ui_setting_key(UI_SET_FADE_HOLD), "fade_hold_ms") && !strcmp(ui_setting_key(UI_SET_RXLOG), "reception_log"), "reception test keys");
         const ui_row_t dv = { ROW_SET, UI_SET_DIVERSITY, "Diversity", NULL };
