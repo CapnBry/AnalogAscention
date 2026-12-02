@@ -761,10 +761,14 @@ static void test_behaviour(const char *dir)
     CHECK(ui_get(ui, UI_SET_ASPECT) == 1, "DOWN twice is 16:9");
     key(ui, UI_KEY_OK);
     /* presets: slot 2 gets the picture (brightness +5), loading it gives it back, an empty slot says so */
-    /* field display: STEADY OSD (both fields on the same rows), STEADY PICTURE (bob) */
+    /* field display: STEADY (the default: woven, the newest field alone where it moves), STEADY OSD (both fields on
+       the same rows), STEADY PICTURE (bob) */
     for (int i = 0; i < 4; i++) key(ui, UI_KEY_DOWN);
     CHECK(ui_tabs[1].rows[ui->sel[1]].id == UI_SET_FIELD_DISPLAY, "on Field display (%d)", ui->sel[1]);
+    CHECK(ui_get(ui, UI_SET_FIELD_DISPLAY) == 2, "field display: STEADY by default (%d)", ui_get(ui, UI_SET_FIELD_DISPLAY));
     clear_calls();
+    key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+    CHECK(ui_get(ui, UI_SET_FIELD_DISPLAY) == 0 && last_set(UI_SET_FIELD_DISPLAY) == 0, "field display: STEADY OSD");
     key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
     CHECK(ui_get(ui, UI_SET_FIELD_DISPLAY) == 1 && last_set(UI_SET_FIELD_DISPLAY) == 1, "field display: STEADY PICTURE");
     key(ui, UI_KEY_DOWN);
@@ -805,7 +809,7 @@ static void test_behaviour(const char *dir)
     key(ui, UI_KEY_OK);
     CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_ASPECT) == 0 && has_action(UI_ACT_RESET_PICTURE) && ui_get(ui, UI_SET_LEVEL_FIX) == 0 &&
           ui_get(ui, UI_SET_SATURATION) == 100 && ui_get(ui, UI_SET_WHITE_LEVEL) == 100 && ui_get(ui, UI_SET_GAMMA) == 100 &&
-          ui_get(ui, UI_SET_FIELD_DISPLAY) == 0 && last_set(UI_SET_FIELD_DISPLAY) == 0 &&
+          ui_get(ui, UI_SET_FIELD_DISPLAY) == 2 && last_set(UI_SET_FIELD_DISPLAY) == 2 &&
           last_set(UI_SET_SATURATION) == 100 && last_set(UI_SET_ASPECT) == 0 && ui->slots.used[1] && ui_get(ui, UI_SET_PIC_SLOT) == 3, "reset picture, slots kept");
     key(ui, UI_KEY_LEFT);
     /* numeric with AUTO: fine tune */
@@ -872,7 +876,7 @@ static void test_behaviour(const char *dir)
         char buf[4096] = { 0 };
         size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
         if (f) fclose(f);
-        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 4\n") && strstr(buf, "slot2_used: 1\n") &&
+        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 5\n") && strstr(buf, "field_display: 2\n") && strstr(buf, "slot2_used: 1\n") &&
               strstr(buf, "slot2_brightness_levels: 5\n") && !strstr(buf, "slot3_used") && !strstr(buf, "slot1_used") &&
               strstr(buf, "frequency_mhz: 5658\n"), "file content");
     }
@@ -922,6 +926,17 @@ static void test_behaviour(const char *dir)
         if (f) { fputs("# AnalogAscention settings\nsettings_version: 4\ngamma: 140\nblack_level: -5\nwhite_level_ire: 120\n", f); fclose(f); }
         ui = ui_new(&ops, NULL, path);
         CHECK(ui_get(ui, UI_SET_GAMMA) == 140 && ui_get(ui, UI_SET_BLACK_LEVEL) == -5 && ui_get(ui, UI_SET_WHITE_LEVEL) == 120, "version 4 file as it is");
+        ui_free(ui);
+        /* version 4 wrote field_display 0 (STEADY OSD, its default) into every file: left out, STEADY; version 5's kept */
+        f = fopen(path, "w");
+        if (f) { fputs("# AnalogAscention settings\nsettings_version: 4\nfield_display: 0\naspect: 1\n", f); fclose(f); }
+        ui = ui_new(&ops, NULL, path);
+        CHECK(ui_get(ui, UI_SET_FIELD_DISPLAY) == 2 && ui_get(ui, UI_SET_ASPECT) == 1, "version 4 file: Field display at STEADY (%d)", ui_get(ui, UI_SET_FIELD_DISPLAY));
+        ui_free(ui);
+        f = fopen(path, "w");
+        if (f) { fputs("# AnalogAscention settings\nsettings_version: 5\nfield_display: 1\n", f); fclose(f); }
+        ui = ui_new(&ops, NULL, path);
+        CHECK(ui_get(ui, UI_SET_FIELD_DISPLAY) == 1, "version 5 file: Field display kept (%d)", ui_get(ui, UI_SET_FIELD_DISPLAY));
         ui_free(ui);
     }
     /* the Hue row: NTSC only (with a PAL picture locked it is hidden) */

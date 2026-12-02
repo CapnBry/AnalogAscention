@@ -41,7 +41,7 @@ static const ui_row_t rows_picture[] = {
     { ROW_SET,    UI_SET_MIRROR,          "Mirror",          "Swaps left and right, for a camera that is mounted mirrored." },
     { ROW_SET,    UI_SET_FLIP,            "Flip",            "Turns the picture upside down." },
     { ROW_SET,    UI_SET_NEGATIVE,        "Negative",        "Swaps light and dark." },
-    { ROW_SET,    UI_SET_FIELD_DISPLAY,   "Field display",   "STEADY PICTURE places the fields as goggles do: an interlaced camera's picture stays still, the OSD moves." },
+    { ROW_SET,    UI_SET_FIELD_DISPLAY,   "Field display",   "STEADY keeps picture and OSD still. STEADY OSD / STEADY PICTURE show one field at a time." },
     { ROW_HEADER, 0,                      "PRESETS",         NULL },
     { ROW_SET,    UI_SET_PIC_SLOT,        "Preset slot",     "Which of the three presets Save and Load use." },
     { ROW_ACTION, ACT_SLOT_SAVE,          "Save to slot",    "Keeps brightness ... colour above in the chosen slot, for this camera or this light." },

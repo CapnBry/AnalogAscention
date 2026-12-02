@@ -90,7 +90,7 @@ default the output is byte for byte that of 0.1.0-beta3 (`ls12`, `ls8`, `ls9`, x
 | Sharpness | OFF, LOW, MEDIUM, HIGH, PEAK 1 .. 4: the luma filter's gain at 2 MHz 0.70 / 0.78 / 0.85 / 1.0 / 1.15 / 1.3 / 1.45 / 1.6 | MEDIUM | |
 | Noise reduction, Colour | as before | ON, ON | |
 | SCREEN: Aspect, Mirror, Flip, Negative | as before | | |
-| SCREEN: Field display | STEADY OSD / STEADY PICTURE (below) | STEADY OSD | |
+| SCREEN: Field display | STEADY / STEADY OSD / STEADY PICTURE (below) | STEADY | |
 | PRESETS: Preset slot | 1, 2, 3 | 1 | |
 | Save to slot / Load slot | the fourteen rows Brightness .. Colour into / from the chosen slot | | |
 | Goggle look | the rows Brightness .. Colour set to a measured goggle-like look (below) | | |
@@ -116,22 +116,20 @@ UP / DOWN goes over to the big step after five repeats (the receiver repeats a h
   the rest at the standard. From the same comparison: the other receivers' edges 270 - 290 ns (ours at MEDIUM 330),
   their bright parts not blown out, their mid-tones a little darker, their colour 1.0 - 1.2x ours where our colour is
   not affected by the notch. A starting point, not a measurement of the screen: Reset picture goes back.
-- **Field display**: STEADY OSD (default) shows both fields on the same rows: a flight controller's OSD, written on the
-  same line numbers in both fields, stays still, while a true-interlace camera's picture moves by half a row from field
-  to field. STEADY PICTURE (bob, as a CRT or a goggle shows them) puts each field at its own height: the camera's
-  picture stays still and such an OSD moves by half a row. The field with the odd line count (NTSC 263, PAL 313) is
-  the lower one (a synthetic signal whose picture is the beam's height, through the decoder: 0.50 rows, both
-  standards; the camera of `ls8` / `ls9` / `ls12` sends its two fields only 0.1 row apart, in the same direction, so
-  with it the setting makes little difference). Each row is blended with the row above it (1 : 3 for the odd field,
-  3 : 1 for the even one) in the copy that places it anyway, in both display modes (in LOWEST DELAY the field's
-  parity is taken from the field before, the fields alternate). Recordings keep both fields on the same rows.
+- **Field display**: STEADY (default) shows the newest field woven with the one before (each at its true height), the
+  newest field alone where the two disagree: a still scene and the OSD stay still and no field of delay is added.
+  STEADY OSD shows one field at a time on the same rows (an OSD written on the same line numbers in both fields stays
+  still, a true-interlace camera's picture moves by half a row; PAL's long field a row lower, as camera and OSD chip
+  count). STEADY PICTURE (bob, as a CRT or a goggle) puts each field at the height the standard gives it. Why and the
+  measurements: docs/LATENCY.md, "Field display". Recordings keep both fields on the same rows.
 
-Settings file (`settings_version: 4`): `brightness_levels`, `contrast_pct`, `saturation_pct`, `hue_deg`, `gamma`
+Settings file (`settings_version: 5`): `brightness_levels`, `contrast_pct`, `saturation_pct`, `hue_deg`, `gamma`
 (hundredths), `black_level` (`-99` AUTO, else tenths of IRE), `white_level_ire`, `highlights`, `colour_temp`, `tint`,
 `level_colour_fix`, `field_display`, `picture_slot`, and per used slot `slotN_used: 1` with `slotN_<key>` for each of
 the fourteen. A file of 0.1.0 loads with everything kept except its picture adjustments; version 2 has its
 adjustments converted to these units; version 3 (0.1.0-beta3) is taken over as it is, except `gamma` (-5 .. +5, the
-exponent 2^(-g/10): to 2^(g/10) in hundredths, steps of 0.05) and `black_level` -1 (AUTO), in the slots too.
+exponent 2^(-g/10): to 2^(g/10) in hundredths, steps of 0.05) and `black_level` -1 (AUTO), in the slots too. Version 4's
+`field_display` (0 written to every file) is left out: Field display starts at STEADY.
 
 ## Measuring on the box
 

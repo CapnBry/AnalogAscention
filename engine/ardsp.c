@@ -46,6 +46,9 @@ struct ardsp {
     int rc_last;                                 // the read period of the last frame (frame_v3.inc)
     int odd_d;                                   // (ARDSP_ODDLINE) odd lines of 48-cycle frames: their reads end this much earlier
     double boot_mu, bootchk_mhz; int bootchk, bootchk_done;   // the boot's circular mean; stale-window check (acquire())
+    int64_t hole_qt[8]; int hole_qn[8], hole_qk;   // sweep-hole candidates of the frame being planned: start, sampled lines
+    int ll_ok; double tmpl_e;                       // line length learnt on the sync edge (since the last lock loss); template error, averaged
+    uint64_t s_fallback; const char *lost_why;      // (for the log: fall-backs to the template, reason of the last lock loss)
     int linedbg, blankstale; int hd_mid, mp_quiet, mp_age, mp_mis, mp_prevclear, mp_ever, mp_run, mp_prevp, wd_lines, wd_found; int64_t mp_last, mp_last2, mp_hist[2][2]; int pll_fast, pll_big, pll_age, pll_noedge, tfix, useedge, hd_scan; double toff, hd_c0, hd_h0, hd_terr; uint64_t s_edge; double ls_exact, le_exact, tedge, tedge_sum; int tedge_ok, tedge_n; double edge_cur, edge_rel, edge_sum, edge_sq; int edge_cur_ok, edge_rel_ok, edge_n; int vdbg, bad_run, fzA_blank, vrun, vrun_blank, vrun_len, vrun_p, inv_age; int64_t fzA_start, last_fz, fz_fire_line;
     uint8_t field[ARDSP_MAX_FIELD_LINES][ARDSP_COLS];
     uint8_t fieldc[ARDSP_MAX_FIELD_LINES][ARDSP_COLS];   // 360 (Cb, Cr) pairs per row
@@ -743,10 +746,15 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
             // Sweep mode: the receiver switches off for about a line when its measurement step restarts. Six
             // sampled stream lines in a row (22 us) without signal = such a hole; its start time is kept and turned
             // into a place in the field below (for the caller's control of the step length, ardsp_hole()).
+            // (A candidate is taken when its run ends, or at nine sampled lines; the place decides below whether it
+            // is one: see "broad pulses".)
             if (weak == 3) {
                 if (d->hole_run++ == 0) d->hole_t0 = pl->nxt[L];
-                else if (d->hole_run == 6 && d->hole_t0 - d->hole_last > 800000) { d->hole_last = d->hole_t0; d->hole_new = 1; }
-            } else d->hole_run = 0;
+                if (d->hole_run == 9 && d->hole_qk < 8) { d->hole_qt[d->hole_qk] = d->hole_t0; d->hole_qn[d->hole_qk++] = 9; }
+            } else {
+                if (d->hole_run >= 6 && d->hole_run < 9 && d->hole_qk < 8) { d->hole_qt[d->hole_qk] = d->hole_t0; d->hole_qn[d->hole_qk++] = d->hole_run; }
+                d->hole_run = 0;
+            }
         }
         d->amp += 0.05f * (am / cnt - d->amp); d->clip += 0.05f * (100.0f * cl / cnt - d->clip);
         // (one offset per receive chain: with antenna diversity, stream mode 25, the chain changes from frame to frame)
@@ -828,6 +836,43 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
                 if (pause || L + 1 >= nl) for (int k = L - 3; k <= L; k++) if (k >= 0) pl->lbad[k] = 0;
             }
             for (int L = 0; L < nl; L++) pl->nbad += pl->lbad[L];
+        }
+    }
+    {   // ARDSP_POSTPAUSE = cycles (9, the default; 0 = off): the first stream lines after a line pause, in frames of chain B's
+        // and per-line diversity's loops (48-cycle reads). Field report 2026-12-03: a strip of isolated bright and
+        // coloured dots in the picture's first ~25 columns, a row of them every few lines, with PER LINE (worst), hold B
+        // and FRAME's B frames, never with chain A. On the radio these loops' first stream lines after a pause are often
+        // 20 - 45 cycles longer than their others (727 / 733 -> 753 .. 773; chain A's loop: 3 - 5 at most): the loop is
+        // held up for a while after the pause's cache and USB work, and the delays fall inside the line (on hold B at
+        // the 32-byte boundaries of the loop's code; not at the same reads in every line or loop). The stamps tell only
+        // the total: the reads were taken as evenly spaced up to the next stamp, and some of their 2-or-3-sample
+        // decisions came out wrong - one bright or dark dot each (and its colour). Such a line (one of the four after a
+        // pause, longer than its parity's commonest period by this many cycles or more) still feeds the line timing
+        // (left out, the sync was found on 91 instead of 98 % of the lines), but gives the picture nothing: its pixels
+        // keep the field before, brightness and colour (output samples' ok bit 2). Replays of the 2026-12-03 stream recordings, share of
+        // speckled pixels in the picture's first 32 columns: hold B 0.57 -> 0.14 %, FRAME 0.59 -> 0.15 %, PER LINE
+        // 1.18 -> 0.47 % (chain A alone 0.13 %, the picture's middle 0.7 %). Chain A's frames are left as they are.
+        static int pp = -1;
+        if (pp < 0) { const char *e = getenv("ARDSP_POSTPAUSE"); pp = e ? atoi(e) : 9; }
+        pl->npb = 0;
+        if (pp > 0 && rc != 46 && (tb->perline || (tb->ant & 1))) {
+            int hc[2][32]; memset(hc, 0, sizeof hc);
+            for (int L = 1; L + 1 < nl; L++) {
+                const int r = (int)(uint16_t)(lines[16 * (L + 1)] - lines[16 * L]) - 15 * rc;
+                if (r >= 0 && r < 32) hc[L & 1][r]++;
+            }
+            int bm[2] = {0, 0};
+            for (int q = 0; q < 2; q++) for (int r = 1; r < 32; r++) if (hc[q][r] > hc[q][bm[q]]) bm[q] = r;
+            if (hc[0][bm[0]] >= 8 && hc[1][bm[1]] >= 8) {
+                int since = 99;
+                for (int L = 0; L < nl; L++) {
+                    pl->ppb[L] = 0;
+                    if (L + 1 >= nl) continue;
+                    const int g = (int)(uint16_t)(lines[16 * (L + 1)] - lines[16 * L]);
+                    if (g > 1000) { since = 0; continue; }
+                    if (++since <= 4 && g - 15 * rc - bm[L & 1] >= pp) { pl->ppb[L] = 1; pl->npb++; }
+                }
+            }
         }
     }
     {   // fade hold (ardsp_set_fade_hold): a frame whose own C/N estimate is below ARDSP_HOLD_CN (8 dB) while its carrier
@@ -1011,11 +1056,21 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
             }
         }
     }
-    if (d->hole_new) {                                             // where in the field did the receiver switch off?
-        d->hole_new = 0;
+    // Where in the field did the receiver switch off? Broad pulses: with a dark picture the FM transmitter's carrier
+    // (AC-coupled: the picture's mean moves it, here 0.78 MHz between the owner's scene and a covered lens) puts the
+    // sync tip right on the receiver's notch at its LO (0 MHz; the sync tip is otherwise 0.5 - 0.6 MHz from it). The
+    // 27 us broad pulses of the vertical interval then come out at 5 - 7 % of the carrier level, as weak as the
+    // hole, 6 - 7 sampled lines each (22 us), and the first of them was taken for the hole: reported at field line 4
+    // - 6 (8.6 - 9.6 lines before the parked place) and the real one, 10 lines later, not seen (one hole per 2 ms).
+    // The step-length control then walked the real hole through the picture (box 2026-12-03, block_log2.txt: 74 length
+    // writes in 53 s with the lens covered against 5 in 80 s open, the picture lost 5 times). So a run inside the broad pulses' lines (2 .. 7 after the start of
+    // the pulses, NTSC and PAL) counts only if it lasts nine sampled lines (29 us; holes are 9 - 13 as a rule, broad
+    // pulses never more than 7); elsewhere six, as before.
+    for (int k = 0; k < d->hole_qk; k++) {
+        const int64_t ht = d->hole_qt[k];
+        if (ht - d->hole_last <= 800000) continue;
         int valid = 0; float pos = 0;
-        const double e = ((double)(d->hole_t0 - t0) - tr0) / step + (double)d->w_n + pl->fill + m_pre;   // grid sample
-        d->hole_pos = e;
+        const double e = ((double)(ht - t0) - tr0) / step + (double)d->w_n + pl->fill + m_pre;   // grid sample
         if (d->state == ST_TRACK && d->vlock && d->line_len > 100) {
             const double ll = d->line_len;
             const int base = (d->pal ? 312 : 262); int len0 = base + (d->pub_tg & 1), len1 = 2 * base + 1 - len0;
@@ -1024,8 +1079,11 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
             if (p < 0) p += len1;
             if (p >= 0 && p < base + 1) { pos = (float)p; valid = 1; }
         }
+        if (valid && pos >= 2.0f && pos < 7.0f && d->hole_qn[k] < 9) continue;     // broad pulses
+        d->hole_last = ht; d->hole_pos = e;
         d->hole_fl = pos; d->hole_valid = valid; d->hole_cnt++;
     }
+    d->hole_qk = 0;
     // For line-synchronous capture (stream mode 27): the tracker's last line start as a time on the radio's cycle
     // counter, the line period in cycles and that line's number in its field.
     // (Given as soon as lines are being tracked at all, also while the loop still runs on the template: the radio's
@@ -1472,6 +1530,7 @@ static __attribute__((noinline)) void v3p6_resample(const ardsp_v3scratch_t *sc,
                 ps += v3p6_lerp4(o, p0, p1, f[k]); pc++;
                 o->ps = (float)ps; o->pc = (uint16_t)pc;
                 o->ok = (uint16_t)(v3p6_nearfill(hf, r[k], n) ? 3 : 1);
+                if (pl->npb && (pl->ppb[r[k] / 15] | pl->ppb[(r[k] + 1) / 15])) o->ok |= 4;   // (ARDSP_POSTPAUSE)
             } else { *o = none; o->ps = (float)ps; o->pc = (uint16_t)pc; }
         }
         ri = r[3]; rk += 4; m += 4;
@@ -1490,6 +1549,7 @@ static __attribute__((noinline)) void v3p6_resample(const ardsp_v3scratch_t *sc,
             ps += v3p6_lerp4(o, p0, p1, f); pc++;
             o->ps = (float)ps; o->pc = (uint16_t)pc;
             o->ok = (uint16_t)(v3p6_nearfill(hf, ri, n) ? 3 : 1);   // bit 1: next to a filled-in step
+            if (pl->npb && (pl->ppb[ri / 15] | pl->ppb[(ri + 1) / 15])) o->ok |= 4;   // bit 2: a stream line of uncertain timing (ARDSP_POSTPAUSE)
         } else { *o = none; o->ps = (float)ps; o->pc = (uint16_t)pc; }
     }
     rs->m = m; rs->rk = rk; rs->ri = ri; rs->pc = pc; rs->ps = ps;
@@ -2248,7 +2308,7 @@ static __attribute__((noinline)) int trk_luma(const ardsp_smp_t *restrict sp, co
         static const uint8_t pat2[2][16] = {{0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7}, {8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15}};
         const uint8x16_t b4 = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3}, b2 = {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
         const uint8x16_t P0 = vld1q_u8(pat[0]), P1 = vld1q_u8(pat[1]), P2 = vld1q_u8(pat[2]), P3 = vld1q_u8(pat[3]), Q0 = vld1q_u8(pat2[0]), Q1 = vld1q_u8(pat2[1]);
-        const uint16x8_t c383 = vdupq_n_u16(383), c2 = vdupq_n_u16(2);
+        const uint16x8_t c383 = vdupq_n_u16(383), c2 = vdupq_n_u16(2), c4 = vdupq_n_u16(4);
         uint32_t pos = pos0;
         for (int x = 0; x < ARDSP_COLS; x += 16, pos += 16 * step) {
             const int i0 = (int)(pos >> 16);
@@ -2273,7 +2333,7 @@ static __attribute__((noinline)) int trk_luma(const ardsp_smp_t *restrict sp, co
             for (int h = 0; h < 2; h++) {
                 const uint8x16_t ix = vaddq_u8(vqtbl1q_u8(l2, h ? Q1 : Q0), b2);
                 const uint16x8_t o0 = vreinterpretq_u16_u8(vqtbl2q_u8(Ot, ix)), o1 = vreinterpretq_u16_u8(vqtbl2q_u8(Ot, vaddq_u8(ix, vdupq_n_u8(2))));
-                ok8[h] = vmovn_u16(vtstq_u16(o0, o1));                                   // ok0 & ok1
+                ok8[h] = vmovn_u16(vbicq_u16(vtstq_u16(o0, o1), vtstq_u16(vorrq_u16(o0, o1), c4)));   // ok0 & ok1, and neither has bit 2 (ARDSP_POSTPAUSE)
                 hk8[h] = vmovn_u16(vtstq_u16(vorrq_u16(o0, o1), c2));                    // (ok0 | ok1) & 2: filled in
             }
             vst1q_u8(OK + x, vcombine_u8(ok8[0], ok8[1])); vst1q_u8(HK + x, vcombine_u8(hk8[0], hk8[1]));
@@ -2384,7 +2444,7 @@ static __attribute__((noinline)) void trk_chroma(const ardsp_smp_t *restrict rb,
         const int64_t i = base + (pos >> 16);
         const ardsp_smp_t *const p = &rb[R(i)], *const q = &rb[R(i - Lr)];
         memcpy(C + 2 * c, &p->cu, 8); memcpy(P + 2 * c, &q->cu, 8);
-        F1[c] = p->ok ? ~0u : 0; F2[c] = q->ok ? ~0u : 0;
+        F1[c] = p->ok && !(p->ok & 4) ? ~0u : 0; F2[c] = q->ok && !(q->ok & 4) ? ~0u : 0;   // (bit 2: no colour from it)
         if (table) { G[c] = clut_c[BQ[c]]; S[c] = clut_s[BQ[c]]; }
     }
     const float32x4_t half = vdupq_n_f32(0.5f), vgu = vdupq_n_f32(gu), ngv = vdupq_n_f32(-gv), vc2 = vdupq_n_f32(core2);
@@ -2576,9 +2636,14 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     // pulse, when it is exactly one frame (525 / 625 lines) after the one two fields earlier, and one field after
     // the previous one; and once locked, two disagreeing readings in a row are needed before anything is changed.
     // The same from the other end: the line after the last of those lines (seen clearly, no pulse in its middle,
-    // after at least two with one) is field line 9 (NTSC; PAL: 8). The receiver's tap freeze often sits on the
-    // first pulses (where it starts moves with the signal), then only this end is visible. Each kind keeps its own
-    // history; either can set the field line.
+    // after at least two with one) is field line 9 (NTSC; PAL: 8 in the long field, 7 in the short one). The
+    // receiver's tap freeze often sits on the first pulses (where it starts moves with the signal), then only this end
+    // is visible. Each kind keeps its own history; either can set the field line.
+    // (PAL's three sequences are five pulses each, 7.5 lines in all, NTSC's six, 9 lines: in PAL the end falls on the
+    // other half of the line than the start, so the line after it is a line earlier in the field that starts on a
+    // line's start, the short one, and the distance between two ends ending the long field is the long field's own,
+    // 313. Read as in NTSC, every PAL end reading disagreed with the start readings; alone - with the first pulses
+    // under a tap freeze - two of them re-anchored the fields with long and short swapped and the short one a row off.)
     {
         const int base = d->pal ? 312 : 262, clear = midv && !midp && !invalid;
         // (Not while the horizontal loop runs on the template or is still settling on the edge: its line start is a few
@@ -2593,12 +2658,12 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         if (d->mp_age < 1000000) d->mp_age++;
         for (int kind = 0; kind < 2; kind++) {
             if (!(kind ? ev_end : ev_first)) continue;
-            const int exp = kind ? (d->pal ? 8 : 9) : 0;
             const int64_t gap = (int64_t)d->s_lines - d->mp_hist[kind][0], gap2 = (int64_t)d->s_lines - d->mp_hist[kind][1];
             d->mp_hist[kind][1] = d->mp_hist[kind][0]; d->mp_hist[kind][0] = (int64_t)d->s_lines;
             if (d->vdbg) fprintf(stderr, "vmid %llu %s gap %lld at field line %d toggle %d" NL, (unsigned long long)d->fields, kind ? "end" : "start", (long long)gap, d->field_line, d->lexp_toggle);
             if ((gap == base || gap == base + 1) && gap2 == 2 * base + 1) {
-                const int want = (int)(base + 1 - gap);                    // 1 = the field this line is in is the long one
+                const int want = kind && d->pal ? (int)(gap - base) : (int)(base + 1 - gap);   // 1 = the field this line is in is the long one
+                const int exp = kind ? (d->pal ? 7 + want : 9) : 0;
                 d->mp_age = 0; d->mp_ever = 1;
                 if (d->field_line != exp || d->lexp_toggle != want) d->mp_mis++; else d->mp_mis = 0;
                 if (d->mp_mis && (!d->vlock || d->mp_mis >= 2)) {
@@ -2720,7 +2785,7 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             const ardsp_smp_t *sp_ = d->rb + r0;
             for (int x = 0; x < ARDSP_COLS; x++, pos += step) {
                 uint32_t ip = pos >> 16;
-                if (!(sp_[ip].ok & sp_[ip + 1].ok)) { bad++; if (d->coldbg) d->colbad[x / 10]++; continue; }    // pixel keeps the previous field's value
+                if (!(sp_[ip].ok & sp_[ip + 1].ok) || ((sp_[ip].ok | sp_[ip + 1].ok) & 4)) { bad++; if (d->coldbg) d->colbad[x / 10]++; continue; }    // pixel keeps the previous field's value (also: bit 2, ARDSP_POSTPAUSE)
                 float v0 = sp_[ip].vv, v1 = sp_[ip + 1].vv;
                 int yi = (int)(b8 - v0 * k8 - (v1 - v0) * kf * (float)(pos & 0xffff));
                 const int nv = knee[yi < 0 ? 0 : yi > 383 ? 383 : yi];
@@ -2732,7 +2797,7 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         } else {
             for (int x = 0; x < ARDSP_COLS; x++, pos += step) {
                 uint32_t ip = pos >> 16; int q0 = R(base + ip), q1 = R(base + ip + 1);
-                if (!(d->rb[q0].ok & d->rb[q1].ok)) { bad++; continue; }
+                if (!(d->rb[q0].ok & d->rb[q1].ok) || ((d->rb[q0].ok | d->rb[q1].ok) & 4)) { bad++; continue; }
                 float v0 = d->rb[q0].vv, v1 = d->rb[q1].vv;
                 int yi = (int)(b8 - v0 * k8 - (v1 - v0) * kf * (float)(pos & 0xffff));
                 const int nv = knee[yi < 0 ? 0 : yi > 383 ? 383 : yi];
@@ -2878,9 +2943,9 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
                 if (x == xseg) { kr = ks[sgi][0]; ki = ks[sgi][1]; sgi++; xseg += ARDSP_COLS / 4; }
                 const int r = R(base + (pos >> 16)), r2 = R(base + (pos >> 16) - Lr);
                 cu_[x >> 2] = -1000;
-                if (!d->rb[r].ok) continue;
+                if (!d->rb[r].ok || (d->rb[r].ok & 4)) continue;
                 float cr = d->rb[r].cu, ci = d->rb[r].cv, dr = cr, di = ci;           // (no line before: this line alone)
-                if (d->rb[r2].ok) { const float pr = d->rb[r2].cu, pi_ = d->rb[r2].cv; dr = 0.5f * (cr - pr); di = 0.5f * (ci - pi_); cr = 0.5f * (cr + pr); ci = 0.5f * (ci + pi_); }
+                if (d->rb[r2].ok && !(d->rb[r2].ok & 4)) { const float pr = d->rb[r2].cu, pi_ = d->rb[r2].cv; dr = 0.5f * (cr - pr); di = 0.5f * (ci - pi_); cr = 0.5f * (cr + pr); ci = 0.5f * (ci + pi_); }
                 float fu = gu * (cr * kr + ci * ki), fv = gv * (di * kr - dr * ki);
                 if (fu * fu + fv * fv < core2) fu = fv = 0;
                 int u = (int)(ou + fu), v = (int)(ov + fv);
@@ -2891,9 +2956,9 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
                 if (x == xseg) { kr = ks[sgi][0]; ki = ks[sgi][1]; sgi++; xseg += ARDSP_COLS / 4; }
                 int r = R(base + (pos >> 16)), r2 = R(base + (pos >> 16) - Lr);
                 cu_[x >> 2] = -1000;
-                if (!d->rb[r].ok) continue;
+                if (!d->rb[r].ok || (d->rb[r].ok & 4)) continue;
                 float cr = d->rb[r].cu, ci = d->rb[r].cv;
-                if (d->rb[r2].ok) { cr = 0.5f * (cr + d->rb[r2].cu); ci = 0.5f * (ci + d->rb[r2].cv); }
+                if (d->rb[r2].ok && !(d->rb[r2].ok & 4)) { cr = 0.5f * (cr + d->rb[r2].cu); ci = 0.5f * (ci + d->rb[r2].cv); }
                 float fu = gu * (cr * kr + ci * ki), fv = gv * (ci * kr - cr * ki);
                 if (clut) {
                     const int bq = (px[x] + px[x + 1] + px[x + 2] + px[x + 3]) >> 4;
@@ -2908,9 +2973,9 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             else for (int x = 0; x < ARDSP_COLS; x += 4, pos += step2) {          // (LEGACY: 0.1.0's loop as it was)
                 int r = R(base + (pos >> 16)), r2 = R(base + (pos >> 16) - Lr);
                 cu_[x >> 2] = -1000;
-                if (!d->rb[r].ok) continue;
+                if (!d->rb[r].ok || (d->rb[r].ok & 4)) continue;
                 float cr = d->rb[r].cu, ci = d->rb[r].cv;
-                if (d->rb[r2].ok) { cr = 0.5f * (cr + d->rb[r2].cu); ci = 0.5f * (ci + d->rb[r2].cv); }
+                if (d->rb[r2].ok && !(d->rb[r2].ok & 4)) { cr = 0.5f * (cr + d->rb[r2].cu); ci = 0.5f * (ci + d->rb[r2].cv); }
                 float fu = gu * (cr * kr + ci * ki), fv = gv * (ci * kr - cr * ki);
                 if (clut) {
                     const int bq = (px[x] + px[x + 1] + px[x + 2] + px[x + 3]) >> 4;
@@ -2974,10 +3039,10 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
 }
 
 static void lose_lock(ardsp_t *d, const char *why) {
-    d->s_hlost++; d->lost_n = d->n; d->hold_fields = 0;
+    d->s_hlost++; d->lost_n = d->n; d->hold_fields = 0; d->lost_why = why;
     if (d->dbg) fprintf(stderr, "dbg: lock lost (%s) at line %llu\n", why, (unsigned long long)d->s_lines);
     d->state = ST_BOOT; d->bc = d->bs = 0; d->bn = 0; d->boot_try++;
-    d->lev_init = 0; d->lev_good = d->lev_bad = 0; d->cref = 0;
+    d->lev_init = 0; d->lev_good = d->lev_bad = 0; d->cref = 0; d->ll_ok = 0;
     d->vlock = 0; d->mp_mis = 0;                                 // the line count is broken: take the next vertical anchor at once
     d->wd_lines = d->wd_found = 0;
     d->bootchk_done = 0;
@@ -3112,17 +3177,39 @@ static void track(ardsp_t *d) {
 #undef T
                 }
             }
-            if (!invbi) d->toff += 0.05 * (err - d->toff);
+            if (!invbi && (!d->ll_ok || (e_ok && fabs(e_use) < 2.5))) d->toff += 0.05 * (err - d->toff);
         }
         use = fast || (e_ok && !invbi && (fabs(e_use) < 2.5 || d->pll_age < 30));   // a far-off reading is not followed, only counted
+        // Sync tip on the LO notch. The picture's mean level moves the carrier (the transmitter is AC-coupled): a lens
+        // cover takes the sync tip 0.8 MHz down, from +0.55 to -0.23 MHz, and on the way, or with a darker scene, it
+        // sits on the receiver's notch at 0. There the radio passes next to nothing of the tip, and what comes through
+        // shows the leading edge up to 4 samples early or late from line to line (rec_dark, lines 3700 - 3810: tip at
+        // -0.1 .. +0.15 MHz, edge errors of -4 .. +2 samples, the template itself in two places 4 samples apart). The
+        // loop then fell back to the template and its fast loop, whose line length learnt from those readings: 63.63
+        // instead of 63.555 us after 150 lines, after which the edge was not where the loop looked on the next lines,
+        // and so on. On the box (fix7, 2026-12-03) this took the picture flag for 3 s at a cover (sync -0.14 MHz) and
+        // ran into four lock losses at an uncover, line 63.626 us. The camera's line rate does not change, so: once
+        // the loop has run on the edge for 1500 lines (ll_ok) the line length is only learnt on the edge, not in the
+        // fast loop; the template offset (toff) only from lines whose edge is followed; and a line without a usable
+        // edge is nudged by the template (its error averaged over ~20 lines, tmpl_e) instead of coasting, and does
+        // not count towards the fall-back while that average stays within 2 samples: the tip on the notch is no
+        // reason to give up the lock or the picture.
+        int tuse = 0; double e_t = 0;
+        if (!fast && !invbi && d->ll_ok && found) {
+            e_t = err - d->toff;
+            d->tmpl_e += 0.05 * (e_t - d->tmpl_e);
+            tuse = !use && best > 0.6 * d->cref && fabs(e_t) < 6.0;
+        }
+        const int tok = tuse && fabs(d->tmpl_e) < 2.0;
         {
             const double pm = d->pll_age < 600 ? 0.06 : d->pll_age < 1500 ? 0.02 : d->pgain;
-            const double p = fast ? 0.5 : pm > d->pgain ? pm : d->pgain, ki = fast ? 0.001 : 0.25 * p * p;
+            const double p = fast ? 0.5 : pm > d->pgain ? pm : d->pgain, ki = fast ? (d->ll_ok ? 0.0 : 0.001) : 0.25 * p * p;
             if (!fast && use && d->pll_age < 100000) d->pll_age++;
+            if (!fast && use && d->pll_age >= 1500) d->ll_ok = 1;
             if (d->dbg && !fast && use && d->pll_age == 301) fprintf(stderr, "dbg: steady on the sync edge at line %llu (levels %d/%d)" NL, (unsigned long long)d->s_lines, d->lev_good, d->lev_bad);
             if (!fast && use && d->pll_age < 30 && fabs(e_use) > 1.0) start = d->next_sync + e_use;   // first lines on the edge: go there
             else {
-                start = d->next_sync + (use ? p * e_use : 0);
+                start = d->next_sync + (use ? p * e_use : tok ? 0.5 * p * e_t : 0);
                 // the line length only learns from small errors (the edge measurement saturates at 3 samples)
                 if (use && (fast || fabs(e_use) < 1.5)) { double ce = e_use, lim = 0.3 * us; if (ce > lim) ce = lim; if (ce < -lim) ce = -lim; d->line_len += ki * ce; }
             }
@@ -3132,18 +3219,18 @@ static void track(ardsp_t *d) {
         if (fast) d->pll_fast--;
         else if (!invbi) {
             // clearly off (or no edge to be found) for a while: back to the template and the fast loop
-            if (!e_ok) { if (++d->pll_noedge > 120) { d->pll_fast = 150; d->pll_noedge = 0; d->pll_age = 0; if (fabs(d->toff) > 3.0) d->toff = 0; if (d->dbg) fprintf(stderr, "dbg: line %llu: no sync edge, back to the template" NL, (unsigned long long)d->s_lines); } }
+            if (!e_ok) { if (!tok && ++d->pll_noedge > 120) { d->s_fallback++; d->pll_fast = 150; d->pll_noedge = 0; d->pll_age = 0; if (fabs(d->toff) > 3.0) d->toff = 0; if (d->dbg) fprintf(stderr, "dbg: line %llu: no sync edge, back to the template" NL, (unsigned long long)d->s_lines); } }
             else {
                 if (d->pll_noedge > 0) d->pll_noedge--;
                 if (d->dbg && fabs(e_use) > 2.5 && d->pll_big == 0 && d->bigdbg < 400) { d->bigdbg++; fprintf(stderr, "dbg: big edge error %+.1f starts at line %llu, field line %d, c0 %.2f h0 %+.2f scan %d" NL, e_use, (unsigned long long)d->s_lines, d->field_line, d->hd_c0, d->hd_h0, d->hd_scan); }
-                if (fabs(e_use) > 2.5) { if (++d->pll_big > 20) { d->pll_fast = 150; d->pll_big = 0; d->pll_age = 0; if (fabs(d->toff) > 3.0) d->toff = 0; if (d->dbg) fprintf(stderr, "dbg: line %llu: edge error %.1f, back to the template (template offset %.1f)" NL, (unsigned long long)d->s_lines, e_use, d->toff); } }
+                if (fabs(e_use) > 2.5) { if (!tok && ++d->pll_big > 20) { d->s_fallback++; d->pll_fast = 150; d->pll_big = 0; d->pll_age = 0; if (fabs(d->toff) > 3.0) d->toff = 0; if (d->dbg) fprintf(stderr, "dbg: line %llu: edge error %.1f, back to the template (template offset %.1f)" NL, (unsigned long long)d->s_lines, e_use, d->toff); } }
                 else if (d->pll_big > 0) d->pll_big--;
             }
         }
         if (d->line_len < 63.0 * us) d->line_len = 63.0 * us;
         if (d->line_len > 64.6 * us) d->line_len = 64.6 * us;
         // line length for the statistics and the PAL/NTSC decision: the loop's own once it runs on the sync edge
-        double lus = d->pll_fast > 0 ? (meas - (double)d->line_start) / us : d->line_len / us;
+        double lus = d->pll_fast > 0 && !d->ll_ok ? (meas - (double)d->line_start) / us : d->line_len / us;
         if (lus > 62.5 && lus < 65.0 && fabs(err) < 0.4 * us && best > 0.6 * d->cref) {
             double gn = d->avg_n < 500 ? 0.02 : 0.002;
             d->avg_line_us = d->avg_line_us == 0 ? lus : d->avg_line_us + gn * (lus - d->avg_line_us);
@@ -3361,6 +3448,22 @@ static void acquire(ardsp_t *d) {
         double m = 0, m2 = 0; int nb = 0;
         for (int i = 0; i < Li; i++) if (cnt[st][i]) { prof[st][i] /= cnt[st][i]; m += prof[st][i]; m2 += prof[st][i] * prof[st][i]; nb++; }
         if (nb < Li * 0.6) { d->acq_from = d->n; return; }
+        // Places of the folded line without a sample (line-synchronous capture pauses at the same place in every line,
+        // 2.2 - 5 us after the sync edge) are filled in from the bins either side. Left at 0 MHz they ranked by that
+        // value: below the sync tip while it lies above 0 MHz, but above it when a dark picture moves the carrier
+        // down (sync -0.23 MHz with the lens covered): the 4.7 us window then took the pause for the sync pulse, the
+        // template sat 2 - 3 us late, the levels were never found and every lock was lost again (rec_dark.bin of
+        // 2026-12-03: 74 % hsync, no levels; filled: 98 %, levels from line 1000).
+        if (nb < Li) {
+            int i0 = 0; while (!cnt[st][i0]) i0++;
+            for (int k = 1; k < Li; k++) {
+                if (cnt[st][(i0 + k) % Li]) continue;
+                int e = k; while (!cnt[st][(i0 + e) % Li]) e++;               // bins k .. e - 1 are empty, e has data
+                const float va = prof[st][(i0 + k - 1) % Li], vb = prof[st][(i0 + e) % Li];
+                for (int q = k; q < e; q++) prof[st][(i0 + q) % Li] = va + (vb - va) * (float)(q - k + 1) / (float)(e - k + 1);
+                k = e;
+            }
+        }
         double sd = sqrt(m2 / nb - (m / nb) * (m / nb));
         if (sd > bestsd) { bestsd = sd; bs = st; }
     }
@@ -3439,7 +3542,7 @@ static void acquire(ardsp_t *d) {
     double first = a + si, kk = floor((d->n - first) / L) - 1;
     d->line_start = (int64_t)(first + kk * L); d->ls_exact = first + kk * L;
     d->next_sync = first + (kk + 1) * L;
-    d->state = ST_TRACK; d->misses = 0; d->lev_bad = 0; d->pll_fast = 300; d->pll_big = 0; d->pll_age = 0; d->toff = 0;
+    d->state = ST_TRACK; d->misses = 0; d->lev_bad = 0; d->pll_fast = 300; d->pll_big = 0; d->pll_age = 0; d->toff = 0; d->tmpl_e = 0;
     d->ne_lines = d->ne_ok = d->ne_bad = 0;
     d->track_at = (int64_t)(d->next_sync + 0.03 * d->line_len) + (d->TL - d->TPRE) + 4;
     int c1;
@@ -3748,6 +3851,7 @@ void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st) {
     st->pal = d->pal_out;                                                   // (the standard on screen: that of the fields handed out)
     st->solid = d->state == ST_TRACK && d->pll_fast == 0 && d->pll_age > 300;    // sync edges are being measured: a real picture
     st->lev_ok = d->lev_good >= 30;
+    st->fallbacks = d->s_fallback; st->lost_why = d->lost_why ? d->lost_why : "";
     st->line_us = d->avg_line_us; st->sync_mhz = d->Sc; st->gap_mhz = d->g; st->wrap_mhz = d->wrap_mhz;
     st->ct_mhz = d->Ct * (double)d->unit_mhz; st->cv_mhz = d->Cv * (double)d->unit_mhz;
     st->amp = d->amp; st->clip_pct = d->clip; st->burst_mhz = d->bur_amp;

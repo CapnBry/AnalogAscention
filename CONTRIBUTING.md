@@ -28,7 +28,7 @@ What can be tested without a box:
 |---|---|
 | `make test` (`bash ui/build.sh build/ui-out`) | the menu library: key logic, settings file, every screen rendered at three sizes and compared pixel for pixel with `ui/test_ref_hashes.txt`; also compiles the library for aarch64 |
 | `bash ui/check_asan.sh` | the same test under AddressSanitizer and UndefinedBehaviorSanitizer |
-| `make apptest` | the application's display logic: the mode choice (`app/modepick.c`) against several screens' mode lists, and the display lock (`app/vlock.c`, the code the receiver runs) against a model of the display at 720p / 1080p / 1080p120 / 1440p / PAL, with faults (writes ignored), next to the lock as it was before |
+| `make apptest` | the application's display logic: the mode choice (`app/modepick.c`) against several screens' mode lists, the display lock (`app/vlock.c`, the code the receiver runs) against a model of the display at 720p / 1080p / 1080p120 / 1440p / PAL, with faults (writes ignored), next to the lock as it was before, and the Field display modes (`app/fieldout.c`) on synthetic fields (`build/fieldout_test REC.bin DIR` + `tools/field_jitter.py planes DIR` for a recording) |
 | `bash packaging/fpvos/desktest.sh ash` (and `dash`) | the mode switch, the start-up script and the installer against a fake fpvOS (needs `busybox`) |
 | `firmware/build.sh` | that the radio image still builds to the SHA-256 in `firmware/analogascention.img.sha256` |
 | `make tools`, then `build/rxfile` | the demodulator, on a recording of the radio's stream (below) |

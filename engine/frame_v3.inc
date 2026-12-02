@@ -204,10 +204,15 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
             // Sweep mode: the receiver switches off for about a line when its measurement step restarts. Six
             // sampled stream lines in a row (22 us) without signal = such a hole; its start time is kept and turned
             // into a place in the field below (for the caller's control of the step length, ardsp_hole()).
+            // (A candidate is taken when its run ends, or at nine sampled lines; the place decides below whether it
+            // is one: see "broad pulses".)
             if (weak == 3) {
                 if (d->hole_run++ == 0) d->hole_t0 = pl->nxt[L];
-                else if (d->hole_run == 6 && d->hole_t0 - d->hole_last > 800000) { d->hole_last = d->hole_t0; d->hole_new = 1; }
-            } else d->hole_run = 0;
+                if (d->hole_run == 9 && d->hole_qk < 8) { d->hole_qt[d->hole_qk] = d->hole_t0; d->hole_qn[d->hole_qk++] = 9; }
+            } else {
+                if (d->hole_run >= 6 && d->hole_run < 9 && d->hole_qk < 8) { d->hole_qt[d->hole_qk] = d->hole_t0; d->hole_qn[d->hole_qk++] = d->hole_run; }
+                d->hole_run = 0;
+            }
         }
         d->amp += 0.05f * (am / cnt - d->amp); d->clip += 0.05f * (100.0f * cl / cnt - d->clip);
         // (one offset per receive chain: with antenna diversity, stream mode 25, the chain changes from frame to frame)
@@ -289,6 +294,43 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
                 if (pause || L + 1 >= nl) for (int k = L - 3; k <= L; k++) if (k >= 0) pl->lbad[k] = 0;
             }
             for (int L = 0; L < nl; L++) pl->nbad += pl->lbad[L];
+        }
+    }
+    {   // ARDSP_POSTPAUSE = cycles (9, the default; 0 = off): the first stream lines after a line pause, in frames of chain B's
+        // and per-line diversity's loops (48-cycle reads). Field report 2026-12-03: a strip of isolated bright and
+        // coloured dots in the picture's first ~25 columns, a row of them every few lines, with PER LINE (worst), hold B
+        // and FRAME's B frames, never with chain A. On the radio these loops' first stream lines after a pause are often
+        // 20 - 45 cycles longer than their others (727 / 733 -> 753 .. 773; chain A's loop: 3 - 5 at most): the loop is
+        // held up for a while after the pause's cache and USB work, and the delays fall inside the line (on hold B at
+        // the 32-byte boundaries of the loop's code; not at the same reads in every line or loop). The stamps tell only
+        // the total: the reads were taken as evenly spaced up to the next stamp, and some of their 2-or-3-sample
+        // decisions came out wrong - one bright or dark dot each (and its colour). Such a line (one of the four after a
+        // pause, longer than its parity's commonest period by this many cycles or more) still feeds the line timing
+        // (left out, the sync was found on 91 instead of 98 % of the lines), but gives the picture nothing: its pixels
+        // keep the field before, brightness and colour (output samples' ok bit 2). Replays of the 2026-12-03 stream recordings, share of
+        // speckled pixels in the picture's first 32 columns: hold B 0.57 -> 0.14 %, FRAME 0.59 -> 0.15 %, PER LINE
+        // 1.18 -> 0.47 % (chain A alone 0.13 %, the picture's middle 0.7 %). Chain A's frames are left as they are.
+        static int pp = -1;
+        if (pp < 0) { const char *e = getenv("ARDSP_POSTPAUSE"); pp = e ? atoi(e) : 9; }
+        pl->npb = 0;
+        if (pp > 0 && rc != 46 && (tb->perline || (tb->ant & 1))) {
+            int hc[2][32]; memset(hc, 0, sizeof hc);
+            for (int L = 1; L + 1 < nl; L++) {
+                const int r = (int)(uint16_t)(lines[16 * (L + 1)] - lines[16 * L]) - 15 * rc;
+                if (r >= 0 && r < 32) hc[L & 1][r]++;
+            }
+            int bm[2] = {0, 0};
+            for (int q = 0; q < 2; q++) for (int r = 1; r < 32; r++) if (hc[q][r] > hc[q][bm[q]]) bm[q] = r;
+            if (hc[0][bm[0]] >= 8 && hc[1][bm[1]] >= 8) {
+                int since = 99;
+                for (int L = 0; L < nl; L++) {
+                    pl->ppb[L] = 0;
+                    if (L + 1 >= nl) continue;
+                    const int g = (int)(uint16_t)(lines[16 * (L + 1)] - lines[16 * L]);
+                    if (g > 1000) { since = 0; continue; }
+                    if (++since <= 4 && g - 15 * rc - bm[L & 1] >= pp) { pl->ppb[L] = 1; pl->npb++; }
+                }
+            }
         }
     }
     {   // fade hold (ardsp_set_fade_hold): a frame whose own C/N estimate is below ARDSP_HOLD_CN (8 dB) while its carrier
@@ -472,11 +514,21 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
             }
         }
     }
-    if (d->hole_new) {                                             // where in the field did the receiver switch off?
-        d->hole_new = 0;
+    // Where in the field did the receiver switch off? Broad pulses: with a dark picture the FM transmitter's carrier
+    // (AC-coupled: the picture's mean moves it, here 0.78 MHz between the owner's scene and a covered lens) puts the
+    // sync tip right on the receiver's notch at its LO (0 MHz; the sync tip is otherwise 0.5 - 0.6 MHz from it). The
+    // 27 us broad pulses of the vertical interval then come out at 5 - 7 % of the carrier level, as weak as the
+    // hole, 6 - 7 sampled lines each (22 us), and the first of them was taken for the hole: reported at field line 4
+    // - 6 (8.6 - 9.6 lines before the parked place) and the real one, 10 lines later, not seen (one hole per 2 ms).
+    // The step-length control then walked the real hole through the picture (box 2026-12-03, block_log2.txt: 74 length
+    // writes in 53 s with the lens covered against 5 in 80 s open, the picture lost 5 times). So a run inside the broad pulses' lines (2 .. 7 after the start of
+    // the pulses, NTSC and PAL) counts only if it lasts nine sampled lines (29 us; holes are 9 - 13 as a rule, broad
+    // pulses never more than 7); elsewhere six, as before.
+    for (int k = 0; k < d->hole_qk; k++) {
+        const int64_t ht = d->hole_qt[k];
+        if (ht - d->hole_last <= 800000) continue;
         int valid = 0; float pos = 0;
-        const double e = ((double)(d->hole_t0 - t0) - tr0) / step + (double)d->w_n + pl->fill + m_pre;   // grid sample
-        d->hole_pos = e;
+        const double e = ((double)(ht - t0) - tr0) / step + (double)d->w_n + pl->fill + m_pre;   // grid sample
         if (d->state == ST_TRACK && d->vlock && d->line_len > 100) {
             const double ll = d->line_len;
             const int base = (d->pal ? 312 : 262); int len0 = base + (d->pub_tg & 1), len1 = 2 * base + 1 - len0;
@@ -485,8 +537,11 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
             if (p < 0) p += len1;
             if (p >= 0 && p < base + 1) { pos = (float)p; valid = 1; }
         }
+        if (valid && pos >= 2.0f && pos < 7.0f && d->hole_qn[k] < 9) continue;     // broad pulses
+        d->hole_last = ht; d->hole_pos = e;
         d->hole_fl = pos; d->hole_valid = valid; d->hole_cnt++;
     }
+    d->hole_qk = 0;
     // For line-synchronous capture (stream mode 27): the tracker's last line start as a time on the radio's cycle
     // counter, the line period in cycles and that line's number in its field.
     // (Given as soon as lines are being tracked at all, also while the loop still runs on the template: the radio's
@@ -933,6 +988,7 @@ static __attribute__((noinline)) void v3p6_resample(const ardsp_v3scratch_t *sc,
                 ps += v3p6_lerp4(o, p0, p1, f[k]); pc++;
                 o->ps = (float)ps; o->pc = (uint16_t)pc;
                 o->ok = (uint16_t)(v3p6_nearfill(hf, r[k], n) ? 3 : 1);
+                if (pl->npb && (pl->ppb[r[k] / 15] | pl->ppb[(r[k] + 1) / 15])) o->ok |= 4;   // (ARDSP_POSTPAUSE)
             } else { *o = none; o->ps = (float)ps; o->pc = (uint16_t)pc; }
         }
         ri = r[3]; rk += 4; m += 4;
@@ -951,6 +1007,7 @@ static __attribute__((noinline)) void v3p6_resample(const ardsp_v3scratch_t *sc,
             ps += v3p6_lerp4(o, p0, p1, f); pc++;
             o->ps = (float)ps; o->pc = (uint16_t)pc;
             o->ok = (uint16_t)(v3p6_nearfill(hf, ri, n) ? 3 : 1);   // bit 1: next to a filled-in step
+            if (pl->npb && (pl->ppb[ri / 15] | pl->ppb[(ri + 1) / 15])) o->ok |= 4;   // bit 2: a stream line of uncertain timing (ARDSP_POSTPAUSE)
         } else { *o = none; o->ps = (float)ps; o->pc = (uint16_t)pc; }
     }
     rs->m = m; rs->rk = rk; rs->ri = ri; rs->pc = pc; rs->ps = ps;

@@ -80,18 +80,64 @@ Flip mode without the lock is 2.6 ms slower on average than an ideal flip that c
 complete (26.6 ms): the commit lead (0.7 ms against the hardware's 0.17 ms) and the guard. With the lock on there is no
 beat, so neither costs anything.
 
-**Field parity and the "1 pixel vertical jump".** The tracker stores both fields of an interlaced camera at the same
-rows (`emit_line_body`: the long field one row up). By default (`bob` off) both fields are drawn at the same place;
-with a true-interlace camera the two fields' pictures are half a picture line apart (1.5 lines of a 720-line
-screen), and the eye averages the 60 Hz alternation. A dropped or repeated field shows two fields of the same parity
-in a row: for that moment the picture sits half a line up or down - a one-pixel jump. That is what the owner saw,
-most likely: the old flip thread dropped and repeated fields in bursts each time the 16.7 s beat brought the phase
-across the commit deadline (model: about 2 % of fields with a 59.94 Hz camera on the 60 Hz display). With the debug
-hook `bob` on, each field is blended a quarter line towards the other from its own parity when it is copied into its
-own buffer, so the offset always follows the field that is shown, repeated or not; it did before too, but a field
-copied into the buffer being latched could replace the one whose flip was asked for. Now: drops / repeats only at the
-rate difference (one per beat; with the 59.94 Hz mode against a 59.94 Hz camera one every few minutes), and none at
-all with the lock.
+**Field display and the "1 pixel vertical jump"** (2026-12-03; `app/fieldout.c`, PICTURE > SCREEN > Field display).
+The decoder counts each field's rows from its first equalising pulse and stores the long field (NTSC 263, PAL 313
+lines) one row up; by the standard's timing row r of the long field then lies half a picture line below row r of the
+short one, in both standards. The camera and the flight controller's OSD chip (AT7456E) count lines from the end of
+the vertical sync instead. Measured on the decoder's own fields of the owner's recordings (long field against the short
+one before it, in field rows): NTSC (E1 f1 / a1 / b1 / p1) OSD -0.02, camera -0.50 .. -0.60 with a +-0.3 row wobble of
+about 5 Hz against its own sync; PAL (X1 rf / rb / rp, XL1, XL2) OSD -1.00, camera -0.79 .. -0.93 (PAL's five-pulse
+sequences: the end of the sync falls on the other half of a line, the long field's content one row higher). So:
+
+- STEADY OSD (fields on the same rows): the OSD is still; the NTSC camera picture jumps 1.5 px of a 720-line screen at
+  30 Hz; in PAL the long field is moved down a row so the OSD is still there too (before, everything jumped 2.5 px).
+- STEADY PICTURE (bob: long field half a row lower): NTSC camera still on average but its wobble shows, the OSD jumps
+  1.5 - 2 px; PAL picture and OSD jump 0.5 - 1 px (camera and OSD are not where the standard puts them).
+- No placement of one field at a time keeps both still: the OSD and the camera disagree by half a row in NTSC.
+
+STEADY (the default) shows each new field woven with the one before (long field on the odd rows of a 480 / 572-row
+frame, the true heights): still parts are a full frame and do not move whatever the camera and the OSD chip do; no
+field of delay is added (the newest field is shown the moment it is complete, as before). Where the two fields
+disagree (motion) a woven pixel would comb, so each missing row's pixel is taken from the field before only while it
+lies within t0 levels (6) of the range of the newest field's pixels above and below it; t0 + 16 out the mean of those
+two is taken, blended between (`fo_weave_row`, NEON: about 20 instructions for 16 pixels). A field whose predecessor is not
+the field before it (a drop, the other standard, the first after a mode change) is shown alone, interpolated.
+
+Offline (`app/tests/fieldout_test` replaying a recording through the decoder and each mode as the receiver fills its
+plane; `tools/field_jitter.py planes`: each plane scaled to 720 lines bilinear as the VOP does, the vertical shift
+between consecutive pictures of the OSD text and of still edges, mean |shift| in px of a 720-line screen; comb: how
+far rows stick out of both neighbours where the scene moves, levels):
+
+| recording | STEADY OSD: OSD / scene / comb | STEADY PICTURE | STEADY |
+|---|---|---|---|
+| NTSC E1 f1 (still) | 0.01 / 1.00 / 10.0 | 1.84 / 0.86 / 5.4 | 0.01 / 0.27 / 2.6 |
+| NTSC E2 p1 (motion) | 0.21 / 0.91 / 9.3 | 1.58 / 0.74 / 4.9 | 0.22 / 0.28 / 3.1 |
+| NTSC D1 b1 (motion) | 0.01 / 0.84 / 10.4 | 1.86 / 0.86 / 5.6 | 0.05 / 0.30 / 2.7 |
+| PAL X1 rf (still) | 0.01 / 0.51 / 12.3 | 0.88 / 0.44 / 7.3 | 0.04 / 0.03 / 2.6 |
+| PAL X1 rb (still) | 0.03 / 0.74 / 11.1 | 0.85 / 0.50 / 6.6 | 0.05 / 0.16 / 2.6 |
+| PAL S1 f1 (noisy) | 0.23 / 0.93 / 9.2 | 0.93 / 0.45 / 5.0 | 0.24 / 0.23 / 3.1 |
+
+(The NTSC scene's 0.27 px left in STEADY is the camera's own wobble; plain weave 0.25 px with comb 4 - 9; the comb of
+the one-field modes is the picture's own detail, bigger as each row stands for two lines.) Synthetic fields
+(`make apptest`): an interlaced NTSC camera with an OSD on the same line count, a PAL camera and OSD counting from the
+end of the sync, a moving bar: STEADY 0.00 / 0.00 px, comb 0.2 - 0.3 (plain weave 22.8).
+
+Cost: the plane gets twice the luma rows (480 / 572 instead of 240 / 286; the chroma as before) and the missing rows
+are computed: PC (x86) 0.37 - 0.46 ms a field against 0.04 for the one-field modes; aarch64 under qemu the NEON kernel
+0.79 against 1.35 ms in C (bit-identical). On the box the one-field copy took 0.20 ms median (0.43 max); STEADY is
+estimated at 0.5 - 0.8 ms, measured in the `-v` report (`field copy (STEADY) ... ms mean, ... max`), well inside a
+16.7 ms field and on the tracking thread as before. The field before is kept in cached memory (the plane is uncached:
+written once, never read). LOWEST DELAY: each row as it comes, the missing rows from the field before; the field's
+parity there is the one before's other.
+
+Recordings keep both fields on the same rows (as STEADY OSD, with the PAL long-field row): a recording of woven frames
+(NTSC's 480 rows are the recording's own height) would need the field before in the recorder and twice its copy.
+
+Debug: `echo "fields N" > /tmp/analogascention-cmd` (with `AA_DEBUG_HOOKS=1`; 0 STEADY OSD, 1 STEADY PICTURE, 2 STEADY,
+-1 back to the menu's) switches for the run; the hook file `bob` forces STEADY PICTURE; `AA_STEADY_T0` sets t0.
+
+Dropped or repeated fields: each field's placement goes into its own buffer, so it follows the field that is shown,
+repeated or not. With the display lock there are none; without it one per beat.
 
 **To confirm with a camera** (transmitter on, the receiver started as usual; the switches are environment
 variables of the receiver, or files with `AA_DEBUG_HOOKS=1`):

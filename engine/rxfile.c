@@ -119,6 +119,10 @@ int main(int argc, char **argv) {
                 if (l_ != pl_ || so_ != ps_) printf("lockev frame %d t %.1f lines: locked %d solid %d hlost %llu\n", fno, tl, l_, so_, (unsigned long long)s_.hlost);
                 pl_ = l_; ps_ = so_;
             }
+            if (getenv("RX_HOLES")) {                  // RX_HOLES: every sweep hole the demodulator reports (ardsp_hole)
+                static int hc_; float hfl; int hv, hp; double hpos; const int c_ = ardsp_hole(d, &hfl, &hv, &hp, &hpos);
+                if (c_ != hc_) { printf("hole %d frame %d field line %.2f valid %d\n", c_, fno, hfl, hv); hc_ = c_; }
+            }
             fno++;
             continue;
         }

@@ -83,7 +83,7 @@ enum ui_setting_id {
     UI_SET_COLOUR_TEMP,     /* -50 warmer (amber) .. +50 cooler (blue): a Cb / Cr offset, steps of 1 (10)  0 */
     UI_SET_TINT,            /* -50 green .. +50 magenta: a Cb / Cr offset, steps of 1 (10)  0 */
     UI_SET_LEVEL_FIX,       /* the colour's level table (the receiver's LO notch): 0 off, 1 on  0 */
-    UI_SET_FIELD_DISPLAY,   /* 0 steady OSD (both fields on the same rows), 1 steady picture (bob)  0 */
+    UI_SET_FIELD_DISPLAY,   /* 2 steady (woven, the newest field alone where it moves), 0 steady OSD (both fields on the same rows), 1 steady picture (bob)  2 */
     UI_SET_DIVERSITY,       /* how AUTO antenna picks: 0 per frame (6 lines), 1 per frame with the late probe, 2 per line  2 */
     UI_SET_WEAK_ASSIST,     /* 0 off, 1 auto (acts below ~16 dB C/N)                         0 */
     UI_SET_FADE_HOLD,       /* last picture through a fade or a lost lock: 0 off, else ms (250, 500, 1000)  0 */

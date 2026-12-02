@@ -27,7 +27,7 @@ static const ui_choice_t c_startup[]   = { { 0, "ALWAYS HD" }, { 1, "REMEMBER" }
 static const ui_choice_t c_look[]      = { { 0, "FPVOS" } };
 static const ui_choice_t c_side[]      = { { 0, "LEFT" }, { 1, "RIGHT" } };
 static const ui_choice_t c_hilite[]    = { { 0, "CUT AT 100" }, { 1, "ROLL OFF" }, { 2, "STRONG" } };
-static const ui_choice_t c_fields[]    = { { 0, "STEADY OSD" }, { 1, "STEADY PICTURE" } };
+static const ui_choice_t c_fields[]    = { { 2, "STEADY" }, { 0, "STEADY OSD" }, { 1, "STEADY PICTURE" } };
 static const ui_choice_t c_slot[]      = { { 1, "1" }, { 2, "2" }, { 3, "3" } };
 static const ui_choice_t c_divers[]    = { { 0, "FRAME" }, { 1, "LAST-LINE PROBE" }, { 2, "PER LINE" } };
 static const ui_choice_t c_offauto[]   = { { 0, "OFF" }, { 1, "AUTO" } };
@@ -89,7 +89,7 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_COLOUR_TEMP]     = { "colour_temp",     "Colour temp",     0,    NUM(-50, 50),         0, 0, NULL, 1, 1, STEP(1), BIG(10) },
     [UI_SET_TINT]            = { "tint",            "Tint",            0,    NUM(-50, 50),         0, 0, NULL, 1, 1, STEP(1), BIG(10) },
     [UI_SET_LEVEL_FIX]       = { "level_colour_fix", "Level colour fix", 0, 0, 0, CH(c_offon), 1, 0, NULL, 0, 1 },
-    [UI_SET_FIELD_DISPLAY]   = { "field_display",   "Field display",   0, 0, 0, CH(c_fields),   1, 0, NULL, 0, 1 },
+    [UI_SET_FIELD_DISPLAY]   = { "field_display",   "Field display",   2, 0, 0, CH(c_fields),   1, 0, NULL, 0, 1 },
 };
 
 const char *ui_setting_key(int id)
@@ -189,6 +189,8 @@ static const int gamma_v3[11] = { 70, 75, 80, 85, 95, 100, 105, 115, 125, 130, 1
  *   of this version, unless the file has the new keys too.
  * - version 3 (0.1.0-beta3): the same keys with narrower ranges, taken over as they are, except "gamma" (-5..+5:
  *   converted, table above) and "black_level" (-1 was AUTO; 0 and 75 stay), in the slots too.
+ * - version 4 (0.1.0-beta4): "field_display" 0 / 1 was the only choice there was (STEADY OSD the default, written to
+ *   every file): left out, the Field display starts at STEADY (2), the new default.
  * Preset slots: "slotN_<key>" (N = 1..3) for each picture setting a slot holds, "slotN_used: 1". */
 static int conv_v3(int id, long v)
 {
@@ -230,6 +232,7 @@ int set_load(const char *path, int *val, ui_slots_t *sl)
         }
         for (int i = 0; i < UI_SET_COUNT; i++) {
             if (ui_setdesc[i].key && strcmp(ui_setdesc[i].key, k) == 0) {
+                if (ver < 5 && i == UI_SET_FIELD_DISPLAY) break;
                 if (ver < 4) v = conv_v3(i, v);
                 if (set_valid(i, (int)v)) dst[i] = (int)v;
                 if (slot < 0) for (int m = 0; m < 4; m++) if (i == id4[m]) have_new[m] = 1;
@@ -265,7 +268,7 @@ int set_save(const char *path, const int *val, const ui_slots_t *sl)
         free(tmp);
         return -1;
     }
-    fprintf(f, "# AnalogAscention settings\nsettings_version: 4\n");
+    fprintf(f, "# AnalogAscention settings\nsettings_version: 5\n");
     for (int i = 0; i < UI_SET_COUNT; i++)
         if (ui_setdesc[i].key) fprintf(f, "%s: %d\n", ui_setdesc[i].key, val[i]);
     for (int n = 0; sl && n < UI_SLOTS; n++) {

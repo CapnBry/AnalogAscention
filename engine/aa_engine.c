@@ -735,7 +735,7 @@ static int connected, streaming, set_env_sweep, set_env_debug;
 static void *tracker(void *arg) {
     (void)arg; pin(0); rt_prio(9);
     const unsigned nap_us = getenv("AA_NAP") ? (unsigned)atoi(getenv("AA_NAP")) : 600;
-    double t0 = now_s(), tl = t0, tk = t0; int was_pic = 0;
+    double t0 = now_s(), tl = t0, tk = t0; int was_pic = 0; uint64_t k_hlost = 0, k_fb = 0;
     ardsp_stats_t prev = {0};
     uint64_t pv_lines = 0, pv_linesb = 0;          // (chain B's share of the stream lines since the last status line)
     while (running) {
@@ -765,6 +765,13 @@ static void *tracker(void *arg) {
                 if (pic) fprintf(stderr, "aa: picture locked at %.1fs, %s, C/N %.0f dB, %d MHz\n", now - t0, st.pal ? "PAL" : "NTSC", st.cn_db, cur_khz / 1000);
                 else fprintf(stderr, "aa: picture lost at %.1fs, %d MHz\n", now - t0, cur_khz / 1000);
                 was_pic = pic;
+            }
+            // (why, when the line loop or the lock gave way in the last second: at most a line a second, only then)
+            if (st.hlost != k_hlost || st.fallbacks != k_fb) {
+                fprintf(stderr, "aa: at %.1fs: %llu fall-back(s) from the sync edge to the template, %llu lock loss(es)%s%s%s, sync %.2f MHz\n", now - t0,
+                        (unsigned long long)(st.fallbacks - k_fb), (unsigned long long)(st.hlost - k_hlost),
+                        st.hlost != k_hlost ? " (last: " : "", st.hlost != k_hlost ? st.lost_why : "", st.hlost != k_hlost ? ")" : "", st.sync_mhz);
+                k_hlost = st.hlost; k_fb = st.fallbacks;
             }
         }
         if (cfg.status_every_s <= 0) continue;

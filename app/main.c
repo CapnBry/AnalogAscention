@@ -6,7 +6,7 @@
 // Quiet by default (start-up, lock acquired / lost, settings and recordings, errors); -v or AA_VERBOSE=1: also a status
 // line a second and the demodulator's debug messages (-q: without the status line).
 // Debug hooks, only with AA_DEBUG_HOOKS=1 (files /tmp/analogascention-NAME, see the functions below): snap, cmd, key,
-// osd (output), invert, parity, bob, lowlat; the engine's rec, req, gain.
+// osd (output), invert, parity, bob, lowlat; the engine's rec, req, gain. (cmd "fields N": the Field display for a run)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -36,6 +36,7 @@
 #include "board.h"
 #include "drmout.h"
 #include "dvr.h"
+#include "fieldout.h"
 #include "modepick.h"
 #include "vlock.h"
 
@@ -48,12 +49,19 @@ static volatile int plane_w = AA_COLS;            // width of the source rectang
 static volatile int playing;                       // a recording is on screen: the live fields are not drawn
 static volatile int menu_invert, menu_lowlat;
 static volatile int parity_flip, pic_mirror, pic_flip;                  // mirror: left-right, flip: upside down (menu)
-// Field display (PICTURE > Field display): 0 = both fields on the same rows (an OSD written on the same lines of
-// both fields stays still; a true-interlace camera's picture moves by half a row from field to field), 1 = each
-// field at its own height (bob, as a CRT or a goggle shows them: the camera's picture stays still, such an OSD moves
-// by half a row). Also the debug hook "bob" (present = 1).
-static volatile int menu_bob, field_bob;
-static volatile int last_field_odd;                // the line count of the last field was odd (the lower field)
+// Field display (PICTURE > SCREEN > Field display, app/fieldout.h): FO_STEADY (2, the default) = the newest field
+// woven with the one before, the newest alone where they disagree (a still scene and OSD stay still whatever the
+// camera and the OSD chip do with the half line, moving parts do not comb); FO_SAME_ROWS (0, STEADY OSD) = both fields
+// on the same rows (an OSD written on the same lines of both fields stays still; a true-interlace camera's picture
+// moves by half a row from field to field); FO_BOB (1, STEADY PICTURE) = each field at its own height (bob, as a CRT
+// or a goggle shows them: such a camera's picture stays still, such an OSD moves by half a row). For a run: the debug
+// hook "bob" (present = STEADY PICTURE), the debug command "fields N" (cmd_if_asked).
+static volatile int menu_fields = FO_STEADY, cmd_fields = -1, field_mode = FO_STEADY;
+static volatile int last_field_odd;                // the line count of the last field was odd (the long field, the lower one)
+static fo_t fo; static int fo_ok;                  // (the field before, for STEADY: the tracking thread's)
+static volatile int fo_mode_was = -1;              // (the mode the last field was drawn in: a change starts STEADY afresh)
+static volatile double copy_ms_sum, copy_ms_max; static volatile unsigned long copy_n;   // the field's copy into the plane (display_report)
+static const char *field_name(int m) { return m == FO_STEADY ? "STEADY" : m == FO_BOB ? "STEADY PICTURE" : "STEADY OSD"; }
 static volatile int dvr_pause_on_loss, sig_locked = 1;                   // DVR setting "when signal is lost: pause"
 static volatile int field_pal;                     // the standard of the fields coming in (without a lock: NTSC snow,
                                                    // while the status may still say PAL from the last lock)
@@ -516,33 +524,9 @@ static void *lat_vblthread(void *arg) {
     return NULL;
 }
 
-// one picture row into an NV12 buffer as the settings want it (mirror, negative); s2: the row above it in the field
-// (bob), or NULL, and w its share in quarters (the row moves down by w / 4)
-static void put_luma_row(uint8_t *d, const uint8_t *s, const uint8_t *s2, int w, int mir) {
-    if (s2) {                                     // (bob: blended with the row above, in the same pass as the copy)
-        uint8_t t[AA_COLS];
-        const int w0 = 4 - w;
-        for (int xx = 0; xx < AA_COLS; xx++) t[xx] = (uint8_t)((w0 * s[xx] + w * s2[xx] + 2) >> 2);
-        put_luma_row(d, t, NULL, 0, mir);
-        return;
-    }
-    if (mir) { if (!invert) for (int xx = 0; xx < AA_COLS; xx++) d[xx] = s[AA_COLS - 1 - xx]; else for (int xx = 0; xx < AA_COLS; xx++) d[xx] = 255 - s[AA_COLS - 1 - xx]; }
-    else if (!invert) memcpy(d, s, AA_COLS); else for (int xx = 0; xx < AA_COLS; xx++) d[xx] = 255 - s[xx];
-}
-// Bob (Field display: STEADY PICTURE): where a field's rows go. A field's lines lie half a row below or above the other
-// field's lines of the same number; which one is lower follows from its line count: the field with the odd count
-// (NTSC 263, PAL 313) is the lower one (measured: a synthetic NTSC and PAL signal whose picture is the beam's own
-// height, through the decoder - the odd field 0.50 rows lower in both - and the camera of the recordings ls8 / ls9 /
-// ls12, whose fields lie only 0.1 row apart, in the same direction). Each row is made from itself and the row above
-// it (which is there already when the rows are drawn as they come, LOWEST DELAY), which moves the picture down: the
-// odd field's by three quarters of a row (1 : 3), the even field's by a quarter (3 : 1) - the odd field half a row
-// below the even one, both blurred alike. (The same direction as the earlier debug hook "bob", which moved the odd
-// field down and the even one up a quarter row each, with the row below - not there yet in LOWEST DELAY.)
-static int bob_w(int odd) { return odd ? 3 : 1; }
-static void put_chroma_row(uint8_t *d, const uint8_t *cs, int mir) {
-    if (!mir) memcpy(d, cs, AA_COLS);
-    else for (int xx = 0; xx < AA_COLS; xx += 2) { d[xx] = cs[AA_COLS - 2 - xx]; d[xx + 1] = cs[AA_COLS - 1 - xx]; }
-}
+// The picture rows into the plane: app/fieldout.c, as the Field display wants them (fieldout.h: where each field's
+// rows lie, and why STEADY weaves). Lowest delay: each row as it comes, into the buffer on screen; the field's parity
+// is not known before its end - the fields alternate, so it is the last one's other.
 static void on_line(void *u, int row, const uint8_t *px, int pal) {
     (void)u;
     if (!have_out || playing) return;
@@ -551,18 +535,14 @@ static void on_line(void *u, int row, const uint8_t *px, int pal) {
     if (r < 0 || r >= vis) return;
     if (use_plane) {
         if (!lowlat && out.nbuf > 1) return;                 // flip mode: whole fields are copied at field end
-        if (plane_vis != vis && !show_req) { show_req_vis = vis; show_req = 1; }    // (the display thread puts it up)
+        const int mode = fo_ok ? field_mode : FO_SAME_ROWS, pv = fo_rows(mode, vis);
+        if (plane_vis != pv && !show_req) { show_req_vis = pv; show_req = 1; }    // (the display thread puts it up)
         uint8_t *const base = out.ppxn[scr];
-        if (out.pfmt == 0) {                       // NV12, written as on_field writes a whole field (bob from the row above, there already)
-            const int flp = pic_flip, mir = pic_mirror, rr = flp ? vis - 1 - r : r;
-            // (bob: the field's parity is not known before its end - the fields alternate, so it is the last one's other)
-            const int bw = field_bob && r > 0 ? bob_w(!last_field_odd) : 0;
-            put_luma_row(base + (size_t)rr * out.ppitch, px, bw ? px - AA_COLS : NULL, bw, mir);
-            if (!(r & 1)) {                        // the colour of a row pair is made on its even row: it is complete now
-                const int j = flp ? vis / 2 - 1 - r / 2 : r / 2;
-                if (j >= 0 && j < out.ph / 2) put_chroma_row(base + (size_t)out.ppitch * (size_t)out.ph + (size_t)j * out.ppitch, aa_field_chroma() + (size_t)(row & ~1) * AA_COLS, mir);
-            }
-            if (rr == 0) vl_ref_push(0, now_ns());                  // (the display lock: the top row was just written)
+        if (out.pfmt == 0) {                       // NV12, written as on_field writes a whole field
+            const fo_view_t v = {pic_mirror, pic_flip, invert};
+            fo_line(&fo, mode, &v, base, base + (size_t)out.ppitch * (size_t)out.ph, out.ppitch, px, r > 0 ? px - AA_COLS : NULL,
+                    aa_field_chroma() + (size_t)(row & ~1) * AA_COLS, r, vis, !last_field_odd, pal);
+            if ((v.flip ? vis - 1 - r : r) == 0) vl_ref_push(0, now_ns());     // (the display lock: the top row was just written)
         } else {
             uint32_t *d = (uint32_t *)(base + (size_t)r * out.ppitch);
             for (int x = 0; x < AA_COLS; x++) { uint32_t g = invert ? 255 - px[x] : px[x]; d[x] = 0xff000000u | g << 16 | g << 8 | g; }
@@ -575,48 +555,44 @@ static void on_line(void *u, int row, const uint8_t *px, int pal) {
     for (int y = y0 + 1; y < y1; y++) memcpy(out.px + (size_t)y * out.pitch, dst, out.w * 4);
 }
 static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_us, int par, uint64_t no) {
-    (void)u; (void)line_us; (void)par; (void)no;
+    (void)u; (void)line_us; (void)par;
     const int64_t tf0 = aa_lat_on ? aa_lat_ns() : 0;                // (AA_LATDBG: when the field came)
     int fa = pal ? first_active_pal : first_active_ntsc, vis = pal ? 286 : 240;
     field_pal = pal;
     if (__atomic_load_n(&diag_pic_want, __ATOMIC_ACQUIRE) && diag_pic && lines > 0 && lines <= AA_MAX_FIELD_LINES) {   // (once, on request: 0.2 MB)
         memcpy(diag_pic, l, (size_t)lines * AA_COLS); diag_pic_lines = lines; __atomic_store_n(&diag_pic_want, 0, __ATOMIC_RELEASE);
     }
-    // the recorder gets every field whatever the display does (also in the lowest-delay mode, and with no display)
-    last_field_odd = (lines & 1) ^ parity_flip;
+    const int odd = (lines & 1) ^ parity_flip;
+    last_field_odd = odd;
+    const int mode = fo_ok ? field_mode : FO_SAME_ROWS;
+    if (mode != fo_mode_was) { fo.have = 0; fo_mode_was = mode; }      // (STEADY after another mode: afresh)
+    // The recorder gets every field whatever the display does (also in the lowest-delay mode, and with no display),
+    // on the same rows as STEADY OSD puts them (PAL's long field a row lower: fieldout.h; the colour as it is). (A
+    // recording of woven frames - NTSC's 480 rows are the recording's own height - would need the field before in the
+    // recorder and twice its copy: not yet.)
+    const int dsh = fo_same_rows_shift(pal, odd);
     if (dvr_rec_active() && lines >= fa + vis && (sig_locked || !dvr_pause_on_loss))
-        dvr_rec_field(l + (size_t)fa * AA_COLS, AA_COLS, aa_field_chroma() + (size_t)fa * AA_COLS, AA_COLS, vis);
+        dvr_rec_field(l + (size_t)(fa - dsh) * AA_COLS, AA_COLS, aa_field_chroma() + (size_t)fa * AA_COLS, AA_COLS, vis);
     if (aa_lat_on && lowlat) { aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FIELD); if (lr) { lr->v[0] = tf0; lr->v[3] = (int64_t)no; lr->v[4] = lines; lr->v[5] = 1; lr->v[7] = scr; } }
-    if (!have_out || !use_plane || lowlat || out.nbuf < 2 || out.pfmt != 0) return;
-    if (playing) return;
+    if (!have_out || !use_plane || out.pfmt != 0 || playing) return;
+    if (lowlat || out.nbuf < 2) {                    // (lowest delay: the rows are up already; STEADY keeps the field)
+        if (mode == FO_STEADY) fo_keep(&fo, l, lines, fa, vis, odd, pal, no);
+        return;
+    }
     last_field_t = now_ns(); fields_in++;
     const int back = buf_begin();
     if (back < 0) return;
     uint8_t *dst = out.ppxn[back];
-    // (The tracker stores both fields so that a row holds the same picture line in each.) Field display STEADY
-    // PICTURE: each field at its own height (bob_w). The offset is that of this field's own parity and goes into its
-    // own buffer, so it follows the field that is shown, also when a field is repeated or dropped.
-    const int bw = field_bob ? bob_w(last_field_odd) : 0;
-    const int mir = pic_mirror, flp = pic_flip;
-    for (int r = 0; r < vis; r++) {
-        int src = fa + (flp ? vis - 1 - r : r);
-        uint8_t *d = dst + (size_t)r * out.ppitch;
-        if (src >= lines) { memset(d, 0, AA_COLS); continue; }
-        put_luma_row(d, l + (size_t)src * AA_COLS, bw && src > fa ? l + (size_t)(src - 1) * AA_COLS : NULL, bw, mir);
-    }
-    {   // chroma (NV12: one row of 360 CbCr pairs per two luma rows, right after the luma plane)
-        const uint8_t *ch = aa_field_chroma();
-        uint8_t *uv = dst + (size_t)out.ppitch * (size_t)out.ph;
-        for (int j = 0; j < vis / 2; j++) {
-            int s0 = fa + 2 * (flp ? vis / 2 - 1 - j : j);
-            uint8_t *d = uv + (size_t)j * out.ppitch;
-            if (s0 >= lines) { memset(d, 128, AA_COLS); continue; }
-            put_chroma_row(d, ch + (size_t)(s0 & ~1) * AA_COLS, mir);          // chroma is made on even rows
-        }
-    }
+    // the offsets and the weave follow this field's own parity and go into its own buffer, so they follow the field
+    // that is shown, also when a field is repeated or dropped
+    const fo_view_t v = {pic_mirror, pic_flip, invert};
+    const int64_t tc0 = now_ns();
+    const int rows = fo_field(&fo, mode, &v, dst, dst + (size_t)out.ppitch * (size_t)out.ph, out.ppitch, l, aa_field_chroma(), lines, fa, vis, odd, pal, no);
+    const double cms = (double)(now_ns() - tc0) / 1e6;
+    copy_ms_sum += cms; copy_n++; if (cms > copy_ms_max) copy_ms_max = cms;
     const int64_t tf1 = aa_lat_on ? aa_lat_ns() : 0;
     const unsigned long dr0 = fields_dropped;
-    buf_end(back, vis, 0);
+    buf_end(back, rows, 0);
     vl_ref_push(1, now_ns());
     if (aa_lat_on) {
         aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FIELD);
@@ -936,7 +912,7 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_ASPECT:     drmout_aspect(&out, v); if (lowlat && have_out && use_plane && !playing) { show_req_vis = plane_vis; show_req = 1; } break;   // (lowest delay: no flips put it up)
         case UI_SET_MIRROR:     pic_mirror = v; dvr_rec_view(pic_mirror, pic_flip); break;
         case UI_SET_FLIP:       pic_flip = v; dvr_rec_view(pic_mirror, pic_flip); break;
-        case UI_SET_FIELD_DISPLAY: menu_bob = v != 0; field_bob = menu_bob; break;   // (the live picture; recordings keep the fields on the same rows)
+        case UI_SET_FIELD_DISPLAY: menu_fields = v >= FO_SAME_ROWS && v <= FO_STEADY ? v : FO_STEADY; if (cmd_fields < 0) field_mode = menu_fields; break;   // (the live picture; recordings: on_field)
         case UI_SET_DVR_ON_LOSS: dvr_pause_on_loss = v != 0; if (!v) sig_locked = 1; break;
         case UI_SET_NEGATIVE:   menu_invert = v != 0; break;
         case UI_SET_GAIN:       aa_set_gain(v == UI_AUTO ? -1 : 16 + 4 * v); break;      // levels 1..10 = gain 20..56
@@ -1117,7 +1093,7 @@ static void osd_dump(void) {
     pthread_mutex_unlock(&osd_m);
     fclose(f); rename(AA_HOOK "osd.tmp", AA_HOOK "osd.argb");
 }
-// debug hook "cmd", /tmp/analogascention-cmd holding one line:  tune MHZ | rate MILLIHERTZ (display refresh, same size) |
+// debug hook "cmd", /tmp/analogascention-cmd holding one line:  tune MHZ | rate MILLIHERTZ (display refresh, same size) | fields N |
 // mode W H MILLIHERTZ (0 = automatic) | modes (the menu's list) | probe (a hot-plug) | redetect | lock 0/1/2 | display
 // (its figures) | aspect 0..2 | antenna 0..2 | prop NAME VALUE |
 // osddump | scan | scanprint | keys | rec (start / stop) | list | play [N] | playstop | pause 0/1 | seek SECONDS | pos |
@@ -1151,6 +1127,12 @@ static void cmd_if_asked(void) {
     else if (sscanf(ln, "weak %d", &a) == 1) { aa_set_weak_assist(a); fprintf(stderr, "app: weak signal assist %d\n", a); }
     else if (sscanf(ln, "hold %d", &a) == 1) { aa_set_fade_hold(a); fprintf(stderr, "app: fade hold %d ms\n", a); }
     else if (sscanf(ln, "rxlog %d", &a) == 1) { rxlog_mode = a; fprintf(stderr, "app: reception log mode %d\n", a); }
+    // (picture test: "fields N" the Field display for the run, 0 STEADY OSD, 1 STEADY PICTURE, 2 STEADY, -1 the menu's
+    // again; the menu not told. The hook file "bob" still wins: STEADY PICTURE while it is there)
+    else if (sscanf(ln, "fields %d", &a) == 1) {
+        cmd_fields = a >= FO_SAME_ROWS && a <= FO_STEADY ? a : -1; field_mode = cmd_fields >= 0 ? cmd_fields : menu_fields;
+        fprintf(stderr, "app: field display %s%s\n", field_name(field_mode), cmd_fields < 0 ? " (the menu's)" : "");
+    }
     // (picture tests: the decoder's settings directly, the menu not told: "pic BRIGHTNESS CONTRAST SATURATION HUE GAMMA
     // BLACK HIGHLIGHTS [WHITE TEMP TINT LEVELFIX]" in the decoder's units - gamma in hundredths, black -1 (auto) or tenths
     // of IRE, white in IRE - and "sharp N", "colour N"; the menu's own values come back with its next change or a restart)
@@ -1267,7 +1249,7 @@ static void *uithread(void *arg) {
 }
 
 // housekeeping from the engine's slow thread (every 50 ms): snapshot hook, and once a second the display switches
-// (the menu's, and the debug hooks "invert", "parity", "bob", "lowlat": present = on)
+// (the menu's, and the debug hooks "invert", "parity", "bob", "lowlat": present = on; the debug command "fields N")
 // the display's figures (on -v every 10 s, and at exit)
 static int app_verbose;
 static void display_report(const char *what) {
@@ -1276,6 +1258,10 @@ static void display_report(const char *what) {
     fprintf(stderr, "%s: %dx%d at %.3f Hz, %s; fields %lu, shown %lu, dropped %lu (%.2f %%), refreshes without a new field %lu, commits late %lu, guard %s (phase %+.2f ms, %lu held)",
             what, cur_w, cur_h, cur_mhz / 1000.0, lowlat ? "lowest delay" : "flip", fi, flips, fd, fi ? 100.0 * (double)fd / (double)fi : 0.0, refr_repeat, deadline_missed,
             fg.late ? "on" : "off", fg.x / 1e6, fg.held);
+    if (copy_n) {                                     // the field's copy into the plane (on the tracking thread), since the last report
+        fprintf(stderr, "; field copy (%s) %.3f ms mean, %.3f max", field_name(field_mode), copy_ms_sum / (double)copy_n, copy_ms_max);
+        copy_ms_sum = 0; copy_ms_max = 0; copy_n = 0;
+    }
     if (vl_mode) fprintf(stderr, "; lock %s, error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes",
                          vlk_state_name(&vk), vk.e_med / 1e6, vk.d, vk.dmax, vk.dmin, vk.Fh / 1e3, vk.N, vk.N > 1 ? "es" : "", vk.p0 / 1e3, vk.writes);
     fprintf(stderr, "\n");
@@ -1305,7 +1291,7 @@ static void app_poll(void *u) {
     n = 0;
     invert = cli_invert ^ (hooks && access(AA_HOOK "invert", F_OK) == 0) ^ menu_invert;
     parity_flip = hooks && access(AA_HOOK "parity", F_OK) == 0;
-    field_bob = menu_bob || (hooks && access(AA_HOOK "bob", F_OK) == 0);   // (Field display; the hook for a run)
+    field_mode = hooks && access(AA_HOOK "bob", F_OK) == 0 ? FO_BOB : cmd_fields >= 0 ? cmd_fields : menu_fields;   // (Field display; the hook, the command for a run)
     const int ll = (hooks && access(AA_HOOK "lowlat", F_OK) == 0) || menu_lowlat;
     if (ll != lowlat) lowlat = ll;                   // (the lowest-delay mode writes into the buffer on screen, whichever)
     if (app_verbose && ++n10 >= 10) { n10 = 0; display_report("app: display"); }
@@ -1419,6 +1405,8 @@ int main(int argc, char **argv) {
         }
     } else fprintf(stderr, "app: no display output, running headless\n");
     dvr_init(aa_board.dvr_path);
+    fo_ok = fo_init(&fo) == 0;                        // (without its buffers: STEADY OSD)
+    if (getenv("AA_STEADY_T0")) fo.t0 = atoi(getenv("AA_STEADY_T0"));     // (STEADY's tolerance in levels, for tests: fieldout.h)
     cfg.poll = app_poll;
     const aa_sink_t sink = {on_field, on_line, NULL};
     if (getenv("AA_BWCODE")) { cfg.bwcode = atoi(getenv("AA_BWCODE")); fprintf(stderr, "app: radio bandwidth code %d (AA_BWCODE)\n", cfg.bwcode); }

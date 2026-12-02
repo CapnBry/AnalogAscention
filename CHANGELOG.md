@@ -9,10 +9,13 @@
   All of it a table or per-line constants: with the defaults the output is byte-identical to 0.1.0-beta3.
 - PICTURE > PRESETS > Goggle look: the picture rows set to a look measured against an ImmersionRC rapidFIRE and an
   RX5808 EVO on a tester's side-by-side recording (docs/COLOUR.md).
-- PICTURE > SCREEN > Field display: STEADY OSD (as before) or STEADY PICTURE (bob: each field at its own height, as
-  goggles show them; a true-interlace camera's picture stays still, the OSD moves by half a row).
+- PICTURE > SCREEN > Field display: STEADY (new default: the newest field woven with the one before, the newest alone
+  where they disagree; picture and OSD still, no added delay), STEADY OSD (as before) or STEADY PICTURE (bob). PAL: the
+  long field a row lower in STEADY OSD and in recordings, as camera and OSD chip count (it jumped 2.5 px); the decoder's
+  PAL end-of-pulses anchor read the fields swapped (docs/LATENCY.md, "Field display").
 - Keys: while a number is edited LEFT / RIGHT take the row's big step, and a held UP / DOWN goes over to it.
-- Settings file version 4 (version 3's gamma and Black level AUTO converted, in the slots too).
+- Settings file version 5 (version 4's field_display left out: STEADY; version 3's gamma and Black level AUTO
+  converted, in the slots too).
 - Reception tests (research/reception/REPORT.txt; test build 0.1.0-beta4-test1), all OFF by default unless noted:
   SIGNAL > RECEPTION TESTS > Diversity FRAME (as before) / LAST-LINE PROBE / PER LINE (needs the new radio image,
   feature level 2: the antenna decided in every line's pause; replays with emulated fading, 15 dB, 3 .. 30 m/s: luma
