@@ -15,12 +15,28 @@ The image is not kept in git. Build it (below), or take it from a release and ch
 
 ## Check an image
 
-The image built from this patch has this SHA-256 (2026-12-02, chain-B fix: built by `build.sh` in two fresh workdirs,
+The image built from this patch has this SHA-256 (2026-12-03, diversity: built by `build.sh` in two fresh workdirs,
 byte-identical):
 
-    85d221dc28dfba7cbc62aa150d77573420c3ddf8489d43b3dd069302052f200d  analogascention.img
+    33b712bcfa24776fe8aa79ed62e0fceb2a9e0387e3cdf0613ecfd18b0f13fc64  analogascention.img
 
-What changed against the image before, `e75291cc...` (research/diversity/REPORT.txt has the finding):
+What changed against the image before, `85d221dc...` (sessions/2026-12-03/diversity has the measurements):
+
+- The lattice of chain B's and the per-line loops (`AA_LAT_B`): the host's lattice (697 cycles) is chain A's stream
+  line; these loops take 730 a line (727 + 733 for their two lines a turn, 48 cycles a read). On the 697 lattice their
+  pauses started ~1.5 us late and ended a lattice step later, over the colour burst: no colour, or colour coming and
+  going, in hold B, PER LINE and FRAME's B frames (box run D1: hole 3.75 .. 7.25 us after the line start, the burst
+  window never learnt). A host lattice below 715 now gets 33 cycles added in those loops (box run D2, the host sending
+  730: hole 2.6 .. 6.25 us, burst window learnt, per-field chroma sd 4.3 -> 0.11 in PER LINE, colour back in hold B).
+- PER LINE decision: the levels follow over about two pauses (IIR 1/2 instead of 1/4) and chain B's level counts 3/2 x
+  (3.5 dB): chain B's noise floor is 2.4 - 5 dB below chain A's at the same gain (recordings of both days, each
+  chain's level against its own C/N), so on levels alone B was taken only when its C/N was ~6 dB better.
+- Layout: every function and all data keep the addresses and sizes of `85d221dc...`; 5000 bytes differ, all inside
+  `aa_capture_sync_b`, `_bl` and `aa_capture_sync_pl` (padding adjusted), and their read loops are instruction for
+  instruction those of `85d221dc...` (registers renamed at most). The chain A functions are byte-identical.
+
+Before: `85d221dc...` (2026-12-02, chain-B fix). What changed against the image before it, `e75291cc...`
+(research/diversity/REPORT.txt has the finding):
 
 - Receive chain B is read as BB+0xe74's high half, with a 32-bit load, everywhere: hold B, the B frames of FRAME and
   LAST-LINE diversity, PER LINE, the probes (FRAME / LAST-LINE, mode 25) and the four-line loop of the modes without line
@@ -105,7 +121,8 @@ The image is byte-for-byte reproducible. Checked on 2026-11-26 on Ubuntu 24.04 (
 
 | Patch | Build | Result |
 |---|---|---|
-| current (2026-12-02, chain-B fix: B = BB+0xe74's high half; layout of e75291cc) | `build.sh` in two fresh workdirs, the same toolchain | `85d221dc...`, identical both times; against `e75291cc...` 13904 bytes differ, all inside the seven changed functions, no symbol moved or resized |
+| current (2026-12-03, diversity: B / per-line lattice, per-line decision; layout of 85d221dc) | `build.sh` in two fresh workdirs, the same toolchain | `33b712bc...`, identical both times; against `85d221dc...` 5000 bytes differ, all inside `aa_capture_sync_b`, `_bl`, `_pl`, no symbol moved or resized |
+| 2026-12-02, chain-B fix: B = BB+0xe74's high half; layout of e75291cc | `build.sh` in two fresh workdirs, the same toolchain | `85d221dc...`, identical both times; against `e75291cc...` 13904 bytes differ, all inside the seven changed functions, no symbol moved or resized |
 | 2026-12-02, night (cbc47579 byte for byte but for the per-line function, which has the FRAME loop's timing) | `build.sh` in two fresh workdirs, the same toolchain | `e75291cc...`, identical both times; against `cbc47579...` 3318 bytes differ, all inside `aa_capture_sync_pl` (0x2069aa .. 0x20772f) |
 | 2026-12-02, evening (per-line read loop fixed, chains in byte 42; code and data moved: dashes in every mode on the box) | the same | `92513f2a...` |
 | 0.1.0-beta4-test1 (feature level 2, the diversity schemes) | `build.sh` in two fresh workdirs, toolchain through `AA_ZEPHYR` / `AA_TOOLCHAIN` / `AA_PYTHON` | `cbc47579...`, identical both times; the patch before it still gives `bec5f9a9...` with the same toolchain |

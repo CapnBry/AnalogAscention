@@ -421,6 +421,17 @@ static void *agc(void *arg) {
 // image ignores those bits anyway). A change goes out within 0.2 s and leaves the stream running: no restart, no
 // reply.
 static volatile int lsync_sent, ant_want, div_want, weak_want, hold_want;
+// AA_LSYNC_LATB=N (diversity option, 0 = off, the default): the lattice sent while every stream line is a 48-cycle one
+// (hold B, and PER LINE diversity), instead of AA_LSYNC_LAT. The radio's B and per-line loops take 727 + 733 cycles for
+// two lines (730 a line) against chain A's 697; on a 697 lattice their pauses started ~1.5 us late and ended over the
+// colour burst (box 2026-12-03, D1 against D2). For radio images up to 85d221dc; an image that adds the 33 cycles itself
+// (AA_LAT_B in firmware/open8030-analog.patch) needs it off. Recommended value with those images: 730.
+static int lsync_latb(void) { static int v = -1; if (v < 0) { const char *e = getenv("AA_LSYNC_LATB"); v = e ? atoi(e) : 0; if (v < 600 || v > 800) v = 0; } return v; }
+static int lsync_lat(uint32_t ant) {   // (ant: LSYNC word 7 bits 24..27 as sent: chain, diversity scheme)
+    const int lat = getenv("AA_LSYNC_LAT") ? atoi(getenv("AA_LSYNC_LAT")) : 697;
+    const uint32_t chain = ant & 3u, scheme = (ant >> 2) & 3u;
+    return lat && (chain == 2 || (chain == 0 && scheme == 2)) ? lsync_latb() : lat;
+}
 static void *lsyncctl(void *arg) {
     (void)arg; pin(3);
     const double at_us = getenv("AA_LSYNC_AT") ? atof(getenv("AA_LSYNC_AT")) : 2.2, lead_us = getenv("AA_LSYNC_LEAD") ? atof(getenv("AA_LSYNC_LEAD")) : 1.05;
@@ -442,6 +453,7 @@ static void *lsyncctl(void *arg) {
                 w[0] = w[1] = w[2] = w[3] = 0;
                 if (now_s() - t_prev > 4.0) w[5] = w[6] = 0;
                 w[7] = (w[7] & 0x00ffffffu) | ant << 24;   // (bits 24..25 the chain, 26..27 the diversity scheme)
+                if (lsync_latb()) w[7] = (w[7] & 0xffff0000u) | (uint32_t)lsync_lat(ant);   // (AA_LSYNC_LATB: the lattice follows the chain mode)
                 pthread_mutex_lock(&req_mu); arlink_post(0x0c5a004b, w, 32); pthread_mutex_unlock(&req_mu);
                 ant_sent = ant; lsync_sent++;
             }
@@ -456,7 +468,7 @@ static void *lsyncctl(void *arg) {
         // needs no lead: it starts at the same moment as a per-line pause. AA_LSYNC_LAT=0: off, as before.)
         const int lat = getenv("AA_LSYNC_LAT") ? atoi(getenv("AA_LSYNC_LAT")) : 697, latoff = getenv("AA_LSYNC_OFF") ? atoi(getenv("AA_LSYNC_OFF")) : 30;
         w[4] = (uint32_t)((lat && !getenv("AA_LSYNC_LEAD") ? 0.0 : lead_us) * 400.0);
-        w[7] = (uint32_t)lat | (uint32_t)(latoff & 0xff) << 16 | ant << 24;
+        w[7] = (uint32_t)(lsync_latb() ? lsync_lat(ant) : lat) | (uint32_t)(latoff & 0xff) << 16 | ant << 24;
         if (fl >= 0) {                                             // the main loop's moment: field line 10 of a coming field
             const double flines = pal ? 312.5 : 262.5; double dl = 10.0 - (double)fl; while (dl < 0) dl += flines;
             w[5] = (uint32_t)(uint64_t)llround(edge + dl * per); w[6] = (uint32_t)llround(flines * per);

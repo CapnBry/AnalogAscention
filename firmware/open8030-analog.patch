@@ -11,10 +11,10 @@ index f7f0901..f36b295 100644
  const struct ar_usb_stats *ar_usb_statistics(void);
  void ar_usb_record_fault(uint32_t reason, uint32_t cause, uint32_t pc, uint32_t value);
 diff --git a/src/main.c b/src/main.c
-index de30477..92e074e 100644
+index de30477..fc08735 100644
 --- a/src/main.c
 +++ b/src/main.c
-@@ -90,6 +90,629 @@ void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
+@@ -90,6 +90,647 @@ void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
  	for (;;) { arch_nop(); }
  }
  static uint8_t transformed[AR_MAX_PAYLOAD];
@@ -296,6 +296,14 @@ index de30477..92e074e 100644
 +	p[(o) + 1] = AA_RB; p[(o) + 2] = AA_RB; p[(o) + 3] = AA_RB; p[(o) + 4] = AA_RB; p[(o) + 5] = AA_RB; \
 +	p[(o) + 6] = AA_RB; p[(o) + 7] = AA_RB; p[(o) + 8] = AA_RB; p[(o) + 9] = AA_RB; p[(o) + 10] = AA_RB; \
 +	p[(o) + 11] = AA_RB; p[(o) + 12] = AA_RB; p[(o) + 13] = AA_RB; p[(o) + 14] = AA_RB; p[(o) + 15] = AA_RB;
++/* The lattice of chain B's and per-line loops. The host's lattice (LSYNC word 7, 697 cycles) is chain A's stream line:
++   a pause ends where a whole number of such lines leads to the next pause moment (plus the offset). These loops read
++   at 48 cycles (load, shift, store) and take two lines a turn: 727 + 733 cycles, 730 a line. On a 697 lattice their
++   lines ran 33 cycles a line past it, ~1.1k cycles by the next pause: each pause started ~1.5 us late and ended a
++   lattice step later, at 7.25 us after the sync edge, over the colour burst (no colour in hold B, PER LINE and FRAME's
++   B frames; box 2026-12-03, run D1 against D2 with the host's lattice at 730). A host lattice below 715 is taken as
++   chain A's and 33 cycles are added here; 715 .. 800 is used as it is. */
++#define AA_LAT_B(l) ((l) && (l) < 715u ? (l) + 33u : (l))
 +#define AA_SYNC_FN_B(NAME, LAST, PAD, K) \
 +__attribute__((noinline, optimize("O2"))) \
 +static uint32_t NAME(uint16_t *p, uint16_t *end, volatile const uint32_t *reg, uint16_t **pend) \
@@ -305,7 +313,7 @@ index de30477..92e074e 100644
 +	volatile const uint32_t *const regb = reg; \
 +	uint32_t c; uint16_t *fl = p; unsigned vl = 0; \
 +	uint32_t next = AA_GV(1, aa_ls_next), acc = AA_GV(1, aa_ls_acc); const uint32_t per = AA_GV(1, aa_ls_per), frac = AA_GV(1, aa_ls_frac), lead = AA_GV(1, aa_ls_lead); const unsigned nv = AA_GV(1, aa_ls_n); \
-+	const uint32_t lat = AA_GV(1, aa_ls_lat), latoff = AA_GV(1, aa_ls_off); \
++	const uint32_t lat = AA_LAT_B(AA_GV(1, aa_ls_lat)), latoff = AA_GV(1, aa_ls_off); \
 +	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
 +	if ((uint32_t)(next - c + 64 * per) > 128 * per) { next = c + per; }   /* not near now: start afresh */ \
 +	uint32_t ld = nv <= 1 ? lead : 0, trig = next - ld; \
@@ -329,6 +337,16 @@ index de30477..92e074e 100644
 +   and covered the burst on most lines: no colour.) Byte 40: the chain after each line pause the host can see (every
 +   pause of the frame but its last), bit k for the (k+1)-th. */
 +#define AA_PL_GAP 300u
++/* (2026-12-03) The levels follow over about two pauses (IIR 1/2; was 1/4, four pauses), and chain B's level counts
++   3/2 x (3.5 dB) in the comparison. Chain B's noise floor is 2.4 - 5 dB below chain A's at the same gain (stream
++   recordings of 2026-12-02/03, each chain's level against its own envelope C/N: D1 hold B / FRAME at gain 40, S1N, S2N,
++   S3s at gain 127): at equal levels B has the better picture, and on levels alone B was taken only when its C/N was
++   ~6 dB better than A's (S3s PER LINE: on A at C/N 8 dB while B had 12.5). Emulated with fades (emulation/emu.py, B
++   2 dB lower in level and 4.5 dB lower in noise), share of lines under C/N 8 dB: Rayleigh 300 Hz 14.5 -> 8.6 %, 100 Hz
++   10.5 -> 6.6 % (FRAME 19.5 / 11.3, chain A alone 33 / 32 %); a moving shadow 9.0 -> 8.0 %. */
++#define AA_PL_IIR 1
++#define AA_PL_WA 2
++#define AA_PL_WB 3
 +#define AA_PL_RD ((uint16_t)(*rp >> shp))
 +#define AA_SLP(o) \
 +	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
@@ -347,9 +365,9 @@ index de30477..92e074e 100644
 +			uint32_t now_ = 0, tgt_ = 0; unsigned late_ = 0; \
 +			if (lat) { __asm__ volatile("csrr %0, mcycle" : "=r"(now_)); tgt_ = now_ + (uint32_t)(trig + latoff - now_) % lat; late_ = tgt_ - now_ < AA_PL_GAP; } \
 +			if (late_) { do { __asm__ volatile("csrr %0, mcycle" : "=r"(now_)); } while ((int32_t)(now_ - tgt_) < 0); }   /* (too little time: wait first) */ \
-+			if (cur > p0) { const int32_t x_ = (int32_t)(8u * (aa_iqabs(((volatile const uint16_t *)cur)[-1]) + aa_iqabs(((volatile const uint16_t *)cur)[-2]))); levc += (x_ - levc) >> 2; } \
-+			if (havo) { const int32_t x_ = (int32_t)(8u * (aa_iqabs((uint16_t)(o1 >> sho)) + aa_iqabs((uint16_t)(o2 >> sho)))); levo += (x_ - levo) >> 2; } \
-+			if (4 * levo > 5 * levc) {   /* (the levels last from frame to frame) */ \
++			if (cur > p0) { const int32_t x_ = (int32_t)(8u * (aa_iqabs(((volatile const uint16_t *)cur)[-1]) + aa_iqabs(((volatile const uint16_t *)cur)[-2]))); levc += (x_ - levc) >> AA_PL_IIR; } \
++			if (havo) { const int32_t x_ = (int32_t)(8u * (aa_iqabs((uint16_t)(o1 >> sho)) + aa_iqabs((uint16_t)(o2 >> sho)))); levo += (x_ - levo) >> AA_PL_IIR; } \
++			if (4 * (ch ? AA_PL_WA * levo : AA_PL_WB * levo) > 5 * (ch ? AA_PL_WB * levc : AA_PL_WA * levc)) {   /* (the levels last from frame to frame) */ \
 +				volatile const uint32_t *const t_ = rp; rp = ro; ro = t_; const uint32_t s_ = shp; shp = sho; sho = s_; \
 +				const int32_t l_ = levc; levc = levo; levo = l_; ch ^= 1u; nsw++; \
 +			} \
@@ -369,7 +387,7 @@ index de30477..92e074e 100644
 +	AA_JPADK(PAD, K) \
 +	uint32_t c; uint16_t *fl = p; unsigned vl = 0; \
 +	uint32_t next = AA_GV(1, aa_ls_next), acc = AA_GV(1, aa_ls_acc); const uint32_t per = AA_GV(1, aa_ls_per), frac = AA_GV(1, aa_ls_frac), lead = AA_GV(1, aa_ls_lead); const unsigned nv = AA_GV(1, aa_ls_n); \
-+	const uint32_t lat = AA_GV(1, aa_ls_lat), latoff = AA_GV(1, aa_ls_off); \
++	const uint32_t lat = AA_LAT_B(AA_GV(1, aa_ls_lat)), latoff = AA_GV(1, aa_ls_off); \
 +	uint16_t *const p0 = p; unsigned ch = AA_GV(1, aa_ant) & 1u; uint32_t plm = 0, nsw = 0, o1 = 0, o2 = 0; unsigned havo = 0; \
 +	int32_t levc = (int32_t)((ch ? AA_GV(1, aa_pr_b) : AA_GV(1, aa_pr_a)) << 2), levo = (int32_t)((ch ? AA_GV(1, aa_pr_a) : AA_GV(1, aa_pr_b)) << 2); \
 +	volatile const uint32_t *const regb = (volatile const uint32_t *)(uintptr_t)UINT32_C(0x0a110e74); \
@@ -396,12 +414,12 @@ index de30477..92e074e 100644
 +	return (uint32_t)((i < 0 ? -i : i) + (q < 0 ? -q : q));
 +}
 +AA_SYNC_FN(aa_capture_sync_a, volatile const uint32_t *, (uint16_t)*reg, 0, 0, 64, 0)
-+AA_SYNC_FN_B(aa_capture_sync_b, 0, 1202, B)
++AA_SYNC_FN_B(aa_capture_sync_b, 0, 1176, B)
 +/* the same with the probe in the frame's last line pause (diversity scheme 1): the decision is one line old, not six */
 +AA_SYNC_FN(aa_capture_sync_al, volatile const uint32_t *, (uint16_t)*reg, 0, 1, 22, 2)
-+AA_SYNC_FN_B(aa_capture_sync_bl, 1, 1164, B)
++AA_SYNC_FN_B(aa_capture_sync_bl, 1, 1012, B)
 +/* per-line antenna selection: one function for both chains, reads through a pointer and a shift switched in the line pauses */
-+AA_SYNC_FN_PL(aa_capture_sync_pl, 992, PL)
++AA_SYNC_FN_PL(aa_capture_sync_pl, 928, PL)
 +
 +static unsigned aa_ant_mode, aa_ant;   /* 0 chain A, 1 chain B, 2 the stronger one; the chain in use */
 +static uint32_t aa_t_ret, aa_t_hdr, aa_t_send;
@@ -644,7 +662,7 @@ index de30477..92e074e 100644
  static uint32_t observed_unary(uint32_t input)
  {
  	/* Observed register-only instruction in socket key construction. Its
-@@ -231,6 +854,204 @@ static void receive(const struct ar_frame *frame, void *context)
+@@ -231,6 +872,204 @@ static void receive(const struct ar_frame *frame, void *context)
  		size_t size = ar_encode(reply, sizeof reply, &response);
  		(void)bus->send(reply, size); return;
  	}
@@ -849,7 +867,7 @@ index de30477..92e074e 100644
  	if (diagnostic_reqid == AR_REQ_RF_SCAN_INFO && !frame->status && !frame->length) {
  		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid,
  			.payload = (const uint8_t *)ar_rf_scan_information(), .length = sizeof(struct ar_rf_scan_info)};
-@@ -674,6 +1495,7 @@ static void receive(const struct ar_frame *frame, void *context)
+@@ -674,6 +1513,7 @@ static void receive(const struct ar_frame *frame, void *context)
  
  int main(void)
  {
@@ -857,7 +875,7 @@ index de30477..92e074e 100644
  #ifdef CONFIG_SOC_AR8030_BRINGUP
  	/* Stock 0x2174b0 runs with the caches on: dcache.iall, mhcr |= 0x103e,
  	 * icache.iall, mhcr |= 1 (T-Head: IE bit 0, DE 1, WA 2, WB 3, RS 4,
-@@ -760,6 +1582,7 @@ int main(void)
+@@ -760,6 +1600,7 @@ int main(void)
  		ar_socket_close_service(&sockets);
  		ar_rf_note_host_stage(2, (*(volatile uint32_t *)0xe000bff8u - stage) / 40);
  		ar_rf_poll();

@@ -44,6 +44,7 @@ struct ardsp {
     volatile int pal_out;             // the standard of the lines and fields last handed out (snow: NTSC): what is on screen
     volatile int std_req; int std_force;   // standard: 0 automatic, 1 NTSC, 2 PAL (std_req: set by any thread, taken over by the tracker)
     int rc_last;                                 // the read period of the last frame (frame_v3.inc)
+    int odd_d;                                   // (ARDSP_ODDLINE) odd lines of 48-cycle frames: their reads end this much earlier
     double boot_mu, bootchk_mhz; int bootchk, bootchk_done;   // the boot's circular mean; stale-window check (acquire())
     int linedbg, blankstale; int hd_mid, mp_quiet, mp_age, mp_mis, mp_prevclear, mp_ever, mp_run, mp_prevp, wd_lines, wd_found; int64_t mp_last, mp_last2, mp_hist[2][2]; int pll_fast, pll_big, pll_age, pll_noedge, tfix, useedge, hd_scan; double toff, hd_c0, hd_h0, hd_terr; uint64_t s_edge; double ls_exact, le_exact, tedge, tedge_sum; int tedge_ok, tedge_n; double edge_cur, edge_rel, edge_sum, edge_sq; int edge_cur_ok, edge_rel_ok, edge_n; int vdbg, bad_run, fzA_blank, vrun, vrun_blank, vrun_len, vrun_p, inv_age; int64_t fzA_start, last_fz, fz_fire_line;
     uint8_t field[ARDSP_MAX_FIELD_LINES][ARDSP_COLS];
@@ -669,6 +670,28 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
         d->rc_last = pl->rc;
     }
     const int rc = pl->rc;
+    {   // ARDSP_ODDLINE (on by default since the 2026-12-03 box test; =0 for the old timing): the radio reads chain B, and both chains per line, two stream
+        // lines a turn of its loop (aa_capture_sync_b, _bl, _pl), and the turn's own instructions (4) come after the
+        // second line's reads, before the next stamp: that line is 6 cycles longer (727 / 733 at 48 cycles a read) and
+        // its reads end that much earlier before the stamp that follows them. Taken as ending at that stamp (as every
+        // line was), every other line of such a frame had its 2-or-3-sample decisions made at a phase ~45 / 125 off:
+        // twice the luma noise of chain A's frames (hold B, FRAME's B frames and every PER LINE frame). The difference
+        // is measured per frame from the stamps (the commonest period of each line parity); chain A's frames (46
+        // cycles, four lines a turn, 696 .. 698) are left as they are.
+        static int ol = -1;
+        if (ol < 0) { const char *e = getenv("ARDSP_ODDLINE"); ol = e ? atoi(e) : 1; }
+        if (ol == 1 && rc != 46) {
+            int hc[2][32]; memset(hc, 0, sizeof hc);
+            for (int L = 1; L + 1 < nl; L++) {
+                const int r = (int)(uint16_t)(lines[16 * (L + 1)] - lines[16 * L]) - 15 * rc;
+                if (r >= 0 && r < 32) hc[L & 1][r]++;
+            }
+            int be = 0, bo = 0;
+            for (int r = 1; r < 32; r++) { if (hc[0][r] > hc[0][be]) be = r; if (hc[1][r] > hc[1][bo]) bo = r; }
+            if (hc[0][be] >= 8 && hc[1][bo] >= 8 && bo - be >= -12 && bo - be <= 12) d->odd_d = bo - be;
+            if (d->odd_d) for (int L = 1; L < nl; L += 2) pl->nxt[L] -= d->odd_d;
+        }
+    }
     {   // ARDSP_CHDLY: chain B's samples this many cycles later than chain A's (0, the default: the two chains share the
         // receiver's sample clock). For the box test of per-line diversity's colour; a line of chain B is read as
         // having been taken that much earlier.
@@ -750,6 +773,35 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
                 const double g = sqrt(d->iq_r), c = sqrt(1.0 - d->iq_x * d->iq_x);
                 d->iq_a = (float)(g / c - 1.0); d->iq_b = (float)(-d->iq_x / c);
             }
+        }
+    }
+    {   // ARDSP_LHOLD=C/N dB (diversity option, 0 = off, the default): a stream line whose own carrier-to-noise estimate
+        // (envelope ripple of its 15 samples, the estimate above) is below that, or whose carrier is under a quarter of
+        // the running level, gives no samples: the picture keeps the field before there (the pixels without samples
+        // do already). With per-line diversity both chains were bad at that moment: the last good picture of that
+        // place is shown instead of noise. No delay (the field before is in the field store anyway).
+        static float lh = -1; static float lhr;
+        if (lh < 0) { const char *e = getenv("ARDSP_LHOLD"); lh = e ? (float)atof(e) : 0; lhr = (float)pow(10.0, -(lh + 3.0) / 20.0); }
+        pl->nbad = 0;
+        if (lh > 0 && d->lev_init) {
+            const float amin = 0.25f * d->amp;
+            for (int L = 0; L < nl; L++) {
+                const uint16_t *p = lines + 16 * L; const int chr = tb->perline ? pl->chl[L] : tb->ant & 1;
+                const float oi = d->dcx[chr][0], oq = d->dcx[chr][1]; float s1 = 0, s2 = 0;
+                for (int j = 1; j < 16; j++) {
+                    const float I = (float)(int8_t)(p[j] & 0xff) - oi, Q = (float)(int8_t)(p[j] >> 8) - oq, a = sqrtf(I * I + Q * Q);
+                    s1 += a; s2 += a * a;
+                }
+                const float mean = s1 * (1.0f / 15), var = s2 * (1.0f / 15) - mean * mean;
+                pl->lbad[L] = (uint8_t)(mean < amin || sqrtf(var > 0 ? var : 0) > lhr * mean);
+            }
+            // (the sync stays: the lines around each pause, which start 2.2 us after the sync edge, are always kept -
+            // the pause line and the three before it (~5 us), and the frame's last three, before its end gap)
+            for (int L = 0; L < nl; L++) {
+                const int pause = (uint16_t)((L + 1 < nl ? lines[16 * (L + 1)] : (uint16_t)endstamp) - lines[16 * L]) > 1000;
+                if (pause || L + 1 >= nl) for (int k = L - 3; k <= L; k++) if (k >= 0) pl->lbad[k] = 0;
+            }
+            for (int L = 0; L < nl; L++) pl->nbad += pl->lbad[L];
         }
     }
     {   // fade hold (ardsp_set_fade_hold): a frame whose own C/N estimate is below ARDSP_HOLD_CN (8 dB) while its carrier
@@ -1478,7 +1530,7 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
                     if (L > 0 && ch != pl->chl[L - 1]) pv = 0;
                 }
 #ifdef V3_NEON
-                if (!rec && havelast && v3p1_line(p, last, i, pre + (i - i0), pim + (i - i0), ph, sg, la, stv, tm, p7, segid, tl, dx, pv,
+                if (!rec && havelast && !(pl->nbad && pl->lbad[L]) && v3p1_line(p, last, i, pre + (i - i0), pim + (i - i0), ph, sg, la, stv, tm, p7, segid, tl, dx, pv,
                                                   dI, dQ, qa, qb, a2thr, a2off, &pi, &pq, &plow, dinc, tjr)) {
                     last = p[15]; pv = 1; frun = 0; lowrun = 0; i += 15; continue;   // (the usual line, at once)
                 }
@@ -1515,6 +1567,7 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
                     if (j > 1) { stv[i] = (uint8_t)(v & pv); tm[i] = tl + ((float)j - 1.5f) * RCY; }
                     else { stv[i] = (uint8_t)(i > 0 && v && pv && dx < 260.0f); tm[i] = tl - 0.5f * dx; }
                     pi = I; pq = Q; pv = v;
+                    if (pl->nbad && pl->lbad[L]) { stv[i] = 0; pv = 0; }               // (ARDSP_LHOLD: a line left out)
                 }
             }
             v3_angles(pim, pre, th + i0, i - i0);
