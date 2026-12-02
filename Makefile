@@ -4,6 +4,7 @@
 #   make tools           build/rxfile for this machine: replays a raw stream recording through the demodulator
 #   make test            the menu library's own test (renders every screen, checks the key logic)
 #   make colourtest      the colour decoder against synthetic colour bars
+#   make rxbench         the weak-signal benchmark (replays with noise, 20 .. 0 dB C/N): prints its table
 #   make BOARD=name      another board file from app/boards/
 CROSS   ?= aarch64-linux-gnu-
 CC      := $(CROSS)gcc
@@ -70,7 +71,17 @@ rxlogtest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -pthread -o build/rxlog_test engine/tests/rxlog_test.c engine/aa_rxlog.c -lm && build/rxlog_test build/rxlog_test.csv && python3 -I tools/rxlog_stats.py build/rxlog_test.csv
 
+# the weak-signal benchmark: clean recordings under ../sessions (NTSC and PAL, the owner's camera and OSD) with noise
+# added to the radio's I/Q, 20 .. 0 dB C/N; prints lines kept, fields locked, lock losses and relock time, luma PSNR,
+# OSD glyph errors per step (tools/rxbench.py; options in RXBENCH, e.g. RXBENCH="--dev 0.63 --variant base
+# --variant weak:RX_WEAK=1")
+rxbench: build/rxbench
+	python3 -I tools/rxbench.py $(RXBENCH)
+build/rxbench: tools/rxbench.c engine/ardsp.c engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Iengine -o $@ tools/rxbench.c engine/ardsp.c engine/aa_latdbg.c -lm
+
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest rxlogtest clean
+.PHONY: all splice tools test apptest colourtest rxlogtest rxbench clean

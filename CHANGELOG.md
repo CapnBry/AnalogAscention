@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Weak-signal benchmark: make rxbench replays the owner's NTSC and PAL recordings (camera and OSD) with complex
+  Gaussian noise on the radio's I/Q, 20 .. 0 dB C/N, and prints lines kept, fields locked, lock losses and relock
+  time, luma PSNR and OSD glyph errors per step (tools/rxbench.c, tools/rxbench.py; --dev scales the FM deviation,
+  --variant compares receiver settings). Today: lock held down to 6 dB (PAL 5), lost below 3 - 4, OSD illegible from
+  5 dB; a lock is acquired only from about 8 dB.
+- Weak signal assist AUTO acts on video SNR, the C/N estimate plus 0.7 x 20 log(deviation / 1.9 MHz per 40 IRE), below
+  15 dB with 1 dB of hysteresis (was: C/N below 16). A BetaFPV-like VTX (1.19) gets it ~2.8 dB of C/N earlier: +0.4 ..
+  +0.9 dB more PSNR at 15 .. 17 dB; the owner's VTX as before (within 0.1 dB, never worse). ARDSP_RXSNR=0: the old
+  test. Byte-identical with the defaults and at strong signal.
+- ARDSP_LOWSYNC=1 (prototype, off): sync acquisition at low C/N, below 11 dB of estimated C/N (ardsp.c lowsync_on()).
+
 - PICTURE: wide ranges - Brightness -100 .. +100, Contrast 0 .. 300 %, Saturation 0 .. 400 %, Hue +-180 degrees, Gamma
   0.30 .. 3.00 (a real gamma), Black level AUTO or -5.0 .. +20.0 IRE in 0.5 IRE steps, and new rows White level
   (50 .. 150 IRE), Colour temp and Tint (white balance, -50 .. +50), Level colour fix (the level table against the

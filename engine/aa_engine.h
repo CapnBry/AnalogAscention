@@ -78,7 +78,7 @@ int  aa_can_force_antenna(void);          /* 1 = the loaded radio image can hold
  * blanking). Needs a radio image of feature level 2 (aa_can_diversity_scheme()); kept and sent once one runs. */
 void aa_set_diversity(int scheme);
 int  aa_can_diversity_scheme(void);
-/* Weak-signal assist: 0 = off, 1 = AUTO (acts only below about 16 dB of estimated C/N: a softer luma filter, a stronger
+/* Weak-signal assist: 0 = off, 1 = AUTO (acts only below about 15 dB of video SNR, C/N with the VTX's deviation: a softer luma filter, a stronger
  * noise filter over time, the repair of alias clicks; above it the picture is exactly as without). Fade hold: 0 = off,
  * else the longest time in ms that a fade (carrier 10 dB below its running level) or a lost lock shows the last picture
  * instead of noise / snow. Both cost no delay. */

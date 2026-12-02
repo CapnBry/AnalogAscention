@@ -71,12 +71,13 @@ struct ardsp {
     ardsp_field_cb fcb; ardsp_line_cb lcb; void *user;
     int8_t tnr8[256];                 // tnr[] for differences -128 .. 127 (index + 128), for the NEON line loop
     int clut_env; float off_u, off_v;  // picture: ARDSP_CLUT=1 (the level table always); the Cb / Cr offsets (pic_apply)
-    // reception options (research/reception): below ARDSP_RXCN dB a stronger noise filter (ARDSP_NRAUTO, or the weak-signal
-    // assist) and the speck filter (ARDSP_SPRK = its margin; not recommended)
+    // reception options (research/reception): while weak (lowsnr_now, the plan's v3_rx_weak()) a stronger noise filter
+    // (ARDSP_NRAUTO, or the weak-signal assist); below ARDSP_RXCN dB of C/N the speck filter (ARDSP_SPRK = its margin; not
+    // recommended)
     int16_t tnr_s[512]; int8_t tnr8_s[256]; int nrauto, sprk; float rip_on;
     // weak-signal assist (menu; 1 = AUTO), fade hold (ms; plan: amp_ref, hold_us; tracker: lost_n = where the lock was
     // lost, the hold after it), counters
-    volatile int weak_assist, weak_active, hold_ms; float amp_ref; double hold_us; uint64_t held_frames; int64_t lost_n; int hold_fields;
+    volatile int weak_assist, weak_active, hold_ms; int lowsnr; volatile int lowsnr_now; float amp_ref; double hold_us; uint64_t held_frames; int64_t lost_n; int hold_fields;
 };
 
 static inline int64_t prof_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
@@ -563,8 +564,8 @@ int ardsp_frame_knots(ardsp_t *d, ardsp_tb_t *tb, const uint16_t *s, int n, cons
 int64_t v3prof[8]; int v3prof_on = -1; int64_t v3prof_frames;
 static int v3dbg_hk, v3_kdata, v3_smoothc, v3_bdbg, v3_adbg, v3_kdbg;
 static float v3_holeflat = 0.45f; static int v3_holek = 4, v3_stallk = 6, v3_noacqfill, v3_noc4;
-// Reception experiments (research/reception, all off by default; active only while the C/N estimate is below
-// ARDSP_RXCN dB, default 16; 99 = always):
+// Reception experiments (research/reception, all off by default; active only while the signal is weak: the video SNR
+// below ARDSP_RXCN dB, default 15; 99 = always; see v3_rx_weak()):
 //   ARDSP_CR=1   alias ("click") repair: a step 2/3-native-sample alias away from where both neighbours agree is put back
 //   ARDSP_CI=1   impulse concealment: an isolated outlier step whose carrier was weak takes its neighbours' mean
 static int v3_cr = -1, v3_ci; static float v3_cr_big = 0.55f, v3_cr_agree = 0.25f, v3_ci_big = 2.0f, v3_ci_w = 0.35f, v3_ci_agree = 1.0f;
@@ -580,6 +581,7 @@ static void v3_set_l5(double G) {                          // G = its gain at 2 
 }
 // (reception experiment) ARDSP_L5LOW = the luma filter's gain at 2 MHz below the C/N threshold (0 = unchanged)
 static float v3_l5low[3]; static int v3_l5low_on, v3_l5low_env, v3_rx_done; static float v3_rip_on;
+static int v3_rxsnr = 1; static float v3_rip_off, v3_rxg = 1.9f, v3_rxgw = 0.7f;   // the weak test: on video SNR (C/N and deviation), its hysteresis, the nominal deviation and its weight
 static float v3_hold_db = 6.0f, v3_hold_rip;             // fade hold: how far below its running level the carrier must fall; ripple above which a frame is unusable
 static void v3_calc_l5(double G, float *o) {
     const double fsr = 400.0 / V3_READ_CYC, w0 = 2 * M_PI * 3.579545 / fsr, w1 = 2 * M_PI * 2.0 / fsr;
@@ -614,8 +616,32 @@ static void v3_rx_init(void) {                            // the reception optio
     if (getenv("ARDSP_CI_AGREE")) v3_ci_agree = (float)atof(getenv("ARDSP_CI_AGREE"));
     if (getenv("ARDSP_HOLD_DB")) v3_hold_db = (float)atof(getenv("ARDSP_HOLD_DB"));
     v3_hold_rip = (float)pow(10.0, -((getenv("ARDSP_HOLD_CN") ? atof(getenv("ARDSP_HOLD_CN")) : 8.0) + 3.0) / 20.0);
-    v3_rip_on = (float)pow(10.0, -((getenv("ARDSP_RXCN") ? atof(getenv("ARDSP_RXCN")) : 16.0) + 3.0) / 20.0);
+    if (getenv("ARDSP_RXSNR")) v3_rxsnr = atoi(getenv("ARDSP_RXSNR"));
+    if (getenv("ARDSP_RXG")) v3_rxg = (float)atof(getenv("ARDSP_RXG"));
+    if (getenv("ARDSP_RXGW")) v3_rxgw = (float)atof(getenv("ARDSP_RXGW"));
+    v3_rip_on = (float)pow(10.0, -((getenv("ARDSP_RXCN") ? atof(getenv("ARDSP_RXCN")) : v3_rxsnr ? 15.0 : 16.0) + 3.0) / 20.0);
+    v3_rip_off = v3_rip_on * (float)pow(10.0, -(getenv("ARDSP_RXHYST") ? atof(getenv("ARDSP_RXHYST")) : 1.0) / 20.0);
     __atomic_store_n(&v3_rx_done, 1, __ATOMIC_RELEASE);
+}
+// Is the signal weak (the weak-signal assist and the reception experiments act)? Above the FM threshold the picture's
+// noise goes with C/N and with the deviation squared: at the same C/N a VTX of 1.19 MHz / 40 IRE (BetaFPV) has
+// 20 log(1.9 / 1.19) = 4.1 dB less video SNR than one of 1.9 (the owner's). So the test is on the video SNR,
+//   cn + ARDSP_RXGW x 20 log(G / ARDSP_RXG)
+// cn: the envelope-ripple estimate (-20 log ripple - 3); G: the measured 40 IRE in MHz once the levels are known
+// (ARDSP_RXG, 1.9: the owner's VTX); on below ARDSP_RXCN (15) dB, off again above ARDSP_RXCN + ARDSP_RXHYST (1) dB.
+// Measured (make rxbench, deviation scaled x1 / 0.8 / 0.63, assist always on against off): the assist starts to pay at
+// 13.75 / 15.5 / 17.45 dB of true C/N, 1.75 and 3.7 dB apart (20 log: 1.9 and 4.0), i.e. at 15.4 / 16.7 / 18.1 dB of
+// the estimate, which reads high there (about 0.7 dB per dB): ARDSP_RXGW 0.7 puts all three at 15.3. Above that point
+// the assist costs about 0.9 dB of PSNR per dB, hence the narrow hysteresis. ARDSP_RXSNR=0: the C/N test without
+// hysteresis, as until 0.1.0-beta4 (estimated C/N below ARDSP_RXCN, then 16). Called once per frame by the plan, in
+// frame order.
+static int v3_rx_weak(ardsp_t *d) {
+    if (!v3_rxsnr) return d->ripple > v3_rip_on;
+    float q = 1.0f;
+    if (d->lev_init && d->g > 0.8) { q = powf(v3_rxg / (float)d->g, v3_rxgw); q = q < 0.5f ? 0.5f : q > 2.0f ? 2.0f : q; }
+    const float r = d->ripple * q;
+    if (r > v3_rip_on) d->lowsnr = 1; else if (r < v3_rip_off) d->lowsnr = 0;
+    return d->lowsnr;
 }
 static volatile int v3_clast = -1;      // the phase of the last long stretch (any worker): fixes the four possible values
 #define V3P(k) do { if (v3prof_on) { int64_t tn_ = prof_ns(); v3prof[k] += tn_ - tp_; tp_ = tn_; } } while (0)
@@ -894,12 +920,13 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
     pl->g = (float)d->g; pl->edgedir = d->edgedir;
     pl->qa = d->iqbal ? (int)lrintf(4096.0f * d->iq_a) : 0; pl->qb = d->iqbal ? (int)lrintf(4096.0f * d->iq_b) : 0;
     pl->lev_ok = d->lev_init && d->lev_good >= 60 && d->g > 0.8;
-    {   // reception experiments: below ARDSP_RXCN dB of estimated C/N (the envelope-ripple estimate: cn = -20 log ripple - 3)
+    {   // reception experiments: while the signal is weak (v3_rx_weak(): video SNR below ARDSP_RXCN dB)
         v3_rx_init();
-        const int wk = d->weak_assist;
+        const int wk = d->weak_assist, weak = v3_rx_weak(d);
+        d->lowsnr_now = weak;                                      // (the tracker's part, the stronger noise filter, follows it)
         pl->cr = v3_cr >= 0 ? v3_cr : wk;
         const int l5on = v3_l5low_env ? v3_l5low_on : wk;
-        pl->lowcn = (pl->cr || v3_ci || l5on || d->nrauto || wk) && d->ripple > v3_rip_on; pl->amp2 = d->amp * d->amp;
+        pl->lowcn = (pl->cr || v3_ci || l5on || d->nrauto || wk) && weak; pl->amp2 = d->amp * d->amp;
         pl->l5x = l5on && pl->lowcn; d->weak_active = pl->lowcn;
     }
     { float t = d->ampgate * d->amp * 16.0f; pl->a2thr = (int32_t)(t * t); }
@@ -2765,7 +2792,7 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         const uint32_t step = (uint32_t)(w / ARDSP_COLS * 65536.0);
         const float k8 = inv_span * (255.0f / 1023.0f), b8 = black * k8, kf = k8 * (1.0f / 65536.0f);
         const int span = (int)(((uint64_t)step * ARDSP_COLS) >> 16) + 3;
-        const int strong_ = (d->nrauto || d->weak_assist) && d->ripple > d->rip_on;   // (stronger noise filter while weak)
+        const int strong_ = (d->nrauto || d->weak_assist) && d->lowsnr_now;   // (stronger noise filter while weak: the plan's test, v3_rx_weak())
         const uint8_t *const knee = d->knee; const int16_t *const tnr = strong_ ? d->tnr_s : d->tnr; const int tnr_on = d->tnr_on;
         const int8_t *const tnr8_ = strong_ ? d->tnr8_s : d->tnr8; (void)tnr8_;
         const int holekeep = d->holekeep;
@@ -3038,6 +3065,21 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     }
 }
 
+// Low-C/N sync acquisition (ARDSP_LOWSYNC=1, a prototype, off by default). The loop holds a lock on the sync edge down
+// to 5 - 6 dB of C/N (make rxbench), but acquires one, from cold or after a loss, only from about 8 - 9 dB: until it
+// has run 1500 lines on the edge (ll_ok), every line whose edge test fails counts towards the fall-back to the
+// template (120 net), and at low C/N that comes before the 300 lines the picture flag needs, again and again. With
+// this on, below ARDSP_LOWSYNC_CN (11) dB of estimated C/N, acquisition gets what the held lock has: a line without
+// a usable edge is nudged by the template when the template agrees, and does not count; and the fall-backs wait three
+// times as long.
+static int lowsync_on(const ardsp_t *d) {
+    static int on = -1; static float rip;
+    if (on < 0) {
+        rip = (float)pow(10.0, -((getenv("ARDSP_LOWSYNC_CN") ? atof(getenv("ARDSP_LOWSYNC_CN")) : 11.0) + 3.0) / 20.0);
+        on = getenv("ARDSP_LOWSYNC") ? atoi(getenv("ARDSP_LOWSYNC")) : 0;
+    }
+    return on && d->ripple > rip;
+}
 static void lose_lock(ardsp_t *d, const char *why) {
     d->s_hlost++; d->lost_n = d->n; d->hold_fields = 0; d->lost_why = why;
     if (d->dbg) fprintf(stderr, "dbg: lock lost (%s) at line %llu\n", why, (unsigned long long)d->s_lines);
@@ -3195,7 +3237,11 @@ static void track(ardsp_t *d) {
         // not count towards the fall-back while that average stays within 2 samples: the tip on the notch is no
         // reason to give up the lock or the picture.
         int tuse = 0; double e_t = 0;
-        if (!fast && !invbi && d->ll_ok && found) {
+        // (ARDSP_LOWSYNC, prototype, off by default: below ARDSP_LOWSYNC_CN dB of estimated C/N the same template
+        // nudge already before the loop has run 1500 lines on the edge, and three times the patience before the
+        // fall-back to the template: so the loop can (re)acquire where it can hold. See lowsync_on().)
+        const int lows = lowsync_on(d);
+        if (!fast && !invbi && (d->ll_ok || lows) && found) {
             e_t = err - d->toff;
             d->tmpl_e += 0.05 * (e_t - d->tmpl_e);
             tuse = !use && best > 0.6 * d->cref && fabs(e_t) < 6.0;
@@ -3219,11 +3265,11 @@ static void track(ardsp_t *d) {
         if (fast) d->pll_fast--;
         else if (!invbi) {
             // clearly off (or no edge to be found) for a while: back to the template and the fast loop
-            if (!e_ok) { if (!tok && ++d->pll_noedge > 120) { d->s_fallback++; d->pll_fast = 150; d->pll_noedge = 0; d->pll_age = 0; if (fabs(d->toff) > 3.0) d->toff = 0; if (d->dbg) fprintf(stderr, "dbg: line %llu: no sync edge, back to the template" NL, (unsigned long long)d->s_lines); } }
+            if (!e_ok) { if (!tok && ++d->pll_noedge > (lows ? 360 : 120)) { d->s_fallback++; d->pll_fast = 150; d->pll_noedge = 0; d->pll_age = 0; if (fabs(d->toff) > 3.0) d->toff = 0; if (d->dbg) fprintf(stderr, "dbg: line %llu: no sync edge, back to the template" NL, (unsigned long long)d->s_lines); } }
             else {
                 if (d->pll_noedge > 0) d->pll_noedge--;
                 if (d->dbg && fabs(e_use) > 2.5 && d->pll_big == 0 && d->bigdbg < 400) { d->bigdbg++; fprintf(stderr, "dbg: big edge error %+.1f starts at line %llu, field line %d, c0 %.2f h0 %+.2f scan %d" NL, e_use, (unsigned long long)d->s_lines, d->field_line, d->hd_c0, d->hd_h0, d->hd_scan); }
-                if (fabs(e_use) > 2.5) { if (!tok && ++d->pll_big > 20) { d->s_fallback++; d->pll_fast = 150; d->pll_big = 0; d->pll_age = 0; if (fabs(d->toff) > 3.0) d->toff = 0; if (d->dbg) fprintf(stderr, "dbg: line %llu: edge error %.1f, back to the template (template offset %.1f)" NL, (unsigned long long)d->s_lines, e_use, d->toff); } }
+                if (fabs(e_use) > 2.5) { if (!tok && ++d->pll_big > (lows ? 60 : 20)) { d->s_fallback++; d->pll_fast = 150; d->pll_big = 0; d->pll_age = 0; if (fabs(d->toff) > 3.0) d->toff = 0; if (d->dbg) fprintf(stderr, "dbg: line %llu: edge error %.1f, back to the template (template offset %.1f)" NL, (unsigned long long)d->s_lines, e_use, d->toff); } }
                 else if (d->pll_big > 0) d->pll_big--;
             }
         }

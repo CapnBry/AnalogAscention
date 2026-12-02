@@ -21,8 +21,8 @@
 int64_t v3prof[8]; int v3prof_on = -1; int64_t v3prof_frames;
 static int v3dbg_hk, v3_kdata, v3_smoothc, v3_bdbg, v3_adbg, v3_kdbg;
 static float v3_holeflat = 0.45f; static int v3_holek = 4, v3_stallk = 6, v3_noacqfill, v3_noc4;
-// Reception experiments (research/reception, all off by default; active only while the C/N estimate is below
-// ARDSP_RXCN dB, default 16; 99 = always):
+// Reception experiments (research/reception, all off by default; active only while the signal is weak: the video SNR
+// below ARDSP_RXCN dB, default 15; 99 = always; see v3_rx_weak()):
 //   ARDSP_CR=1   alias ("click") repair: a step 2/3-native-sample alias away from where both neighbours agree is put back
 //   ARDSP_CI=1   impulse concealment: an isolated outlier step whose carrier was weak takes its neighbours' mean
 static int v3_cr = -1, v3_ci; static float v3_cr_big = 0.55f, v3_cr_agree = 0.25f, v3_ci_big = 2.0f, v3_ci_w = 0.35f, v3_ci_agree = 1.0f;
@@ -38,6 +38,7 @@ static void v3_set_l5(double G) {                          // G = its gain at 2 
 }
 // (reception experiment) ARDSP_L5LOW = the luma filter's gain at 2 MHz below the C/N threshold (0 = unchanged)
 static float v3_l5low[3]; static int v3_l5low_on, v3_l5low_env, v3_rx_done; static float v3_rip_on;
+static int v3_rxsnr = 1; static float v3_rip_off, v3_rxg = 1.9f, v3_rxgw = 0.7f;   // the weak test: on video SNR (C/N and deviation), its hysteresis, the nominal deviation and its weight
 static float v3_hold_db = 6.0f, v3_hold_rip;             // fade hold: how far below its running level the carrier must fall; ripple above which a frame is unusable
 static void v3_calc_l5(double G, float *o) {
     const double fsr = 400.0 / V3_READ_CYC, w0 = 2 * M_PI * 3.579545 / fsr, w1 = 2 * M_PI * 2.0 / fsr;
@@ -72,8 +73,32 @@ static void v3_rx_init(void) {                            // the reception optio
     if (getenv("ARDSP_CI_AGREE")) v3_ci_agree = (float)atof(getenv("ARDSP_CI_AGREE"));
     if (getenv("ARDSP_HOLD_DB")) v3_hold_db = (float)atof(getenv("ARDSP_HOLD_DB"));
     v3_hold_rip = (float)pow(10.0, -((getenv("ARDSP_HOLD_CN") ? atof(getenv("ARDSP_HOLD_CN")) : 8.0) + 3.0) / 20.0);
-    v3_rip_on = (float)pow(10.0, -((getenv("ARDSP_RXCN") ? atof(getenv("ARDSP_RXCN")) : 16.0) + 3.0) / 20.0);
+    if (getenv("ARDSP_RXSNR")) v3_rxsnr = atoi(getenv("ARDSP_RXSNR"));
+    if (getenv("ARDSP_RXG")) v3_rxg = (float)atof(getenv("ARDSP_RXG"));
+    if (getenv("ARDSP_RXGW")) v3_rxgw = (float)atof(getenv("ARDSP_RXGW"));
+    v3_rip_on = (float)pow(10.0, -((getenv("ARDSP_RXCN") ? atof(getenv("ARDSP_RXCN")) : v3_rxsnr ? 15.0 : 16.0) + 3.0) / 20.0);
+    v3_rip_off = v3_rip_on * (float)pow(10.0, -(getenv("ARDSP_RXHYST") ? atof(getenv("ARDSP_RXHYST")) : 1.0) / 20.0);
     __atomic_store_n(&v3_rx_done, 1, __ATOMIC_RELEASE);
+}
+// Is the signal weak (the weak-signal assist and the reception experiments act)? Above the FM threshold the picture's
+// noise goes with C/N and with the deviation squared: at the same C/N a VTX of 1.19 MHz / 40 IRE (BetaFPV) has
+// 20 log(1.9 / 1.19) = 4.1 dB less video SNR than one of 1.9 (the owner's). So the test is on the video SNR,
+//   cn + ARDSP_RXGW x 20 log(G / ARDSP_RXG)
+// cn: the envelope-ripple estimate (-20 log ripple - 3); G: the measured 40 IRE in MHz once the levels are known
+// (ARDSP_RXG, 1.9: the owner's VTX); on below ARDSP_RXCN (15) dB, off again above ARDSP_RXCN + ARDSP_RXHYST (1) dB.
+// Measured (make rxbench, deviation scaled x1 / 0.8 / 0.63, assist always on against off): the assist starts to pay at
+// 13.75 / 15.5 / 17.45 dB of true C/N, 1.75 and 3.7 dB apart (20 log: 1.9 and 4.0), i.e. at 15.4 / 16.7 / 18.1 dB of
+// the estimate, which reads high there (about 0.7 dB per dB): ARDSP_RXGW 0.7 puts all three at 15.3. Above that point
+// the assist costs about 0.9 dB of PSNR per dB, hence the narrow hysteresis. ARDSP_RXSNR=0: the C/N test without
+// hysteresis, as until 0.1.0-beta4 (estimated C/N below ARDSP_RXCN, then 16). Called once per frame by the plan, in
+// frame order.
+static int v3_rx_weak(ardsp_t *d) {
+    if (!v3_rxsnr) return d->ripple > v3_rip_on;
+    float q = 1.0f;
+    if (d->lev_init && d->g > 0.8) { q = powf(v3_rxg / (float)d->g, v3_rxgw); q = q < 0.5f ? 0.5f : q > 2.0f ? 2.0f : q; }
+    const float r = d->ripple * q;
+    if (r > v3_rip_on) d->lowsnr = 1; else if (r < v3_rip_off) d->lowsnr = 0;
+    return d->lowsnr;
 }
 static volatile int v3_clast = -1;      // the phase of the last long stretch (any worker): fixes the four possible values
 #define V3P(k) do { if (v3prof_on) { int64_t tn_ = prof_ns(); v3prof[k] += tn_ - tp_; tp_ = tn_; } } while (0)
@@ -352,12 +377,13 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
     pl->g = (float)d->g; pl->edgedir = d->edgedir;
     pl->qa = d->iqbal ? (int)lrintf(4096.0f * d->iq_a) : 0; pl->qb = d->iqbal ? (int)lrintf(4096.0f * d->iq_b) : 0;
     pl->lev_ok = d->lev_init && d->lev_good >= 60 && d->g > 0.8;
-    {   // reception experiments: below ARDSP_RXCN dB of estimated C/N (the envelope-ripple estimate: cn = -20 log ripple - 3)
+    {   // reception experiments: while the signal is weak (v3_rx_weak(): video SNR below ARDSP_RXCN dB)
         v3_rx_init();
-        const int wk = d->weak_assist;
+        const int wk = d->weak_assist, weak = v3_rx_weak(d);
+        d->lowsnr_now = weak;                                      // (the tracker's part, the stronger noise filter, follows it)
         pl->cr = v3_cr >= 0 ? v3_cr : wk;
         const int l5on = v3_l5low_env ? v3_l5low_on : wk;
-        pl->lowcn = (pl->cr || v3_ci || l5on || d->nrauto || wk) && d->ripple > v3_rip_on; pl->amp2 = d->amp * d->amp;
+        pl->lowcn = (pl->cr || v3_ci || l5on || d->nrauto || wk) && weak; pl->amp2 = d->amp * d->amp;
         pl->l5x = l5on && pl->lowcn; d->weak_active = pl->lowcn;
     }
     { float t = d->ampgate * d->amp * 16.0f; pl->a2thr = (int32_t)(t * t); }

@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention.
+// rxbench: the weak-signal benchmark's single run (tools/rxbench.py runs the matrix and prints the table).
+// A clean raw stream recording (rxfile's AAR3 records) is replayed through ardsp twice: once as it is, the reference,
+// and once with complex white Gaussian noise added to the radio's I/Q samples, at a set carrier-to-noise ratio. The
+// noisy decode is scored against the reference: lines kept, fields locked, lock losses and time to relock, luma PSNR,
+// OSD glyph errors.
+//   rxbench ref REC.bin OUT.ref [dev]                  decode clean (after the deviation scaling) and keep it
+//   rxbench run REC.bin REF.ref cn seed [dev]          decode with noise, compare, print one line of key=value; the noise
+//                                                      from 100 ms after the reference's first lock on (warm)
+//   rxbench cold REC.bin REF.ref cn seed [dev]         the same with the noise from the start (time to the first lock)
+//   rxbench dev REC.bin OUT.bin dev                    write the deviation-scaled recording (for rxfile)
+//   rxbench noise REC.bin OUT.bin cn seed              write the recording with the noise of a run (from the start)
+// cn: carrier / added noise power per sample in dB (999: none). seed: noise seed. dev: FM deviation scale (1: as
+// recorded; 0.63 turns the owner's 1.9 MHz / 40 IRE VTX into a BetaFPV-like 1.19).
+//
+// The noise (realistic, nothing synthetic is added to the picture):
+// - complex AWGN on every receiver-on I/Q read, before the 8-bit rounding and clipping; C/N = mean |z|^2 of the
+//   receiver-on reads (DC removed) / the added noise power. One read is one sample of the radio's 22.4 MS/s stream
+//   behind its +-9.86 MHz channel filter, so this is the C/N in that 19.7 MHz channel. Reads are 2 - 3 native samples
+//   apart, where that filter's noise is correlated by only ~0.1, so the noise is drawn independently per read. FM
+//   clicks come out of the engine's own discriminator as they would on the air.
+// - the box's gain loop holds the total amplitude, so carrier plus noise is scaled back to the clean power
+//   (carrier x 1/sqrt(1 + N/C)): the carrier sinks into the 8-bit range as it would.
+// - frozen reads (the tap repeating its last value while the receiver re-arms) repeat the last NOISY value; reads
+//   of the receiver's off time (|z| < 8) are left alone, as the noise enters ahead of the receiver.
+// Deviation scaling: every step's frequency is found as the demodulator finds it: the native samples between two reads
+// from the engine's own read times (ardsp_v3_plan) and c, the native-sample phase, fitted per freeze-free stretch (the
+// k = 2 steps' frequencies, unique modulo 11.2 MHz, leave the signal's gap empty only with the right c); the alias inside
+// the signal's window (inside the channel filter), the smoothest path where a k = 3 step has two (Viterbi). Then the
+// phase is rebuilt with f' = f0 + dev (f - f0) around the recording's mean frequency f0, the amplitude kept. Checked:
+// x0.63 of the owner's recordings decodes to 40 IRE = 1.18 .. 1.21 MHz (1.19 expected) and to the same picture (luma
+// PSNR 35 - 43 dB against the original's decode, every line in place, no OSD glyph wrong). The sync tip comes to lie
+// 0.6 - 0.85 MHz on the other side of the LO, where a VTX of that deviation on the same channel puts it; the radio's LO
+// notch is not applied again (the amplitude's dips stay where the original crossed the LO).
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "ardsp.h"
+
+typedef struct { uint32_t h[8]; uint16_t *ln; } frm_t;
+static frm_t *fr; static int nfr;
+
+static void load(const char *path) {
+    FILE *in = fopen(path, "rb"); if (!in) { perror(path); exit(1); }
+    int cap = 0; uint32_t h[8];
+    while (fread(h, 4, 8, in) == 8) {
+        const uint32_t nl = h[2];
+        if (h[0] != 0x33524141u || nl > 253) break;
+        uint16_t *ln = malloc((size_t)nl * 32);
+        if (fread(ln, 32, nl, in) != nl) { free(ln); break; }
+        if (nfr == cap) { cap = cap ? 2 * cap : 1024; fr = realloc(fr, (size_t)cap * sizeof *fr); }
+        memcpy(fr[nfr].h, h, sizeof h); fr[nfr].ln = ln; nfr++;
+    }
+    fclose(in);
+    if (!nfr) { fprintf(stderr, "%s: no AAR3 records\n", path); exit(1); }
+}
+static void tb_from(ardsp_tb3_t *tb, const uint32_t *h) {
+    tb->mode = (int)(h[6] & 0xff); tb->ant = (int)(h[6] >> 16) & 1; tb->perline = (int)(h[6] >> 17) & 1;
+    tb->plmask = (h[6] >> 18) & 1 ? (int)(0x100 | h[6] >> 24) : 0;
+}
+static inline int iq_i(uint16_t x) { return (int8_t)(x & 0xff); }
+static inline int iq_q(uint16_t x) { return (int8_t)(x >> 8); }
+static inline uint16_t mk_iq(double fi, double fq) {
+    int ni = (int)lrint(fi), nq = (int)lrint(fq);
+    ni = ni > 127 ? 127 : ni < -127 ? -127 : ni; nq = nq > 127 ? 127 : nq < -127 ? -127 : nq;
+    return (uint16_t)((uint8_t)(int8_t)ni | ((uint16_t)(uint8_t)(int8_t)nq << 8));
+}
+
+// ---------------------------------------------------------------- noise
+static uint64_t rng_s = 1;
+static inline double urand(void) {                                 // xorshift64*
+    rng_s ^= rng_s >> 12; rng_s ^= rng_s << 25; rng_s ^= rng_s >> 27;
+    return (double)((rng_s * 2685821657736338717ull) >> 11) * (1.0 / 9007199254740992.0);
+}
+static inline double grand(void) {
+    static int have; static double nx;
+    if (have) { have = 0; return nx; }
+    double u1, u2; do u1 = urand(); while (u1 <= 1e-300); u2 = urand();
+    const double r = sqrt(-2 * log(u1)); have = 1; nx = r * sin(2 * M_PI * u2); return r * cos(2 * M_PI * u2);
+}
+
+// per-chain DC of the receiver-on reads (chain of a stream line: per-line recordings switch in the line pauses)
+static double dc_i[2], dc_q[2];
+static uint8_t *line_chain(int f) {                                // chain of each stream line of frame f
+    static uint8_t chl[256]; ardsp_tb3_t tb; memset(&tb, 0, sizeof tb); tb_from(&tb, fr[f].h);
+    const int nl = (int)fr[f].h[2]; const uint16_t *ln = fr[f].ln;
+    if (!tb.perline) { memset(chl, (uint8_t)(tb.ant & 1), sizeof chl); return chl; }
+    if (tb.plmask & 0x100) {                                       // as ardsp_v3_plan(): the chain after each line pause
+        int k = 0;
+        for (int L = 0; L < nl; L++) {
+            if ((uint16_t)((L + 1 < nl ? ln[16 * (L + 1)] : (uint16_t)fr[f].h[3]) - ln[16 * L]) > 1000) k++;
+            chl[L] = (uint8_t)(k == 0 ? tb.ant & 1 : k <= 8 ? (tb.plmask >> (k - 1)) & 1 : (tb.plmask >> 7) & 1);
+        }
+    } else for (int L = 0; L < nl; L++) chl[L] = (uint8_t)(ln[16 * L] & 1);
+    return chl;
+}
+static double carrier_power(void) {
+    double si[2] = {0, 0}, sq[2] = {0, 0}, s2 = 0; uint64_t n[2] = {0, 0};
+    for (int f = 0; f < nfr; f++) {
+        const uint8_t *chl = line_chain(f);
+        for (uint32_t L = 0; L < fr[f].h[2]; L++) for (int j = 1; j < 16; j++) {
+            const uint16_t x = fr[f].ln[16 * L + j]; const int I = iq_i(x), Q = iq_q(x);
+            if (I * I + Q * Q >= 64) { si[chl[L]] += I; sq[chl[L]] += Q; n[chl[L]]++; }
+        }
+    }
+    for (int c = 0; c < 2; c++) { dc_i[c] = n[c] ? si[c] / n[c] : 0; dc_q[c] = n[c] ? sq[c] / n[c] : 0; }
+    uint64_t nn = 0;
+    for (int f = 0; f < nfr; f++) {
+        const uint8_t *chl = line_chain(f);
+        for (uint32_t L = 0; L < fr[f].h[2]; L++) for (int j = 1; j < 16; j++) {
+            const uint16_t x = fr[f].ln[16 * L + j]; const int I = iq_i(x), Q = iq_q(x);
+            if (I * I + Q * Q >= 64) { const double a = I - dc_i[chl[L]], b = Q - dc_q[chl[L]]; s2 += a * a + b * b; nn++; }
+        }
+    }
+    return nn ? s2 / nn : 1;
+}
+static void add_noise(double cn, int from) {                       // (frames from `from` on)
+    const double pc = carrier_power(), pn = pc / pow(10, cn / 10), sig = sqrt(pn / 2), agc = sqrt(pc / (pc + pn));
+    for (int f = from; f < nfr; f++) {
+        const uint8_t *chl = line_chain(f);
+        uint16_t prev_in = fr[f].ln[1], prev_out = prev_in;
+        for (uint32_t L = 0; L < fr[f].h[2]; L++) for (int j = 1; j < 16; j++) {
+            uint16_t *p = &fr[f].ln[16 * L + j]; const uint16_t x = *p;
+            const int frozen = (L || j > 1) && x == prev_in; prev_in = x;
+            const int I = iq_i(x), Q = iq_q(x);
+            if (frozen) { *p = prev_out; continue; }
+            if (I * I + Q * Q < 64) { prev_out = x; continue; }
+            const int c = chl[L];
+            uint16_t y = mk_iq(dc_i[c] + agc * (I - dc_i[c] + sig * grand()), dc_q[c] + agc * (Q - dc_q[c] + sig * grand()));
+            if (y == prev_out) y ^= 0x0001;                         // (never fake a frozen tap)
+            *p = y; prev_out = y;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- deviation scaling
+// Read times from the engine's own plan (stamps rounded to the bus clock, the read period, the odd-line correction).
+#define FS 22.4
+typedef struct { int64_t t; uint16_t x; uint8_t chain, use, brk; } rd_t;   // brk: a new run starts here (pause, hole, freeze, chain)
+static rd_t *rd; static size_t nrd; static uint8_t *fr_ok;
+static uint8_t *am, *sq, *srr; static float *angs;                 // per read: 7 t mod 125; per step: 7 dt = 125 sq + srr, its angle
+static void read_times(void) {
+    ardsp_t *d = ardsp_new(8.4e6, NULL, NULL, NULL);
+    ardsp_tb3_t tb; memset(&tb, 0, sizeof tb);
+    static ardsp_v3plan_t pl;
+    size_t cap = 0; nrd = 0; fr_ok = calloc((size_t)nfr, 1);
+    for (int f = 0; f < nfr; f++) {
+        const int nl = (int)fr[f].h[2]; tb_from(&tb, fr[f].h);
+        if (!ardsp_v3_plan(d, &tb, fr[f].ln, nl, fr[f].h[3], &pl, 16384)) continue;
+        fr_ok[f] = 1;
+        const uint8_t *chl = line_chain(f);
+        if (nrd + (size_t)nl * 15 > cap) { cap = cap ? 2 * cap + (size_t)nl * 15 : 1 << 20; rd = realloc(rd, cap * sizeof *rd); }
+        for (int L = 0; L < nl; L++) for (int j = 1; j < 16; j++) {
+            rd_t *r = &rd[nrd++];
+            r->t = pl.nxt[L] - (int64_t)(15 - j) * pl.rc; r->x = fr[f].ln[16 * L + j]; r->chain = chl[L];
+        }
+    }
+    ardsp_free(d);
+    // runs: a read starts a new run after a gap (line pause), at a chain change, or after an unusable read
+    for (size_t i = 0; i < nrd; i++) {
+        const int I = iq_i(rd[i].x), Q = iq_q(rd[i].x);
+        const int frozen = i && rd[i].x == rd[i - 1].x;
+        rd[i].use = !frozen && I * I + Q * Q >= 64;
+        rd[i].brk = !i || !rd[i - 1].use || !rd[i].use || rd[i].chain != rd[i - 1].chain || rd[i].t - rd[i - 1].t > 120 || rd[i].t <= rd[i - 1].t;
+    }
+    am = malloc(nrd); sq = calloc(nrd, 1); srr = calloc(nrd, 1); angs = calloc(nrd, sizeof *angs);
+    for (size_t i = 0; i < nrd; i++) {
+        am[i] = (uint8_t)((7 * rd[i].t) % 125);
+        if (rd[i].brk) continue;
+        const int64_t dd = 7 * (rd[i].t - rd[i - 1].t);
+        sq[i] = (uint8_t)(dd / 125); srr[i] = (uint8_t)(dd % 125);
+        const rd_t *a = &rd[i - 1], *b = &rd[i];
+        const double ai = iq_i(a->x) - dc_i[a->chain], aq = iq_q(a->x) - dc_q[a->chain], bi = iq_i(b->x) - dc_i[b->chain], bq = iq_q(b->x) - dc_q[b->chain];
+        angs[i] = (float)atan2(bq * ai - bi * aq, bi * ai + bq * aq);   // arg(b conj(a)), DC removed
+    }
+}
+// native samples between reads i-1 and i: floor((7 t_i + c) / 125) - floor((7 t_(i-1) + c) / 125)
+static inline int kstep(size_t i, int c) { return sq[i] + ((am[i - 1] + c) % 125 + srr[i] >= 125); }
+static int fit_c(size_t a, size_t b, const int *gapbin) {          // native-sample phase of the reads a .. b-1 (a stretch without freezes)
+    // score: k = 2 steps whose frequency (unique modulo 11.2 MHz) lands in the signal's gap. Without a gap yet
+    // (gapbin NULL): the emptiest 1.6 MHz of the 11.2 MHz circle.
+    int best = 0, bs = 1 << 30;
+    static int sc[125];
+    for (int c = 0; c < 125; c++) {
+        int h[112]; memset(h, 0, sizeof h); int n2 = 0;
+        if (b > a + 40000) b = a + 40000;                           // (plenty to fit one constant)
+        for (size_t i = a + 1; i < b; i++) {
+            if (rd[i].brk || kstep(i, c) != 2) continue;
+            double u = angs[i] * FS / (2 * M_PI * 2); u = fmod(u + 11.2, 11.2);
+            int bi = (int)(u / 0.1); if (bi > 111) bi = 111;
+            h[bi]++; n2++;
+        }
+        int s;
+        if (gapbin) { s = 0; for (int q = 0; q < 112; q++) if (gapbin[q]) s += h[q]; }
+        else { s = 1 << 30; for (int q = 0; q < 112; q++) { int w = 0; for (int r = 0; r < 16; r++) w += h[(q + r) % 112]; if (w < s) s = w; } }
+        sc[c] = s; if (s < bs) { bs = s; best = c; }
+    }
+    // the middle of the best plateau (c that give the same k for every step score the same)
+    int lo = best, hi = best;
+    while (sc[(lo + 124) % 125] == bs && hi - lo < 124) lo--;
+    while (sc[(hi + 1) % 125] == bs && hi - lo < 124) hi++;
+    return (((lo + hi) / 2) % 125 + 125) % 125;
+}
+static void scale_dev(double dev) {
+    carrier_power(); read_times();
+    // stretches between freezes / holes (c is constant inside one)
+    size_t *sa = NULL; int ns = 0, cs = 0;
+    for (size_t i = 0; i <= nrd; i++) {
+        const int cut = i == nrd || (i && (rd[i].x == rd[i - 1].x || iq_i(rd[i].x) * iq_i(rd[i].x) + iq_q(rd[i].x) * iq_q(rd[i].x) < 64));
+        if (i == 0 || cut) { if (ns == cs) { cs = cs ? 2 * cs : 256; sa = realloc(sa, (size_t)cs * sizeof *sa); } sa[ns++] = i; }
+    }
+    int *cc = calloc((size_t)ns, sizeof *cc);
+    // first: c per long stretch from the emptiest arc; the gap from all of them; then c again against that gap
+    int hist[112] = {0}; int gap[112] = {0};
+    for (int s = 0; s + 1 < ns; s++) {
+        if (sa[s + 1] - sa[s] < 600) { cc[s] = -1; continue; }
+        cc[s] = fit_c(sa[s], sa[s + 1], NULL);
+        for (size_t i = sa[s] + 1; i < sa[s + 1]; i++) {
+            if (rd[i].brk || kstep(i, cc[s]) != 2) continue;
+            double u = fmod(angs[i] * FS / (4 * M_PI) + 11.2, 11.2); int bi = (int)(u / 0.1); if (bi > 111) bi = 111; hist[bi]++;
+        }
+    }
+    int tot = 0, mx = 0; for (int q = 0; q < 112; q++) { tot += hist[q]; if (hist[q] > mx) mx = hist[q]; }
+    // the gap: bins below 0.1 % of the peak, the longest circular run of them
+    int bq = 0, bl = 0;
+    for (int q = 0; q < 112; q++) { int l = 0; while (l < 112 && hist[(q + l) % 112] * 1000 <= mx) l++; if (l > bl) { bl = l; bq = q; } }
+    for (int r = 0; r < bl; r++) gap[(bq + r) % 112] = 1;
+    const double gc = fmod((bq + bl / 2.0) * 0.1, 11.2);              // gap centre: the window is (gc, gc + 11.2)
+    for (int s = 0; s + 1 < ns; s++) if (sa[s + 1] - sa[s] >= 600) cc[s] = fit_c(sa[s], sa[s + 1], gap);
+    if (getenv("RXB_DEBUG")) {
+        int ch[125] = {0}; long nlong = 0, rlong = 0;
+        for (int s = 0; s + 1 < ns; s++) if (cc[s] >= 0) { ch[cc[s]]++; nlong++; rlong += (long)(sa[s + 1] - sa[s]); }
+        fprintf(stderr, "c of %ld long stretches (%ld reads of %zu):", nlong, rlong, nrd);
+        for (int c = 0; c < 125; c++) if (ch[c]) fprintf(stderr, " %d:%d", c, ch[c]);
+        fprintf(stderr, "\n");
+    }
+    // window from the k = 2 frequencies, unwrapped from the gap centre
+    double wlo = gc + 11.2, whi = gc;
+    {
+        int h2[1120] = {0};
+        for (int s = 0; s + 1 < ns; s++) if (cc[s] >= 0) for (size_t i = sa[s] + 1; i < sa[s + 1]; i++) {
+            if (rd[i].brk || kstep(i, cc[s]) != 2) continue;
+            double u = angs[i] * FS / (4 * M_PI); u = gc + fmod(u - gc + 22.4, 11.2);
+            int bi = (int)((u - gc) / 0.01); if (bi < 0) bi = 0; if (bi > 1119) bi = 1119; h2[bi]++;
+        }
+        int n = 0; for (int q = 0; q < 1120; q++) n += h2[q];
+        int acc = 0; for (int q = 0; q < 1120; q++) { acc += h2[q]; if (acc >= n / 1000 + 1) { wlo = gc + q * 0.01; break; } }
+        acc = 0; for (int q = 1119; q >= 0; q--) { acc += h2[q]; if (acc >= n / 1000 + 1) { whi = gc + q * 0.01; break; } }
+        wlo -= 0.2; whi += 0.2;
+        // The k = 2 steps tell the frequency only modulo 11.2 MHz, the others do not have that period (k = 3: 7.47):
+        // the true window is the one inside the radio's channel filter, centred within +-5.6 MHz of the LO.
+        while (0.5 * (wlo + whi) > 5.6) { wlo -= 11.2; whi -= 11.2; }
+        while (0.5 * (wlo + whi) < -5.6) { wlo += 11.2; whi += 11.2; }
+    }
+    // resolve every step: the aliases inside the window are the candidates (k = 2: one; k = 3: one or two), and per
+    // run of steps the smoothest path through them is taken (Viterbi, cost |f - f_before|); f0 = the mean frequency
+    double *fq = calloc(nrd, sizeof *fq); int *kq = calloc(nrd, sizeof *kq);
+    double fsum = 0, ksum = 0; long namb = 0, nout = 0, nst = 0;
+    size_t rcap = 0; double (*cf)[4] = NULL, (*cost)[4] = NULL; uint8_t (*from)[4] = NULL, *ncand = NULL; size_t *idx = NULL;
+    for (int s = 0; s + 1 < ns; s++) {
+        int c = cc[s]; if (c < 0) { for (int t = s; t >= 0; t--) if (cc[t] >= 0) { c = cc[t]; break; } if (c < 0) c = 0; }
+        size_t i = sa[s] + 1;
+        while (i < sa[s + 1]) {
+            if (rd[i].brk) { i++; continue; }
+            size_t n = 0;                                          // one run: steps i .. while no break
+            for (size_t j = i; j < sa[s + 1] && !rd[j].brk; j++) {
+                const int k = kstep(j, c); if (k < 1) break;
+                if (n == rcap) { rcap = rcap ? 2 * rcap : 4096; cf = realloc(cf, rcap * sizeof *cf); cost = realloc(cost, rcap * sizeof *cost); from = realloc(from, rcap * sizeof *from); ncand = realloc(ncand, rcap); idx = realloc(idx, rcap * sizeof *idx); }
+                const double P = FS / k, u = angs[j] * FS / (2 * M_PI * k);
+                int nc = 0; double near = 0, nd = 1e9;
+                for (int m = -7; m <= 7; m++) {
+                    const double f = u + m * P, out = f < wlo ? wlo - f : f > whi ? f - whi : 0;
+                    if (!out && nc < 4) cf[n][nc++] = f;
+                    if (out < nd) { nd = out; near = f; }
+                }
+                if (!nc) { cf[n][0] = near; nc = 1; nout++; }
+                namb += nc > 1; nst++; ncand[n] = (uint8_t)nc; idx[n] = j; kq[j] = k; n++;
+            }
+            if (!n) { i++; continue; }
+            for (int q = 0; q < ncand[0]; q++) cost[0][q] = 0;
+            for (size_t t = 1; t < n; t++) for (int q = 0; q < ncand[t]; q++) {
+                double bc = 1e18; int bf = 0;
+                for (int r = 0; r < ncand[t - 1]; r++) { const double v = cost[t - 1][r] + fabs(cf[t][q] - cf[t - 1][r]); if (v < bc) { bc = v; bf = r; } }
+                cost[t][q] = bc; from[t][q] = (uint8_t)bf;
+            }
+            int q = 0; for (int r = 1; r < ncand[n - 1]; r++) if (cost[n - 1][r] < cost[n - 1][q]) q = r;
+            for (size_t t = n; t-- > 0; ) { const size_t j = idx[t]; fq[j] = cf[t][q]; fsum += fq[j] * kq[j]; ksum += kq[j]; if (t) q = from[t][q]; }
+            i = idx[n - 1] + 1;
+        }
+    }
+    free(cf); free(cost); free(from); free(ncand); free(idx);
+    const double f0 = ksum ? fsum / ksum : 0;
+    // rebuild: phase of each run starts at the original's; frozen reads repeat the last output; off reads stay
+    uint16_t *out = malloc(nrd * sizeof *out); double ph = 0;
+    for (size_t i = 0; i < nrd; i++) {
+        const rd_t *r = &rd[i]; const int I = iq_i(r->x), Q = iq_q(r->x);
+        if (i && r->x == rd[i - 1].x) { out[i] = out[i - 1]; continue; }
+        if (I * I + Q * Q < 64) { out[i] = r->x; continue; }
+        const double a = I - dc_i[r->chain], b = Q - dc_q[r->chain], amp = sqrt(a * a + b * b);
+        if (r->brk || !kq[i]) ph = atan2(b, a);
+        else ph += 2 * M_PI * (f0 + dev * (fq[i] - f0)) * kq[i] / FS;
+        uint16_t y = mk_iq(dc_i[r->chain] + amp * cos(ph), dc_q[r->chain] + amp * sin(ph));
+        if (i && y == out[i - 1]) y ^= 0x0001;
+        out[i] = y;
+    }
+    size_t k = 0;
+    for (int f = 0; f < nfr; f++) {                               // (frames the plan refused keep their reads)
+        if (!fr_ok[f]) continue;
+        for (uint32_t L = 0; L < fr[f].h[2]; L++) for (int j = 1; j < 16; j++) if (k < nrd) fr[f].ln[16 * L + j] = out[k++];
+    }
+    fprintf(stderr, "rxbench dev %.3f: %d stretches, gap %.1f MHz wide, window %.2f .. %.2f MHz, f0 %.2f, steps %ld (two in window %.2f %%, none %.3f %%)\n",
+            dev, ns, bl * 0.1, wlo, whi, f0, nst, nst ? 100.0 * namb / nst : 0, nst ? 100.0 * nout / nst : 0);
+    free(out); free(fq); free(kq); free(cc); free(sa); free(am); free(sq); free(srr); free(angs);
+}
+
+// ---------------------------------------------------------------- decode
+typedef struct { uint32_t no, lines, solid, frm, lse; uint8_t *y; } fld_t;         // frm: the stream frame it was made in; lse: its last line's start (grid samples)
+typedef struct { double ls; int32_t frm; int16_t fl; uint8_t synced, solid; } lin_t;
+static fld_t *fl_; static int nfl, cfl;                            // fields of this decode
+static lin_t *li; static size_t nli, cli;                          // lines of this decode
+static ardsp_t *gd;
+// comparison (run): reference loaded from file
+static fld_t *rf; static int nrf, ref_first; static lin_t *rl; static size_t nrl;
+typedef struct { int x0, x1, y0, y1, ink; } box_t;
+static box_t *bx; static int nbx;
+static double se_y, n_px; static long glyph_n, glyph_bad, ncmp, nsolid_f;
+static int cur_frm, onset;                                         // the frame being decoded; the first noisy frame
+
+// the reference's field at the same place in the stream: a field is known by where its last line started (the grid is
+// the stream's time, the same in both decodes; field numbers are not: one more or fewer re-anchoring shifts them all)
+static const fld_t *ref_field(uint32_t lse, uint32_t lines) {
+    int lo = 0, hi = nrf;
+    while (lo < hi) { const int m = (lo + hi) / 2; if (rf[m].lse + 100 < lse) lo = m + 1; else hi = m; }
+    for (int k = lo; k < nrf && rf[k].lse <= lse + 100; k++) if (rf[k].lines == lines) return &rf[k];
+    return NULL;
+}
+static void hlog_read(int solid);
+static int solid_now(void) { ardsp_stats_t s; ardsp_stats(gd, &s); return s.locked && s.solid && s.lev_ok; }
+static int keep_fields;
+static void on_field(void *u, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t no) {
+    (void)u; (void)pal; (void)line_us; (void)parity;
+    const int solid = solid_now();
+    hlog_read(solid);
+    const uint32_t lse = nli ? (uint32_t)li[nli - 1].ls : 0;
+    if (cur_frm < onset) return;
+    nsolid_f += solid;
+    if (keep_fields) {
+        if (nfl == cfl) { cfl = cfl ? 2 * cfl : 256; fl_ = realloc(fl_, (size_t)cfl * sizeof *fl_); }
+        fld_t *f = &fl_[nfl++]; f->no = (uint32_t)no; f->lines = (uint32_t)lines; f->solid = (uint32_t)solid; f->frm = (uint32_t)cur_frm; f->lse = lse;
+        f->y = malloc((size_t)lines * ARDSP_COLS); memcpy(f->y, luma, (size_t)lines * ARDSP_COLS);
+        return;
+    }
+    const fld_t *r = ref_field(lse, (uint32_t)lines);
+    if (!r || !r->solid) return;
+    ncmp++;
+    for (int y = 4; y < lines - 4; y++) {                          // the picture: rows 4 .. lines-4, columns 16 .. 703
+        const uint8_t *a = luma + y * ARDSP_COLS, *b = r->y + y * ARDSP_COLS;
+        for (int x = 16; x < 704; x++) { const int dd = (int)a[x] - (int)b[x]; se_y += (double)dd * dd; }
+        n_px += 688;
+    }
+    for (int k = 0; k < nbx; k++) {                                // OSD glyphs: ink (>= 128) against the reference's
+        const box_t *g = &bx[k]; if (g->y1 >= lines) continue;
+        int ink = 0, bad = 0;
+        for (int y = g->y0; y <= g->y1; y++) for (int x = g->x0; x <= g->x1; x++) {
+            const int rb = r->y[y * ARDSP_COLS + x] >= 128, nb = luma[y * ARDSP_COLS + x] >= 128;
+            ink += rb; bad += rb != nb;
+        }
+        if (ink < 6) continue;                                     // (the glyph is not in this field's reference)
+        glyph_n++; glyph_bad += 4 * bad > ink;                     // wrong: more than a quarter of its ink pixels' worth flipped
+    }
+}
+// the engine's per-line log (ARDSP_HLOG), read back after every frame
+static FILE *hl_r; static char hl_path[256];
+static void hlog_read(int solid) {
+    char b[512];
+    fflush(NULL);
+    while (fgets(b, sizeof b, hl_r)) {
+        unsigned long long sl; int syn, fln; double ls, er, te, ll;
+        if (sscanf(b, "%llu %d %lf %lf %lf %lf %d", &sl, &syn, &ls, &er, &te, &ll, &fln) != 7) continue;
+        if (nli == cli) { cli = cli ? 2 * cli : 65536; li = realloc(li, cli * sizeof *li); }
+        lin_t *l = &li[nli++]; l->ls = ls; l->frm = cur_frm; l->fl = (int16_t)(fln < -30000 ? -30000 : fln > 30000 ? 30000 : fln); l->synced = (uint8_t)syn; l->solid = (uint8_t)solid;
+    }
+    clearerr(hl_r);
+}
+typedef struct { int frames, lossn, relock_n, censored, first_frm; double t_s, first_ms, relock_sum, relock_max, cn_est, weak_pct, onset_ms; long fields, solid_fields, hlost; } dec_t;
+static dec_t decode(void) {
+    dec_t r; memset(&r, 0, sizeof r); r.first_ms = -1; r.first_frm = -1;
+    // as rxfile: the boot check of the level window on (a recording starts wherever the receiver was)
+    setenv("ARDSP_BOOTCHK", "1", 0); setenv("ARDSP_BOOTCHK_MHZ", "0.5", 0);
+    snprintf(hl_path, sizeof hl_path, "%s/rxbench.%d.hlog", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+    setenv("ARDSP_HLOG", hl_path, 1);
+    gd = ardsp_new(8.4e6, on_field, NULL, NULL);
+    hl_r = fopen(hl_path, "r"); if (!hl_r) { perror(hl_path); exit(1); }
+    if (getenv("RX_STD")) ardsp_set_standard(gd, atoi(getenv("RX_STD")));
+    if (getenv("RX_WEAK")) ardsp_set_weak_assist(gd, atoi(getenv("RX_WEAK")));
+    static ardsp_smp_t sm[16384]; ardsp_tb3_t tb; memset(&tb, 0, sizeof tb);
+    uint64_t tcyc = 0; uint32_t last = 0; int prev = 0, ever = 0; double t_loss = 0, cn_sum = 0; long weak_n = 0;
+    for (int f = 0; f < nfr; f++) {
+        tb_from(&tb, fr[f].h); cur_frm = f;
+        const int m = ardsp_frame_v3(gd, &tb, fr[f].ln, (int)fr[f].h[2], fr[f].h[3], sm, 16384);
+        ardsp_push_block(gd, sm, m);
+        if (f) tcyc += (uint32_t)(fr[f].h[3] - last);
+        last = fr[f].h[3];
+        const double tms = tcyc / 400e3;
+        ardsp_stats_t s; ardsp_stats(gd, &s);
+        const int lk = s.locked && s.solid && s.lev_ok;
+        hlog_read(lk);
+        if (f == onset) r.onset_ms = tms;
+        if (lk && !ever) { ever = 1; r.first_ms = tms; r.first_frm = f; }
+        if (f >= onset) {                                          // (lock events and averages: from the noise on)
+            if (!lk && prev) { r.lossn++; t_loss = tms; }
+            if (lk && !prev && ever && r.lossn > r.relock_n) { const double dt = tms - t_loss; r.relock_n++; r.relock_sum += dt; if (dt > r.relock_max) r.relock_max = dt; }
+            cn_sum += s.cn_db; weak_n += s.weak_active; r.frames++;
+        }
+        prev = lk;
+    }
+    if (r.lossn > r.relock_n) { r.censored = 1; const double dt = tcyc / 400e3 - t_loss; if (dt > r.relock_max) r.relock_max = dt; }
+    ardsp_stats_t s; ardsp_stats(gd, &s);
+    r.t_s = tcyc / 400e6; r.cn_est = r.frames ? cn_sum / r.frames : 0; r.weak_pct = r.frames ? 100.0 * weak_n / r.frames : 0;
+    r.fields = (long)s.fields; r.hlost = (long)s.hlost; r.solid_fields = nsolid_f;
+    fclose(hl_r); unlink(hl_path);
+    return r;
+}
+
+// ---------------------------------------------------------------- reference file
+static void write_ref(const char *path, const dec_t *r) {
+    FILE *o = fopen(path, "wb"); if (!o) { perror(path); exit(1); }
+    const uint32_t hd[6] = {0x46455244u, (uint32_t)nfl, (uint32_t)nli, (uint32_t)r->solid_fields, (uint32_t)r->first_frm, (uint32_t)nfr};
+    fwrite(hd, 4, 6, o);
+    for (int k = 0; k < nfl; k++) { fwrite(&fl_[k], 4, 5, o); fwrite(fl_[k].y, 1, (size_t)fl_[k].lines * ARDSP_COLS, o); }
+    fwrite(li, sizeof *li, nli, o);
+    fclose(o);
+}
+static void read_ref(const char *path) {
+    FILE *in = fopen(path, "rb"); if (!in) { perror(path); exit(1); }
+    uint32_t hd[6];
+    if (fread(hd, 4, 6, in) != 6 || hd[0] != 0x46455244u) { fprintf(stderr, "%s: not a reference\n", path); exit(1); }
+    nrf = (int)hd[1]; rf = calloc((size_t)nrf, sizeof *rf); ref_first = (int)hd[4];
+    for (int k = 0; k < nrf; k++) {
+        if (fread(&rf[k], 4, 5, in) != 5) exit(1);
+        rf[k].y = malloc((size_t)rf[k].lines * ARDSP_COLS);
+        if (fread(rf[k].y, 1, (size_t)rf[k].lines * ARDSP_COLS, in) != (size_t)rf[k].lines * ARDSP_COLS) exit(1);
+    }
+    nrl = hd[2]; rl = malloc(nrl * sizeof *rl);
+    if (fread(rl, sizeof *rl, nrl, in) != nrl) exit(1);
+    fclose(in);
+    // fields in order of their number (for the search)
+    for (int a = 1; a < nrf; a++) { fld_t t = rf[a]; int b = a - 1; while (b >= 0 && rf[b].lse > t.lse) { rf[b + 1] = rf[b]; b--; } rf[b + 1] = t; }
+}
+// OSD glyphs: bright strokes (>= 180) with a dark outline (<= 70 within 5 pixels on the row) at the same place in 90 %
+// of the reference's solid fields; each 8-connected group of such pixels is one glyph (a character or part of one)
+static void find_glyphs(void) {
+    static uint16_t cnt[ARDSP_MAX_FIELD_LINES][ARDSP_COLS]; static uint8_t m[ARDSP_MAX_FIELD_LINES][ARDSP_COLS];
+    int ns = 0, minl = ARDSP_MAX_FIELD_LINES;
+    for (int k = 0; k < nrf; k++) {
+        if (!rf[k].solid) continue;
+        ns++; if ((int)rf[k].lines < minl) minl = (int)rf[k].lines;
+        for (int y = 4; y < (int)rf[k].lines - 4; y++) {
+            const uint8_t *p = rf[k].y + y * ARDSP_COLS;
+            for (int x = 21; x < 699; x++) {
+                if (p[x] < 180) continue;
+                int dark = 0; for (int d = -5; d <= 5; d++) if (p[x + d] <= 70) { dark = 1; break; }
+                cnt[y][x] += (uint16_t)dark;
+            }
+        }
+    }
+    if (!ns) return;
+    for (int y = 0; y < ARDSP_MAX_FIELD_LINES; y++) for (int x = 0; x < ARDSP_COLS; x++) m[y][x] = cnt[y][x] * 10 >= ns * 9 && y < minl - 4;
+    static int st[ARDSP_MAX_FIELD_LINES * ARDSP_COLS];
+    for (int y = 0; y < ARDSP_MAX_FIELD_LINES; y++) for (int x = 0; x < ARDSP_COLS; x++) {
+        if (!m[y][x]) continue;
+        box_t b = {x, x, y, y, 0}; int sp = 0; st[sp++] = y * ARDSP_COLS + x; m[y][x] = 0;
+        while (sp) {
+            const int v = st[--sp], vy = v / ARDSP_COLS, vx = v % ARDSP_COLS; b.ink++;
+            b.x0 = vx < b.x0 ? vx : b.x0; b.x1 = vx > b.x1 ? vx : b.x1; b.y0 = vy < b.y0 ? vy : b.y0; b.y1 = vy > b.y1 ? vy : b.y1;
+            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                const int ny = vy + dy, nx = vx + dx;
+                if (ny >= 0 && ny < ARDSP_MAX_FIELD_LINES && nx >= 0 && nx < ARDSP_COLS && m[ny][nx]) { m[ny][nx] = 0; st[sp++] = ny * ARDSP_COLS + nx; }
+            }
+        }
+        if (b.ink < 6 || b.x1 - b.x0 > 40 || b.y1 - b.y0 > 14) continue;
+        b.x0 = b.x0 > 17 ? b.x0 - 1 : 16; b.x1 = b.x1 < 702 ? b.x1 + 1 : 703; b.y0 = b.y0 > 4 ? b.y0 - 1 : 4; b.y1++;
+        bx = realloc(bx, (size_t)(nbx + 1) * sizeof *bx); bx[nbx++] = b;
+    }
+}
+static int cmp_ls(const void *a, const void *b) { const double x = ((const lin_t *)a)->ls, y = ((const lin_t *)b)->ls; return x < y ? -1 : x > y; }
+
+int main(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: rxbench ref REC.bin OUT.ref [dev] | run|cold REC.bin REF.ref cn seed [dev] | dev REC.bin OUT.bin dev | noise REC.bin OUT.bin cn seed\n");
+        return 2;
+    }
+    const char *mode = argv[1];
+    load(argv[2]);
+    if (!strcmp(mode, "dev") || !strcmp(mode, "noise")) {
+        if (mode[0] == 'd') scale_dev(atof(argv[4]));
+        else {
+            if (argc < 6) return 2;
+            rng_s = 0x9E3779B97F4A7C15ull ^ (uint64_t)atol(argv[5]) * 0xD1B54A32D192ED03ull; for (int i = 0; i < 10; i++) urand();
+            add_noise(atof(argv[4]), 0);
+        }
+        FILE *o = fopen(argv[3], "wb"); if (!o) { perror(argv[3]); return 1; }
+        for (int f = 0; f < nfr; f++) { fwrite(fr[f].h, 4, 8, o); fwrite(fr[f].ln, 32, fr[f].h[2], o); }
+        fclose(o); return 0;
+    }
+    if (!strcmp(mode, "ref")) {
+        const double dev = argc > 4 ? atof(argv[4]) : 1.0;
+        if (dev != 1.0) scale_dev(dev);
+        keep_fields = 1;
+        const dec_t r = decode();
+        write_ref(argv[3], &r);
+        ardsp_stats_t s; ardsp_stats(gd, &s);
+        printf("ref fields=%d solid=%ld lines=%zu g=%.3f cn_est=%.1f pal=%d\n", nfl, r.solid_fields, nli, s.gap_mhz, r.cn_est, s.pal);
+        return 0;
+    }
+    const int cold = !strcmp(mode, "cold");
+    if ((strcmp(mode, "run") && !cold) || argc < 6) { fprintf(stderr, "rxbench: bad arguments\n"); return 2; }
+    const double cn = atof(argv[4]); const long seed = atol(argv[5]); const double dev = argc > 6 ? atof(argv[6]) : 1.0;
+    read_ref(argv[3]); find_glyphs();
+    rng_s = 0x9E3779B97F4A7C15ull ^ (uint64_t)seed * 0xD1B54A32D192ED03ull; for (int i = 0; i < 10; i++) urand();
+    if (dev != 1.0) scale_dev(dev);
+    // run: warm start, the noise from 100 ms after the reference's first solid lock (a receiver that was locked
+    // when the signal went weak); cold: the noise from the start (time to the first lock from cold)
+    onset = 0;
+    if (!cold) {
+        uint64_t tc = 0; double t_first = -1;
+        for (int f = 1; f < nfr && ref_first >= 0; f++) {
+            tc += (uint32_t)(fr[f].h[3] - fr[f - 1].h[3]);
+            if (f == ref_first) t_first = tc / 400e3;
+            if (t_first >= 0 && tc / 400e3 >= t_first + 100) { onset = f; break; }
+        }
+    }
+    if (cn < 900) add_noise(cn, onset);
+    const dec_t r = decode();
+    // lines: each of the reference's solid lines is kept when this decode put a line within 2 grid samples (0.24 us,
+    // ~3 pixels) of it with the same field line (the picture's line where it belongs, whatever the lock flag says);
+    // "sync" when that line's sync edge was measured, too (of the reference's lines with a measured edge)
+    qsort(li, nli, sizeof *li, cmp_ls);
+    long nref = 0, nref_s = 0, kept = 0, sync = 0;
+    for (size_t k = 0; k < nrl; k++) {
+        if (!rl[k].solid || rl[k].fl < 0 || rl[k].fl > 330 || rl[k].frm < onset) continue;
+        nref++; nref_s += rl[k].synced;
+        size_t lo = 0, hi = nli;
+        while (lo < hi) { const size_t md = (lo + hi) / 2; if (li[md].ls < rl[k].ls - 2.0) lo = md + 1; else hi = md; }
+        for (size_t q = lo; q < nli && li[q].ls <= rl[k].ls + 2.0; q++)
+            if (li[q].fl == rl[k].fl) { kept++; sync += li[q].synced && rl[k].synced; break; }
+    }
+    long ref_solid = 0; for (int k = 0; k < nrf; k++) ref_solid += rf[k].solid != 0 && (int)rf[k].frm >= onset;
+    const double mse = n_px ? se_y / n_px : 0;
+    printf("mode=%s cn=%.1f seed=%ld dev=%.3f onset_ms=%.1f kept=%.4f sync=%.4f fields=%.4f losses=%d relocks=%d relock_ms=%.1f relock_max=%.1f censored=%d first_ms=%.1f psnr=%.3f mse=%.3f cmp=%ld glyphs=%ld glyph_bad=%ld nbox=%d cn_est=%.2f weak=%.1f hlost=%ld t=%.3f\n",
+           cold ? "cold" : "warm", cn, seed, dev, r.onset_ms, nref ? (double)kept / nref : 0, nref_s ? (double)sync / nref_s : 0, ref_solid ? (double)r.solid_fields / ref_solid : 0,
+           r.lossn, r.relock_n, r.relock_n ? r.relock_sum / r.relock_n : 0, r.relock_max, r.censored, r.first_ms,
+           !ncmp ? -1.0 : mse > 0 ? 10 * log10(255.0 * 255 / mse) : 99, mse, ncmp, glyph_n, glyph_bad, nbx, r.cn_est, r.weak_pct, r.hlost, r.t_s);
+    return 0;
+}

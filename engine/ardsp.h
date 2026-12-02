@@ -110,9 +110,10 @@ void ardsp_set_standard(ardsp_t *d, int mode);
 void ardsp_set_sharpness(ardsp_t *d, int level);
 void ardsp_set_noise_reduction(ardsp_t *d, int on);
 void ardsp_set_colour(ardsp_t *d, int on);
-// Reception options (research/reception). Weak-signal assist: 0 = off, 1 = automatic (below about 16 dB of estimated
-// C/N, ARDSP_RXCN: a softer luma filter, a stronger noise filter over time, the repair of alias "clicks"; nothing changes
-// above it). Fade hold: 0 = off, else the longest time (ms) a fade (carrier more than ARDSP_HOLD_DB, 10, dB below its
+// Reception options (research/reception). Weak-signal assist: 0 = off, 1 = automatic (below about 15 dB of video SNR,
+// the estimated C/N plus a term for the measured deviation, so a low-deviation VTX gets it ~2.8 dB of C/N earlier;
+// ARDSP_RXCN, frame_v3.inc v3_rx_weak(): a softer luma filter, a stronger noise filter over time, the repair of alias
+// "clicks"; nothing changes above it). Fade hold: 0 = off, else the longest time (ms) a fade (carrier more than ARDSP_HOLD_DB, 10, dB below its
 // running level) or a lost lock keeps the last picture on screen instead of noise / snow.
 void ardsp_set_weak_assist(ardsp_t *d, int mode);
 void ardsp_set_fade_hold(ardsp_t *d, int ms);
