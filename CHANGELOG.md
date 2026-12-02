@@ -27,7 +27,23 @@
   0.3-0.45 MB a minute, written by an idle-class thread), read by tools/rxlog_stats.py. Raw recordings and diagnostic
   captures keep the radio's antenna probe in record word 7 (AA_REC_PROBE=0: as before). Expert switches through
   /etc/analogascention.env or analogascention.env on the recordings card (AA_ / ARDSP_ names only), e.g.
-  AA_BWCODE=3 (10 MHz radio filter). Radio image sha256 85d221dc... (reproducible). Chain B is now read where it really is (the high half of a 32-bit read of BB+0xe74): every earlier analog image read chain A twice, so the analog mode received on one antenna. Two-antenna diversity is not yet measured on hardware. Withdrawn images: cbc47579... (slow per-line read loop), 92513f2a... (moved the sample buffer, noise band in every mode), e75291cc... (one antenna).
+  AA_BWCODE=3 (10 MHz radio filter). Chain B is now read where it really is (the high half of a 32-bit read of BB+0xe74): every earlier analog image read
+  chain A twice, so the analog mode received on one antenna. Withdrawn images: cbc47579... (slow per-line read loop), 92513f2a... (moved the sample buffer, noise band in every mode), e75291cc... (one antenna).
+- Two-antenna diversity, measured on the box (2026-12-03, NTSC, shadow moved over the antennas by hand): radio image
+  33b712bc... (reproducible) gives the chain-B and per-line read loops their own line lattice, so their pause no longer
+  covers the colour burst; the per-line decision follows over about two pauses; odd stream lines of 48-cycle frames are
+  placed right (ARDSP_ODDLINE, on). Fields locked under the moving shadow: PER LINE 88.6 %, FRAME 73.7 %, one antenna
+  20.5 %. Diversity PER LINE is now the default.
+- Chain B / PER LINE: the samples of the 1-2 stream lines right after each line pause (the radio's loop runs long
+  there) feed the sync only, not the picture (ARDSP_POSTPAUSE): the dotted strip at the picture's left edge is mostly
+  gone (speckled pixels on the HDMI capture, PER LINE 0.99 % -> 0.41 %, chain A 0.36 %). A rest remains in PER LINE.
+- PAL, checked with a real PAL camera on the HDMI capture: the lock held (it was lost every 1-3 s: the camera's short
+  front porch, the sync edge's porch now read nearer the edge) and the colour is back (the burst taken past a long line
+  pause, the V switch kept by a flip-flop, the 4.43 MHz image term removed); colours match a reference receiver.
+- Dark picture (lens covered): the picture no longer drops out. A black picture moves the VTX's carrier by about
+  0.8 MHz and the sync tips onto the radio's LO notch; the sweep-hole detector no longer takes the broad pulses for the
+  hole, acquisition fills the empty fold bins, and the line loop keeps the measured line length through missing edges.
+  The log says why a lock was lost ("aa: at Ns: N fall-back(s) ..., N lock loss(es) (last: reason)").
 
 ## 0.1.0-beta3 (2026-11-30, pre-release)
 
