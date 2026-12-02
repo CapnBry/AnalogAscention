@@ -15,11 +15,35 @@ The image is not kept in git. Build it (below), or take it from a release and ch
 
 ## Check an image
 
-The image built from this patch has this SHA-256 (2026-11-26: built by `build.sh` in a fresh clone and from the
-development tree, byte-identical; it adds the antenna hold, LSYNC word 7 bits 24..25, to the image the picture was
-tested with, `04095dd7...`):
+The image built from this patch has this SHA-256 (2026-12-02, chain-B fix: built by `build.sh` in two fresh workdirs,
+byte-identical):
 
-    bec5f9a91733e9d144030eecc89690b725dd3d291e8c4304c3a0e774df669b9b  analogascention.img
+    85d221dc28dfba7cbc62aa150d77573420c3ddf8489d43b3dd069302052f200d  analogascention.img
+
+What changed against the image before, `e75291cc...` (research/diversity/REPORT.txt has the finding):
+
+- Receive chain B is read as BB+0xe74's high half, with a 32-bit load, everywhere: hold B, the B frames of FRAME and
+  LAST-LINE diversity, PER LINE, the probes (FRAME / LAST-LINE, mode 25) and the four-line loop of the modes without line
+  sync. Every image before read "chain B" as a 16-bit read of BB+0xe76, which returns chain A: diversity and hold B were
+  chain A.
+- B's read is load, shift, store where A's is load, store. Whatever that costs on the bus, the host takes each frame's read
+  period from the stamps (696/698 a stream line: 46 cycles a read; 726/728: 48). PER LINE reads both chains the same way
+  (load, shift by a register, store), so a frame's reads all take the same time.
+- PER LINE: the chain is decided in each line pause from levels averaged over about four pauses (|I| + |Q|: the current
+  chain's last two samples, two reads of the other one), 1.25 x hysteresis; the decision is made after the pause's end
+  is fixed by the lattice (inside the wait when 300 cycles are left, else right after it), and the two reads come after
+  the wait. The image before decided before the wait: its pauses were one lattice step (697 cycles) longer, 4.2 instead
+  of 2.6 us, and covered the colour burst: no colour on the box. Header byte 40: the chain after each pause the host can
+  see, the first one too (bit k: the (k+1)-th pause); bytes 36..39: the two chains' levels.
+- Layout: every function and all data keep the addresses and sizes of `e75291cc...`. Changed are `aa_capture_sync_a`,
+  `_al` (the probe's B read only: their read loops are at the same offsets, instruction for instruction, the registers
+  renamed), `_b`, `_bl`, `aa_capture_sync_pl`, `aa_capture_lines_b` and `main` (mode 25's probe); each is padded to its
+  old size, as assembled and as relaxed by the linker (jumped-over padding with the relocations the old code had), so that
+  the linker lays everything else out as before: 13904 bytes differ, all inside those seven functions.
+
+Before: `e75291cc...` (byte 40 chains, the per-line loop with the FRAME timing; chain B was chain A, PER LINE without
+colour), `92513f2a...` (code and data moved: dashes in every mode), `cbc47579...` (0.1.0-beta4-test1: per-line loop 10-12
+cycles a line slow), `bec5f9a9...` (0.1.0-beta3, antenna hold), `04095dd7...` (the first picture).
 
 It is also in `analogascention.img.sha256`, so in this directory:
 
@@ -81,7 +105,11 @@ The image is byte-for-byte reproducible. Checked on 2026-11-26 on Ubuntu 24.04 (
 
 | Patch | Build | Result |
 |---|---|---|
-| current (with the antenna hold) | `build.sh` in a fresh clone in a new directory | `bec5f9a9...`, identical to the image built from the development tree |
+| current (2026-12-02, chain-B fix: B = BB+0xe74's high half; layout of e75291cc) | `build.sh` in two fresh workdirs, the same toolchain | `85d221dc...`, identical both times; against `e75291cc...` 13904 bytes differ, all inside the seven changed functions, no symbol moved or resized |
+| 2026-12-02, night (cbc47579 byte for byte but for the per-line function, which has the FRAME loop's timing) | `build.sh` in two fresh workdirs, the same toolchain | `e75291cc...`, identical both times; against `cbc47579...` 3318 bytes differ, all inside `aa_capture_sync_pl` (0x2069aa .. 0x20772f) |
+| 2026-12-02, evening (per-line read loop fixed, chains in byte 42; code and data moved: dashes in every mode on the box) | the same | `92513f2a...` |
+| 0.1.0-beta4-test1 (feature level 2, the diversity schemes) | `build.sh` in two fresh workdirs, toolchain through `AA_ZEPHYR` / `AA_TOOLCHAIN` / `AA_PYTHON` | `cbc47579...`, identical both times; the patch before it still gives `bec5f9a9...` with the same toolchain |
+| 0.1.0-beta3 (with the antenna hold) | `build.sh` in a fresh clone in a new directory | `bec5f9a9...`, identical to the image built from the development tree |
 | earlier (without the antenna hold) | fresh clone in a new directory, toolchain prepared from nothing (3 minutes in all) | `04095dd7...`, identical to the image the picture was tested with on the box |
 | earlier | the same directory again | identical |
 | earlier | another clone in another directory, with the first one's toolchain through `AA_ZEPHYR` / `AA_TOOLCHAIN` / `AA_PYTHON` | identical |

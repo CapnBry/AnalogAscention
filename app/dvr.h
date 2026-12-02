@@ -8,6 +8,7 @@
  * compiled with AA_DVR. */
 #ifndef AA_DVR_H
 #define AA_DVR_H
+#include <stddef.h>
 #include <stdint.h>
 
 #define DVR_W 640
@@ -26,6 +27,8 @@ int  dvr_rec_start(int mbit, int pal);          /* 0 = started. pal: the standar
 void dvr_rec_stop(void);
 int  dvr_rec_active(void);
 int  dvr_rec_seconds(void);
+/* the file being recorded: its full path ("" until the recorder has opened it, and when not recording) */
+void dvr_rec_path(char *buf, size_t n);
 /* the picture settings mirror (left-right) and flip (upside down), applied to the recording as on the screen */
 void dvr_rec_view(int mirror, int flip);
 /* one displayed field: 240 (286 for PAL) rows of 720 luma, and its chroma rows (360 Cb,Cr pairs each; row r of the

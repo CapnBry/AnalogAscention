@@ -23,17 +23,20 @@ typedef struct {
     int sign;                   /* show '+' on positive numbers */
     int picture;                /* reset by "Reset picture" */
     int step;                   /* numbers: the step of one key press (0 = 1) */
+    int big;                    /* numbers: the step of LEFT / RIGHT and of a held key (0 = step) */
+    int dec;                    /* numbers: shown with this many decimals (the value in 1/10^dec) */
 } ui_setdesc_t;
 
 extern const ui_setdesc_t ui_setdesc[UI_SET_COUNT];
 
 int  set_valid(int id, int v);
 int  set_step(int id, int v, int up);          /* UP moves to the value drawn above the current one */
+int  set_step_n(int id, int v, int up, int big);   /* the same; big: the row's big step */
 void set_label(int id, int v, char *buf, int n);
 void set_defaults(int *val);
 /* picture presets: UI_SLOTS slots of the UI_SLOT_N picture settings listed in ui_slot_ids */
 #define UI_SLOTS 3
-#define UI_SLOT_N 10
+#define UI_SLOT_N 14
 extern const int ui_slot_ids[UI_SLOT_N];
 typedef struct { int val[UI_SLOTS][UI_SET_COUNT]; unsigned char used[UI_SLOTS]; } ui_slots_t;
 int  set_load(const char *path, int *val, ui_slots_t *sl);        /* 0 = loaded; sl may be NULL */
@@ -43,7 +46,7 @@ int  set_save(const char *path, const int *val, const ui_slots_t *sl);   /* 0 = 
 
 enum { ROW_HEADER, ROW_SET, ROW_BAND, ROW_CHAN, ROW_FREQ, ROW_ACTION, ROW_INFO, ROW_RES, ROW_RATE };
 enum { HDR_PLAIN, HDR_OUTPUT };      /* id of a ROW_HEADER: HDR_OUTPUT is shown only with the display-mode ops */
-enum { ACT_SEARCH, ACT_RESET, ACT_RECORD, ACT_BACK_HD, ACT_DETAILS, ACT_RECORDINGS, ACT_DIAG, ACT_SLOT_SAVE, ACT_SLOT_LOAD };
+enum { ACT_SEARCH, ACT_RESET, ACT_RECORD, ACT_BACK_HD, ACT_DETAILS, ACT_RECORDINGS, ACT_DIAG, ACT_SLOT_SAVE, ACT_SLOT_LOAD, ACT_GOGGLE };
 enum { INFO_FORMAT, INFO_SPACE, INFO_ABOUT, INFO_IMAGE, INFO_TEMP };
 
 typedef struct { int kind, id; const char *label; const char *help; } ui_row_t;
@@ -74,6 +77,7 @@ enum { SP_RUNNING, SP_LIST, SP_NOTHING };
 #define OUT_MAX_RES     8       /* resolutions listed */
 #define OUT_MAX_RATES   16      /* rates listed for one resolution */
 #define OUT_CONFIRM_MS  10000   /* a new display mode is undone unless OK comes within this */
+#define KEY_FAST_AFTER  5       /* a held arrow (UI_KEY_REPEAT) takes the row's big step after this many repeats */
 
 /* Everything the drawing reads that comes from the receiver or from timers. ui_tick compares it with
  * the copy taken at the last ui_draw to decide whether the picture changed; fields that are not on
@@ -178,8 +182,9 @@ struct ui {
     char display_hint[96];
     char diag_msg[64];                 /* copy of st.diag_msg */
     ui_slots_t slots;                  /* picture presets (saved with the settings) */
-    int slot_msg;                      /* 1 saved, 2 loaded, 3 empty: shown in the row for MSG_MS */
+    int slot_msg;                      /* 1 saved, 2 loaded, 3 empty, 4 goggle look set: shown in the row for MSG_MS */
     unsigned slot_msg_until;
+    int key_rep, key_run;              /* the key being handled is a repeat (UI_KEY_REPEAT); repeats in a row */
 
     ui_view_t v, drawn;
     int dirty;

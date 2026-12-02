@@ -251,14 +251,28 @@ static void open_menu(ui_t *ui)
 static void sc_menu_picture_edit(ui_t *ui)
 {
     open_menu(ui); key(ui, UI_KEY_RIGHT);
-    for (int i = 0; i < 10; i++) key(ui, UI_KEY_DOWN);     /* (Aspect, as in the design's picture) */
+    for (int i = 0; i < 14; i++) key(ui, UI_KEY_DOWN);     /* (Aspect, as in the design's picture) */
     key(ui, UI_KEY_OK); tick(ui);
+}
+/* the PICTURE tab's presets: Goggle look just set (its rows changed), then Brightness edited with a held key */
+static void sc_menu_picture_goggle(ui_t *ui)
+{
+    open_menu(ui); key(ui, UI_KEY_RIGHT);
+    for (int i = 0; i < 22; i++) key(ui, UI_KEY_DOWN);     /* (Goggle look) */
+    key(ui, UI_KEY_OK); tick(ui);
+}
+static void sc_menu_picture_brightness(ui_t *ui)
+{
+    open_menu(ui); key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_OK); key(ui, UI_KEY_UP);
+    for (int i = 0; i < 8; i++) key(ui, (ui_key_t)(UI_KEY_UP | UI_KEY_REPEAT));    /* (+1 .. +6, then +10, +20, +30) */
+    tick(ui);
 }
 static void sc_menu_channel(ui_t *ui) { st.recording = 1; st.rec_seconds = 42; open_menu(ui); tick(ui); }
 static void sc_menu_channel_band_edit(ui_t *ui) { open_menu(ui); key(ui, UI_KEY_OK); tick(ui); }
+static void menu_goto(ui_t *ui, int tab, int kind, int id);
 static void sc_menu_signal(ui_t *ui)
 {
-    open_menu(ui); key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_UP); key(ui, UI_KEY_OK);
+    open_menu(ui); menu_goto(ui, 2, ROW_ACTION, ACT_DETAILS); key(ui, UI_KEY_OK);   /* (no longer the last row: RECEPTION TESTS follow) */
     adv(ui, 3000);
 }
 static void sc_menu_dvr(ui_t *ui) { open_menu(ui); for (int i = 0; i < 3; i++) key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_DOWN); tick(ui); }
@@ -459,6 +473,8 @@ static const struct { const char *name; scene_fn fn; } scenes[] = {
     { "10_channels_freq_edit", sc_channels_freq },
     { "11_channels_nosignal", sc_channels_nosig },
     { "12_menu_picture_edit", sc_menu_picture_edit },
+    { "12b_menu_picture_goggle", sc_menu_picture_goggle },
+    { "12c_menu_picture_brightness_held", sc_menu_picture_brightness },
     { "13_menu_channel_rec", sc_menu_channel },
     { "14_menu_band_edit", sc_menu_channel_band_edit },
     { "15_menu_signal_details", sc_menu_signal },
@@ -510,7 +526,8 @@ static void test_behaviour(const char *dir)
     CHECK(count('S') == nsaved, "ui_new setting calls %d, want %d", count('S'), nsaved);
     CHECK(count('T') == 1 && last_tune() == 5740000, "ui_new tune calls %d (%d)", count('T'), last_tune());
     CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_CONTRAST) == 100 && ui_get(ui, UI_SET_SATURATION) == 100 &&
-          ui_get(ui, UI_SET_GAMMA) == 0 && ui_get(ui, UI_SET_HIGHLIGHTS) == 1 && ui_get(ui, UI_SET_PIC_SLOT) == 1 && ui_get(ui, UI_SET_BLACK_LEVEL) == -1 &&
+          ui_get(ui, UI_SET_GAMMA) == 100 && ui_get(ui, UI_SET_HIGHLIGHTS) == 1 && ui_get(ui, UI_SET_PIC_SLOT) == 1 && ui_get(ui, UI_SET_BLACK_LEVEL) == UI_AUTO &&
+          ui_get(ui, UI_SET_WHITE_LEVEL) == 100 && ui_get(ui, UI_SET_COLOUR_TEMP) == 0 && ui_get(ui, UI_SET_TINT) == 0 && ui_get(ui, UI_SET_LEVEL_FIX) == 0 &&
           ui_get(ui, UI_SET_FINE_TUNE) == UI_AUTO && ui_get(ui, UI_SET_DVR_QUALITY) == 6, "defaults");
 
     /* start screen for 2 s */
@@ -620,65 +637,123 @@ static void test_behaviour(const char *dir)
     CHECK(ui->tab == 4, "RIGHT stops at the last tab");
     for (int i = 0; i < 3; i++) key(ui, UI_KEY_LEFT);
     CHECK(ui->tab == 1 && ui->sel[1] == 0, "PICTURE tab, Brightness");
-    /* edit, step live (5 levels a step), ESC restores */
+    /* edit, step live (1 level a step, LEFT / RIGHT 10 to the next multiple of 10), ESC restores */
     clear_calls();
     key(ui, UI_KEY_OK);
     CHECK(ui->editing, "OK edits");
     key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP);
-    CHECK(count_set(UI_SET_BRIGHTNESS) == 3 && last_set(UI_SET_BRIGHTNESS) == 15 && ui_get(ui, UI_SET_BRIGHTNESS) == 15, "brightness steps live by 5 to +15");
-    for (int i = 0; i < 5; i++) key(ui, UI_KEY_UP);
-    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 30, "brightness stops at +30");
+    CHECK(count_set(UI_SET_BRIGHTNESS) == 3 && last_set(UI_SET_BRIGHTNESS) == 3 && ui_get(ui, UI_SET_BRIGHTNESS) == 3, "brightness steps live by 1 to +3");
+    key(ui, UI_KEY_RIGHT);
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 10, "RIGHT: +3 -> +10");
+    for (int i = 0; i < 12; i++) key(ui, UI_KEY_RIGHT);
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 100, "brightness stops at +100");
     key(ui, UI_KEY_LEFT);
-    CHECK(ui->tab == 1 && ui->editing, "LEFT ignored while editing");
+    CHECK(ui->tab == 1 && ui->editing && ui_get(ui, UI_SET_BRIGHTNESS) == 90, "LEFT while editing: 10 down, the tab stays");
     key(ui, UI_KEY_ESC);
     CHECK(!ui->editing && last_set(UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_BRIGHTNESS) == 0, "ESC restores brightness 0");
+    /* a held UP: single steps, then (after KEY_FAST_AFTER repeats) the big step */
+    key(ui, UI_KEY_OK); key(ui, UI_KEY_UP);
+    for (int i = 0; i < KEY_FAST_AFTER; i++) key(ui, (ui_key_t)(UI_KEY_UP | UI_KEY_REPEAT));
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 1 + KEY_FAST_AFTER, "held UP: steps of 1 first (%d)", ui_get(ui, UI_SET_BRIGHTNESS));
+    key(ui, (ui_key_t)(UI_KEY_UP | UI_KEY_REPEAT));
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 10, "then 10 (%d)", ui_get(ui, UI_SET_BRIGHTNESS));
+    key(ui, (ui_key_t)(UI_KEY_UP | UI_KEY_REPEAT));
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 20, "and on by 10");
+    key(ui, UI_KEY_UP);
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 21, "a new press: 1 again");
+    key(ui, UI_KEY_ESC);
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 0, "ESC restores 0");
     key(ui, UI_KEY_ESC);
     CHECK(ui_screen(ui) == UI_SCREEN_CHANNELS, "ESC in the menu goes back to the channel panel");
     key(ui, UI_KEY_OK);       /* cursor is still on MENU */
     CHECK(ui_screen(ui) == UI_SCREEN_MENU && ui->tab == 1, "menu reopens on the same tab");
-    key(ui, UI_KEY_OK); key(ui, UI_KEY_UP); key(ui, UI_KEY_OK);
+    key(ui, UI_KEY_OK); for (int i = 0; i < 5; i++) key(ui, UI_KEY_UP); key(ui, UI_KEY_OK);
     CHECK(!ui->editing && ui_get(ui, UI_SET_BRIGHTNESS) == 5, "OK keeps +5");
-    /* contrast and saturation in % (steps of 10) */
+    /* contrast and saturation in % (steps of 5, 25 with LEFT / RIGHT) */
     key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN);
-    CHECK(ui_get(ui, UI_SET_CONTRAST) == 90 && last_set(UI_SET_CONTRAST) == 90, "contrast 100 -> 90 %%");
-    for (int i = 0; i < 9; i++) key(ui, UI_KEY_DOWN);
-    CHECK(ui_get(ui, UI_SET_CONTRAST) == 50, "contrast stops at 50 %%");
+    CHECK(ui_get(ui, UI_SET_CONTRAST) == 95 && last_set(UI_SET_CONTRAST) == 95, "contrast 100 -> 95 %%");
+    for (int i = 0; i < 9; i++) key(ui, UI_KEY_LEFT);
+    CHECK(ui_get(ui, UI_SET_CONTRAST) == 0, "contrast stops at 0 %%");
+    for (int i = 0; i < 20; i++) key(ui, UI_KEY_RIGHT);
+    CHECK(ui_get(ui, UI_SET_CONTRAST) == 300, "contrast stops at 300 %%");
     key(ui, UI_KEY_ESC);
     key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
     for (int i = 0; i < 25; i++) key(ui, UI_KEY_DOWN);
     CHECK(ui_get(ui, UI_SET_SATURATION) == 0 && last_set(UI_SET_SATURATION) == 0, "saturation down to 0 %% (black and white)");
-    for (int i = 0; i < 25; i++) key(ui, UI_KEY_UP);
-    CHECK(ui_get(ui, UI_SET_SATURATION) == 200, "saturation up to 200 %%");
+    for (int i = 0; i < 20; i++) key(ui, UI_KEY_RIGHT);
+    CHECK(ui_get(ui, UI_SET_SATURATION) == 400, "saturation up to 400 %%");
     key(ui, UI_KEY_ESC);
     CHECK(ui_get(ui, UI_SET_SATURATION) == 100 && ui_get(ui, UI_SET_CONTRAST) == 100, "ESC restores 100 %%");
-    /* black level: AUTO, 0 IRE, 7.5 IRE; highlights */
-    for (int i = 0; i < 3; i++) key(ui, UI_KEY_DOWN);
+    /* hue all the way round */
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+    for (int i = 0; i < 15; i++) key(ui, UI_KEY_LEFT);
+    CHECK(ui_get(ui, UI_SET_HUE) == -180, "hue down to -180");
+    key(ui, UI_KEY_ESC);
+    /* gamma in hundredths, shown as 1.00 */
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN);
+    {
+        char b[32]; set_label(UI_SET_GAMMA, ui_get(ui, UI_SET_GAMMA), b, sizeof b);
+        CHECK(ui_get(ui, UI_SET_GAMMA) == 95 && !strcmp(b, "0.95"), "gamma 1.00 -> 0.95 (%s)", b);
+        for (int i = 0; i < 20; i++) key(ui, UI_KEY_LEFT);
+        CHECK(ui_get(ui, UI_SET_GAMMA) == 30, "gamma stops at 0.30");
+    }
+    key(ui, UI_KEY_ESC);
+    /* black level: AUTO below -5.0 IRE, then 0.5 IRE steps (2.5 with LEFT / RIGHT) up to 20 IRE */
+    key(ui, UI_KEY_DOWN);
     CHECK(ui->sel[1] == 5 && ui_tabs[1].rows[5].id == UI_SET_BLACK_LEVEL, "on Black level (%d)", ui->sel[1]);
     key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN);
-    CHECK(ui_get(ui, UI_SET_BLACK_LEVEL) == 0 && last_set(UI_SET_BLACK_LEVEL) == 0, "black level: DOWN from AUTO is 0 IRE");
-    key(ui, UI_KEY_DOWN);
-    CHECK(ui_get(ui, UI_SET_BLACK_LEVEL) == 75, "then 7.5 IRE");
-    key(ui, UI_KEY_ESC);
-    CHECK(ui_get(ui, UI_SET_BLACK_LEVEL) == -1, "ESC restores AUTO");
-    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN);
-    CHECK(ui->sel[1] == 6 && ui_get(ui, UI_SET_HIGHLIGHTS) == 2 && last_set(UI_SET_HIGHLIGHTS) == 2, "highlights: DOWN from ROLL OFF is STRONG");
-    key(ui, UI_KEY_ESC);
-    for (int i = 0; i < 6; i++) key(ui, UI_KEY_UP);
-    /* headers are skipped, rows wrap */
-    for (int i = 0; i < 9; i++) key(ui, UI_KEY_DOWN);
-    CHECK(ui->sel[1] == 9, "on Colour (%d)", ui->sel[1]);
-    key(ui, UI_KEY_DOWN);
-    CHECK(ui->sel[1] == 11, "header skipped: on Aspect (%d)", ui->sel[1]);
+    CHECK(ui_get(ui, UI_SET_BLACK_LEVEL) == UI_AUTO, "black level: AUTO is the bottom");
     key(ui, UI_KEY_UP);
-    CHECK(ui->sel[1] == 9, "header skipped going up (%d)", ui->sel[1]);
-    for (int i = 0; i < 9; i++) key(ui, UI_KEY_UP);
+    CHECK(ui_get(ui, UI_SET_BLACK_LEVEL) == -50 && last_set(UI_SET_BLACK_LEVEL) == -50, "UP from AUTO is -5.0 IRE");
+    key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_RIGHT);
+    {
+        char b[32]; set_label(UI_SET_BLACK_LEVEL, ui_get(ui, UI_SET_BLACK_LEVEL), b, sizeof b);
+        CHECK(ui_get(ui, UI_SET_BLACK_LEVEL) == 75 && !strcmp(b, "7.5 IRE"), "then 7.5 IRE (%s)", b);
+    }
+    key(ui, UI_KEY_UP);
+    CHECK(ui_get(ui, UI_SET_BLACK_LEVEL) == 80, "8.0 IRE");
+    key(ui, UI_KEY_ESC);
+    CHECK(ui_get(ui, UI_SET_BLACK_LEVEL) == UI_AUTO, "ESC restores AUTO");
+    /* white level, IRE */
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); key(ui, UI_KEY_RIGHT);
+    CHECK(ui->sel[1] == 6 && ui_get(ui, UI_SET_WHITE_LEVEL) == 110 && last_set(UI_SET_WHITE_LEVEL) == 110, "white level 100 -> 110 IRE");
+    key(ui, UI_KEY_ESC);
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN);
+    CHECK(ui->sel[1] == 7 && ui_get(ui, UI_SET_HIGHLIGHTS) == 2 && last_set(UI_SET_HIGHLIGHTS) == 2, "highlights: DOWN from ROLL OFF is STRONG");
+    key(ui, UI_KEY_ESC);
+    /* white balance: colour temperature and tint, -50 .. +50 */
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); key(ui, UI_KEY_LEFT); key(ui, UI_KEY_OK);
+    CHECK(ui->sel[1] == 8 && ui_get(ui, UI_SET_COLOUR_TEMP) == -10, "colour temp -10");
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); for (int i = 0; i < 8; i++) key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_OK);
+    CHECK(ui->sel[1] == 9 && ui_get(ui, UI_SET_TINT) == 50, "tint stops at +50");
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); key(ui, UI_KEY_UP); key(ui, UI_KEY_OK);
+    CHECK(ui->sel[1] == 10 && ui_get(ui, UI_SET_LEVEL_FIX) == 1 && last_set(UI_SET_LEVEL_FIX) == 1, "level colour fix ON");
+    key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP);
+    {
+        char b[32]; set_label(UI_SET_SHARPNESS, ui_get(ui, UI_SET_SHARPNESS), b, sizeof b);
+        CHECK(ui->sel[1] == 11 && ui_get(ui, UI_SET_SHARPNESS) == 0 && !strcmp(b, "OFF"), "sharpness: UP goes to OFF (%s)", b);
+        for (int i = 0; i < 7; i++) key(ui, UI_KEY_DOWN);
+        set_label(UI_SET_SHARPNESS, ui_get(ui, UI_SET_SHARPNESS), b, sizeof b);
+        CHECK(ui_get(ui, UI_SET_SHARPNESS) == 7 && !strcmp(b, "PEAK 4"), "DOWN goes to PEAK 4 (%s)", b);
+    }
+    key(ui, UI_KEY_ESC);
+    for (int i = 0; i < 11; i++) key(ui, UI_KEY_UP);
+    CHECK(ui->sel[1] == 0, "back on Brightness (%d)", ui->sel[1]);
+    /* headers are skipped, rows wrap */
+    for (int i = 0; i < 13; i++) key(ui, UI_KEY_DOWN);
+    CHECK(ui->sel[1] == 13, "on Colour (%d)", ui->sel[1]);
+    key(ui, UI_KEY_DOWN);
+    CHECK(ui->sel[1] == 15, "header skipped: on Aspect (%d)", ui->sel[1]);
+    key(ui, UI_KEY_UP);
+    CHECK(ui->sel[1] == 13, "header skipped going up (%d)", ui->sel[1]);
+    for (int i = 0; i < 13; i++) key(ui, UI_KEY_UP);
     CHECK(ui->sel[1] == 0, "first row");
     key(ui, UI_KEY_UP);
     CHECK(ui->sel[1] == ui_tabs[1].nrows - 1, "UP wraps to the last row");
     key(ui, UI_KEY_DOWN);
     CHECK(ui->sel[1] == 0, "DOWN wraps to the first row");
     /* aspect: list order 4:3, 16:9, ZOOM; UP = the value drawn above */
-    for (int i = 0; i < 10; i++) key(ui, UI_KEY_DOWN);
+    for (int i = 0; i < 14; i++) key(ui, UI_KEY_DOWN);
     key(ui, UI_KEY_OK);
     key(ui, UI_KEY_UP);
     CHECK(ui_get(ui, UI_SET_ASPECT) == 2, "UP from 4:3 is ZOOM");
@@ -686,19 +761,24 @@ static void test_behaviour(const char *dir)
     CHECK(ui_get(ui, UI_SET_ASPECT) == 1, "DOWN twice is 16:9");
     key(ui, UI_KEY_OK);
     /* presets: slot 2 gets the picture (brightness +5), loading it gives it back, an empty slot says so */
+    /* field display: STEADY OSD (both fields on the same rows), STEADY PICTURE (bob) */
     for (int i = 0; i < 4; i++) key(ui, UI_KEY_DOWN);
+    CHECK(ui_tabs[1].rows[ui->sel[1]].id == UI_SET_FIELD_DISPLAY, "on Field display (%d)", ui->sel[1]);
+    clear_calls();
+    key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+    CHECK(ui_get(ui, UI_SET_FIELD_DISPLAY) == 1 && last_set(UI_SET_FIELD_DISPLAY) == 1, "field display: STEADY PICTURE");
+    key(ui, UI_KEY_DOWN);
     CHECK(ui_tabs[1].rows[ui->sel[1]].id == UI_SET_PIC_SLOT, "header skipped: on Preset slot (%d)", ui->sel[1]);
     key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
     CHECK(ui_get(ui, UI_SET_PIC_SLOT) == 2, "slot 2");
     key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
     CHECK(ui->slots.used[1] && ui->slots.val[1][UI_SET_BRIGHTNESS] == 5 && ui->slots.val[1][UI_SET_SATURATION] == 100 && ui->slot_msg == 1,
           "Save to slot 2");
-    key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP);   /* (to Negative ... Colour) */
-    for (int i = 0; i < 8; i++) key(ui, UI_KEY_UP);
+    for (int i = 0; i < 20; i++) key(ui, UI_KEY_UP);          /* (Save, Preset slot, Field display ... Aspect, Colour ... Brightness) */
     CHECK(ui->sel[1] == 0, "back on Brightness (%d)", ui->sel[1]);
-    key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+    key(ui, UI_KEY_OK); key(ui, UI_KEY_LEFT); key(ui, UI_KEY_LEFT); key(ui, UI_KEY_OK);
     CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == -10, "brightness changed to -10");
-    for (int i = 0; i < 16; i++) key(ui, UI_KEY_DOWN);
+    for (int i = 0; i < 21; i++) key(ui, UI_KEY_DOWN);
     CHECK(ui_tabs[1].rows[ui->sel[1]].id == ACT_SLOT_LOAD && ui_tabs[1].rows[ui->sel[1]].kind == ROW_ACTION, "on Load slot (%d)", ui->sel[1]);
     clear_calls();
     key(ui, UI_KEY_OK);
@@ -708,13 +788,25 @@ static void test_behaviour(const char *dir)
     CHECK(ui_get(ui, UI_SET_PIC_SLOT) == 3, "slot 3");
     key(ui, UI_KEY_DOWN); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
     CHECK(ui->slot_msg == 3 && ui_get(ui, UI_SET_BRIGHTNESS) == 5, "slot 3 is empty: nothing changes");
+    /* the goggle look: the picture rows set to it in one OK (the screen rows left alone) */
+    clear_calls();
+    key(ui, UI_KEY_DOWN);
+    CHECK(ui_tabs[1].rows[ui->sel[1]].kind == ROW_ACTION && ui_tabs[1].rows[ui->sel[1]].id == ACT_GOGGLE, "on Goggle look");
+    key(ui, UI_KEY_OK);
+    CHECK(has_action(UI_ACT_GOGGLE_LOOK) && ui->slot_msg == 4 && ui_get(ui, UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_SATURATION) == 115 &&
+          ui_get(ui, UI_SET_GAMMA) == 95 && ui_get(ui, UI_SET_WHITE_LEVEL) == 110 && ui_get(ui, UI_SET_LEVEL_FIX) == 1 && ui_get(ui, UI_SET_SHARPNESS) == 3 &&
+          ui_get(ui, UI_SET_TINT) == 0 && ui_get(ui, UI_SET_COLOUR_TEMP) == 0 && last_set(UI_SET_SATURATION) == 115 && ui_get(ui, UI_SET_ASPECT) == 1 &&
+          ui_get(ui, UI_SET_FIELD_DISPLAY) == 1,
+          "goggle look set");
     /* reset picture (the slots stay) */
     clear_calls();
     key(ui, UI_KEY_DOWN);
     CHECK(ui_tabs[1].rows[ui->sel[1]].kind == ROW_ACTION && ui_tabs[1].rows[ui->sel[1]].id == ACT_RESET, "on Reset picture");
     key(ui, UI_KEY_OK);
-    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_ASPECT) == 0 && has_action(UI_ACT_RESET_PICTURE) &&
-          last_set(UI_SET_BRIGHTNESS) == 0 && last_set(UI_SET_ASPECT) == 0 && ui->slots.used[1] && ui_get(ui, UI_SET_PIC_SLOT) == 3, "reset picture, slots kept");
+    CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_ASPECT) == 0 && has_action(UI_ACT_RESET_PICTURE) && ui_get(ui, UI_SET_LEVEL_FIX) == 0 &&
+          ui_get(ui, UI_SET_SATURATION) == 100 && ui_get(ui, UI_SET_WHITE_LEVEL) == 100 && ui_get(ui, UI_SET_GAMMA) == 100 &&
+          ui_get(ui, UI_SET_FIELD_DISPLAY) == 0 && last_set(UI_SET_FIELD_DISPLAY) == 0 &&
+          last_set(UI_SET_SATURATION) == 100 && last_set(UI_SET_ASPECT) == 0 && ui->slots.used[1] && ui_get(ui, UI_SET_PIC_SLOT) == 3, "reset picture, slots kept");
     key(ui, UI_KEY_LEFT);
     /* numeric with AUTO: fine tune */
     for (int i = 0; i < 3; i++) key(ui, UI_KEY_DOWN);
@@ -768,7 +860,7 @@ static void test_behaviour(const char *dir)
     CHECK(ui_screen(ui) == UI_SCREEN_MENU && ui->tab == 4, "menu reopens on SYSTEM");
     for (int i = 0; i < 3; i++) key(ui, UI_KEY_LEFT);
     CHECK(ui->tab == 1 && ui->sel[1] == 0, "PICTURE reopens on Brightness, not on Reset picture");
-    key(ui, UI_KEY_OK); key(ui, UI_KEY_UP); key(ui, UI_KEY_UP); key(ui, UI_KEY_OK);
+    key(ui, UI_KEY_OK); key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_OK);
     CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 10, "brightness +10");
     unlink(path);
     adv(ui, 1500);
@@ -780,7 +872,7 @@ static void test_behaviour(const char *dir)
         char buf[4096] = { 0 };
         size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
         if (f) fclose(f);
-        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 3\n") && strstr(buf, "slot2_used: 1\n") &&
+        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 4\n") && strstr(buf, "slot2_used: 1\n") &&
               strstr(buf, "slot2_brightness_levels: 5\n") && !strstr(buf, "slot3_used") && !strstr(buf, "slot1_used") &&
               strstr(buf, "frequency_mhz: 5658\n"), "file content");
     }
@@ -801,7 +893,7 @@ static void test_behaviour(const char *dir)
         ui = ui_new(&ops, NULL, path);
         CHECK(ui_get(ui, UI_SET_FREQ_MHZ) == 5800 && ui_get(ui, UI_SET_ASPECT) == 2 &&
               ui_get(ui, UI_SET_BRIGHTNESS) == 0 && ui_get(ui, UI_SET_CONTRAST) == 100 && ui_get(ui, UI_SET_SATURATION) == 100 &&
-              ui_get(ui, UI_SET_HUE) == 0 && ui_get(ui, UI_SET_BLACK_LEVEL) == -1, "0.1.0 file: picture at the standard decode, the rest kept");
+              ui_get(ui, UI_SET_HUE) == 0 && ui_get(ui, UI_SET_BLACK_LEVEL) == UI_AUTO, "0.1.0 file: picture at the standard decode, the rest kept");
         ui_free(ui);
     }
     /* a settings file of version 2 (the first colour rework): its adjustments converted to this version's units and steps */
@@ -809,9 +901,27 @@ static void test_behaviour(const char *dir)
         FILE *f = fopen(path, "w");
         if (f) { fputs("# AnalogAscention settings\nsettings_version: 2\npic_brightness: 12\npic_contrast: -20\npic_saturation: 15\npic_hue: 7\npicture_mode: 1\nblack_level: 0\n", f); fclose(f); }
         ui = ui_new(&ops, NULL, path);
-        CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 10 && ui_get(ui, UI_SET_CONTRAST) == 80 && ui_get(ui, UI_SET_SATURATION) == 130 &&
-              ui_get(ui, UI_SET_HUE) == 5 && ui_get(ui, UI_SET_BLACK_LEVEL) == 0, "version 2 file converted (%d %d %d %d)", ui_get(ui, UI_SET_BRIGHTNESS),
+        CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == 12 && ui_get(ui, UI_SET_CONTRAST) == 80 && ui_get(ui, UI_SET_SATURATION) == 130 &&
+              ui_get(ui, UI_SET_HUE) == 7 && ui_get(ui, UI_SET_BLACK_LEVEL) == 0, "version 2 file converted (%d %d %d %d)", ui_get(ui, UI_SET_BRIGHTNESS),
               ui_get(ui, UI_SET_CONTRAST), ui_get(ui, UI_SET_SATURATION), ui_get(ui, UI_SET_HUE));
+        ui_free(ui);
+    }
+    /* a settings file of version 3 (0.1.0-beta3): taken over, gamma (-5..+5) and the Black level's AUTO (-1) converted,
+       in the slots too; a version 4 file keeps its numbers as they are */
+    {
+        FILE *f = fopen(path, "w");
+        if (f) { fputs("# AnalogAscention settings\nsettings_version: 3\nbrightness_levels: -25\ncontrast_pct: 140\ngamma: 3\nblack_level: -1\n"
+                       "slot1_used: 1\nslot1_gamma: -5\nslot1_black_level: 75\nslot1_brightness_levels: 30\n", f); fclose(f); }
+        ui = ui_new(&ops, NULL, path);
+        CHECK(ui_get(ui, UI_SET_BRIGHTNESS) == -25 && ui_get(ui, UI_SET_CONTRAST) == 140 && ui_get(ui, UI_SET_GAMMA) == 125 &&
+              ui_get(ui, UI_SET_BLACK_LEVEL) == UI_AUTO && ui->slots.used[0] && ui->slots.val[0][UI_SET_GAMMA] == 70 &&
+              ui->slots.val[0][UI_SET_BLACK_LEVEL] == 75 && ui->slots.val[0][UI_SET_BRIGHTNESS] == 30 && ui->slots.val[0][UI_SET_WHITE_LEVEL] == 100,
+              "version 3 file converted (gamma %d, black %d; slot gamma %d)", ui_get(ui, UI_SET_GAMMA), ui_get(ui, UI_SET_BLACK_LEVEL), ui->slots.val[0][UI_SET_GAMMA]);
+        ui_free(ui);
+        f = fopen(path, "w");
+        if (f) { fputs("# AnalogAscention settings\nsettings_version: 4\ngamma: 140\nblack_level: -5\nwhite_level_ire: 120\n", f); fclose(f); }
+        ui = ui_new(&ops, NULL, path);
+        CHECK(ui_get(ui, UI_SET_GAMMA) == 140 && ui_get(ui, UI_SET_BLACK_LEVEL) == -5 && ui_get(ui, UI_SET_WHITE_LEVEL) == 120, "version 4 file as it is");
         ui_free(ui);
     }
     /* the Hue row: NTSC only (with a PAL picture locked it is hidden) */
@@ -819,9 +929,11 @@ static void test_behaviour(const char *dir)
         ui = fresh(NULL); go_live(ui);
         const ui_row_t *hr = NULL;
         for (int i = 0; i < ui_tabs[1].nrows; i++) if (ui_tabs[1].rows[i].kind == ROW_SET && ui_tabs[1].rows[i].id == UI_SET_HUE) hr = &ui_tabs[1].rows[i];
-        CHECK(hr && ui_row_visible(ui, hr), "Hue row shown with NTSC");
+        const ui_row_t *lr = NULL;
+        for (int i = 0; i < ui_tabs[1].nrows; i++) if (ui_tabs[1].rows[i].kind == ROW_SET && ui_tabs[1].rows[i].id == UI_SET_LEVEL_FIX) lr = &ui_tabs[1].rows[i];
+        CHECK(hr && ui_row_visible(ui, hr) && lr && ui_row_visible(ui, lr), "Hue and Level colour fix rows shown with NTSC");
         st.pal = 1; adv(ui, 200);
-        CHECK(hr && !ui_row_visible(ui, hr), "Hue row hidden with a PAL picture");
+        CHECK(hr && !ui_row_visible(ui, hr) && !ui_row_visible(ui, lr), "Hue and Level colour fix rows hidden with a PAL picture");
         st.pal = 0; adv(ui, 200);
         ui_free(ui);
     }
@@ -1329,13 +1441,39 @@ static void test_followups(void)
     CHECK(ui_screen(ui) == UI_SCREEN_MENU && ui->sel[0] == 0, "reopened menu is back on Band, not Auto search");
     ui_free(ui);
 
+    /* RECEPTION TESTS: Diversity only with a radio image that can switch per line (st.can_diversity); keys, defaults,
+       Fade hold's values in ms, Reception log in the DVR tab before Recording mark */
+    {
+        int has_div = 0, has_weak = 0, has_hold = 0, log_before_mark = 0;
+        for (int i = 0; i < ui_tabs[2].nrows; i++) {
+            has_div |= ui_tabs[2].rows[i].id == UI_SET_DIVERSITY && ui_tabs[2].rows[i].kind == ROW_SET;
+            has_weak |= ui_tabs[2].rows[i].id == UI_SET_WEAK_ASSIST && ui_tabs[2].rows[i].kind == ROW_SET;
+            has_hold |= ui_tabs[2].rows[i].id == UI_SET_FADE_HOLD && ui_tabs[2].rows[i].kind == ROW_SET;
+        }
+        for (int i = 0; i + 1 < ui_tabs[3].nrows; i++)
+            log_before_mark |= ui_tabs[3].rows[i].id == UI_SET_RXLOG && ui_tabs[3].rows[i + 1].id == UI_SET_REC_MARK;
+        CHECK(has_div && has_weak && has_hold && log_before_mark, "reception test rows in SIGNAL, Reception log before Recording mark in DVR");
+        ui = fresh(NULL);
+        CHECK(ui_get(ui, UI_SET_DIVERSITY) == 0 && ui_get(ui, UI_SET_WEAK_ASSIST) == 0 && ui_get(ui, UI_SET_FADE_HOLD) == 0 && ui_get(ui, UI_SET_RXLOG) == 1,
+              "reception tests default: FRAME, assist OFF, hold OFF, log WITH DVR");
+        CHECK(!strcmp(ui_setting_key(UI_SET_DIVERSITY), "diversity") && !strcmp(ui_setting_key(UI_SET_WEAK_ASSIST), "weak_assist") &&
+              !strcmp(ui_setting_key(UI_SET_FADE_HOLD), "fade_hold_ms") && !strcmp(ui_setting_key(UI_SET_RXLOG), "reception_log"), "reception test keys");
+        const ui_row_t dv = { ROW_SET, UI_SET_DIVERSITY, "Diversity", NULL };
+        st.can_diversity = 0; tick(ui);
+        CHECK(!ui_row_visible(ui, &dv), "Diversity hidden without a radio image that can");
+        st.can_diversity = 1; tick(ui);
+        CHECK(ui_row_visible(ui, &dv), "Diversity shown with one");
+        st.can_diversity = 0;
+        ui_free(ui);
+    }
     /* the Antenna row only when the radio can hold an antenna (st.can_force_antenna) */
     ui = fresh(NULL);
     open_menu(ui);
     key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_RIGHT);
     CHECK(ui->tab == 2 && ui_tabs[2].rows[ui->sel[2]].id == UI_SET_GAIN, "Antenna hidden: the SIGNAL tab opens on Gain");
     key(ui, UI_KEY_UP);
-    CHECK(ui_tabs[2].rows[ui->sel[2]].kind == ROW_ACTION, "UP from Gain wraps past the hidden Antenna row");
+    CHECK(ui_tabs[2].rows[ui->sel[2]].id == UI_SET_FADE_HOLD && ui_tabs[2].rows[ui->sel[2]].kind == ROW_SET,
+          "UP from Gain wraps past the hidden Antenna row (to the last row, RECEPTION TESTS > Fade hold)");
     st.can_force_antenna = 1;
     tick(ui);
     key(ui, UI_KEY_DOWN);
@@ -1729,7 +1867,7 @@ int main(int argc, char **argv)
     }
 
     /* another screen size: renders only (16:9.6; the picture is still 4:3 and centred) */
-    static const int odd[] = { 2, 6, 11, 20 };
+    static const int odd[] = { 2, 6, 11, 22 };   /* (12_menu_picture_edit, 21_search_running) */
     for (unsigned i = 0; i < sizeof odd / sizeof odd[0]; i++) {
         ui_t *ui = fresh(NULL);
         scenes[odd[i]].fn(ui);

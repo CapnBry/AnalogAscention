@@ -26,6 +26,9 @@ typedef struct ui ui_t;
 typedef struct { uint32_t *px; int w, h, pitch_px; } ui_surface_t;        /* ARGB8888 premultiplied */
 
 typedef enum { UI_KEY_UP, UI_KEY_DOWN, UI_KEY_LEFT, UI_KEY_RIGHT, UI_KEY_OK, UI_KEY_ESC, UI_KEY_REC } ui_key_t;
+/* OR-ed into ui_key's key: the receiver repeats this key because it is held down (an arrow, after a delay). While a
+ * number is edited, a held UP / DOWN goes over to the row's big step after a few repeats. */
+#define UI_KEY_REPEAT 0x100
 
 /* Value used by settings that have an AUTO choice besides numbers (Fine tune, Gain). */
 #define UI_AUTO (-99)
@@ -42,11 +45,11 @@ enum ui_setting_id {
     UI_SET_FINE_TUNE,       /* UI_AUTO, or -3..+3 MHz                                       AUTO */
     UI_SET_SEARCH_BANDS,    /* 0 all 88 channels, 1 the 48 common ones (bands A B E F R L)   0 */
     UI_SET_STANDARD,        /* 0 auto, 1 NTSC, 2 PAL                                         0 */
-    UI_SET_BRIGHTNESS,      /* -30..+30 output levels, steps of 5                            0 */
-    UI_SET_CONTRAST,        /* 50..150 %, steps of 10                                        100 */
-    UI_SET_SATURATION,      /* 0..200 %, steps of 10 (0 = black and white)                   100 */
-    UI_SET_HUE,             /* -30..+30 degrees, steps of 5; NTSC only (the row hides on PAL) 0 */
-    UI_SET_SHARPNESS,       /* 0 off, 1 low, 2 medium, 3 high                                2 */
+    UI_SET_BRIGHTNESS,      /* -100..+100 output levels, steps of 1 (10 with LEFT / RIGHT)   0 */
+    UI_SET_CONTRAST,        /* 0..300 %, steps of 5 (25)                                     100 */
+    UI_SET_SATURATION,      /* 0..400 %, steps of 5 (25) (0 = black and white)               100 */
+    UI_SET_HUE,             /* -180..+180 degrees, steps of 1 (15); NTSC only (hidden on PAL) 0 */
+    UI_SET_SHARPNESS,       /* 0 off, 1 low, 2 medium, 3 high, 4..7 peaking 1..4             2 */
     UI_SET_NOISE_REDUCTION, /* 0 off, 1 on                                                   1 */
     UI_SET_COLOUR,          /* 0 off (black and white), 1 on                                 1 */
     UI_SET_ASPECT,          /* 0 4:3 with side bars, 1 16:9 stretched, 2 zoom                0 */
@@ -70,10 +73,21 @@ enum ui_setting_id {
     UI_SET_OUT_H,           /* display mode: height, 0 = auto                                0 */
     UI_SET_OUT_MILLIHZ,     /* display mode: refresh rate in mHz (59940 = 59.94 Hz), 0 = auto 0 */
     UI_SET_VSYNC_LOCK,      /* Refresh Sync: 0 off, 1 on (hold the screen's refresh in step with the camera)  0 */
-    UI_SET_BLACK_LEVEL,     /* the camera's black (setup): -1 auto (NTSC 7.5 IRE, PAL 0), 0 = 0 IRE, 75 = 7.5 IRE  -1 */
-    UI_SET_GAMMA,           /* -5..+5: the luma curve's exponent 2^(-g/10) (+ lighter mid-tones)  0 */
+    UI_SET_BLACK_LEVEL,     /* the camera's black (setup): UI_AUTO (NTSC 7.5 IRE, PAL 0), or tenths of IRE
+                               -50..+200, steps of 5 (25)                                    AUTO */
+    UI_SET_GAMMA,           /* 30..300: the gamma in hundredths, out = in^(100/g) (> 100 lighter mid-tones),
+                               steps of 5 (25)                                               100 */
     UI_SET_HIGHLIGHTS,      /* above 100 IRE: 0 cut, 1 rolled off, 2 rolled off more         1 */
     UI_SET_PIC_SLOT,        /* the preset slot the Save / Load rows use: 1..3                1 */
+    UI_SET_WHITE_LEVEL,     /* the signal level that becomes white: 50..150 IRE, steps of 1 (10)  100 */
+    UI_SET_COLOUR_TEMP,     /* -50 warmer (amber) .. +50 cooler (blue): a Cb / Cr offset, steps of 1 (10)  0 */
+    UI_SET_TINT,            /* -50 green .. +50 magenta: a Cb / Cr offset, steps of 1 (10)  0 */
+    UI_SET_LEVEL_FIX,       /* the colour's level table (the receiver's LO notch): 0 off, 1 on  0 */
+    UI_SET_FIELD_DISPLAY,   /* 0 steady OSD (both fields on the same rows), 1 steady picture (bob)  0 */
+    UI_SET_DIVERSITY,       /* how AUTO antenna picks: 0 per frame (6 lines), 1 per frame with the late probe, 2 per line  0 */
+    UI_SET_WEAK_ASSIST,     /* 0 off, 1 auto (acts below ~16 dB C/N)                         0 */
+    UI_SET_FADE_HOLD,       /* last picture through a fade or a lost lock: 0 off, else ms (250, 500, 1000)  0 */
+    UI_SET_RXLOG,           /* reception log: 0 off, 1 with each recording, 2 always          1 */
     UI_SET_COUNT
 };
 
@@ -84,6 +98,8 @@ enum ui_action_id {
     UI_ACT_BACK_TO_HD,
     UI_ACT_RESET_PICTURE,    /* sent after the library has put the PICTURE settings back to their
                                 defaults (each changed one is also reported through ops->setting) */
+    UI_ACT_GOGGLE_LOOK,      /* sent after PRESETS > Goggle look has set the PICTURE settings to that look
+                                (each changed one is also reported through ops->setting) */
     UI_ACT_DIAG_CAPTURE      /* SYSTEM > Diagnostic capture: save a short raw capture and the receiver's state for a
                                 bug report (the row shows only with ui_state_t.can_diag; progress in .diag) */
 };
@@ -144,6 +160,7 @@ typedef struct {                       /* live state from the receiver, passed t
     const char *display_hint;          /* one line shown under the Display row, NULL or "" = none */
     int can_vsync_lock;                /* 1 shows the Refresh Sync row */
     int can_diag;                      /* 1 shows SYSTEM > Diagnostic capture */
+    int can_diversity;                 /* 1 shows SIGNAL > Diversity (a radio image that can switch per line) */
     int diag;                          /* its progress: 0 not asked, 1 capturing, 2 writing to the card, 3 saved, -1 failed */
     const char *diag_msg;              /* with 3: the file's name; with -1: why, a few words; NULL = none */
 } ui_state_t;

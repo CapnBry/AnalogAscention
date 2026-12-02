@@ -15,18 +15,20 @@ On the one unit it was developed on (2026-11-28):
 
 | | State |
 |---|---|
-| NTSC colour picture from a real camera, antenna diversity, line-locked capture | works; signed off by eye against a reference receiver |
+| NTSC colour picture from a real camera, line-locked capture | works; signed off by eye against a reference receiver |
+| Two-antenna diversity (both receive chains) | in testing: up to 0.1.0-beta3 the analog mode received on one antenna; the fix (chain B read correctly) is not yet measured on hardware |
 | Auto search over all 88 channels (7.8 s), channel change (median 0.38 s to a solid lock), free frequency | works |
 | Snow and a NO SIGNAL marker without a signal; no false lock in 10 minutes on an empty channel | works |
 | Menu (channel panel, banner, five tabs), drawn at idle priority so that it costs the picture nothing | works |
 | HDMI at 59.94 Hz for NTSC (tested at 1280x720; the size is now chosen from the screen, row below); tear-free, fields dropped only at the rate difference to the camera (2 of 11 116 in 3 min) | works ("the jumps are gone, image looks great"); the switch to 50 Hz for PAL is tested, a PAL picture is not |
 | Recording and playback: H.264 in MP4, 640 x 480 at 59.94 pictures a second, hardware codec | works (needs the build with Rockchip MPP) |
-| Antenna hold (SIGNAL > Antenna: A / B), NTSC / PAL override (CHANNEL > Standard) | work; at 1 m holding one antenna makes no measurable difference |
+| Antenna hold (SIGNAL > Antenna: A / B) | in testing, together with diversity |
+| NTSC / PAL override (CHANNEL > Standard) | works |
 | SYSTEM > Back to HD, `analogascention-ctl start` / `stop` | work (with an earlier version of the script; the current one is desk-tested, see below) |
 | SIGNAL > Display: LOWEST DELAY | works but opt-in: lower delay, a tear line wanders through the picture |
 | Refresh Sync (holds the HDMI refresh in step with the camera) | **experimental, off, not in the menu** (`AA_VSYNC_LOCK=1` turns it on for a run; `AA_VSYNC_LOCK_MENU=1` shows the menu row). In step in every mode tried on the box (2026-11-28, inside-the-box measurements), but on the one monitor it was looked at with (ASUS VG27AQ5A, which has variable refresh) it makes the picture and the menu flicker |
 | Display mode chosen from the screen (native size at the camera's rate, else 1080p, else 720p), SIGNAL > Resolution / Refresh rate, changes at run time, hot-plug (also a re-plug the kernel missed) | works on the box (2026-11-28, a 1440p monitor and the capture stick): the automatic choice, all 15 modes set from the menu at run time with the 10 s confirm / revert, CPU and dropped blocks the same at 720p and 1440p; re-plugging (slow and fast swaps monitor <-> capture stick both ways, the same screen out and in, the monitor off and on) works. Not tried: a start with no screen connected. 3840x2160 shows every picture a refresh late, so the automatic choice never takes it (the menu still offers it). AUTO stops at 1080p on the VRX Pro: 2560x1440's 241.5 MHz link was unreliable on the tested monitor (2026-11-30; 1440p stays in the menu) |
-| Picture settings (brightness ... negative), aspect, front keys | wired; not recorded as checked on a screen; the keys only through the test hook |
+| Picture settings (brightness ... negative, white balance, level colour fix, field display, Goggle look), aspect, front keys | wired; checked against synthetic colour bars (`make colourtest`), not yet on a screen; the keys only through the test hook |
 | fpvOS image with the package and the menu row (fpvOS's main branch of 2026-11-28) | **booted on the box** (2026-11-28): HD menu up, RADIO > Analog Receiver listed and starting the analog mode, the picture locked; a start at boot through `S75analogascention` (Start-up: REMEMBER) once, analog picture 12.5 s after power. On the image with the fix (the published test image), by the owner: the HD link with his air unit, analog mode from the row and back with the receiver's SYSTEM > Back to HD, a few seconds each way. Not yet on this image: the row's DISARM FIRST / STOP RECORDING FIRST, the start-up mode across a power cut, the missing-image fallback, recording (`packaging/fpvos/BOX-TESTS.md` part B) |
 | Started from that menu row the receiver inherited the menu's real-time scheduling (SCHED_FIFO 10): one damaged picture each second | **fixed** in this version (the receiver and `analogascention-ctl` go back to normal scheduling; the kestrel-gnd row spawns with it); checked on the box with a start as the row makes it (0 glitches in 120 s, 0 dropped fields), and by eye on the image with the fix, started from the real menu row (2026-11-28): no damaged frame |
 | Current `analogascention-ctl`, start-up mode (`S75analogascention`), `install-addon.sh` | the start from the row and one start at boot on the box (above); the rest: 278 checks against a fake fpvOS |
@@ -125,7 +127,7 @@ firmware/build.sh    # the radio image -> firmware/analogascention.img, byte for
 bash packaging/fpvos/desktest.sh ash    # the fpvOS scripts against a fake fpvOS
 ```
 
-The radio image's SHA-256 is `bec5f9a91733e9d144030eecc89690b725dd3d291e8c4304c3a0e774df669b9b`
+The radio image's SHA-256 is `85d221dc28dfba7cbc62aa150d77573420c3ddf8489d43b3dd069302052f200d`
 (`firmware/analogascention.img.sha256`). More in `CONTRIBUTING.md`; how a release is made: `docs/RELEASING.md`.
 
 ## Latency

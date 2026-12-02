@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+- PICTURE: wide ranges - Brightness -100 .. +100, Contrast 0 .. 300 %, Saturation 0 .. 400 %, Hue +-180 degrees, Gamma
+  0.30 .. 3.00 (a real gamma), Black level AUTO or -5.0 .. +20.0 IRE in 0.5 IRE steps, and new rows White level
+  (50 .. 150 IRE), Colour temp and Tint (white balance, -50 .. +50), Level colour fix (the level table against the
+  radio's LO notch, OFF by default until checked on the HDMI capture), Sharpness PEAK 1 .. 4 (up to 1.6x at 2 MHz).
+  All of it a table or per-line constants: with the defaults the output is byte-identical to 0.1.0-beta3.
+- PICTURE > PRESETS > Goggle look: the picture rows set to a look measured against an ImmersionRC rapidFIRE and an
+  RX5808 EVO on a tester's side-by-side recording (docs/COLOUR.md).
+- PICTURE > SCREEN > Field display: STEADY OSD (as before) or STEADY PICTURE (bob: each field at its own height, as
+  goggles show them; a true-interlace camera's picture stays still, the OSD moves by half a row).
+- Keys: while a number is edited LEFT / RIGHT take the row's big step, and a held UP / DOWN goes over to it.
+- Settings file version 4 (version 3's gamma and Black level AUTO converted, in the slots too).
+- Reception tests (research/reception/REPORT.txt; test build 0.1.0-beta4-test1), all OFF by default unless noted:
+  SIGNAL > RECEPTION TESTS > Diversity FRAME (as before) / LAST-LINE PROBE / PER LINE (needs the new radio image,
+  feature level 2: the antenna decided in every line's pause; replays with emulated fading, 15 dB, 3 .. 30 m/s: luma
+  PSNR 27.4 .. 28.0 dB, FRAME 27.6 falling to 22.3, ideal 28.1; untested on a box); Weak signal assist AUTO (below about 16 dB of estimated C/N:
+  softer luma filter, stronger noise filter over time, repair of alias clicks; +1.2 .. +2.1 dB PSNR at 14 .. 9 dB,
+  byte-identical above); Fade hold 0.25 / 0.5 / 1 s (the last picture through a deep fade or a lost lock; on the owner's
+  recorded fade in ls9 at 11 dB: 18.3 -> 23.8 dB). DVR > Reception log WITH DVR (default) / ALWAYS / OFF: a CSV line
+  per field next to each recording (lock, C/N, sync, both antennas' probe levels and fades, losses, options; about
+  0.3-0.45 MB a minute, written by an idle-class thread), read by tools/rxlog_stats.py. Raw recordings and diagnostic
+  captures keep the radio's antenna probe in record word 7 (AA_REC_PROBE=0: as before). Expert switches through
+  /etc/analogascention.env or analogascention.env on the recordings card (AA_ / ARDSP_ names only), e.g.
+  AA_BWCODE=3 (10 MHz radio filter). Radio image sha256 85d221dc... (reproducible). Chain B is now read where it really is (the high half of a 32-bit read of BB+0xe74): every earlier analog image read chain A twice, so the analog mode received on one antenna. Two-antenna diversity is not yet measured on hardware. Withdrawn images: cbc47579... (slow per-line read loop), 92513f2a... (moved the sample buffer, noise band in every mode), e75291cc... (one antenna).
+
 ## 0.1.0-beta3 (2026-11-30, pre-release)
 
 The OSD fix for BetaFPV Air / C03 cameras, confirmed by a tester on his BetaFPV quad with the test build of this

@@ -1,0 +1,104 @@
+AnalogAscention 0.1.0-beta4-test1 - test guide for pilots
+=========================================================
+
+WHAT THIS IS
+A test build of the analog receiver for the Caddx Ascent VRX Pro (fpvOS). It adds new ways of using the box's two
+antennas, help for a weak picture, and a small signal log for every recording. With the settings as they come it
+works like 0.1.0-beta3.
+
+INSTALL
+Flash fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4-test1.img.xz to a microSD card the same way as beta3
+(fpvOS install guide: https://github.com/gehee/fpvOS/blob/main/docs/INSTALL.md), boot, then RADIO > Analog Receiver.
+Check the download first: SHA256SUMS lists its checksum.
+
+SAFETY
+The analog radio software is only loaded into the radio's memory while analog mode runs. Nothing is written to
+the radio or to the box's own memory, and HD mode is not changed. If anything goes wrong, put your old card back.
+Do not switch modes in flight.
+
+WHAT MATTERS MOST TO US, IN THIS ORDER
+1. Range: how far the picture holds, and how it behaves behind obstacles (the antenna tests, sessions 1 to 3).
+2. A weak picture: noise, sparkles, freezes near the edge of range (sessions 4 and 5).
+3. Picture and colour look (session 6, no flying needed).
+
+WHAT TO SEND BACK
+- For every session: the recording (.mp4) and the log with the same name ending in .csv. Both are in the card's
+  recordings folder (DVR). The log is written by itself next to every recording. It notes the settings that were
+  on, so you do not have to write them down.
+- If something looks wrong: SYSTEM > Diagnostic capture right after it happens. Send the .zip it saves.
+- The answers in the reply template at the end (a few words each are fine).
+
+HOW TO USE THE MENU
+In live view press OK, choose MENU, then LEFT / RIGHT for the tabs, UP / DOWN for the rows, OK to change, OK to keep.
+"SIGNAL > RECEPTION TESTS > Diversity" means: tab SIGNAL, section RECEPTION TESTS, row Diversity.
+
+BACK TO NORMAL
+SIGNAL > RECEPTION TESTS: Diversity FRAME, Weak signal assist OFF, Fade hold OFF. PICTURE > Reset picture.
+
+
+TEST SESSIONS
+-------------
+One battery each (3 to 5 minutes). Change only what the session says. Start recording (REC) before take-off and
+stop it after landing: one recording per session.
+
+The route: if you can, fly the same route every time. Fly out in a straight line until the picture starts to break
+up, turn, come back. Then once behind an obstacle (a tree line, a building) and back. Same quad, same VTX power,
+same antennas.
+
+S1  Baseline
+    Set: SIGNAL > RECEPTION TESTS > Diversity FRAME, Weak signal assist OFF, Fade hold OFF.
+    Fly: the route.
+    Note: where the picture starts to break up, and where it is lost.
+
+S2  Antennas switched every line
+    Set: Diversity PER LINE (the rest as in S1).
+    Fly: the same route.
+    Watch for: whether the picture holds further or breaks up less. Also anything new: bands, flicker in the
+    colour, lines that jump. If you see that, go back to FRAME and tell us.
+
+S3  Antennas, the other new way
+    Set: Diversity LAST-LINE PROBE (the rest as in S1).
+    Fly: the same route.
+    Note: better, same or worse than S1 and S2.
+
+S4  Weak-signal help
+    Set: Diversity PER LINE, Weak signal assist AUTO, Fade hold OFF.
+    Fly: the same route, and spend some time at the edge of range.
+    Watch for: less noise and fewer sparkles while the picture is weak. Also smearing or ghosting on movement.
+    A good, strong picture should look exactly as before.
+
+S5  Hold the picture through drop-outs
+    Set: Diversity PER LINE, Weak signal assist AUTO, Fade hold 0.5 s.
+    Fly: the same route, with the obstacle part.
+    Watch for: in a short drop-out the last picture stays on screen, frozen, instead of static. Tell us whether that
+    helps you or bothers you, and whether 0.5 s feels too long or too short.
+
+S6  Picture and colour (on the bench, no flying)
+    Point the camera at something colourful with the flight controller's OSD on screen. Compare, one at a time:
+    - PICTURE > Level colour fix ON and OFF (bright, pinkish areas).
+    - PICTURE > PRESETS > Goggle look (PICTURE > Reset picture undoes it).
+    - PICTURE > SCREEN > Field display STEADY PICTURE and STEADY OSD (which looks steadier to you).
+    Then make one SYSTEM > Diagnostic capture with the OSD on screen, and a short recording.
+
+Words you may see: "C/N" or the "dB" number in the banner is the signal strength against the noise. Above about
+20 dB the picture is clean, below about 10 dB it breaks up.
+
+
+REPLY TEMPLATE (copy, fill in, send with the files)
+---------------------------------------------------
+Hardware
+  Camera:
+  VTX and power (mW):
+  Flight controller / OSD:
+  Antennas on the quad:
+  Antennas on the box (which on A, which on B, if you know):
+  Screen or goggles, and its resolution / refresh rate:
+  Where you flew (open field, trees, buildings):
+Per session (S1 .. S6)
+  S1: range: - (baseline) | worst moment (time in the recording): | anything odd:
+  S2: range better / same / worse than S1: | worst moment: | anything odd:
+  S3: range better / same / worse than S1: | worst moment: | anything odd:
+  S4: weak picture better / same / worse than S2: | worst moment: | anything odd:
+  S5: the frozen picture in drop-outs helps / bothers / no difference: | worst moment: | anything odd:
+  S6: Level colour fix ON or OFF looks better: | Goggle look: | Field display you prefer:
+Files attached (recording + .csv per session, Diagnostic capture .zip files):

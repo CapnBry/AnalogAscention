@@ -7,6 +7,8 @@
 // tracker (ardsp_push_block) in the STANDARD mode with the device calibration off (the level table and the burst-level
 // turn are this receiver's, not in a synthetic signal), and the fields that come out are measured bar by bar against
 // full-range BT.601: luma within 1 level, hue within 1 degree, saturation within 2 %, no colour on the white bar.
+// Then the PICTURE adjustments on the NTSC bars (brightness, contrast, saturation, hue up to 180 degrees, gamma, White
+// level, colour temperature and tint), each against what it is defined to do to the standard values.
 //   colourbars              all cases, exit status 0 when every one passes
 //   colourbars NTSC|PAL DF SETUP [MODE [BLACK]]   one case, bar by bar (MODE 2: LEGACY, for comparison, not checked; BLACK -1, 0, 75)
 #include <math.h>
@@ -20,6 +22,16 @@ static const char *const names[7] = {"white", "yellow", "cyan", "green", "magent
 
 typedef struct { int pal, fields_seen, measured; double y[7], h[7], s[7]; } meas_t;
 static meas_t M; static ardsp_t *gd;
+// the adjustments of a case (neutral: 0, 100, 100, 0, 100, 100, 0, 0) and what they do to the standard bar values:
+// luma t (0..255 from black to 100 IRE) -> ((255 (t kw / 255)^(100 / gamma)) contrast + brightness, colour x
+// saturation contrast kw, turned by the hue, + the Cb / Cr offsets (ardsp.h)
+typedef struct { int bri, con, sat, hue, gam, white, temp, tint; } adj_t;
+static adj_t A = {0, 100, 100, 0, 100, 100, 0, 0};
+static double kw_(double setup) { return (100.0 - setup) / (A.white - setup); }
+static double exp_y(double t, double setup) { return 255 * pow(t * kw_(setup) / 255, 100.0 / A.gam) * A.con / 100 + A.bri; }
+static double off_u(void) { return 0.30 * A.temp + 0.20 * A.tint; }
+static double off_v(void) { return -0.26 * A.temp + 0.25 * A.tint; }
+static double setup_now;
 
 static void on_field(void *u, const uint8_t *luma, int lines, int pal_, double line_us, int parity, uint64_t no) {
     (void)u; (void)line_us; (void)parity; (void)no; (void)pal_;
@@ -33,9 +45,13 @@ static void on_field(void *u, const uint8_t *luma, int lines, int pal_, double l
         double sy = 0, su = 0, sv = 0; int n = 0;
         for (int r = r0; r < r1 && r < lines; r += 2)
             for (int x = x0; x < x1; x += 2) { sy += luma[r * 720 + x]; su += ch[r * 720 + x] - 128.0; sv += ch[r * 720 + x + 1] - 128.0; n++; }
-        sy /= n; su /= n; sv /= n;
+        sy /= n; su = su / n - off_u(); sv = sv / n - off_v();
         const double R = bars[k][0], G = bars[k][1], B = bars[k][2], y = .299 * R + .587 * G + .114 * B;
-        const double ty = 255 * y, tu = 255 * (B - y) / 1.772, tv = 255 * (R - y) / 1.402;
+        const double ty = exp_y(255 * y, pal ? 0 : setup_now), tu0 = 255 * (B - y) / 1.772, tv0 = 255 * (R - y) / 1.402;
+        // (the hue turns the subcarrier's phase: U and V, which Cb and Cr scale differently - the expected Cb, Cr are
+        // the standard ones turned in U, V by the hue, from U towards V)
+        const double hr = A.hue * M_PI / 180, U0 = tu0 * 1.772 * 0.492111, V0 = tv0 * 1.402 * 0.877283;
+        const double tu = (U0 * cos(hr) - V0 * sin(hr)) / (1.772 * 0.492111), tv = (U0 * sin(hr) + V0 * cos(hr)) / (1.402 * 0.877283);
         M.y[k] += sy - ty;
         if (k) { M.h[k] += atan2(sv * tu - su * tv, su * tu + sv * tv) * 180 / M_PI; M.s[k] += hypot(su, sv) / hypot(tu, tv); }
         else M.h[k] += hypot(su, sv);                                  // (white: its chroma, levels)
@@ -57,7 +73,8 @@ static int run(int pal, double dfhz, double setup, int mode, int black, int fiel
     gd = ardsp_new(fs, on_field, NULL, NULL);
     if (!gd) return -1;
     ardsp_set_standard(gd, pal ? 2 : 1);
-    const ardsp_picture_t p = {mode, black, 0, 100, 100, 0, 0, 1};             // (black: the Black level setting, -1 AUTO)
+    const ardsp_picture_t p = {mode, black, A.bri, A.con, A.sat, A.hue, A.gam, 1, A.white, A.temp, A.tint, 0};
+    setup_now = black < 0 ? (pal ? 0 : 7.5) : black / 10.0;             // (black: the Black level setting, -1 AUTO)
     ardsp_set_picture(gd, &p);
     static ardsp_smp_t blk[4096];
     const double frame = half_lines * H / 2, total = fields * frame / 2;
@@ -101,10 +118,12 @@ static int run(int pal, double dfhz, double setup, int mode, int black, int fiel
     ardsp_free(gd); gd = NULL;
     if (!M.measured) { printf("%s, subcarrier %+.0f Hz, setup %.1f: no field measured\n", pal ? "PAL " : "NTSC", dfhz, setup); return -1; }
     int bad = 0; double mh = 0, ms = 0, my = 0;
+    const double ks = A.sat / 100.0 * A.con / 100.0 * kw_(pal ? 0 : setup_now);    // (the colour's expected gain)
     for (int b = 0; b < 7; b++) {
-        const double y = M.y[b] / M.measured, hh = M.h[b] / M.measured, s = M.s[b] / M.measured;
+        const double y = M.y[b] / M.measured, hh = M.h[b] / M.measured, s = M.s[b] / M.measured / ks;
+        const double dh = hh;                                            // (against the turned target)
         if (b == 0) bad += fabs(y) > 1.0 || hh > 1.0;
-        else { bad += fabs(y) > 1.0 || fabs(hh) > 1.0 || fabs(s - 1) > 0.02; mh += hh / 6; ms += s / 6; }
+        else { bad += fabs(y) > 1.0 || fabs(dh) > 1.0 || fabs(s - 1) > 0.02; mh += hh / 6; ms += s / 6; }
         my += y / 7;
         if (verbose) {
             if (!b) printf("  %-8s Y %+5.1f   colour of white %.1f levels\n", names[b], y, hh);
@@ -127,6 +146,19 @@ int main(int argc, char **argv) {
                                                                           {0, 0, 0, 0}, {1, 0, 0, -1}, {1, 200, 0, -1}};
     int fails = 0;
     for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) fails += run(cs[i].pal, cs[i].df, cs[i].setup, 0, cs[i].black, 120, 0) != 0;
-    printf("%d of %d cases failed\n", fails, (int)(sizeof cs / sizeof cs[0]));
+    // the adjustments (NTSC, setup 7.5, the subcarrier 78 Hz off; luma checked after them, colour as gain and turn
+    // against the expected ones, the Cb / Cr offsets taken off first; the bars stay inside 0..255 after each)
+    static const adj_t as[] = {{40, 100, 100, 0, 100, 100, 0, 0}, {-20, 120, 100, 0, 100, 100, 0, 0}, {0, 100, 50, 0, 100, 100, 0, 0},
+                               {0, 100, 130, 0, 100, 100, 0, 0}, {0, 100, 100, 45, 100, 100, 0, 0}, {0, 100, 100, -135, 100, 100, 0, 0},
+                               {0, 100, 100, 180, 100, 100, 0, 0}, {0, 100, 100, 0, 200, 100, 0, 0}, {0, 100, 100, 0, 50, 100, 0, 0},
+                               {0, 100, 100, 0, 100, 130, 0, 0}, {0, 100, 100, 0, 100, 90, 0, 0}, {0, 100, 100, 0, 100, 100, 40, -30},
+                               {0, 100, 100, 0, 100, 100, -50, 50}};
+    const int na = (int)(sizeof as / sizeof as[0]);
+    for (int i = 0; i < na; i++) {
+        A = as[i];
+        printf("  adjust: brightness %+d contrast %d %% saturation %d %% hue %+d gamma %.2f white %d IRE temp %+d tint %+d\n    ", A.bri, A.con, A.sat, A.hue, A.gam / 100.0, A.white, A.temp, A.tint);
+        fails += run(0, 78, 7.5, 0, -1, 120, 0) != 0;
+    }
+    printf("%d of %d cases failed\n", fails, (int)(sizeof cs / sizeof cs[0]) + na);
     return fails != 0;
 }

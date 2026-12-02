@@ -49,9 +49,16 @@ typedef struct {
 void aa_config_default(aa_config_t *c);
 
 /* Connects to the radio (which must already run the analog firmware image), sets it up and starts all threads.
- * 0 = running. */
+ * 0 = running; -1 = it did not start (the radio is let go again; aa_stop() is then not needed, and harmless), or a
+ * run is still on (aa_stop() first). The engine may be started again after aa_stop(), any number of times in one
+ * process: each run starts as in a fresh process (counters, queues, the demodulator, the gain, a search), except the
+ * frequency last tuned to, the antenna choice and the sharpness, which are the application's. */
 int  aa_start(const aa_config_t *cfg, const aa_sink_t *sink);
-void aa_stop(void);                       /* stops the stream and the threads */
+/* Stops the stream and the threads, closes the sample socket, lets the radio go and frees the demodulator. Returns
+ * once all of the engine's threads have ended; any number of calls (also without a run) are fine. Not to be called
+ * from the engine's callbacks; the application's own calls into the engine end before it. Until the next aa_start()
+ * the setters do nothing and the status reads zeros. */
+void aa_stop(void);
 int  aa_running(void);
 void aa_request_stop(void);               /* from a signal handler: makes aa_running() 0 */
 
@@ -65,18 +72,37 @@ void aa_set_gain(int gain);               /* -1 = automatic */
  * the choice is kept and sent once one does). */
 void aa_set_antenna(int mode);
 int  aa_can_force_antenna(void);          /* 1 = the loaded radio image can hold one chain (stream mode 27) */
+/* How antenna diversity (aa_set_antenna(0)) decides: 0 = per frame of 6 lines, the radio's probe of both chains in the
+ * frame's first line pause choosing the next frame (as before); 1 = per frame, the probe in the frame's last line pause
+ * (the decision 1 line old instead of 6); 2 = per line, a probe and a switch in every line's pause (in the horizontal
+ * blanking). Needs a radio image of feature level 2 (aa_can_diversity_scheme()); kept and sent once one runs. */
+void aa_set_diversity(int scheme);
+int  aa_can_diversity_scheme(void);
+/* Weak-signal assist: 0 = off, 1 = AUTO (acts only below about 16 dB of estimated C/N: a softer luma filter, a stronger
+ * noise filter over time, the repair of alias clicks; above it the picture is exactly as without). Fade hold: 0 = off,
+ * else the longest time in ms that a fade (carrier 10 dB below its running level) or a lost lock shows the last picture
+ * instead of noise / snow. Both cost no delay. */
+void aa_set_weak_assist(int mode);
+void aa_set_fade_hold(int ms);
+/* Reception log: one CSV line per field (lock, C/N, sync, both antennas' levels, losses, options) into `path`, written
+ * by a thread in the idle class (tools/rxlog_stats.py reads it). `note` goes into its header. 0 = started. */
+int  aa_rxlog_start(const char *path, const char *note);
+void aa_rxlog_stop(void);
+int  aa_rxlog_active(void);
+void aa_rxlog_display(uint64_t dropped, uint64_t repeated);   /* the display's counters, for the log (any thread) */
 
 /* Picture settings that live in the demodulator. */
-void aa_set_sharpness(int level);         /* 0 soft .. 3 crisp (2) */
+void aa_set_sharpness(int level);         /* 0 soft .. 3 flat .. 7 strong peaking (2) */
 void aa_set_noise_reduction(int on);
 void aa_set_colour(int on);
-/* The picture (docs/COLOUR.md; the fields as ardsp_picture_t in ardsp.h): mode 0 = STANDARD (decoded by the TV
- * standard: black from the back porch plus the setup, white from the sync height, colour against the line's own burst),
- * 2 = LEGACY (0.1.0's look; for comparing old recordings, not in the menu); setup -1 = by the standard (NTSC 7.5 IRE,
- * PAL 0) or tenths of IRE; brightness -30..30 levels; contrast 50..150 %; saturation 0..200 %; hue -30..30 degrees
- * (NTSC); gamma -5..5; highlights 0 cut at 100 IRE, 1 rolled off (default), 2 rolled off more. All of it in the
- * decoder at no cost per pixel, so recordings get it too. */
-typedef struct { int mode, setup, brightness, contrast, saturation, hue, gamma, highlights; } aa_picture_t;
+/* The picture (docs/COLOUR.md; the fields and their ranges as ardsp_picture_t in ardsp.h): mode 0 = STANDARD (decoded
+ * by the TV standard: black from the back porch plus the setup, white from the sync height, colour against the line's
+ * own burst), 2 = LEGACY (0.1.0's look; for comparing old recordings, not in the menu); setup -1 = by the standard
+ * (NTSC 7.5 IRE, PAL 0) or tenths of IRE -100..200; brightness -100..100 levels; contrast 0..300 %; saturation
+ * 0..400 %; hue -180..180 degrees (NTSC); gamma 30..300 (hundredths; 100 = none); highlights 0 cut at 100 IRE, 1 rolled
+ * off (default), 2 rolled off more; white 50..150 IRE (100); temp, tint -50..50 (0); levelfix 0 / 1 (0). All of it in
+ * the decoder (a table and per-line constants), so recordings get it too. */
+typedef struct { int mode, setup, brightness, contrast, saturation, hue, gamma, highlights, white, temp, tint, levelfix; } aa_picture_t;
 void aa_set_picture(const aa_picture_t *p);
 /* The colour decoder's view of the signal: subcarrier against the receiver's clock (Hz), the burst amplitude against
  * half the sync height in the colour path (1.0 = flat chain, standard burst), burst lock, black level in use (IRE). */
@@ -95,6 +121,9 @@ typedef struct {
     double clip_pct;
     int gain;                 /* current radio gain value */
     uint64_t frames, frames_lost, blocks_dropped, lock_losses, fields;
+    int weak_active;          /* the weak-signal assist is acting now */
+    uint64_t held_frames;     /* stream frames the fade hold has held so far */
+    double lines_b_pct;       /* share of stream lines from antenna B since the start */
 } aa_status_t;
 void aa_get_status(aa_status_t *st);
 

@@ -32,6 +32,7 @@ int  dvr_rec_start(int mbit, int pal) { (void)mbit; (void)pal; return -1; }
 void dvr_rec_stop(void) {}
 int  dvr_rec_active(void) { return 0; }
 int  dvr_rec_seconds(void) { return 0; }
+void dvr_rec_path(char *buf, size_t n) { if (n) buf[0] = 0; }
 void dvr_rec_view(int mirror, int flip) { (void)mirror; (void)flip; }
 void dvr_rec_field(const uint8_t *l, int lp, const uint8_t *c, int cp, int rows) { (void)l; (void)lp; (void)c; (void)cp; (void)rows; }
 int  dvr_list(dvr_file_t *out, int max) { (void)out; (void)max; return 0; }
@@ -233,6 +234,7 @@ static uint64_t mp4_closed_length(const char *path, long *at) {
 
 // ---- the files ---------------------------------------------------------------------------------------------------
 static char rec_name[64];                                              // the file being written (not listed)
+void dvr_rec_path(char *buf, size_t n) { if (n) { if (rec_name[0]) snprintf(buf, n, "%s/%s", g_dir, rec_name); else buf[0] = 0; } }
 static int is_ours(const char *n) { const size_t l = strlen(n); return !strncmp(n, PREFIX, strlen(PREFIX)) && l > 4 && !strcmp(n + l - 4, ".mp4"); }
 static int newest_first(const void *a, const void *b) {
     const dvr_file_t *x = a, *y = b;
@@ -282,6 +284,7 @@ int dvr_delete(const char *name) {
     if (!is_ours(name) || strchr(name, '/') || !strcmp(name, rec_name)) return -1;
     char p[320]; snprintf(p, sizeof p, "%s/%s", g_dir, name);
     const int r = unlink(p); g_gen++;
+    { const size_t l = strlen(p); if (l > 4) { strcpy(p + l - 4, ".csv"); (void)unlink(p); } }   // (its reception log, if any)
     return r;
 }
 

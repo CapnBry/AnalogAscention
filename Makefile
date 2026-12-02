@@ -13,7 +13,7 @@ VERSION := $(shell cat VERSION)
 CFLAGS  ?= -O3 -ffast-math -mcpu=cortex-a55 -Wall
 DEFS    := -DAA_VERSION=\"$(VERSION)\"
 
-ENGINE  := engine/aa_engine.c engine/ardsp.c engine/arlink.c engine/aa_latdbg.c
+ENGINE  := engine/aa_engine.c engine/ardsp.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c
 UI      := ui/ui.c ui/ui_draw.c ui/osd.c ui/settings.c ui/chan.c ui/stbtt_impl.c
 APP     := app/main.c app/drmout.c app/modepick.c app/vlock.c app/dvr.c app/audio.c app/boards/$(BOARD).c
 
@@ -31,7 +31,7 @@ endif
 
 all: build/analogascention
 
-build/analogascention: $(APP) $(ENGINE) $(UI) app/dvr.h app/audio.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/vlock.h VERSION
+build/analogascention: $(APP) $(ENGINE) $(UI) app/dvr.h app/audio.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/vlock.h VERSION
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(DEFS) -pthread -o $@ $(APP) $(ENGINE) $(UI) $(LINK) -lm
 
@@ -47,12 +47,14 @@ build/rxfile: engine/rxfile.c engine/ardsp.c engine/ardsp.h engine/aa_latdbg.c e
 test:
 	bash ui/build.sh build/ui-out
 
-# the application's own tests on this machine: the mode choice (app/modepick.c) against screens' mode lists, and the
-# display lock (app/vlock.c) against a model of the display in each mode (pull-in, steady-state error, faults)
+# the application's own tests on this machine: the mode choice (app/modepick.c) against screens' mode lists, the
+# display lock (app/vlock.c) against a model of the display in each mode (pull-in, steady-state error, faults), and
+# the engine started and stopped again and again (engine/tests/restart_test.c; REC=raw recording for real pictures)
 apptest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -o build/modepick_test app/tests/modepick_test.c app/modepick.c -lm && build/modepick_test
 	$(HOSTCC) -O2 -Wall -Wextra -o build/vlock_sim app/tests/vlock_sim.c -lm && build/vlock_sim
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/restart_test engine/tests/restart_test.c engine/ardsp.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/restart_test $(REC) 2>build/restart_test.log
 
 # the colour decoder against the standard: synthetic 75 % colour bars (NTSC with and without setup, PAL; the camera's
 # subcarrier off by up to 300 Hz) through the tracker, measured against full-range BT.601 (engine/tests/colourbars.c)
@@ -60,7 +62,12 @@ colourtest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -o build/colourbars engine/tests/colourbars.c engine/ardsp.c engine/aa_latdbg.c -lm && build/colourbars
 
+# the reception log (engine/aa_rxlog.c) against 10 s of synthetic frames and fields; then tools/rxlog_stats.py reads it
+rxlogtest:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -pthread -o build/rxlog_test engine/tests/rxlog_test.c engine/aa_rxlog.c -lm && build/rxlog_test build/rxlog_test.csv && python3 -I tools/rxlog_stats.py build/rxlog_test.csv
+
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest clean
+.PHONY: all splice tools test apptest colourtest rxlogtest clean

@@ -22,14 +22,18 @@ static const ui_row_t rows_channel[] = {
 };
 
 static const ui_row_t rows_picture[] = {
-    { ROW_SET,    UI_SET_BRIGHTNESS,      "Brightness",      "Lifts or lowers the whole picture, 5 levels a step; 0 is the camera's own." },
+    { ROW_SET,    UI_SET_BRIGHTNESS,      "Brightness",      "Lifts or lowers the picture; 0 is the camera's own. LEFT / RIGHT or a held key: 10 a step." },
     { ROW_SET,    UI_SET_CONTRAST,        "Contrast",        "Stretches or squeezes dark to light, and the colour with it; 100 % is the camera's own." },
     { ROW_SET,    UI_SET_SATURATION,      "Saturation",      "How strong the colours are: 100 % is what the camera sends, 0 % is black and white." },
-    { ROW_SET,    UI_SET_HUE,             "Hue",             "Turns all colours: + towards green, - towards magenta; 0 follows the colour burst." },
-    { ROW_SET,    UI_SET_GAMMA,           "Gamma",           "Lighter (+) or darker (-) mid-tones; black and white stay where they are." },
-    { ROW_SET,    UI_SET_BLACK_LEVEL,     "Black level",     "The camera's black: AUTO is 7.5 IRE on NTSC, 0 on PAL. 0 IRE if shadows look crushed." },
+    { ROW_SET,    UI_SET_HUE,             "Hue",             "Turns all colours, all the way round; 0 follows the colour burst." },
+    { ROW_SET,    UI_SET_GAMMA,           "Gamma",           "Above 1.00 lighter mid-tones, below darker; black and white stay where they are." },
+    { ROW_SET,    UI_SET_BLACK_LEVEL,     "Black level",     "The camera's black: AUTO is 7.5 IRE on NTSC, 0 on PAL. Lower it if shadows look crushed." },
+    { ROW_SET,    UI_SET_WHITE_LEVEL,     "White level",     "The level shown as white, 100 IRE by the standard. Higher if bright parts blow out." },
     { ROW_SET,    UI_SET_HIGHLIGHTS,      "Highlights",      "Above white: ROLL OFF keeps detail in bright parts and OSD text, CUT AT 100 clips them." },
-    { ROW_SET,    UI_SET_SHARPNESS,       "Sharpness",       "Sharpens edges; the higher settings also show more noise." },
+    { ROW_SET,    UI_SET_COLOUR_TEMP,     "Colour temp",     "White balance: - warmer (amber), + cooler (blue)." },
+    { ROW_SET,    UI_SET_TINT,            "Tint",            "White balance: - greener, + more magenta." },
+    { ROW_SET,    UI_SET_LEVEL_FIX,       "Level colour fix", "ON corrects the colour shift the radio gives bright parts (pink walls). NTSC only." },
+    { ROW_SET,    UI_SET_SHARPNESS,       "Sharpness",       "Sharpens edges; PEAK 1 to 4 boost them further and show more noise." },
     { ROW_SET,    UI_SET_NOISE_REDUCTION, "Noise reduction", "Smooths the grain of a weak picture at the cost of some detail." },
     { ROW_SET,    UI_SET_COLOUR,          "Colour",          "OFF shows black and white, which can look cleaner on a weak signal." },
     { ROW_HEADER, 0,                      "SCREEN",          NULL },
@@ -37,10 +41,12 @@ static const ui_row_t rows_picture[] = {
     { ROW_SET,    UI_SET_MIRROR,          "Mirror",          "Swaps left and right, for a camera that is mounted mirrored." },
     { ROW_SET,    UI_SET_FLIP,            "Flip",            "Turns the picture upside down." },
     { ROW_SET,    UI_SET_NEGATIVE,        "Negative",        "Swaps light and dark." },
+    { ROW_SET,    UI_SET_FIELD_DISPLAY,   "Field display",   "STEADY PICTURE places the fields as goggles do: an interlaced camera's picture stays still, the OSD moves." },
     { ROW_HEADER, 0,                      "PRESETS",         NULL },
     { ROW_SET,    UI_SET_PIC_SLOT,        "Preset slot",     "Which of the three presets Save and Load use." },
     { ROW_ACTION, ACT_SLOT_SAVE,          "Save to slot",    "Keeps brightness ... colour above in the chosen slot, for this camera or this light." },
     { ROW_ACTION, ACT_SLOT_LOAD,          "Load slot",       "Sets brightness ... colour above from the chosen slot." },
+    { ROW_ACTION, ACT_GOGGLE,             "Goggle look",     "Sets the rows above to a goggle-like look: colour fix on, richer colour, crisper." },
     { ROW_ACTION, ACT_RESET,              "Reset picture",   "Puts every setting on this tab back to its starting value; the slots stay." },
 };
 
@@ -57,6 +63,10 @@ static const ui_row_t rows_signal[] = {
     { ROW_RATE,   UI_SET_OUT_MILLIHZ, "Refresh rate", "Frames per second sent to the screen; AUTO follows the camera. Undone after 10 s unless you press OK." },
     { ROW_SET,    UI_SET_VSYNC_LOCK, "Refresh Sync",  "Keeps the screen in step with the camera for a steady, lower delay. Turn it off if the screen flickers." },
     { ROW_ACTION, ACT_DETAILS,      "Signal details", "Shows the signal level, the lock, how much each antenna is used, and the drops." },
+    { ROW_HEADER, 0,                "RECEPTION TESTS", NULL },
+    { ROW_SET,    UI_SET_DIVERSITY, "Diversity",      "Test: how AUTO picks. FRAME as before, LAST-LINE PROBE decides later, PER LINE every line." },
+    { ROW_SET,    UI_SET_WEAK_ASSIST, "Weak signal assist", "Test: AUTO smooths noise and sparkles on a weak signal; a strong picture is unchanged." },
+    { ROW_SET,    UI_SET_FADE_HOLD, "Fade hold",      "Test: keeps the last picture through a short fade instead of noise or static." },
 };
 
 static const ui_row_t rows_dvr[] = {
@@ -66,6 +76,7 @@ static const ui_row_t rows_dvr[] = {
     { ROW_INFO,   INFO_FORMAT,           "Format",              "Recordings are H.264 video in MP4 files." },
     { ROW_SET,    UI_SET_DVR_ON_LOSS,    "When signal is lost", "KEEP goes on recording the static; PAUSE waits until the picture comes back." },
     { ROW_INFO,   INFO_SPACE,            "Space left",          "Free space on the memory card." },
+    { ROW_SET,    UI_SET_RXLOG,          "Reception log",       "Writes a small signal log (.csv) next to each recording, or always, for test reports." },
     { ROW_SET,    UI_SET_REC_MARK,       "Recording mark",      "ON shows REC and the time in a corner of the picture while recording; OFF keeps it clean." },
 };
 
@@ -94,8 +105,10 @@ int ui_row_visible(const ui_t *ui, const ui_row_t *r)
 {
     if (r->kind == ROW_ACTION && r->id == ACT_RECORDINGS) return ui->ops.rec_count && ui->ops.rec_info;
     if (r->kind == ROW_SET && r->id == UI_SET_ANTENNA) return ui->st.can_force_antenna;  /* needs radio support */
+    if (r->kind == ROW_SET && r->id == UI_SET_DIVERSITY) return ui->st.can_diversity;
     if (r->kind == ROW_SET && r->id == UI_SET_VSYNC_LOCK) return ui->st.can_vsync_lock;
-    if (r->kind == ROW_SET && r->id == UI_SET_HUE) return !(ui->st.pal && ui->st.locked);   /* PAL: no hue (phase errors cancel) */
+    if (r->kind == ROW_SET && (r->id == UI_SET_HUE || r->id == UI_SET_LEVEL_FIX))
+        return !(ui->st.pal && ui->st.locked);          /* PAL: no hue (phase errors cancel), no level table (NTSC's) */
     if (r->kind == ROW_ACTION && r->id == ACT_DIAG) return ui->st.can_diag;
     if (r->kind == ROW_RES || r->kind == ROW_RATE || (r->kind == ROW_HEADER && r->id == HDR_OUTPUT))
         return ui->ops.out_modes && ui->ops.out_apply;
@@ -110,7 +123,8 @@ static void menu_safe_rows(ui_t *ui)
 {
     for (int t = 0; t < UI_NTABS; t++) {
         const ui_row_t *r = &ui_tabs[t].rows[ui->sel[t]];
-        if (r->kind == ROW_ACTION && (r->id == ACT_SEARCH || r->id == ACT_RESET || r->id == ACT_SLOT_SAVE || r->id == ACT_SLOT_LOAD)) ui->sel[t] = 0;
+        if (r->kind == ROW_ACTION && (r->id == ACT_SEARCH || r->id == ACT_RESET || r->id == ACT_SLOT_SAVE || r->id == ACT_SLOT_LOAD ||
+                                      r->id == ACT_GOGGLE)) ui->sel[t] = 0;
     }
 }
 
@@ -470,7 +484,7 @@ static void edit_step(ui_t *ui, const ui_row_t *r, int up, int big)
     int b, c;
     switch (r->kind) {
     case ROW_SET:
-        set_value(ui, r->id, set_step(r->id, ui->val[r->id], up));
+        set_value(ui, r->id, set_step_n(r->id, ui->val[r->id], up, big));
         break;
     case ROW_BAND:
         chan_rows_state(ui, &b, &c);
@@ -551,6 +565,31 @@ static void reset_picture(ui_t *ui)
     for (int i = 0; i < UI_SET_COUNT; i++)
         if (ui_setdesc[i].picture) set_value(ui, i, ui_setdesc[i].def);
     action(ui, UI_ACT_RESET_PICTURE);
+}
+
+/* PRESETS > Goggle look: the picture rows set to a look measured against two goggle receivers (an ImmersionRC
+ * rapidFIRE and an RX5808 EVO) on a tester's side-by-side recording of the same transmitter (2026-11-30): the level
+ * colour fix (the largest difference there: pink bright walls), colour 115 %, sharpness HIGH (their edges 270 - 290
+ * ns against 330), the White level at 110 IRE (their bright parts did not blow out) and gamma 0.95 (their mid-tones a
+ * little darker). The rest at the standard; the screen rows are left alone. Reset picture goes back. */
+static const struct { int id, v; } goggle_look[] = {
+    { UI_SET_BRIGHTNESS, 0 }, { UI_SET_CONTRAST, 100 }, { UI_SET_SATURATION, 115 }, { UI_SET_HUE, 0 }, { UI_SET_GAMMA, 95 },
+    { UI_SET_BLACK_LEVEL, UI_AUTO }, { UI_SET_WHITE_LEVEL, 110 }, { UI_SET_HIGHLIGHTS, 1 }, { UI_SET_COLOUR_TEMP, 0 },
+    { UI_SET_TINT, 0 }, { UI_SET_LEVEL_FIX, 1 }, { UI_SET_SHARPNESS, 3 }, { UI_SET_NOISE_REDUCTION, 1 }, { UI_SET_COLOUR, 1 },
+};
+static void goggle_set(ui_t *ui)
+{
+    for (unsigned m = 0; m < sizeof goggle_look / sizeof goggle_look[0]; m++)
+        if (ui->val[goggle_look[m].id] != goggle_look[m].v) set_value(ui, goggle_look[m].id, goggle_look[m].v);
+    action(ui, UI_ACT_GOGGLE_LOOK);
+    slot_msg(ui, 4);
+}
+
+/* an edit key: 1 when it has been held for a while (KEY_FAST_AFTER repeats in a row; a new press starts again) */
+static int key_held(ui_t *ui)
+{
+    ui->key_run = ui->key_rep ? ui->key_run + 1 : 0;
+    return ui->key_run > KEY_FAST_AFTER;
 }
 
 /* ------------------------------------------------------------------ display modes */
@@ -755,11 +794,14 @@ static void key_menu(ui_t *ui, ui_key_t key)
         return;
     }
     if (ui->editing) {
+        /* UP / DOWN one step, LEFT / RIGHT the row's big step (Frequency: 10 MHz; numbers: e.g. 10 levels); a held UP
+           or DOWN takes the big step too after a few repeats */
+        const int held = key_held(ui);
         switch (key) {
-        case UI_KEY_UP:    edit_step(ui, r, 1, 0); break;
-        case UI_KEY_DOWN:  edit_step(ui, r, 0, 0); break;
-        case UI_KEY_RIGHT: if (r->kind == ROW_FREQ) edit_step(ui, r, 1, 1); break;
-        case UI_KEY_LEFT:  if (r->kind == ROW_FREQ) edit_step(ui, r, 0, 1); break;
+        case UI_KEY_UP:    edit_step(ui, r, 1, held); break;
+        case UI_KEY_DOWN:  edit_step(ui, r, 0, held); break;
+        case UI_KEY_RIGHT: if (r->kind == ROW_FREQ || r->kind == ROW_SET) edit_step(ui, r, 1, 1); break;
+        case UI_KEY_LEFT:  if (r->kind == ROW_FREQ || r->kind == ROW_SET) edit_step(ui, r, 0, 1); break;
         case UI_KEY_OK:
             if (r->kind == ROW_RES || r->kind == ROW_RATE) out_commit(ui);
             else ui->editing = 0;
@@ -801,6 +843,7 @@ static void key_menu(ui_t *ui, ui_key_t key)
             case ACT_RESET:  reset_picture(ui); break;
             case ACT_SLOT_SAVE: slot_save(ui); break;
             case ACT_SLOT_LOAD: slot_load(ui); break;
+            case ACT_GOGGLE: goggle_set(ui); break;
             case ACT_RECORD: rec_toggle(ui); break;
             case ACT_DETAILS: ui->details = !ui->details; break;
             case ACT_RECORDINGS: rec_open(ui); break;
@@ -1007,6 +1050,8 @@ static void key_player(ui_t *ui, ui_key_t key)
 
 void ui_key(ui_t *ui, ui_key_t key, unsigned now_ms)
 {
+    ui->key_rep = ((int)key & UI_KEY_REPEAT) != 0;
+    key = (ui_key_t)((int)key & ~UI_KEY_REPEAT);
     clock_now(ui, now_ms);
     if (ui->state == ST_START) ui->state = ST_LIVE;     /* any key ends the start screen */
     switch (ui->state) {

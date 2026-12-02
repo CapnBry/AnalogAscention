@@ -561,6 +561,7 @@ static void row_value(dc_t *c, const ui_row_t *r, char *buf, int n, uint32_t *co
             else if (v->slot_msg == 3) { snprintf(buf, (size_t)n, "SLOT %d IS EMPTY", ui->val[UI_SET_PIC_SLOT]); *col = C_WARN; }
             else snprintf(buf, (size_t)n, "OK: LOAD");
             break;
+        case ACT_GOGGLE: if (v->slot_msg == 4) { snprintf(buf, (size_t)n, "SET"); *col = C_DATA; } else snprintf(buf, (size_t)n, "OK: SET"); break;
         case ACT_RECORD: snprintf(buf, (size_t)n, v->rec ? "OK: STOP" : "OK: START"); break;
         case ACT_DETAILS: snprintf(buf, (size_t)n, ui->details ? "OK: HIDE" : "OK: SHOW"); break;
         case ACT_RECORDINGS:

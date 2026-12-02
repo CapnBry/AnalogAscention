@@ -47,7 +47,13 @@ static volatile int plane_vis;                     // rows of the source rectang
 static volatile int plane_w = AA_COLS;            // width of the source rectangle on screen (a recording: 640)
 static volatile int playing;                       // a recording is on screen: the live fields are not drawn
 static volatile int menu_invert, menu_lowlat;
-static volatile int parity_flip, bob_off = 1, pic_mirror, pic_flip;      // mirror: left-right, flip: upside down (menu)
+static volatile int parity_flip, pic_mirror, pic_flip;                  // mirror: left-right, flip: upside down (menu)
+// Field display (PICTURE > Field display): 0 = both fields on the same rows (an OSD written on the same lines of
+// both fields stays still; a true-interlace camera's picture moves by half a row from field to field), 1 = each
+// field at its own height (bob, as a CRT or a goggle shows them: the camera's picture stays still, such an OSD moves
+// by half a row). Also the debug hook "bob" (present = 1).
+static volatile int menu_bob, field_bob;
+static volatile int last_field_odd;                // the line count of the last field was odd (the lower field)
 static volatile int dvr_pause_on_loss, sig_locked = 1;                   // DVR setting "when signal is lost: pause"
 static volatile int field_pal;                     // the standard of the fields coming in (without a lock: NTSC snow,
                                                    // while the status may still say PAL from the last lock)
@@ -194,6 +200,7 @@ static void vl_tick(uint32_t seq, int64_t v0) {
 }
 // the camera's field rate for choosing a mode: as measured while a picture is locked (within 0.3 % of the standard's),
 // else the standard's (59.94 / 50 Hz)
+static volatile int rxlog_mode = 1;               // SIGNAL tests > Reception log: 0 off, 1 with recordings, 2 always (rxlog_poll)
 static volatile int engine_up;                     // aa_start() has run (aa_get_status() needs the engine)
 static int cam_mhz(void) {
     const int nom = field_pal ? 50000 : 59940;
@@ -509,14 +516,29 @@ static void *lat_vblthread(void *arg) {
     return NULL;
 }
 
-// one picture row into an NV12 buffer as the settings want it (mirror, negative); s2: the row a quarter line towards
-// the other field (bob), or NULL
-static void put_luma_row(uint8_t *d, const uint8_t *s, const uint8_t *s2, int mir) {
+// one picture row into an NV12 buffer as the settings want it (mirror, negative); s2: the row above it in the field
+// (bob), or NULL, and w its share in quarters (the row moves down by w / 4)
+static void put_luma_row(uint8_t *d, const uint8_t *s, const uint8_t *s2, int w, int mir) {
+    if (s2) {                                     // (bob: blended with the row above, in the same pass as the copy)
+        uint8_t t[AA_COLS];
+        const int w0 = 4 - w;
+        for (int xx = 0; xx < AA_COLS; xx++) t[xx] = (uint8_t)((w0 * s[xx] + w * s2[xx] + 2) >> 2);
+        put_luma_row(d, t, NULL, 0, mir);
+        return;
+    }
     if (mir) { if (!invert) for (int xx = 0; xx < AA_COLS; xx++) d[xx] = s[AA_COLS - 1 - xx]; else for (int xx = 0; xx < AA_COLS; xx++) d[xx] = 255 - s[AA_COLS - 1 - xx]; }
-    else if (!s2) { if (!invert) memcpy(d, s, AA_COLS); else for (int xx = 0; xx < AA_COLS; xx++) d[xx] = 255 - s[xx]; }
-    else if (!invert) for (int xx = 0; xx < AA_COLS; xx++) d[xx] = (uint8_t)((3 * s[xx] + s2[xx] + 2) >> 2);
-    else for (int xx = 0; xx < AA_COLS; xx++) d[xx] = (uint8_t)(255 - ((3 * s[xx] + s2[xx] + 2) >> 2));
+    else if (!invert) memcpy(d, s, AA_COLS); else for (int xx = 0; xx < AA_COLS; xx++) d[xx] = 255 - s[xx];
 }
+// Bob (Field display: STEADY PICTURE): where a field's rows go. A field's lines lie half a row below or above the other
+// field's lines of the same number; which one is lower follows from its line count: the field with the odd count
+// (NTSC 263, PAL 313) is the lower one (measured: a synthetic NTSC and PAL signal whose picture is the beam's own
+// height, through the decoder - the odd field 0.50 rows lower in both - and the camera of the recordings ls8 / ls9 /
+// ls12, whose fields lie only 0.1 row apart, in the same direction). Each row is made from itself and the row above
+// it (which is there already when the rows are drawn as they come, LOWEST DELAY), which moves the picture down: the
+// odd field's by three quarters of a row (1 : 3), the even field's by a quarter (3 : 1) - the odd field half a row
+// below the even one, both blurred alike. (The same direction as the earlier debug hook "bob", which moved the odd
+// field down and the even one up a quarter row each, with the row below - not there yet in LOWEST DELAY.)
+static int bob_w(int odd) { return odd ? 3 : 1; }
 static void put_chroma_row(uint8_t *d, const uint8_t *cs, int mir) {
     if (!mir) memcpy(d, cs, AA_COLS);
     else for (int xx = 0; xx < AA_COLS; xx += 2) { d[xx] = cs[AA_COLS - 2 - xx]; d[xx + 1] = cs[AA_COLS - 1 - xx]; }
@@ -531,9 +553,11 @@ static void on_line(void *u, int row, const uint8_t *px, int pal) {
         if (!lowlat && out.nbuf > 1) return;                 // flip mode: whole fields are copied at field end
         if (plane_vis != vis && !show_req) { show_req_vis = vis; show_req = 1; }    // (the display thread puts it up)
         uint8_t *const base = out.ppxn[scr];
-        if (out.pfmt == 0) {                       // NV12, written as on_field writes a whole field (no bob: the row below is not there yet)
+        if (out.pfmt == 0) {                       // NV12, written as on_field writes a whole field (bob from the row above, there already)
             const int flp = pic_flip, mir = pic_mirror, rr = flp ? vis - 1 - r : r;
-            put_luma_row(base + (size_t)rr * out.ppitch, px, NULL, mir);
+            // (bob: the field's parity is not known before its end - the fields alternate, so it is the last one's other)
+            const int bw = field_bob && r > 0 ? bob_w(!last_field_odd) : 0;
+            put_luma_row(base + (size_t)rr * out.ppitch, px, bw ? px - AA_COLS : NULL, bw, mir);
             if (!(r & 1)) {                        // the colour of a row pair is made on its even row: it is complete now
                 const int j = flp ? vis / 2 - 1 - r / 2 : r / 2;
                 if (j >= 0 && j < out.ph / 2) put_chroma_row(base + (size_t)out.ppitch * (size_t)out.ph + (size_t)j * out.ppitch, aa_field_chroma() + (size_t)(row & ~1) * AA_COLS, mir);
@@ -559,6 +583,7 @@ static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_
         memcpy(diag_pic, l, (size_t)lines * AA_COLS); diag_pic_lines = lines; __atomic_store_n(&diag_pic_want, 0, __ATOMIC_RELEASE);
     }
     // the recorder gets every field whatever the display does (also in the lowest-delay mode, and with no display)
+    last_field_odd = (lines & 1) ^ parity_flip;
     if (dvr_rec_active() && lines >= fa + vis && (sig_locked || !dvr_pause_on_loss))
         dvr_rec_field(l + (size_t)fa * AA_COLS, AA_COLS, aa_field_chroma() + (size_t)fa * AA_COLS, AA_COLS, vis);
     if (aa_lat_on && lowlat) { aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FIELD); if (lr) { lr->v[0] = tf0; lr->v[3] = (int64_t)no; lr->v[4] = lines; lr->v[5] = 1; lr->v[7] = scr; } }
@@ -568,17 +593,16 @@ static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_
     const int back = buf_begin();
     if (back < 0) return;
     uint8_t *dst = out.ppxn[back];
-    // (The tracker stores both fields so that a row holds the same picture line in each.) Optional
-    // (debug hook "bob"): each field moved a quarter line towards the other, for true-interlace cameras. The offset is
-    // that of this field's own parity and goes into its own buffer, so it follows the field that is shown, also when a
-    // field is repeated or dropped.
-    const int p = ((lines & 1) ^ parity_flip) & 1, nb = bob_off ? 0 : (p ? -1 : 1);
+    // (The tracker stores both fields so that a row holds the same picture line in each.) Field display STEADY
+    // PICTURE: each field at its own height (bob_w). The offset is that of this field's own parity and goes into its
+    // own buffer, so it follows the field that is shown, also when a field is repeated or dropped.
+    const int bw = field_bob ? bob_w(last_field_odd) : 0;
     const int mir = pic_mirror, flp = pic_flip;
     for (int r = 0; r < vis; r++) {
-        int src = fa + (flp ? vis - 1 - r : r), s2 = src + nb;
+        int src = fa + (flp ? vis - 1 - r : r);
         uint8_t *d = dst + (size_t)r * out.ppitch;
         if (src >= lines) { memset(d, 0, AA_COLS); continue; }
-        put_luma_row(d, l + (size_t)src * AA_COLS, nb == 0 || mir || s2 < fa || s2 >= lines ? NULL : l + (size_t)s2 * AA_COLS, mir);
+        put_luma_row(d, l + (size_t)src * AA_COLS, bw && src > fa ? l + (size_t)(src - 1) * AA_COLS : NULL, bw, mir);
     }
     {   // chroma (NV12: one row of 360 CbCr pairs per two luma rows, right after the luma plane)
         const uint8_t *ch = aa_field_chroma();
@@ -626,7 +650,9 @@ static void snapshot_if_asked(void) {
 
 // ---- front keys ----------------------------------------------------------------------------------------------
 // Keys on a resistor ladder at one ADC input (the board file says where and which voltages). Polled every 25 ms; a
-// reading counts when seen on two polls in a row; the arrows repeat after 450 ms every 140 ms.
+// reading counts when seen on two polls in a row; the arrows repeat after 450 ms every 140 ms (a repeat is queued with
+// KEY_REP set: the menu takes bigger steps on a held arrow).
+#define KEY_REP 0x80
 #define K_NONE (-1)
 static unsigned now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (unsigned)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u); }
 static int key_classify(int mv) {
@@ -649,7 +675,7 @@ static int key_poll(keystate_t *k, unsigned now) {
     if (k->stable < 1) { k->stable++; if (k->stable < 1) return K_NONE; }
     if (cur == K_NONE) { k->held = K_NONE; return K_NONE; }
     if (cur != k->held) { k->held = cur; k->next_rep = now + 450; return cur; }
-    if (cur <= AA_KEY_RIGHT && (int)(now - k->next_rep) >= 0) { k->next_rep = now + 140; return cur; }
+    if (cur <= AA_KEY_RIGHT && (int)(now - k->next_rep) >= 0) { k->next_rep = now + 140; return cur | KEY_REP; }
     return K_NONE;
 }
 // Key presses are collected by a thread of their own, every 25 ms at normal priority (a few microseconds of work),
@@ -665,7 +691,7 @@ static void *keythread(void *arg) {
     while (aa_running()) {
         usleep(25000);
         const int k = key_poll(&ks, now_ms());
-        if (k != K_NONE) { key_push(k); if (keydbg) fprintf(stderr, "app: key %s\n", key_name[k]); }
+        if (k != K_NONE) { key_push(k); if (keydbg) fprintf(stderr, "app: key %s%s\n", key_name[k & ~KEY_REP], k & KEY_REP ? " (held)" : ""); }
         FILE *kf = hooks ? fopen(AA_HOOK "key", "r") : NULL;      // debug hook "key": a key name, as if pressed
         if (kf) { char ln[32] = ""; if (fgets(ln, sizeof ln, kf)) for (int i = 0; i < AA_KEY_COUNT; i++) if (!strncmp(ln, key_name[i], strlen(key_name[i]))) key_push(i); fclose(kf); unlink(AA_HOOK "key"); }
     }
@@ -888,16 +914,20 @@ static void ops_tune(void *u, int khz) { (void)u; aa_tune(khz); fprintf(stderr, 
 // the recordings get them too). The HDMI connector's own brightness / contrast / saturation / hue stay at neutral
 // (drmout.c sets them at start: they outlive the program). The standard decode is the only mode; ARDSP_PICMODE=2
 // (environment) gives version 0.1.0's look, for comparing old recordings.
-static aa_picture_t pic = {0, -1, 0, 100, 100, 0, 0, 1};
+static aa_picture_t pic = {0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
 static void ops_setting(void *u, int id, int v) {
     (void)u;
     if (!pic.mode && getenv("ARDSP_PICMODE")) pic.mode = atoi(getenv("ARDSP_PICMODE"));
     switch (id) {
-        case UI_SET_BLACK_LEVEL: pic.setup = v; aa_set_picture(&pic); break;
+        case UI_SET_BLACK_LEVEL: pic.setup = v == UI_AUTO ? -1 : v; aa_set_picture(&pic); break;   // (tenths of IRE)
         case UI_SET_GAMMA:       pic.gamma = v; aa_set_picture(&pic); break;
         case UI_SET_HIGHLIGHTS:  pic.highlights = v; aa_set_picture(&pic); break;
         case UI_SET_BRIGHTNESS:  pic.brightness = v; aa_set_picture(&pic); break;
         case UI_SET_CONTRAST:    pic.contrast = v; aa_set_picture(&pic); break;
+        case UI_SET_WHITE_LEVEL: pic.white = v; aa_set_picture(&pic); break;
+        case UI_SET_COLOUR_TEMP: pic.temp = v; aa_set_picture(&pic); break;
+        case UI_SET_TINT:        pic.tint = v; aa_set_picture(&pic); break;
+        case UI_SET_LEVEL_FIX:   pic.levelfix = v; aa_set_picture(&pic); break;
         case UI_SET_SATURATION:  pic.saturation = v; aa_set_picture(&pic); break;
         case UI_SET_HUE:         pic.hue = v; aa_set_picture(&pic); break;
         case UI_SET_SHARPNESS:  aa_set_sharpness(v); break;
@@ -906,6 +936,7 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_ASPECT:     drmout_aspect(&out, v); if (lowlat && have_out && use_plane && !playing) { show_req_vis = plane_vis; show_req = 1; } break;   // (lowest delay: no flips put it up)
         case UI_SET_MIRROR:     pic_mirror = v; dvr_rec_view(pic_mirror, pic_flip); break;
         case UI_SET_FLIP:       pic_flip = v; dvr_rec_view(pic_mirror, pic_flip); break;
+        case UI_SET_FIELD_DISPLAY: menu_bob = v != 0; field_bob = menu_bob; break;   // (the live picture; recordings keep the fields on the same rows)
         case UI_SET_DVR_ON_LOSS: dvr_pause_on_loss = v != 0; if (!v) sig_locked = 1; break;
         case UI_SET_NEGATIVE:   menu_invert = v != 0; break;
         case UI_SET_GAIN:       aa_set_gain(v == UI_AUTO ? -1 : 16 + 4 * v); break;      // levels 1..10 = gain 20..56
@@ -916,6 +947,10 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_STANDARD:   aa_set_standard(v); break;                     // 0 auto, 1 NTSC, 2 PAL
         case UI_SET_SEARCH_BANDS: search_n = v ? 48 : UI_BANDS * 8; break;                // 48 = the common bands A B E F R L
         case UI_SET_ANTENNA:    aa_set_antenna(v); break;                      // 0 auto, 1 A, 2 B (the row only shows when the radio can)
+        case UI_SET_DIVERSITY:  aa_set_diversity(v); break;                    // (reception tests: research/reception)
+        case UI_SET_WEAK_ASSIST: aa_set_weak_assist(v); break;
+        case UI_SET_FADE_HOLD:  aa_set_fade_hold(v); break;
+        case UI_SET_RXLOG:      rxlog_mode = v; break;                         // (rxlog_poll starts and stops it)
         default: break;                               // start-up is the mode switch's; DVR quality is read at REC; the rest is the UI's own
     }
 }
@@ -969,6 +1004,34 @@ static void ops_player(void *u, int cmd, int arg) {
 }
 static const char *display_hint(void);
 static int read_int_file(const char *p) { char b[32]; int fd = p ? open(p, O_RDONLY) : -1; if (fd < 0) return 0; const ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return 0; b[n] = 0; return atoi(b); }
+// Reception log (SIGNAL tests; aa_rxlog_start): Reception log WITH DVR writes one next to each recording, the same
+// name with .csv; ALWAYS one per run of the receiver (AnalogAscention_log_DATE_TIME.csv). Started and stopped here, on
+// the menu thread (idle class); the display's counters go to it from here too.
+static int rxlog_kind;                             // 0 none, 1 with a recording, 2 always
+static void rxlog_poll(void) {
+    aa_rxlog_display(fields_dropped, refr_repeat);
+    if (!aa_board.dvr_path || !engine_up) return;
+    const int act = aa_rxlog_active();
+    if (act && ((rxlog_kind == 1 && (rxlog_mode != 1 || !dvr_rec_active())) || (rxlog_kind == 2 && rxlog_mode != 2))) {
+        aa_rxlog_stop(); fprintf(stderr, "app: reception log stopped\n"); rxlog_kind = 0; return;
+    }
+    if (act) return;
+    char path[320];
+    if (rxlog_mode == 1 && dvr_rec_active()) {
+        dvr_rec_path(path, sizeof path);
+        const size_t l = strlen(path);
+        if (l < 5) return;                                   // (the recorder has not opened its file yet)
+        strcpy(path + l - 4, ".csv");
+        if (!aa_rxlog_start(path, "with a recording")) { rxlog_kind = 1; fprintf(stderr, "app: reception log %s\n", path); }
+        else rxlog_mode = -1;                                // (could not write it: not again until the setting changes)
+    } else if (rxlog_mode == 2) {
+        time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
+        snprintf(path, sizeof path, "%s/AnalogAscention_log_%04d%02d%02d_%02d%02d%02d.csv", aa_board.dvr_path, tm.tm_year + 1900, tm.tm_mon + 1,
+                 tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+        if (!aa_rxlog_start(path, "always")) { rxlog_kind = 2; fprintf(stderr, "app: reception log %s\n", path); }
+        else rxlog_mode = -1;
+    }
+}
 static void ui_fill(ui_state_t *s) {
     static int slow; static int free_mb, temp;
     aa_status_t st; aa_get_status(&st);
@@ -991,7 +1054,8 @@ static void ui_fill(ui_state_t *s) {
     // A play request that failed: the player screen has been opened and leaves on `playing` going 1 -> 0, so it is
     // shown 1 once (the next fill says 0, as for the end of a file).
     s->dvr_free_mb = free_mb; s->temp_c = temp; s->radio_image = aa_board.radio_image; s->version = AA_VERSION;
-    s->can_force_antenna = aa_can_force_antenna();
+    s->can_force_antenna = aa_can_force_antenna(); s->can_diversity = aa_can_diversity_scheme();
+    rxlog_poll();
     // the display mode
     s->out_modes_gen = out_gen; s->out_w = have_out ? cur_w : 0; s->out_h = have_out ? cur_h : 0; s->out_millihz = have_out ? cur_mhz : 0;
     s->can_vsync_lock = can_lock && lock_menu(); s->display_hint = display_hint();
@@ -1081,14 +1145,22 @@ static void cmd_if_asked(void) {
     else if (!strncmp(ln, "display", 7)) display_report("app: display");
     else if (sscanf(ln, "aspect %d", &a) == 1) { drmout_aspect(&out, a); fprintf(stderr, "app: aspect %d\n", a); }
     else if (sscanf(ln, "antenna %d", &a) == 1) { aa_set_antenna(a); fprintf(stderr, "app: antenna %d (radio can hold one: %d)\n", a, aa_can_force_antenna()); }
+    // (reception tests: "diversity N" 0 frame / 1 last-line probe / 2 per line, "weak N", "hold MS", "rxlog N" 0 off / 1 with
+    // recordings / 2 always; the menu not told)
+    else if (sscanf(ln, "diversity %d", &a) == 1) { aa_set_diversity(a); fprintf(stderr, "app: diversity %d (radio can: %d)\n", a, aa_can_diversity_scheme()); }
+    else if (sscanf(ln, "weak %d", &a) == 1) { aa_set_weak_assist(a); fprintf(stderr, "app: weak signal assist %d\n", a); }
+    else if (sscanf(ln, "hold %d", &a) == 1) { aa_set_fade_hold(a); fprintf(stderr, "app: fade hold %d ms\n", a); }
+    else if (sscanf(ln, "rxlog %d", &a) == 1) { rxlog_mode = a; fprintf(stderr, "app: reception log mode %d\n", a); }
     // (picture tests: the decoder's settings directly, the menu not told: "pic BRIGHTNESS CONTRAST SATURATION HUE GAMMA
-    // BLACK HIGHLIGHTS" in the menu's units - black -1 / 0 / 75 - and "sharp N", "colour N"; the menu's own values come
-    // back with its next change or a restart)
+    // BLACK HIGHLIGHTS [WHITE TEMP TINT LEVELFIX]" in the decoder's units - gamma in hundredths, black -1 (auto) or tenths
+    // of IRE, white in IRE - and "sharp N", "colour N"; the menu's own values come back with its next change or a restart)
     else if (!strncmp(ln, "pic ", 4)) {
         aa_picture_t p = pic;
-        if (sscanf(ln + 4, "%d %d %d %d %d %d %d", &p.brightness, &p.contrast, &p.saturation, &p.hue, &p.gamma, &p.setup, &p.highlights) == 7) {
+        if (sscanf(ln + 4, "%d %d %d %d %d %d %d %d %d %d %d", &p.brightness, &p.contrast, &p.saturation, &p.hue, &p.gamma, &p.setup, &p.highlights,
+                   &p.white, &p.temp, &p.tint, &p.levelfix) >= 7) {
             aa_set_picture(&p);
-            fprintf(stderr, "app: picture brightness %d contrast %d %% saturation %d %% hue %d gamma %d black %d highlights %d\n", p.brightness, p.contrast, p.saturation, p.hue, p.gamma, p.setup, p.highlights);
+            fprintf(stderr, "app: picture brightness %d contrast %d %% saturation %d %% hue %d gamma %.2f black %d highlights %d white %d temp %d tint %d levelfix %d\n",
+                    p.brightness, p.contrast, p.saturation, p.hue, p.gamma / 100.0, p.setup, p.highlights, p.white, p.temp, p.tint, p.levelfix);
         }
     }
     else if (sscanf(ln, "sharp %d", &a) == 1) { aa_set_sharpness(a); fprintf(stderr, "app: sharpness %d\n", a); }
@@ -1157,7 +1229,10 @@ static void *uithread(void *arg) {
             if ((int)(t - tk) >= 0) { tk = t + 250; key_push(nk == 0 ? AA_KEY_OK : seq[nk & 3]); nk++; }
         }
         if (g_ui) {
-            while (keyq_r != keyq_w) { ui_key(g_ui, km[keyq[keyq_r & 63] % AA_KEY_COUNT], t); keyq_r++; nkeys++; }
+            while (keyq_r != keyq_w) {
+                const int k = keyq[keyq_r & 63];
+                ui_key(g_ui, (ui_key_t)((int)km[(k & ~KEY_REP) % AA_KEY_COUNT] | (k & KEY_REP ? UI_KEY_REPEAT : 0)), t); keyq_r++; nkeys++;
+            }
             if (nkeys || ++sub >= 4) {
                 sub = 0;
                 ui_state_t s; ui_fill(&s);
@@ -1229,7 +1304,8 @@ static void app_poll(void *u) {
     if (++n < 20) return;
     n = 0;
     invert = cli_invert ^ (hooks && access(AA_HOOK "invert", F_OK) == 0) ^ menu_invert;
-    parity_flip = hooks && access(AA_HOOK "parity", F_OK) == 0; bob_off = !hooks || access(AA_HOOK "bob", F_OK) != 0;      // quarter-line blend only on request (true-interlace cameras)
+    parity_flip = hooks && access(AA_HOOK "parity", F_OK) == 0;
+    field_bob = menu_bob || (hooks && access(AA_HOOK "bob", F_OK) == 0);   // (Field display; the hook for a run)
     const int ll = (hooks && access(AA_HOOK "lowlat", F_OK) == 0) || menu_lowlat;
     if (ll != lowlat) lowlat = ll;                   // (the lowest-delay mode writes into the buffer on screen, whichever)
     if (app_verbose && ++n10 >= 10) { n10 = 0; display_report("app: display"); }
@@ -1294,6 +1370,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-q")) quiet = 1;
         else if (!strcmp(argv[i], "-i")) invert = cli_invert = 1;
         else if (!strcmp(argv[i], "-b") && i + 1 < argc) cfg.bwcode = atoi(argv[++i]);
+        // (AA_BWCODE, below: the radio's filter bandwidth code from the environment, e.g. 3 = 10 MHz, for tests)
         else if (!strcmp(argv[i], "-g") && i + 1 < argc) cfg.fixed_gain = (int)strtol(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "-j") && i + 1 < argc) cfg.workers = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-m") && i + 1 < argc) cfg.stream_mode = atoi(argv[++i]);
@@ -1344,6 +1421,7 @@ int main(int argc, char **argv) {
     dvr_init(aa_board.dvr_path);
     cfg.poll = app_poll;
     const aa_sink_t sink = {on_field, on_line, NULL};
+    if (getenv("AA_BWCODE")) { cfg.bwcode = atoi(getenv("AA_BWCODE")); fprintf(stderr, "app: radio bandwidth code %d (AA_BWCODE)\n", cfg.bwcode); }
     if (aa_start(&cfg, &sink)) { fprintf(stderr, "app: the engine did not start\n"); return 1; }
     engine_up = 1;
     pthread_t ft, ut, kt, vt, wt;
@@ -1366,6 +1444,7 @@ int main(int argc, char **argv) {
     if (out_open) pthread_join(wt, NULL);
     display_report("app: display at exit");
     if (lat_vbl) pthread_join(vt, NULL);
+    aa_rxlog_stop();                                  // (the reception log's last lines to the card)
     aa_stop();
     audio_stop();
     if (out_open) drmout_close(&out);

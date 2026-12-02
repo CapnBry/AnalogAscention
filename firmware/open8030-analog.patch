@@ -11,10 +11,10 @@ index f7f0901..f36b295 100644
  const struct ar_usb_stats *ar_usb_statistics(void);
  void ar_usb_record_fault(uint32_t reason, uint32_t cause, uint32_t pc, uint32_t value);
 diff --git a/src/main.c b/src/main.c
-index de30477..9b6a90b 100644
+index de30477..92e074e 100644
 --- a/src/main.c
 +++ b/src/main.c
-@@ -90,6 +90,362 @@ void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
+@@ -90,6 +90,629 @@ void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
  	for (;;) { arch_nop(); }
  }
  static uint8_t transformed[AR_MAX_PAYLOAD];
@@ -71,14 +71,39 @@ index de30477..9b6a90b 100644
 +	for (; p < end; p += 16) { p[0] = (uint16_t)*cnt; AA_LINE }
 +	return *cnt;
 +}
-+/* The same four-line loop for receive chain B: 16-bit reads of BB+0xe76 (see apply_stream12.py). */
++#define AA_CPA(q) { register uintptr_t a5 __asm__("a5") = (uintptr_t)(q); __asm__ volatile(".word 0x0297800b" :: "r"(a5) : "memory"); }
++/* Size padding for the functions the chain-B fix changed: N bytes of c.nop jumped over (one taken jump where it
++   stands), so that every other function and all data keep the addresses of the image before (layout: any shift of
++   code or data put a noise band into the picture). */
++#define AA_JPAD_S_(x) #x
++#define AA_JPAD_S(x) AA_JPAD_S_(x)
++#define AA_JPADX(C, N) __asm__ volatile(".if (" C ") && (" AA_JPAD_S(N) ") >= 4\n\t.option push\n\t.option norvc\n\tj 1f\n\t.option pop\n\t.option push\n\t.option rvc\n\t.rept ((" AA_JPAD_S(N) ") - 4) / 2\n\tc.nop\n\t.endr\n\t.option pop\n1:\n\t.elseif (" C ") && (" AA_JPAD_S(N) ") == 2\n\t.option push\n\t.option rvc\n\tc.nop\n\t.option pop\n\t.endif");
++#define AA_JPAD(N) AA_JPADX("1", N)
++/* The same with K calls among the padding (8 bytes as assembled, 4 once the linker has relaxed them, like the calls
++   and small-data accesses of the code before): the function's size before relaxation is then the one it had too, and
++   the linker's relaxation passes lay everything out as before. */
++#define AA_SEQ_B "\tlui t0, %hi(aa_ls_off)\n\tlw t1, %lo(aa_ls_off)(t0)\n\tlui t0, %hi(aa_ls_next)\n\tlw t1, %lo(aa_ls_next)(t0)\n\tlui t0, %hi(aa_ls_next)\n\tsw t1, %lo(aa_ls_next)(t0)\n\tlui t0, %hi(aa_ls_next)\n\tsw t1, %lo(aa_ls_next)(t0)\n\tlui t0, %hi(aa_ls_next)\n\tsw t1, %lo(aa_ls_next)(t0)\n\tlui t0, %hi(aa_ls_frac)\n\tlw t1, %lo(aa_ls_frac)(t0)\n\tlui t0, %hi(aa_ls_lat)\n\tlw t1, %lo(aa_ls_lat)(t0)\n\tlui t0, %hi(aa_ls_acc)\n\tlw t1, %lo(aa_ls_acc)(t0)\n\tlui t0, %hi(aa_ls_acc)\n\tsw t1, %lo(aa_ls_acc)(t0)\n\tlui t0, %hi(aa_ls_acc)\n\tsw t1, %lo(aa_ls_acc)(t0)\n\tlui t0, %hi(aa_ls_acc)\n\tsw t1, %lo(aa_ls_acc)(t0)\n\tlui t0, %hi(aa_ls_lead)\n\tlw t1, %lo(aa_ls_lead)(t0)\n\tlui t0, %hi(aa_ls_n)\n\tlw t1, %lo(aa_ls_n)(t0)\n\tlui t0, %hi(aa_ant_mode)\n\tlw t1, %lo(aa_ant_mode)(t0)\n\tlui t0, %hi(aa_ant_mode)\n\tlw t1, %lo(aa_ant_mode)(t0)\n\tlui t0, %hi(aa_ant_mode)\n\tlw t1, %lo(aa_ant_mode)(t0)\n\tlui t0, %hi(aa_ant_mode)\n\tlw t1, %lo(aa_ant_mode)(t0)\n\tlui t0, %hi(aa_pr_a)\n\tsw t1, %lo(aa_pr_a)(t0)\n\tlui t0, %hi(aa_pr_a)\n\tsw t1, %lo(aa_pr_a)(t0)\n\tlui t0, %hi(aa_pr_a)\n\tsw t1, %lo(aa_pr_a)(t0)\n\tlui t0, %hi(aa_pr_a)\n\tsw t1, %lo(aa_pr_a)(t0)\n\tlui t0, %hi(aa_pr_b)\n\tsw t1, %lo(aa_pr_b)(t0)\n\tlui t0, %hi(aa_pr_b)\n\tsw t1, %lo(aa_pr_b)(t0)\n\tlui t0, %hi(aa_pr_b)\n\tsw t1, %lo(aa_pr_b)(t0)\n\tlui t0, %hi(aa_pr_b)\n\tsw t1, %lo(aa_pr_b)(t0)\n\tlui t0, %hi(aa_pr_new)\n\tsw t1, %lo(aa_pr_new)(t0)\n\tlui t0, %hi(aa_pr_new)\n\tsw t1, %lo(aa_pr_new)(t0)\n\tlui t0, %hi(aa_pr_new)\n\tsw t1, %lo(aa_pr_new)(t0)\n\tlui t0, %hi(aa_pr_new)\n\tsw t1, %lo(aa_pr_new)(t0)\n\tcall ar_usb_tx_poll\n\tcall ar_usb_tx_poll\n\tcall ar_usb_tx_poll\n"
++#define AA_SEQ_B_N 128
++#define AA_SEQ_PL "\tcall ar_usb_tx_poll\n\tcall ar_usb_tx_poll\n"
++#define AA_SEQ_PL_N 8
++#define AA_JPADK(N, K) __asm__ volatile(".option push\n\t.option norvc\n\tj 1f\n" AA_SEQ_##K "\t.option pop\n\t.option push\n\t.option rvc\n\t.rept ((" AA_JPAD_S(N) ") - 4 - " AA_JPAD_S(AA_SEQ_##K##_N) ") / 2\n\tc.nop\n\t.endr\n\t.option pop\n1:");
++/* Receive chain B (four-line loop of the modes without line sync): 32-bit reads of BB+0xe74, its high half. (A
++   16-bit read of BB+0xe76, which every image before used, returns chain A: research/diversity/REPORT.txt.) Two
++   lines a turn, to keep the function's size with the shift each read needs. */
 +__attribute__((noinline, optimize("O2")))
-+static uint32_t aa_capture_lines_b(uint16_t *p, uint16_t *end, volatile const uint16_t *reg)
++static uint32_t aa_capture_lines_b(uint16_t *p, uint16_t *end, volatile const uint32_t *reg)
 +{
 +	uint32_t c;
++	AA_JPAD(260)
 +	uint16_t *const p0 = p;
-+#define AA_SB(o, k) p[(o) + (k)] = *reg;
-+	AA_LINE4(AA_SB)
++#define AA_SB(o, k) p[(o) + (k)] = (uint16_t)(*reg >> 16);
++	for (; p + 32 <= end; p += 32) {
++		AA_STAMP(0)
++		if (p != p0) {
++			for (uint16_t *q = p - 32; q < p; q += 16) { AA_CPA(q) }
++			__asm__ volatile("fence" ::: "memory"); }
++		AA_ROW(AA_SB, 0) AA_STAMP(16) AA_ROW(AA_SB, 16) }
++	for (; p < end; p += 16) { AA_STAMP(0) AA_ROW(AA_SB, 0) }
 +	__asm__ volatile("csrr %0, mcycle" : "=r"(c));
 +	return c;
 +}
@@ -88,6 +113,9 @@ index de30477..9b6a90b 100644
 +static uint32_t aa_ls_next, aa_ls_acc, aa_ls_per = 25422, aa_ls_frac = 14564, aa_ls_n = 6, aa_sync;
 +static uint32_t aa_ls_lead, aa_vs_next, aa_vs_per, aa_pr_a, aa_pr_b, aa_pr_new;
 +static unsigned aa_ant_mode, aa_ant;   /* (defined below; needed here) */
++static unsigned aa_div_scheme;   /* mode 27 diversity: 0 probe in the frame's first line pause, 1 in its last, 2 per line */
++static uint32_t aa_pl_sw;        /* per line, after a frame: the chain after its line pause k + 1 in bit k (byte 40), the chain
++                                    changes << 8 (byte 41); counted during the frame in bits 8 and up */
 +static uint32_t aa_ls_lat, aa_ls_off = 30;
 +#define AA_LATTICE_PRE { uint32_t now_; __asm__ volatile("csrr %0, mcycle" : "=r"(now_)); \
 +	const uint32_t tgt_ = now_ + (uint32_t)(trig + latoff - now_) % lat; \
@@ -96,10 +124,151 @@ index de30477..9b6a90b 100644
 +#define AA_LATTICE { uint32_t now_; __asm__ volatile("csrr %0, mcycle" : "=r"(now_)); \
 +	const uint32_t tgt_ = now_ + (uint32_t)(trig + latoff - now_) % lat; \
 +	do { __asm__ volatile("csrr %0, mcycle" : "=r"(now_)); } while ((int32_t)(now_ - tgt_) < 0); }
-+#define AA_CPA(q) { register uintptr_t a5 __asm__("a5") = (uintptr_t)(q); __asm__ volatile(".word 0x0297800b" :: "r"(a5) : "memory"); }
 +#define AA_PRETOUCH(from) { const uint16_t *lim_ = (from) + 40 * 16 < end ? (from) + 40 * 16 : end; \
 +	for (const uint16_t *q = (from); q < lim_; q += 16) { (void)*(volatile const uint8_t *)q; } }
-+#define AA_SL(RD, o) \
++#define AA_NRADDR(sym) ({ void *a_; __asm__(".option push\n\t.option norelax\n\tlui %0, %%hi(" #sym ")\n\taddi %0, %0, %%lo(" #sym ")\n\t.option pop" : "=r"(a_)); a_; })
++#define AA_GV(PL, x) (*((PL) ? (__typeof__(&(x)))AA_NRADDR(x) : &(x)))
++/* (PAD: the function's size padding, in the first line's probe, which runs once a frame at most) */
++#define AA_SL(RD, o, PL, LAST, PAD) \
++	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
++	if (__builtin_expect((int32_t)(c - trig) >= 0, 0)) { \
++		uint16_t *cur = p + (o); \
++		if (PL && cur > p0) {   /* per line: 2 reads of the other chain against this chain's last 2 samples */ \
++			const uint32_t v1 = *ro, v2 = *ro; \
++			const uint32_t so = aa_iqabs(v1) + aa_iqabs(v2), sc = aa_iqabs(cur[-1]) + aa_iqabs(cur[-2]); \
++			if (ch) { aa_pr_a = 2 * so; aa_pr_b = 2 * sc; } else { aa_pr_a = 2 * sc; aa_pr_b = 2 * so; } \
++			if (4 * so > 5 * sc) { volatile const uint16_t *const t_ = rp; rp = ro; ro = t_; ch ^= 1u; aa_pl_sw++; } \
++		} \
++		for (uint16_t *q = fl; q < cur; q += 16) { AA_CPA(q) } \
++		__asm__ volatile("fence" ::: "memory"); \
++		fl = cur; \
++		if ((int32_t)(c - next) > (int32_t)(64 * per)) { next = c; } \
++		do { next += per; acc += frac; if (acc >= 65536u) { acc -= 65536u; next++; } } while ((int32_t)(c + ld - next) >= 0); \
++		if (++vl >= nv) { p = cur; goto done; } \
++		if (!PL && vl == (LAST ? nv - 1 : 1) && aa_ant_mode == 2) {   /* which chain is the stronger one (for the next frame) */ \
++			uint32_t sa = 0, sb = 0; \
++			for (unsigned k = 0; k < 4; k++) { \
++				const uint32_t va = *rega, vb = *regb; \
++				int ia = (int8_t)va, qa = (int8_t)(va >> 8), ib = (int8_t)(vb >> 16), qb = (int8_t)(vb >> 24); \
++				sa += (uint32_t)((ia < 0 ? -ia : ia) + (qa < 0 ? -qa : qa)); sb += (uint32_t)((ib < 0 ? -ib : ib) + (qb < 0 ? -qb : qb)); \
++			} \
++			aa_pr_a = sa; aa_pr_b = sb; aa_pr_new = 1; \
++			AA_JPADX(AA_JPAD_S(o) " == 0", PAD) \
++		} \
++		if (vl >= 2) { aa_ls_poll(); } \
++		if (!lat || vl == 1) { AA_PRETOUCH(cur) } \
++		ld = vl + 1 >= nv ? lead : 0; trig = next - ld; \
++		if (lat) { AA_LATTICE } \
++	} \
++	p[(o)] = PL ? (uint16_t)((c & ~1u) | ch) : (uint16_t)c; \
++	p[(o) + 1] = RD; p[(o) + 2] = RD; p[(o) + 3] = RD; p[(o) + 4] = RD; p[(o) + 5] = RD; \
++	p[(o) + 6] = RD; p[(o) + 7] = RD; p[(o) + 8] = RD; p[(o) + 9] = RD; p[(o) + 10] = RD; \
++	p[(o) + 11] = RD; p[(o) + 12] = RD; p[(o) + 13] = RD; p[(o) + 14] = RD; p[(o) + 15] = RD;
++/* (PAD: the function's size padding, in the first line's probe, which runs once a frame at most) */
++#define AA_SL_0(RD, o, PL, LAST, PAD) \
++	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
++	if (__builtin_expect((int32_t)(c - trig) >= 0, 0)) { \
++		uint16_t *cur = p + (o); \
++		if (PL && cur > p0) {   /* per line: 2 reads of the other chain against this chain's last 2 samples */ \
++			const uint32_t v1 = *ro, v2 = *ro; \
++			const uint32_t so = aa_iqabs(v1) + aa_iqabs(v2), sc = aa_iqabs(cur[-1]) + aa_iqabs(cur[-2]); \
++			if (ch) { aa_pr_a = 2 * so; aa_pr_b = 2 * sc; } else { aa_pr_a = 2 * sc; aa_pr_b = 2 * so; } \
++			if (4 * so > 5 * sc) { volatile const uint16_t *const t_ = rp; rp = ro; ro = t_; ch ^= 1u; aa_pl_sw++; } \
++		} \
++		for (uint16_t *q = fl; q < cur; q += 16) { AA_CPA(q) } \
++		__asm__ volatile("fence" ::: "memory"); \
++		fl = cur; \
++		if ((int32_t)(c - next) > (int32_t)(64 * per)) { next = c; } \
++		do { next += per; acc += frac; if (acc >= 65536u) { acc -= 65536u; next++; } } while ((int32_t)(c + ld - next) >= 0); \
++		if (++vl >= nv) { p = cur; goto done; } \
++		if (!PL && vl == (LAST ? nv - 1 : 1) && aa_ant_mode == 2) {   /* which chain is the stronger one (for the next frame) */ \
++			uint32_t sa = 0, sb = 0; \
++			for (unsigned k = 0; k < 4; k++) { \
++				const uint32_t va = *rega, vb = *regb; \
++				int ia = (int8_t)va, qa = (int8_t)(va >> 8), ib = (int8_t)(vb >> 16), qb = (int32_t)vb >> 24; \
++				sa += (uint32_t)((ia < 0 ? -ia : ia) + (qa < 0 ? -qa : qa)); sb += (uint32_t)((ib < 0 ? -ib : ib) + (qb < 0 ? -qb : qb)); \
++			} \
++			aa_pr_a = sa; aa_pr_b = sb; aa_pr_new = 1; \
++			AA_JPADX(AA_JPAD_S(o) " == 0", PAD) \
++		} \
++		if (vl >= 2) { aa_ls_poll(); } \
++		if (!lat || vl == 1) { AA_PRETOUCH(cur) } \
++		ld = vl + 1 >= nv ? lead : 0; trig = next - ld; \
++		if (lat) { AA_LATTICE } \
++	} \
++	p[(o)] = PL ? (uint16_t)((c & ~1u) | ch) : (uint16_t)c; \
++	p[(o) + 1] = RD; p[(o) + 2] = RD; p[(o) + 3] = RD; p[(o) + 4] = RD; p[(o) + 5] = RD; \
++	p[(o) + 6] = RD; p[(o) + 7] = RD; p[(o) + 8] = RD; p[(o) + 9] = RD; p[(o) + 10] = RD; \
++	p[(o) + 11] = RD; p[(o) + 12] = RD; p[(o) + 13] = RD; p[(o) + 14] = RD; p[(o) + 15] = RD;
++/* (PAD: the function's size padding, in the first line's probe, which runs once a frame at most) */
++#define AA_SL_1(RD, o, PL, LAST, PAD) \
++	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
++	if (__builtin_expect((int32_t)(c - trig) >= 0, 0)) { \
++		uint16_t *cur = p + (o); \
++		if (PL && cur > p0) {   /* per line: 2 reads of the other chain against this chain's last 2 samples */ \
++			const uint32_t v1 = *ro, v2 = *ro; \
++			const uint32_t so = aa_iqabs(v1) + aa_iqabs(v2), sc = aa_iqabs(cur[-1]) + aa_iqabs(cur[-2]); \
++			if (ch) { aa_pr_a = 2 * so; aa_pr_b = 2 * sc; } else { aa_pr_a = 2 * sc; aa_pr_b = 2 * so; } \
++			if (4 * so > 5 * sc) { volatile const uint16_t *const t_ = rp; rp = ro; ro = t_; ch ^= 1u; aa_pl_sw++; } \
++		} \
++		for (uint16_t *q = fl; q < cur; q += 16) { AA_CPA(q) } \
++		__asm__ volatile("fence" ::: "memory"); \
++		fl = cur; \
++		if ((int32_t)(c - next) > (int32_t)(64 * per)) { next = c; } \
++		do { next += per; acc += frac; if (acc >= 65536u) { acc -= 65536u; next++; } } while ((int32_t)(c + ld - next) >= 0); \
++		if (++vl >= nv) { p = cur; goto done; } \
++		if (!PL && vl == (LAST ? nv - 1 : 1) && aa_ant_mode == 2) {   /* which chain is the stronger one (for the next frame) */ \
++			uint32_t sa = 0, sb = 0; \
++			for (unsigned k = 0; k < 4; k++) { \
++				const uint32_t va = *rega, vb = *regb; \
++				int ia = (int8_t)va, qa = (int8_t)(va >> 8), ib = (int8_t)(vb >> 16), qb = (int8_t)(vb >> 24); \
++				sa += (uint32_t)((ia < 0 ? -ia : ia) + (qa < 0 ? -qa : qa)); sb += (uint32_t)((ib < 0 ? -ib : ib) + (qb < 0 ? -qb : qb)); \
++			} \
++			aa_pr_a = sa; aa_pr_b = sb; aa_pr_new = 1; \
++			AA_JPADX(AA_JPAD_S(o) " == 0", PAD) \
++		} \
++		if (vl >= 2) { aa_ls_poll(); } \
++		if (!lat || vl == 1) { AA_PRETOUCH(cur) } \
++		ld = vl + 1 >= nv ? lead : 0; trig = next - ld; \
++		if (lat) { AA_LATTICE } \
++	} \
++	p[(o)] = PL ? (uint16_t)((c & ~1u) | ch) : (uint16_t)c; \
++	p[(o) + 1] = RD; p[(o) + 2] = RD; p[(o) + 3] = RD; p[(o) + 4] = RD; p[(o) + 5] = RD; \
++	p[(o) + 6] = RD; p[(o) + 7] = RD; p[(o) + 8] = RD; p[(o) + 9] = RD; p[(o) + 10] = RD; \
++	p[(o) + 11] = RD; p[(o) + 12] = RD; p[(o) + 13] = RD; p[(o) + 14] = RD; p[(o) + 15] = RD;
++#define AA_SYNC_FN(NAME, RTYPE, RD, PL, LAST, PAD, EPAD) \
++__attribute__((noinline, optimize("O2"))) \
++static uint32_t NAME(uint16_t *p, uint16_t *end, RTYPE reg, uint16_t **pend) \
++{ \
++	AA_JPADX("1", EPAD) \
++	volatile const uint32_t *const rega = (volatile const uint32_t *)(uintptr_t)UINT32_C(0x0a110e78); \
++	volatile const uint32_t *const regb = (volatile const uint32_t *)(uintptr_t)UINT32_C(0x0a110e74); \
++	uint32_t c; uint16_t *fl = p; unsigned vl = 0; \
++	uint32_t next = aa_ls_next, acc = aa_ls_acc; const uint32_t per = aa_ls_per, frac = aa_ls_frac, lead = aa_ls_lead; const unsigned nv = aa_ls_n; \
++	const uint32_t lat = aa_ls_lat, latoff = aa_ls_off; \
++	uint16_t *const p0 = p; unsigned ch = aa_ant & 1u; (void)p0; \
++	volatile const uint16_t *rp = (volatile const uint16_t *)(uintptr_t)(ch ? UINT32_C(0x0a110e76) : UINT32_C(0x0a110e78)); \
++	volatile const uint16_t *ro = (volatile const uint16_t *)(uintptr_t)(ch ? UINT32_C(0x0a110e78) : UINT32_C(0x0a110e76)); (void)rp; (void)ro; \
++	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
++	if ((uint32_t)(next - c + 64 * per) > 128 * per) { next = c + per; }   /* not near now: start afresh */ \
++	uint32_t ld = nv <= 1 ? lead : 0, trig = next - ld; \
++	if (lat && (int32_t)(trig - c) > 0) { AA_LATTICE_PRE } \
++	for (; p + 64 <= end; p += 64) { AA_SL_##LAST(RD, 0, PL, LAST, PAD) AA_SL_##LAST(RD, 16, PL, LAST, PAD) AA_SL_##LAST(RD, 32, PL, LAST, PAD) AA_SL_##LAST(RD, 48, PL, LAST, PAD) } \
++	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
++done: \
++	aa_ls_next = next; aa_ls_acc = acc; if (PL) { aa_ant = ch; } \
++	for (uint16_t *q = fl; q < p; q += 16) { AA_CPA(q) } \
++	__asm__ volatile("fence" ::: "memory"); \
++	*pend = p; return c; \
++}
++/* Chain B and per-line diversity have macros of their own; the A functions (aa_capture_sync_a, _al) are made from the
++   macros above, as in the images before, so that their reads compile to the same machine code.
++   Chain B is BB+0xe74's high half, read as a 32-bit word (a 16-bit read of BB+0xe76 returns chain A). Its read is
++   load, shift, store where A's is load, store: whatever that costs on the bus, the host takes each frame's read
++   period from the stamps. Per line (AA_SLP), both chains are read the same way (load, shift by a register, store),
++   so a frame's reads all take the same time whichever chain they come from. Two lines a turn (A: four), which keeps
++   the functions within their old sizes. */
++#define AA_SLB(o, LAST) \
 +	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
 +	if (__builtin_expect((int32_t)(c - trig) >= 0, 0)) { \
 +		uint16_t *cur = p + (o); \
@@ -109,14 +278,14 @@ index de30477..9b6a90b 100644
 +		if ((int32_t)(c - next) > (int32_t)(64 * per)) { next = c; } \
 +		do { next += per; acc += frac; if (acc >= 65536u) { acc -= 65536u; next++; } } while ((int32_t)(c + ld - next) >= 0); \
 +		if (++vl >= nv) { p = cur; goto done; } \
-+		if (vl == 1 && aa_ant_mode == 2) {   /* which chain is the stronger one (for the next frame) */ \
++		if (vl == (LAST ? nv - 1 : 1) && AA_GV(1, aa_ant_mode) == 2) {   /* which chain is the stronger one (for the next frame) */ \
 +			uint32_t sa = 0, sb = 0; \
 +			for (unsigned k = 0; k < 4; k++) { \
 +				const uint32_t va = *rega, vb = *regb; \
-+				int ia = (int8_t)va, qa = (int8_t)(va >> 8), ib = (int8_t)vb, qb = (int8_t)(vb >> 8); \
++				int ia = (int8_t)va, qa = (int8_t)(va >> 8), ib = (int8_t)(vb >> 16), qb = (int8_t)(vb >> 24); \
 +				sa += (uint32_t)((ia < 0 ? -ia : ia) + (qa < 0 ? -qa : qa)); sb += (uint32_t)((ib < 0 ? -ib : ib) + (qb < 0 ? -qb : qb)); \
 +			} \
-+			aa_pr_a = sa; aa_pr_b = sb; aa_pr_new = 1; \
++			AA_GV(1, aa_pr_a) = sa; AA_GV(1, aa_pr_b) = sb; AA_GV(1, aa_pr_new) = 1; \
 +		} \
 +		if (vl >= 2) { aa_ls_poll(); } \
 +		if (!lat || vl == 1) { AA_PRETOUCH(cur) } \
@@ -124,32 +293,115 @@ index de30477..9b6a90b 100644
 +		if (lat) { AA_LATTICE } \
 +	} \
 +	p[(o)] = (uint16_t)c; \
-+	p[(o) + 1] = RD; p[(o) + 2] = RD; p[(o) + 3] = RD; p[(o) + 4] = RD; p[(o) + 5] = RD; \
-+	p[(o) + 6] = RD; p[(o) + 7] = RD; p[(o) + 8] = RD; p[(o) + 9] = RD; p[(o) + 10] = RD; \
-+	p[(o) + 11] = RD; p[(o) + 12] = RD; p[(o) + 13] = RD; p[(o) + 14] = RD; p[(o) + 15] = RD;
-+#define AA_SYNC_FN(NAME, RTYPE, RD) \
++	p[(o) + 1] = AA_RB; p[(o) + 2] = AA_RB; p[(o) + 3] = AA_RB; p[(o) + 4] = AA_RB; p[(o) + 5] = AA_RB; \
++	p[(o) + 6] = AA_RB; p[(o) + 7] = AA_RB; p[(o) + 8] = AA_RB; p[(o) + 9] = AA_RB; p[(o) + 10] = AA_RB; \
++	p[(o) + 11] = AA_RB; p[(o) + 12] = AA_RB; p[(o) + 13] = AA_RB; p[(o) + 14] = AA_RB; p[(o) + 15] = AA_RB;
++#define AA_SYNC_FN_B(NAME, LAST, PAD, K) \
 +__attribute__((noinline, optimize("O2"))) \
-+static uint32_t NAME(uint16_t *p, uint16_t *end, RTYPE reg, uint16_t **pend) \
++static uint32_t NAME(uint16_t *p, uint16_t *end, volatile const uint32_t *reg, uint16_t **pend) \
 +{ \
++	AA_JPADK(PAD, K) \
 +	volatile const uint32_t *const rega = (volatile const uint32_t *)(uintptr_t)UINT32_C(0x0a110e78); \
-+	volatile const uint16_t *const regb = (volatile const uint16_t *)(uintptr_t)UINT32_C(0x0a110e76); \
++	volatile const uint32_t *const regb = reg; \
 +	uint32_t c; uint16_t *fl = p; unsigned vl = 0; \
-+	uint32_t next = aa_ls_next, acc = aa_ls_acc; const uint32_t per = aa_ls_per, frac = aa_ls_frac, lead = aa_ls_lead; const unsigned nv = aa_ls_n; \
-+	const uint32_t lat = aa_ls_lat, latoff = aa_ls_off; \
++	uint32_t next = AA_GV(1, aa_ls_next), acc = AA_GV(1, aa_ls_acc); const uint32_t per = AA_GV(1, aa_ls_per), frac = AA_GV(1, aa_ls_frac), lead = AA_GV(1, aa_ls_lead); const unsigned nv = AA_GV(1, aa_ls_n); \
++	const uint32_t lat = AA_GV(1, aa_ls_lat), latoff = AA_GV(1, aa_ls_off); \
 +	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
 +	if ((uint32_t)(next - c + 64 * per) > 128 * per) { next = c + per; }   /* not near now: start afresh */ \
 +	uint32_t ld = nv <= 1 ? lead : 0, trig = next - ld; \
 +	if (lat && (int32_t)(trig - c) > 0) { AA_LATTICE_PRE } \
-+	for (; p + 64 <= end; p += 64) { AA_SL(RD, 0) AA_SL(RD, 16) AA_SL(RD, 32) AA_SL(RD, 48) } \
++	for (; p + 32 <= end; p += 32) { AA_SLB(0, LAST) AA_SLB(16, LAST) } \
 +	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
 +done: \
-+	aa_ls_next = next; aa_ls_acc = acc; \
++	AA_GV(1, aa_ls_next) = next; AA_GV(1, aa_ls_acc) = acc; \
 +	for (uint16_t *q = fl; q < p; q += 16) { AA_CPA(q) } \
 +	__asm__ volatile("fence" ::: "memory"); \
 +	*pend = p; return c; \
 +}
-+AA_SYNC_FN(aa_capture_sync_a, volatile const uint32_t *, (uint16_t)*reg)
-+AA_SYNC_FN(aa_capture_sync_b, volatile const uint16_t *, *reg)
++#define AA_RB ((uint16_t)(*regb >> 16))
++/* Per line (diversity scheme 2): the chain is chosen in the line pauses, from levels (|I| + |Q|, IIR over about four
++   pauses, x16 per read) of both chains: the current one from its last two samples before the pause, the other one from
++   two reads at the end of the pause before. It switches when the other's level is 1.25 x (1.9 dB) the current one's.
++   The decision is made after the pause's end is fixed (the lattice target): inside the wait when at least AA_PL_GAP
++   cycles of it are left, else just after it; the two reads come after the wait. A pause therefore ends where the other
++   modes' pauses end, plus the two reads (0.23 us), at most plus the decision (another ~0.35 us), before the colour
++   burst. (The image before decided ahead of the wait: its pauses were a lattice step longer, 4.2 instead of 2.6 us,
++   and covered the burst on most lines: no colour.) Byte 40: the chain after each line pause the host can see (every
++   pause of the frame but its last), bit k for the (k+1)-th. */
++#define AA_PL_GAP 300u
++#define AA_PL_RD ((uint16_t)(*rp >> shp))
++#define AA_SLP(o) \
++	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
++	if (__builtin_expect((int32_t)(c - trig) >= 0, 0)) { \
++		uint16_t *cur = p + (o); \
++		for (uint16_t *q = fl; q < cur; q += 16) { AA_CPA(q) } \
++		__asm__ volatile("fence" ::: "memory"); \
++		fl = cur; \
++		if ((int32_t)(c - next) > (int32_t)(64 * per)) { next = c; } \
++		do { next += per; acc += frac; if (acc >= 65536u) { acc -= 65536u; next++; } } while ((int32_t)(c + ld - next) >= 0); \
++		if (++vl >= nv) { p = cur; goto done; } \
++		if (vl >= 2) { aa_ls_poll(); } \
++		if (!lat || vl == 1) { AA_PRETOUCH(cur) } \
++		ld = vl + 1 >= nv ? lead : 0; trig = next - ld; \
++		{ \
++			uint32_t now_ = 0, tgt_ = 0; unsigned late_ = 0; \
++			if (lat) { __asm__ volatile("csrr %0, mcycle" : "=r"(now_)); tgt_ = now_ + (uint32_t)(trig + latoff - now_) % lat; late_ = tgt_ - now_ < AA_PL_GAP; } \
++			if (late_) { do { __asm__ volatile("csrr %0, mcycle" : "=r"(now_)); } while ((int32_t)(now_ - tgt_) < 0); }   /* (too little time: wait first) */ \
++			if (cur > p0) { const int32_t x_ = (int32_t)(8u * (aa_iqabs(((volatile const uint16_t *)cur)[-1]) + aa_iqabs(((volatile const uint16_t *)cur)[-2]))); levc += (x_ - levc) >> 2; } \
++			if (havo) { const int32_t x_ = (int32_t)(8u * (aa_iqabs((uint16_t)(o1 >> sho)) + aa_iqabs((uint16_t)(o2 >> sho)))); levo += (x_ - levo) >> 2; } \
++			if (4 * levo > 5 * levc) {   /* (the levels last from frame to frame) */ \
++				volatile const uint32_t *const t_ = rp; rp = ro; ro = t_; const uint32_t s_ = shp; shp = sho; sho = s_; \
++				const int32_t l_ = levc; levc = levo; levo = l_; ch ^= 1u; nsw++; \
++			} \
++			if (lat && !late_) { do { __asm__ volatile("csrr %0, mcycle" : "=r"(now_)); } while ((int32_t)(now_ - tgt_) < 0); } \
++		} \
++		plm |= ch << (vl - 1); \
++		o1 = *ro; o2 = *ro; havo = 1; \
++	} \
++	p[(o)] = (uint16_t)c; \
++	p[(o) + 1] = AA_PL_RD; p[(o) + 2] = AA_PL_RD; p[(o) + 3] = AA_PL_RD; p[(o) + 4] = AA_PL_RD; p[(o) + 5] = AA_PL_RD; \
++	p[(o) + 6] = AA_PL_RD; p[(o) + 7] = AA_PL_RD; p[(o) + 8] = AA_PL_RD; p[(o) + 9] = AA_PL_RD; p[(o) + 10] = AA_PL_RD; \
++	p[(o) + 11] = AA_PL_RD; p[(o) + 12] = AA_PL_RD; p[(o) + 13] = AA_PL_RD; p[(o) + 14] = AA_PL_RD; p[(o) + 15] = AA_PL_RD;
++#define AA_SYNC_FN_PL(NAME, PAD, K) \
++__attribute__((noinline, optimize("O2"))) \
++static uint32_t NAME(uint16_t *p, uint16_t *end, volatile const uint32_t *reg, uint16_t **pend) \
++{ \
++	AA_JPADK(PAD, K) \
++	uint32_t c; uint16_t *fl = p; unsigned vl = 0; \
++	uint32_t next = AA_GV(1, aa_ls_next), acc = AA_GV(1, aa_ls_acc); const uint32_t per = AA_GV(1, aa_ls_per), frac = AA_GV(1, aa_ls_frac), lead = AA_GV(1, aa_ls_lead); const unsigned nv = AA_GV(1, aa_ls_n); \
++	const uint32_t lat = AA_GV(1, aa_ls_lat), latoff = AA_GV(1, aa_ls_off); \
++	uint16_t *const p0 = p; unsigned ch = AA_GV(1, aa_ant) & 1u; uint32_t plm = 0, nsw = 0, o1 = 0, o2 = 0; unsigned havo = 0; \
++	int32_t levc = (int32_t)((ch ? AA_GV(1, aa_pr_b) : AA_GV(1, aa_pr_a)) << 2), levo = (int32_t)((ch ? AA_GV(1, aa_pr_a) : AA_GV(1, aa_pr_b)) << 2); \
++	volatile const uint32_t *const regb = (volatile const uint32_t *)(uintptr_t)UINT32_C(0x0a110e74); \
++	volatile const uint32_t *rp = ch ? regb : reg, *ro = ch ? reg : regb;   /* (reg: chain A, BB+0xe78) */ \
++	uint32_t shp = ch ? 16u : 0u, sho = ch ? 0u : 16u; \
++	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
++	if ((uint32_t)(next - c + 64 * per) > 128 * per) { next = c + per; }   /* not near now: start afresh */ \
++	uint32_t ld = nv <= 1 ? lead : 0, trig = next - ld; \
++	if (lat && (int32_t)(trig - c) > 0) { AA_LATTICE_PRE } \
++	for (; p + 32 <= end; p += 32) { AA_SLP(0) AA_SLP(16) } \
++	__asm__ volatile("csrr %0, mcycle" : "=r"(c)); \
++done: \
++	AA_GV(1, aa_ls_next) = next; AA_GV(1, aa_ls_acc) = acc; AA_GV(1, aa_ant) = ch; AA_GV(1, aa_pl_sw) = nsw << 8 | (plm & 0xffu); \
++	AA_GV(1, aa_pr_a) = (uint32_t)(ch ? levo : levc) >> 2; AA_GV(1, aa_pr_b) = (uint32_t)(ch ? levc : levo) >> 2;   /* (the levels, for the header and the next frame) */ \
++	for (uint16_t *q = fl; q < p; q += 16) { AA_CPA(q) } \
++	__asm__ volatile("fence" ::: "memory"); \
++	*pend = p; return c; \
++}
++#define AA_STR_(x) #x
++#define AA_STR(x) AA_STR_(x)
++static inline uint32_t aa_iqabs(uint32_t v)
++{
++	const int i = (int8_t)v, q = (int8_t)(v >> 8);
++	return (uint32_t)((i < 0 ? -i : i) + (q < 0 ? -q : q));
++}
++AA_SYNC_FN(aa_capture_sync_a, volatile const uint32_t *, (uint16_t)*reg, 0, 0, 64, 0)
++AA_SYNC_FN_B(aa_capture_sync_b, 0, 1202, B)
++/* the same with the probe in the frame's last line pause (diversity scheme 1): the decision is one line old, not six */
++AA_SYNC_FN(aa_capture_sync_al, volatile const uint32_t *, (uint16_t)*reg, 0, 1, 22, 2)
++AA_SYNC_FN_B(aa_capture_sync_bl, 1, 1164, B)
++/* per-line antenna selection: one function for both chains, reads through a pointer and a shift switched in the line pauses */
++AA_SYNC_FN_PL(aa_capture_sync_pl, 992, PL)
 +
 +static unsigned aa_ant_mode, aa_ant;   /* 0 chain A, 1 chain B, 2 the stronger one; the chain in use */
 +static uint32_t aa_t_ret, aa_t_hdr, aa_t_send;
@@ -162,13 +414,18 @@ index de30477..9b6a90b 100644
 +		__asm__ volatile(".word 0x0297800b" :: "r"(a5) : "memory");   /* th.dcache.cpa a5 */
 +	}
 +}
-+#define AA_FEATURES 1u   /* stream frame header byte 27: 1 = LSYNC word 7 bits 24..25 select the chain */
++#define AA_FEATURES 2u   /* stream frame header byte 27: 1 = LSYNC word 7 bits 24..25 select the chain; 2 = also bits 26..27 the
++                            diversity scheme (0 probe in the frame's first line pause, 1 in its last, 2 per line: header byte 26
++                            bit 1, bit 0 the chain the frame starts with); 3 = per line, byte 40 bit k is the chain after the
++                            frame's line pause k + 1 and byte 41 counts the changes (level 2: the chain in bit 0 of each
++                            stamp, which slowed the read loop); the stamps and the read loop's timing as in the other modes */
 +static unsigned aa_ant_force;   /* mode 27: 0 as the mode says (diversity), 1 chain A, 2 chain B */
 +void ar_aa_lsync3(uint32_t w)
 +{
 +	const uint32_t lat = w & 0xffff, ant = (w >> 24) & 3;
 +	if (lat == 0 || (lat >= 600 && lat <= 800)) { aa_ls_lat = lat; aa_ls_off = (w >> 16) & 0xff; }
 +	aa_ant_force = ant == 3 ? 0 : ant;
++	{ const uint32_t sch = (w >> 26) & 3; aa_div_scheme = sch == 3 ? 0 : sch; }
 +}
 +void ar_aa_lsync2(uint32_t lead, uint32_t vt, uint32_t vper)
 +{
@@ -212,25 +469,34 @@ index de30477..9b6a90b 100644
 +		uint16_t *s = (uint16_t *)(f + 18 + HDR);
 +		uint32_t start;
 +		__asm__ volatile("csrr %0, mcycle" : "=r"(start));
-+		volatile const uint16_t *const regb = (volatile const uint16_t *)(uintptr_t)UINT32_C(0x0a110e76);
++		volatile const uint32_t *const regb = (volatile const uint32_t *)(uintptr_t)UINT32_C(0x0a110e74);   /* chain B: high half */
 +		uint32_t sa = 0, sb = 0;
 +		if (aa_sync) {
-+			if (aa_ant_mode == 2) {
++			if (aa_ant_mode == 2 && aa_div_scheme == 2) {
++				sa = aa_pr_a; sb = aa_pr_b; aa_pr_new = 0;   /* per line: the last pause's probe (frame before), for the host's log */
++			} else if (aa_ant_mode == 2) {
 +				if (aa_pr_new) { sa = aa_pr_a; sb = aa_pr_b; aa_pr_new = 0; if (aa_ant ? 4 * sa > 5 * sb : 4 * sb > 5 * sa) { aa_ant ^= 1; } }
 +			} else { aa_ant = aa_ant_mode; }
 +		} else if (aa_ant_mode == 2) {
 +			for (unsigned k = 0; k < 8; k++) {
 +				const uint32_t va = *reg, vb = *regb;
-+				int ia = (int8_t)va, qa = (int8_t)(va >> 8), ib = (int8_t)vb, qb = (int8_t)(vb >> 8);
++				int ia = (int8_t)va, qa = (int8_t)(va >> 8), ib = (int8_t)(vb >> 16), qb = (int32_t)vb >> 24;
 +				sa += (uint32_t)((ia < 0 ? -ia : ia) + (qa < 0 ? -qa : qa)); sb += (uint32_t)((ib < 0 ? -ib : ib) + (qb < 0 ? -qb : qb));
 +			}
 +			if (aa_ant ? 4 * sa > 5 * sb : 4 * sb > 5 * sa) { aa_ant ^= 1; }
 +		} else { aa_ant = aa_ant_mode; }
 +		__asm__ volatile("csrr %0, mcycle" : "=r"(start));
-+		uint32_t endstamp;
++		uint32_t endstamp; unsigned ant0 = aa_ant;
 +		if (aa_sync) {
 +			uint16_t *pe = s;
-+			endstamp = aa_ant ? aa_capture_sync_b(s, s + 16 * 252, regb, &pe) : aa_capture_sync_a(s, s + 16 * 252, reg, &pe);
++			if (aa_ant_mode == 2 && aa_div_scheme == 2) {
++				ant0 = aa_ant | 2u; aa_pl_sw = 0;
++				endstamp = aa_capture_sync_pl(s, s + 16 * 252, (volatile const uint32_t *)(uintptr_t)UINT32_C(0x0a110e78), &pe);
++			} else {
++				ant0 = aa_ant;
++				if (aa_ant_mode == 2 && aa_div_scheme == 1) { endstamp = aa_ant ? aa_capture_sync_bl(s, s + 16 * 252, regb, &pe) : aa_capture_sync_al(s, s + 16 * 252, reg, &pe); }
++				else { endstamp = aa_ant ? aa_capture_sync_b(s, s + 16 * 252, regb, &pe) : aa_capture_sync_a(s, s + 16 * 252, reg, &pe); }
++			}
 +			nl = (uint32_t)(pe - s) / 16; len = HDR + 32 * nl;
 +			if (aa_vs_per && (int32_t)(endstamp - aa_vs_next) >= 0) {   /* the field's moment for the main loop */
 +				do { aa_vs_next += aa_vs_per; } while ((int32_t)(endstamp - aa_vs_next) >= 0);
@@ -248,8 +514,9 @@ index de30477..9b6a90b 100644
 +			h[4 + b] = seq >> (8 * b); h[8 + b] = nl >> (8 * b); h[12 + b] = endstamp >> (8 * b);
 +			h[16 + b] = start >> (8 * b);
 +		}
-+		h[24] = aa_sync ? 27 : aa_ant_mode == 2 ? 25 : aa_ant_mode ? 23 : aa_small ? 21 : aa_timing ? 19 : 17; h[25] = (uint8_t)rep; h[26] = (uint8_t)aa_ant; h[27] = AA_FEATURES;
++		h[24] = aa_sync ? 27 : aa_ant_mode == 2 ? 25 : aa_ant_mode ? 23 : aa_small ? 21 : aa_timing ? 19 : 17; h[25] = (uint8_t)rep; h[26] = (uint8_t)ant0; h[27] = AA_FEATURES;
 +		h[36] = (uint8_t)sa; h[37] = (uint8_t)(sa >> 8); h[38] = (uint8_t)sb; h[39] = (uint8_t)(sb >> 8);
++		if (ant0 & 2u) { h[40] = (uint8_t)aa_pl_sw; h[41] = (uint8_t)(aa_pl_sw >> 8); }
 +		if (!rep) { const uint32_t d = t_entry - aa_t_ret; for (unsigned b = 0; b < 4; b++) { h[28 + b] = d >> (8 * b); } }
 +		const uint32_t reqid = UINT32_C(0x0402075a), status = UINT32_C(0x12345678);
 +		f[0] = 0xaa; f[1] = len; f[2] = len >> 8; f[3] = len >> 16; f[4] = len >> 24;
@@ -377,7 +644,7 @@ index de30477..9b6a90b 100644
  static uint32_t observed_unary(uint32_t input)
  {
  	/* Observed register-only instruction in socket key construction. Its
-@@ -231,6 +587,204 @@ static void receive(const struct ar_frame *frame, void *context)
+@@ -231,6 +854,204 @@ static void receive(const struct ar_frame *frame, void *context)
  		size_t size = ar_encode(reply, sizeof reply, &response);
  		(void)bus->send(reply, size); return;
  	}
@@ -582,7 +849,15 @@ index de30477..9b6a90b 100644
  	if (diagnostic_reqid == AR_REQ_RF_SCAN_INFO && !frame->status && !frame->length) {
  		struct ar_frame response = {.reqid = frame->reqid, .msgid = frame->msgid,
  			.payload = (const uint8_t *)ar_rf_scan_information(), .length = sizeof(struct ar_rf_scan_info)};
-@@ -760,6 +1314,7 @@ int main(void)
+@@ -674,6 +1495,7 @@ static void receive(const struct ar_frame *frame, void *context)
+ 
+ int main(void)
+ {
++	AA_JPAD(6)
+ #ifdef CONFIG_SOC_AR8030_BRINGUP
+ 	/* Stock 0x2174b0 runs with the caches on: dcache.iall, mhcr |= 0x103e,
+ 	 * icache.iall, mhcr |= 1 (T-Head: IE bit 0, DE 1, WA 2, WB 3, RS 4,
+@@ -760,6 +1582,7 @@ int main(void)
  		ar_socket_close_service(&sockets);
  		ar_rf_note_host_stage(2, (*(volatile uint32_t *)0xe000bff8u - stage) / 40);
  		ar_rf_poll();

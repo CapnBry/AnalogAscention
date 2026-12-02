@@ -17,6 +17,11 @@ static const char *prefix; static int maxw, written, skip; static ardsp_t *gd;
 
 static void on_field(void *u, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t no) {
     (void)u; (void)parity; (void)pal; (void)line_us;
+    if (getenv("RX_CSTAT")) {                          // RX_CSTAT: per field, the mean |chroma| (Cb, Cr against 128; rows 20 on)
+        const uint8_t *c = ardsp_field_chroma(gd); double sum = 0; long n = 0;
+        for (int y = 20; y < lines - 4; y += 2) for (int x = 40; x < ARDSP_COLS - 40; x++) { sum += abs((int)c[y * ARDSP_COLS + x] - 128); n++; }
+        printf("cstat %llu %.2f\n", (unsigned long long)no, n ? sum / n : 0);
+    }
     if (written >= maxw || (int)no <= skip) return;
     char name[512];
     if (getenv("RX_RAW")) {                            // raw field: u32 rows, luma rows x 720, chroma rows x 720 (Cb Cr pairs, even rows)
@@ -60,6 +65,12 @@ int main(int argc, char **argv) {
     ardsp_tb_t tb; memset(&tb, 0, sizeof tb);
     ardsp_tb3_t tb3; memset(&tb3, 0, sizeof tb3);
     static uint16_t ln[253 * 16];
+    // A recording starts wherever the receiver happened to be: from cold, the level window of the first boot is
+    // placed from a few milliseconds of picture, and when that picture is bright or dark it lands far enough off to hold
+    // a lock without levels for half a second (rp.bin / rf.bin of 2026-12-02: 51 / 74 % hsync instead of 98 % from frame
+    // 0, 98 % from any later start). The boot check (ARDSP_BOOTCHK, opt-in in the receiver) at 0.5 MHz boots afresh on
+    // this signal then; on in rxfile unless the variables say otherwise.
+    setenv("ARDSP_BOOTCHK", "1", 0); setenv("ARDSP_BOOTCHK_MHZ", "0.5", 0);
     ardsp_t *d = ardsp_new(8.4e6, on_field, NULL, NULL); gd = d;
     // Test switches: RX_STD = standard (ardsp_set_standard: 0 auto, 1 NTSC, 2 PAL); RX_RETUNE = frame number at which
     // ardsp_retune() is called (a channel change); RX_LOCKLOG = print every change of the lock state (locked; solid =
@@ -70,8 +81,9 @@ int main(int argc, char **argv) {
     // RX_PIC=mode[,setup,brightness,contrast,saturation,hue,gamma,highlights]: the picture settings (ardsp_set_picture; mode 0 standard,
     // 2 legacy; setup -1 = by the standard, else tenths of IRE; contrast and saturation in %; defaults 0,-1,0,100,100,0,0,1)
     if (getenv("RX_PIC")) {
-        ardsp_picture_t p = {0, -1, 0, 100, 100, 0, 0, 1};
-        sscanf(getenv("RX_PIC"), "%d,%d,%d,%d,%d,%d,%d,%d", &p.mode, &p.setup, &p.brightness, &p.contrast, &p.saturation, &p.hue, &p.gamma, &p.highlights);
+        ardsp_picture_t p = {0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};   // (RX_PIC=mode,setup,brightness,contrast,saturation,hue,gamma,highlights[,white,temp,tint,levelfix])
+        sscanf(getenv("RX_PIC"), "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &p.mode, &p.setup, &p.brightness, &p.contrast, &p.saturation, &p.hue, &p.gamma, &p.highlights,
+               &p.white, &p.temp, &p.tint, &p.levelfix);
         ardsp_set_picture(d, &p);
     }
 #endif
@@ -85,7 +97,7 @@ int main(int argc, char **argv) {
         if (h[0] == 0x33524141u) {                     // v3 record: magic, seq, nl, end stamp, start, timer, mode, 0; lines
             uint32_t h2[4]; uint32_t nl = h[2];
             if (fread(h2, 4, 4, in) != 4 || nl > 253 || fread(ln, 32, nl, in) != nl) break;
-            tb3.mode = (int)(h2[2] & 0xff); tb3.ant = (int)(h2[2] >> 16) & 1;
+            tb3.mode = (int)(h2[2] & 0xff); tb3.ant = (int)(h2[2] >> 16) & 1; tb3.perline = (int)(h2[2] >> 17) & 1; tb3.plmask = (h2[2] >> 18) & 1 ? (int)(0x100 | h2[2] >> 24) : 0;
             if (fno == retune_at) ardsp_retune(d);
             if (getenv("RX_STDAT")) {                  // RX_STDAT=FRAME:MODE[,FRAME:MODE...]: set the standard at those frames
                 for (const char *q = getenv("RX_STDAT"); q && *q; ) {

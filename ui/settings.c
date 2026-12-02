@@ -13,7 +13,8 @@
 static const ui_choice_t c_offon[]     = { { 0, "OFF" }, { 1, "ON" } };
 static const ui_choice_t c_search[]    = { { 0, "ALL 88" }, { 1, "COMMON 48" } };
 static const ui_choice_t c_standard[]  = { { 0, "AUTO" }, { 1, "NTSC" }, { 2, "PAL" } };
-static const ui_choice_t c_sharp[]     = { { 0, "OFF" }, { 1, "LOW" }, { 2, "MEDIUM" }, { 3, "HIGH" } };
+static const ui_choice_t c_sharp[]     = { { 0, "OFF" }, { 1, "LOW" }, { 2, "MEDIUM" }, { 3, "HIGH" }, { 4, "PEAK 1" }, { 5, "PEAK 2" },
+                                           { 6, "PEAK 3" }, { 7, "PEAK 4" } };
 static const ui_choice_t c_aspect[]    = { { 0, "4:3" }, { 1, "16:9" }, { 2, "ZOOM" } };
 static const ui_choice_t c_antenna[]   = { { 0, "AUTO" }, { 1, "A" }, { 2, "B" } };
 static const ui_choice_t c_banner[]    = { { 0, "OFF" }, { 1, "BRIEF" }, { 2, "ALWAYS" } };
@@ -26,12 +27,18 @@ static const ui_choice_t c_startup[]   = { { 0, "ALWAYS HD" }, { 1, "REMEMBER" }
 static const ui_choice_t c_look[]      = { { 0, "FPVOS" } };
 static const ui_choice_t c_side[]      = { { 0, "LEFT" }, { 1, "RIGHT" } };
 static const ui_choice_t c_hilite[]    = { { 0, "CUT AT 100" }, { 1, "ROLL OFF" }, { 2, "STRONG" } };
+static const ui_choice_t c_fields[]    = { { 0, "STEADY OSD" }, { 1, "STEADY PICTURE" } };
 static const ui_choice_t c_slot[]      = { { 1, "1" }, { 2, "2" }, { 3, "3" } };
-static const ui_choice_t c_black[]     = { { -1, "AUTO" }, { 0, "0 IRE" }, { 75, "7.5 IRE" } };
+static const ui_choice_t c_divers[]    = { { 0, "FRAME" }, { 1, "LAST-LINE PROBE" }, { 2, "PER LINE" } };
+static const ui_choice_t c_offauto[]   = { { 0, "OFF" }, { 1, "AUTO" } };
+static const ui_choice_t c_hold[]      = { { 0, "OFF" }, { 250, "0.25 s" }, { 500, "0.5 s" }, { 1000, "1 s" } };
+static const ui_choice_t c_rxlog[]     = { { 0, "OFF" }, { 1, "WITH DVR" }, { 2, "ALWAYS" } };
 
 #define CH(arr) arr, (int)(sizeof arr / sizeof arr[0])
 #define NUM(min, max) min, max, NULL, 0
 #define STEP(n) .step = n
+#define BIG(n) .big = n
+#define DEC(n) .dec = n
 
 /*  key                 name                def   range / choices         wrap auto unit    sign pic */
 const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
@@ -42,10 +49,10 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_SEARCH_BANDS]    = { "search_bands",    "Search bands",    0, 0, 0, CH(c_search),   1, 0, NULL, 0, 0 },
     [UI_SET_STANDARD]        = { "standard",        "Standard",        0, 0, 0, CH(c_standard), 1, 0, NULL, 0, 0 },
     /* (the picture's adjustments have keys of their own per version: see set_load for what is taken over) */
-    [UI_SET_BRIGHTNESS]      = { "brightness_levels", "Brightness",    0,    NUM(-30, 30),         0, 0, NULL, 1, 1, STEP(5) },
-    [UI_SET_CONTRAST]        = { "contrast_pct",    "Contrast",        100,  NUM(50, 150),         0, 0, " %", 0, 1, STEP(10) },
-    [UI_SET_SATURATION]      = { "saturation_pct",  "Saturation",      100,  NUM(0, 200),          0, 0, " %", 0, 1, STEP(10) },
-    [UI_SET_HUE]             = { "hue_deg",         "Hue",             0,    NUM(-30, 30),         0, 0, "\xC2\xB0", 1, 1, STEP(5) },
+    [UI_SET_BRIGHTNESS]      = { "brightness_levels", "Brightness",    0,    NUM(-100, 100),       0, 0, NULL, 1, 1, STEP(1), BIG(10) },
+    [UI_SET_CONTRAST]        = { "contrast_pct",    "Contrast",        100,  NUM(0, 300),          0, 0, " %", 0, 1, STEP(5), BIG(25) },
+    [UI_SET_SATURATION]      = { "saturation_pct",  "Saturation",      100,  NUM(0, 400),          0, 0, " %", 0, 1, STEP(5), BIG(25) },
+    [UI_SET_HUE]             = { "hue_deg",         "Hue",             0,    NUM(-180, 180),       0, 0, "\xC2\xB0", 1, 1, STEP(1), BIG(15) },
     [UI_SET_SHARPNESS]       = { "sharpness",       "Sharpness",       2, 0, 0, CH(c_sharp),    1, 0, NULL, 0, 1 },
     [UI_SET_NOISE_REDUCTION] = { "noise_reduction", "Noise reduction", 1, 0, 0, CH(c_offon),    1, 0, NULL, 0, 1 },
     [UI_SET_COLOUR]          = { "colour",          "Colour",          1, 0, 0, CH(c_offon),    1, 0, NULL, 0, 1 },
@@ -70,10 +77,19 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_OUT_H]           = { "out_h",           "Resolution",      0,    NUM(0, 16384),        0, 0, NULL, 0, 0 },
     [UI_SET_OUT_MILLIHZ]     = { "out_millihz",     "Refresh rate",    0,    NUM(0, 1000000),      0, 0, NULL, 0, 0 },
     [UI_SET_VSYNC_LOCK]      = { "vsync_lock",      "Refresh Sync",    0, 0, 0, CH(c_offon),    1, 0, NULL, 0, 0 },
-    [UI_SET_BLACK_LEVEL]     = { "black_level",     "Black level",     -1, 0, 0, CH(c_black),   1, 0, NULL, 0, 1 },
-    [UI_SET_GAMMA]           = { "gamma",           "Gamma",           0,    NUM(-5, 5),           0, 0, NULL, 1, 1 },
+    [UI_SET_BLACK_LEVEL]     = { "black_level",     "Black level",     UI_AUTO, NUM(-50, 200),     0, 1, " IRE", 0, 1, STEP(5), BIG(25), DEC(1) },
+    [UI_SET_GAMMA]           = { "gamma",           "Gamma",           100,  NUM(30, 300),         0, 0, NULL, 0, 1, STEP(5), BIG(25), DEC(2) },
     [UI_SET_HIGHLIGHTS]      = { "highlights",      "Highlights",      1, 0, 0, CH(c_hilite),   1, 0, NULL, 0, 1 },
     [UI_SET_PIC_SLOT]        = { "picture_slot",    "Preset slot",     1, 0, 0, CH(c_slot),     1, 0, NULL, 0, 0 },
+    [UI_SET_DIVERSITY]       = { "diversity",       "Diversity",       0, 0, 0, CH(c_divers),   1, 0, NULL, 0, 0 },
+    [UI_SET_WEAK_ASSIST]     = { "weak_assist",     "Weak signal assist", 0, 0, 0, CH(c_offauto), 1, 0, NULL, 0, 0 },
+    [UI_SET_FADE_HOLD]       = { "fade_hold_ms",    "Fade hold",       0, 0, 0, CH(c_hold),     1, 0, NULL, 0, 0 },
+    [UI_SET_RXLOG]           = { "reception_log",   "Reception log",   1, 0, 0, CH(c_rxlog),    1, 0, NULL, 0, 0 },
+    [UI_SET_WHITE_LEVEL]     = { "white_level_ire", "White level",     100,  NUM(50, 150),         0, 0, " IRE", 0, 1, STEP(1), BIG(10) },
+    [UI_SET_COLOUR_TEMP]     = { "colour_temp",     "Colour temp",     0,    NUM(-50, 50),         0, 0, NULL, 1, 1, STEP(1), BIG(10) },
+    [UI_SET_TINT]            = { "tint",            "Tint",            0,    NUM(-50, 50),         0, 0, NULL, 1, 1, STEP(1), BIG(10) },
+    [UI_SET_LEVEL_FIX]       = { "level_colour_fix", "Level colour fix", 0, 0, 0, CH(c_offon), 1, 0, NULL, 0, 1 },
+    [UI_SET_FIELD_DISPLAY]   = { "field_display",   "Field display",   0, 0, 0, CH(c_fields),   1, 0, NULL, 0, 1 },
 };
 
 const char *ui_setting_key(int id)
@@ -97,10 +113,12 @@ int set_valid(int id, int v)
     return v >= d->min && v <= d->max;
 }
 
-int set_step(int id, int v, int up)
+int set_step(int id, int v, int up) { return set_step_n(id, v, up, 0); }
+
+int set_step_n(int id, int v, int up, int big)
 {
     const ui_setdesc_t *d = &ui_setdesc[id];
-    const int st = d->step > 0 ? d->step : 1;
+    const int st = big && d->big > 0 ? d->big : d->step > 0 ? d->step : 1;
     if (d->choices) {                        /* list drawn top to bottom in order: UP = previous */
         int i = choice_index(d, v);
         if (i < 0) return d->def;
@@ -109,10 +127,20 @@ int set_step(int id, int v, int up)
         if (i >= d->nchoices) i = d->wrap ? 0 : d->nchoices - 1;
         return d->choices[i].value;
     }
-    /* numbers: the higher value is drawn above, AUTO sits below the minimum */
+    /* numbers: the higher value is drawn above, AUTO sits below the minimum; a big step lands on a multiple of
+       itself (from +7, RIGHT gives +10, not +17) */
     if (d->has_auto && v == UI_AUTO) return up ? d->min : UI_AUTO;
+    if (st != (d->step > 0 ? d->step : 1)) {
+        const int r = ((v % st) + st) % st;             /* (v's distance above the multiple below it) */
+        if (up) v = v - r + st;
+        else v = r ? v - r : v - st;
+        if (v >= d->max) return d->max;
+        if (v > d->min) return v;
+        return up || !d->has_auto || v == d->min ? d->min : UI_AUTO;
+    }
     if (up) return v + st < d->max ? v + st : d->max;
     if (v - st > d->min) return v - st;
+    if (v > d->min) return d->min;
     return d->has_auto ? UI_AUTO : d->min;
 }
 
@@ -128,6 +156,11 @@ void set_label(int id, int v, char *buf, int n)
         snprintf(buf, (size_t)n, "AUTO");
         return;
     }
+    if (d->dec > 0) {                        /* tenths / hundredths: 75 -> "7.5", 100 -> "1.00" */
+        const int sc = d->dec == 1 ? 10 : 100, a = v < 0 ? -v : v;
+        snprintf(buf, (size_t)n, d->dec == 1 ? "%s%d.%01d%s" : "%s%d.%02d%s", v < 0 ? "-" : d->sign && v > 0 ? "+" : "", a / sc, a % sc, d->unit ? d->unit : "");
+        return;
+    }
     snprintf(buf, (size_t)n, (d->sign && v > 0) ? "+%d%s" : "%d%s", v, d->unit ? d->unit : "");
 }
 
@@ -138,11 +171,14 @@ void set_defaults(int *val)
 
 /* The picture settings a preset slot holds */
 const int ui_slot_ids[UI_SLOT_N] = { UI_SET_BRIGHTNESS, UI_SET_CONTRAST, UI_SET_SATURATION, UI_SET_HUE, UI_SET_GAMMA,
-                                     UI_SET_BLACK_LEVEL, UI_SET_HIGHLIGHTS, UI_SET_SHARPNESS, UI_SET_NOISE_REDUCTION,
-                                     UI_SET_COLOUR };
+                                     UI_SET_BLACK_LEVEL, UI_SET_WHITE_LEVEL, UI_SET_HIGHLIGHTS, UI_SET_COLOUR_TEMP, UI_SET_TINT,
+                                     UI_SET_LEVEL_FIX, UI_SET_SHARPNESS, UI_SET_NOISE_REDUCTION, UI_SET_COLOUR };
 
 static int round_to(long v, int step) { return (int)(v >= 0 ? (v + step / 2) / step * step : -((-v + step / 2) / step * step)); }
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* Version 3's Gamma (-5..+5, the exponent 2^(-g/10)) as this version's gamma in hundredths (2^(g/10), to steps of 5) */
+static const int gamma_v3[11] = { 70, 75, 80, 85, 95, 100, 105, 115, 125, 130, 140 };
 
 /* Unknown keys are skipped. What older files hold for the picture:
  * - version 0.1.0 (no "settings_version"): "brightness", "contrast", "saturation" (0..100, 50 = none) and "hue" set
@@ -151,13 +187,25 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
  * - version 2 (the first colour rework): "pic_brightness" -50..50 levels, "pic_contrast" and "pic_saturation" -50..50
  *   (gain 1 + c / 100, 1 + s / 50), "pic_hue"; "picture_mode" (gone). Taken over, converted and rounded to the steps
  *   of this version, unless the file has the new keys too.
+ * - version 3 (0.1.0-beta3): the same keys with narrower ranges, taken over as they are, except "gamma" (-5..+5:
+ *   converted, table above) and "black_level" (-1 was AUTO; 0 and 75 stay), in the slots too.
  * Preset slots: "slotN_<key>" (N = 1..3) for each picture setting a slot holds, "slotN_used: 1". */
+static int conv_v3(int id, long v)
+{
+    if (id == UI_SET_GAMMA) return v >= -5 && v <= 5 ? gamma_v3[v + 5] : ui_setdesc[id].def;
+    if (id == UI_SET_BLACK_LEVEL) return v == -1 ? UI_AUTO : (int)v;
+    return (int)v;
+}
+
 int set_load(const char *path, int *val, ui_slots_t *sl)
 {
     if (!path) return -1;
     FILE *f = fopen(path, "r");
     if (!f) return -1;
     char line[256];
+    int ver = 1;                             /* (0.1.0's files have no version line) */
+    while (fgets(line, sizeof line, f)) if (!strncmp(line, "settings_version:", 17)) ver = atoi(line + 17);
+    rewind(f);
     long v2[4] = { 0, 0, 0, 0 }; int have_v2[4] = { 0, 0, 0, 0 }, have_new[4] = { 0, 0, 0, 0 };
     static const char *const k2[4] = { "pic_brightness", "pic_contrast", "pic_saturation", "pic_hue" };
     static const int id4[4] = { UI_SET_BRIGHTNESS, UI_SET_CONTRAST, UI_SET_SATURATION, UI_SET_HUE };
@@ -182,6 +230,7 @@ int set_load(const char *path, int *val, ui_slots_t *sl)
         }
         for (int i = 0; i < UI_SET_COUNT; i++) {
             if (ui_setdesc[i].key && strcmp(ui_setdesc[i].key, k) == 0) {
+                if (ver < 4) v = conv_v3(i, v);
                 if (set_valid(i, (int)v)) dst[i] = (int)v;
                 if (slot < 0) for (int m = 0; m < 4; m++) if (i == id4[m]) have_new[m] = 1;
                 break;
@@ -190,10 +239,10 @@ int set_load(const char *path, int *val, ui_slots_t *sl)
     }
     fclose(f);
     /* version 2's adjustments, converted */
-    if (have_v2[0] && !have_new[0]) val[UI_SET_BRIGHTNESS] = clampi(round_to(v2[0], 5), -30, 30);
-    if (have_v2[1] && !have_new[1]) val[UI_SET_CONTRAST] = clampi(round_to(100 + v2[1], 10), 50, 150);
-    if (have_v2[2] && !have_new[2]) val[UI_SET_SATURATION] = clampi(round_to(100 + 2 * v2[2], 10), 0, 200);
-    if (have_v2[3] && !have_new[3]) val[UI_SET_HUE] = clampi(round_to(v2[3], 5), -30, 30);
+    if (have_v2[0] && !have_new[0]) val[UI_SET_BRIGHTNESS] = clampi((int)v2[0], -100, 100);
+    if (have_v2[1] && !have_new[1]) val[UI_SET_CONTRAST] = clampi(round_to(100 + v2[1], 5), 0, 300);
+    if (have_v2[2] && !have_new[2]) val[UI_SET_SATURATION] = clampi(round_to(100 + 2 * v2[2], 5), 0, 400);
+    if (have_v2[3] && !have_new[3]) val[UI_SET_HUE] = clampi((int)v2[3], -180, 180);
     return 0;
 }
 
@@ -216,7 +265,7 @@ int set_save(const char *path, const int *val, const ui_slots_t *sl)
         free(tmp);
         return -1;
     }
-    fprintf(f, "# AnalogAscention settings\nsettings_version: 3\n");
+    fprintf(f, "# AnalogAscention settings\nsettings_version: 4\n");
     for (int i = 0; i < UI_SET_COUNT; i++)
         if (ui_setdesc[i].key) fprintf(f, "%s: %d\n", ui_setdesc[i].key, val[i]);
     for (int n = 0; sl && n < UI_SLOTS; n++) {

@@ -38,6 +38,21 @@ that within 0.2 s of `aa_set_antenna()`, without restarting the stream. Header b
 (1 = it understands those bits; images before it send 0 and ignore them), and the menu shows its Antenna row only
 then.
 
+Diversity schemes (radio image feature level 2, LSYNC word 7 bits 26..27, menu SIGNAL > RECEPTION TESTS > Diversity;
+research/reception/REPORT.txt for why): 0 = FRAME, as above; 1 = LAST-LINE PROBE, the same probe in the frame's last
+line pause, so the decision is one line old when the next frame starts instead of six; 2 = PER LINE, in every line's
+pause (horizontal blanking) 2 reads of the other chain against the last 2 samples of this one, the same 25 % rule, and
+the switch at once: the reads that follow come from the other register (16-bit reads of 0xe78 / 0xe76 through a pointer).
+The stamps are written as in every other mode; the chain after each line pause travels in header byte 40 (bit k = the
+chain after pause k+1) and byte 41 counts the switches; byte 26 bit 0 is the chain at the frame start and bit 1 marks
+per-line mode. Everything outside the per-line capture function is byte for byte the image without it (same code, same
+addresses), because moving the sample buffer by a few hundred bytes added a band of noise to every mode. The per-line read loop is instruction for instruction the chain-B loop, so the read period stays 46
+cycles (a first version that put the chain into the stamp ran 10-12 cycles a stream line slow and lost colour on the
+box). The host (`frame_v3.inc`) takes each line's chain from the byte-40 mask: that chain's DC offset, and the step
+across a change (in the blanking) dropped.
+Reception log (`engine/aa_rxlog.c`, DVR > Reception log): a CSV line per field next to each recording; `tools/rxlog_stats.py`.
+Weak-signal assist and fade hold: `ardsp.h` (`ardsp_set_weak_assist`, `ardsp_set_fade_hold`).
+
 ## Engine (`engine/`)
 
 - `aa_engine.c`: the radio link and the threads. Reader: one USB frame = six video lines; it fixes the frame's

@@ -85,6 +85,7 @@ EOF
 cat > $H/bin/analogascention <<'EOF'
 #!/bin/sh
 echo "receiver $$ up" >> $H/calls
+env | grep -E '^(ARDSP_|AA_DIVERSITY|AA_TESTX)' | sort > $H/receiver.env
 ls -l /proc/$$/fd > $H/receiver.fds 2>&1
 trap 'echo "receiver $$ TERM" >> $H/calls; exit 0' TERM
 case "$(cat $H/receiver_mode 2> /dev/null)" in
@@ -177,7 +178,7 @@ EOF
 }
 export AA_BIN=$H/bin/analogascention AA_FWDIR=$H/fw AA_LOG=$H/aa.log AA_INITD=$H/initd AA_BRINGUP=$H/bb_only.sh \
     AA_RADIOLOG=$H/radio.log AA_SYS=$H/sys AA_PROC=$H/proc AA_STATE=$H/run AA_MARK=$H/etc/analogascention.mode \
-    AA_CFG_SRC=$H/libfw/bb_config_gnd_open8030.json
+    AA_CFG_SRC=$H/libfw/bb_config_gnd_open8030.json AA_TESTENV=$H/none.env AA_DVRENV=$H/none2.env
 mkdir -p $H/libfw
 
 pass=0; fail=0
@@ -537,6 +538,21 @@ ok "nothing about scheduling in the log" '! grep -q "started with" $H/aa.log'
 PATH=$H/schedbin:$PATH $CTL stop > /dev/null 2>&1; sleep 0.3
 hd_ok
 rm -f $H/proc/cpuinfo
+
+echo "== $SHELLNAME: 25 test settings from the env files: only AA_ / ARDSP_ names with plain values"
+fresh_box
+mkdir -p $H/etc $H/dvr
+printf '%s\n' '# comment' 'ARDSP_WEAK=1' 'AA_DIVERSITY=2' 'ARDSP_BAD=1;rm' 'ARDSP_SPACE=a b' 'PATH=/nowhere' 'LD_PRELOAD=x.so' 'ARDSP_lower=1' > $H/etc/analogascention.env
+printf 'ARDSP_HOLD=250\r\nAA_TESTX=$(id)\r\n' > $H/dvr/analogascention.env
+AA_TESTENV=$H/etc/analogascention.env AA_DVRENV=$H/dvr/analogascention.env $CTL start > $H/out 2>&1; rc=$?
+ok "start exit 0" '[ $rc = 0 ]'
+wait_for receiver_up
+show $H/receiver.env
+ok "good settings taken (also from a file with CR LF line ends)" 'grep -qx ARDSP_WEAK=1 $H/receiver.env && grep -qx AA_DIVERSITY=2 $H/receiver.env && grep -qx ARDSP_HOLD=250 $H/receiver.env'
+ok "bad values and names left out" '! grep -q -e ARDSP_BAD -e ARDSP_SPACE -e ARDSP_lower -e AA_TESTX $H/receiver.env'
+ok "what was taken is in the log" 'grep -q "test setting from $H/etc/analogascention.env: ARDSP_WEAK=1" $H/aa.log'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
 
 pkill -f "$H/bin/kestrel-gnd" 2> /dev/null
 echo "== $SHELLNAME: $pass passed, $fail failed"

@@ -30,6 +30,11 @@ STATE=${AA_STATE:-/run/analogascention}
 # "analog was the mode in use": on the card next to the receiver's settings, so that it does outlive a power cut.
 # Written when analog mode has come up, removed by stop. S75analogascention reads it at boot.
 MARK=${AA_MARK:-/etc/analogascention.mode}
+# Test settings for the receiver (expert switches, docs/TESTERS.txt): lines NAME=VALUE in these files, read at each
+# start of the receiver; only names that begin with AA_ or ARDSP_ and plain values (letters, digits, . , : + -) are
+# taken, everything else is ignored. The second one is on the recordings card, so it can be edited on a PC.
+TESTENV=${AA_TESTENV:-/etc/analogascention.env}
+DVRENV=${AA_DVRENV:-/media/dvr/analogascention.env}
 PATH=${PATH:+$PATH:}/sbin:/usr/sbin:/bin:/usr/bin
 export PATH
 # This script, by a path that works from any directory (it runs itself again, in other sessions)
@@ -120,6 +125,23 @@ gone() {
 
 hd_running() { pidof kestrel-gnd > /dev/null 2>&1; }
 
+# The test settings (TESTENV, DVRENV) into the environment of what is started next; what was taken goes to the log.
+load_testenv() {
+    for f in "$TESTENV" "$DVRENV"; do
+        [ -f "$f" ] || continue
+        while IFS= read -r line || [ -n "$line" ]; do
+            line=$(printf '%s' "$line" | tr -d '\r')
+            case $line in '#'*|'') continue ;; esac
+            k=${line%%=*}; v=${line#*=}
+            case $k in AA_*|ARDSP_*) ;; *) continue ;; esac
+            case $k in *[!A-Z0-9_]*) continue ;; esac
+            case $v in *[!A-Za-z0-9.,:+-]*) continue ;; esac
+            export "$k=$v"
+            echo "test setting from $f: $k=$v" >> "$LOG"
+        done < "$f"
+    done
+}
+
 # The receiver, restarted if it dies; after three quick deaths back to HD. Runs in a session of its own
 # (started by start), so it outlives whoever ran start.
 supervise() {
@@ -127,6 +149,7 @@ supervise() {
     fails=0
     while [ -f "$STATE/want" ]; do
         t0=$(cut -d. -f1 /proc/uptime)
+        load_testenv
         "$BIN" $AA_ARGS >> "$LOG" 2>&1 &
         echo $! > "$STATE/pid"
         wait $!
