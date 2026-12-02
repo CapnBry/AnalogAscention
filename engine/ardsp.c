@@ -2992,7 +2992,7 @@ static void track(ardsp_t *d) {
                 int64_t q0 = (int64_t)floor(pe + 0.5);
                 for (int pass = 0; pass < 2; pass++) {
                     int nb, nt, nw;
-                    const double B = wmean(d, q0 - 9, q0 - 5, &nb), T = wmean(d, q0 + 10, q0 + 18, &nt);
+                    double B = wmean(d, q0 - 9, q0 - 5, &nb); const double T = wmean(d, q0 + 10, q0 + 18, &nt);
                     const double W = wmean(d, q0 - 5, q0 + 9, &nw);
                     d->hd_c0 = (T - B) / G; d->hd_h0 = (T - d->Sc) / G;
                     // (the tip of the line that ends a USB frame lies inside the frame gap: its level is taken from
@@ -3001,6 +3001,29 @@ static void track(ardsp_t *d) {
                     if (nb != 4 || nw != 14 || (!tip_own && d->tip_n < 40)) break;     // a hole in the data
                     const double T_ = tip_own ? T : d->tip_avg;
 #define T T_
+                    // PAL: the front porch nearer the edge. The porch window above (1.07 .. 0.6 us before the edge) fits
+                    // NTSC's 1.5 us porch, but a PAL camera may run its picture closer to the sync than PAL's 1.65 us: the
+                    // owner's camera leaves about 1.0 us in PAL (1.4 in NTSC), and the end of its picture lies in the window
+                    // on most lines (too white: (T - B) / G 1.3 .. 2.3). The test below then fails and only the scan finds
+                    // the edge, with its tip windows up to 3.1 us after the edge - where, at 46 cycles a read (hold A, FRAME,
+                    // LAST-LINE), every line's capture pause begins (2.28 us after the edge: the LSYNC trigger at 2.2 us plus
+                    // the lattice offset). No edge on half the lines: "no sync edge, back to the template" every 300 - 600
+                    // lines, the line period off by 0.02 - 0.07 us, the radio's pauses moved with it onto the sync, lock and
+                    // colour lost every 1 - 3 s (2026-12-02, PAL_46CYCLE_EVIDENCE.txt; at 48.5 cycles a read, PER LINE and
+                    // hold B, the pauses begin 3.3 us after the edge and the scan works). So when that window is too white
+                    // for a porch while the tip is in place, the porch is taken from 0.71 .. 0.24 us before the edge, if it
+                    // passes the same test and puts the edge within 3 samples of the prediction (no recentring on it; a
+                    // reading off by more goes to the scan as before). NTSC as before. (ARDSP_NEARPORCH=0: off, 2: NTSC too.)
+                    {
+                        static int np = -1; if (np < 0) np = getenv("ARDSP_NEARPORCH") ? atoi(getenv("ARDSP_NEARPORCH")) : 1;
+                        if ((np == 2 || (np == 1 && d->pal)) && T - B > 1.3 * G && fabs(T - d->Sc) <= 0.4 * G) {
+                            int n2; const double B2 = wmean(d, q0 - 6, q0 - 2, &n2);
+                            if (n2 == 4 && T - B2 >= 0.7 * G && T - B2 <= 1.3 * G) {
+                                const double dl2 = 9.0 - 14.0 * (W - B2) / (T - B2);
+                                if (dl2 >= -3.0 && dl2 <= 3.0) B = B2;
+                            }
+                        }
+                    }
                     if (T - B < 0.7 * G || T - B > 1.3 * G || fabs(T - d->Sc) > 0.4 * G) {
                         // no sync edge here; once, look for it with the same test a few samples either way
                         if (pass) break;
