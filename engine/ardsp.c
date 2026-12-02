@@ -56,7 +56,7 @@ struct ardsp {
     double black_ire_legacy, hue_legacy, black_g, span_g, setup_ire; float sat_legacy, cg_u, cg_v; double hue_user, burst_cal, wknee; int clut_std;
     // the standard decode's burst lock (burst_lock): loop phase (rad), turn per line, amplitude (projection on the
     // loop), line of the last burst, the line before's burst; burst window (us after the line start) and its envelope
-    int bl_on, pal_sw, benv_n; double bl_ph, bl_om; float bl_A; uint64_t bl_line; float bl_prev_re, bl_prev_im; uint64_t bl_prev_line;
+    int bl_on, pal_sw, pal_ph, palcol, benv_n; float pal_vote; double bl_ph, bl_om; float bl_A; uint64_t bl_line; float bl_prev_re, bl_prev_im; uint64_t bl_prev_line;
     float bw0, bw1, benv[20];
     // stats / options
     uint64_t s_samples, s_lines, s_hsync, s_coast, s_broad, s_hlost, s_vresync, s_vshift; int last_field_lines;
@@ -222,19 +222,41 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
     for (int64_t k = a + (int64_t)(d->bw0 * us), ke = a + (int64_t)(d->bw1 * us); k < ke; k++) {
         const int r = R(k); if (d->rb[r].ok) { sr += d->rb[r].cu; si += d->rb[r].cv; bc++; }
     }
+    // PAL: the burst beside the radio's line pause. With 48 cycles a read (hold B, PER LINE) and the 730-cycle lattice
+    // a PAL line leaves 50 cycles over, and the pause runs a lattice step longer: by the timing of NTSC's and the
+    // old image's pauses (stamps of E1, X1) to about 6.5 us after the sync edge. The window (5.75 .. 7.1 us, and the
+    // learnt one) then has fewer than 6 samples on every line, no burst is ever taken, and the killer keeps the
+    // picture black and white for good, although 6.5 .. 7.85 us of the burst are there. So, when the window comes
+    // short, the valid samples of the burst's whole extent count instead (enough up to a pause ending at 7.0 us).
+    if ((d->palcol & 2) && d->pal && bc < 6) {
+        sr = si = 0; bc = 0;
+        for (int64_t k = a + (int64_t)(5.9 * us), ke = a + (int64_t)(7.7 * us); k < ke; k++) {
+            const int r = R(k); if (d->rb[r].ok) { sr += d->rb[r].cu; si += d->rb[r].cv; bc++; }
+        }
+    }
     const uint64_t n = d->s_lines;
+    // PAL: the V switch is a flip-flop, inverted every line (pal_ph: its phase against the line count). The burst only
+    // votes on the phase; before, the switch was taken from each line's own burst, and a line without a burst sample
+    // (two in six with the 46-cycle reads: the USB frame's own gap) kept the line before's - its V inverted, red for
+    // green in bands of two rows, also wherever noise or the image (below) turned a burst by more than 45 degrees.
+    const int ff = (d->palcol & 1) && d->pal, par = (n & 1) ? -1 : 1;
+    if (ff) d->pal_sw = d->pal_ph * par;
     if (bc >= 6 && synced) {
         const float br = (float)(sr / bc), bi = (float)(si / bc), am = sqrtf(br * br + bi * bi);
         if (am > 0.5f * d->bur_amp || d->bur_amp < 0.02f) {                // a line with a burst (not the vertical interval)
             const double ph = atan2(bi, br), gap = (double)(n - d->bl_line);
             double e = 0;
             if (!d->bl_on || gap > 60) {                                    // (re)start the loop on this burst
-                d->bl_ph = ph; d->bl_om = 0; d->bl_A = am; d->bl_on = 1; d->pal_sw = 1;
+                d->bl_ph = ph; d->bl_om = 0; d->bl_A = am; d->bl_on = 1; d->pal_sw = 1; d->pal_ph = par; d->pal_vote = 0;
                 if (d->pal && n - d->bl_prev_line == 1) d->bl_ph = atan2(bi + d->bl_prev_im, br + d->bl_prev_re);   // (PAL: between two lines' bursts)
             } else {
                 const double pred = d->bl_ph + d->bl_om * gap;
                 e = remainder(ph - pred, 2 * M_PI);
-                if (d->pal) { d->pal_sw = e > 0 ? -1 : 1; e += d->pal_sw * (M_PI / 4); }   // (burst at -45 deg: V not inverted)
+                if (ff) {                                                   // (the burst's side votes; 7 lines against it flip it)
+                    d->pal_vote += 0.15f * ((float)((e > 0 ? -1 : 1) * par) - d->pal_vote);
+                    if ((float)d->pal_ph * d->pal_vote < -0.25f) { d->pal_ph = -d->pal_ph; d->pal_sw = -d->pal_sw; }
+                    e += d->pal_sw * (M_PI / 4);
+                } else if (d->pal) { d->pal_sw = e > 0 ? -1 : 1; e += d->pal_sw * (M_PI / 4); }   // (burst at -45 deg: V not inverted)
                 // gains: phase 0.06 a line (as the 0.1.0 mean), turn critically damped; noise of 5 degrees a line in the
                 // recordings leaves about 1 degree on the reference
                 d->bl_ph = remainder(pred + 0.06 * e, 2 * M_PI); d->bl_om += 0.0009 * e;
@@ -384,6 +406,9 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->hue_legacy = getenv("ARDSP_HUE") ? atof(getenv("ARDSP_HUE")) : d->sweep ? -8.5 : -6.5;
     d->burst_us = getenv("ARDSP_BURST") ? atof(getenv("ARDSP_BURST")) : 5.3;
     d->bw0 = 5.75f; d->bw1 = 7.1f;                              // standard decode's burst window until the burst's envelope is known
+    // PAL colour (docs/COLOUR.md, "PAL"): bit 1 the V switch as a flip-flop, bit 2 the burst found beside the radio's line
+    // pause, bit 4 the subcarrier's image taken out of the chroma. 7 (all) by default; 0 is the decode before 2026-12-03.
+    d->palcol = getenv("ARDSP_PALCOL") ? atoi(getenv("ARDSP_PALCOL")) : 7;
     // A turn of the colour at the burst's level (STANDARD, NTSC; degrees): 0 - the burst is the reference. (The burst sits
     // at blanking, 1.1 MHz from the receiver's LO; whether the notch there turns it against the picture's colour can
     // only be measured with colour bars or an LO sweep, docs/COLOUR.md. Not taken from any camera.)
@@ -614,6 +639,7 @@ struct ardsp_v3scratch {
     float f1[V3_WIN];
     struct v3step st[V3_WIN];
     struct v3pre pz[V3_WIN];                                // prefix sums of the chroma products
+    float qr[V3_WIN], qi[V3_WIN];                           // PAL: prefix sums of e^(-2j theta) of the same steps (v3_palimg)
 };
 ardsp_v3scratch_t *ardsp_v3_scratch_new(void) { return calloc(1, sizeof(struct ardsp_v3scratch)); }
 
@@ -838,6 +864,7 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
         // k native samples (Dirichlet kernel), compensated when it is not too deep
         double x = (d->pal ? 4.43361875 : 3.579545) / 22.4;
         pl->chroma = d->colour; pl->kn = (uint32_t)(x * 4294967296.0);
+        pl->palimg = d->pal && !d->legacy && (d->palcol & 4);      // (v3_palimg; LEGACY keeps 0.1.0's chroma)
         for (int k = 0; k < 8; k++) {
             double dk = k >= 1 ? sin(M_PI * x * k) / (k * sin(M_PI * x)) : 0;
             pl->gk[k] = dk > 0.3 ? (float)(1.0 / dk) : 0;
@@ -1169,7 +1196,29 @@ static inline int v3p1_line(const uint16_t *restrict p, const uint16_t last, con
 // pass 5 of ardsp_v3_work, the chroma products of steps [i5, i4); returns i4. Kept out of line on purpose: inside
 // that large function its running sums lived on the stack (a reload and a store per step on each, one waiting for
 // the other); here they stay in registers.
-struct v3cstate { float ar, ai, aw, ae; uint32_t s, sprev; int L5, j5, cprev; int64_t t1; };
+// PAL: a chroma box with the subcarrier's image taken out. A step's high-passed value is h = Re(C e^(j theta)) for
+// the colour C (theta: the reference's phase at the step), so the products of a box of w steps are S = sum h e^(-j theta)
+// = (w C + Q C*) / 2, Q = sum e^(-2j theta): besides the colour, its mirror image. NTSC's Q is small (|Q| / w 0.2 -
+// 0.3: 2 fsc = 7.16 MHz lands 1.5 MHz from the 8.7 MHz read rate, and the box averages it out); PAL's is not: 2 fsc =
+// 8.87 MHz lands 0.17 MHz from the reads (46 cycles: |Q| / w 0.89; 48 cycles 0.5 - 0.66). Each box then measures
+// one direction of the colour only, which turns with the reads' phase against the subcarrier: hue and saturation
+// beat across the picture and from field to field, the burst's length swung 0.1 .. 0.8 down a field (XL1, X1), and
+// the burst loop and the V switch went wrong with it. Solved: C / 2 = (w S - Q S*) / (w^2 - |Q|^2), with |Q| / w
+// capped at 0.8 (the noise of the weak direction grows as 1 / (1 - |Q| / w): at C/N 13 dB 0.8 costs 20 % more
+// chroma noise than without the correction, 0.9 75 %). Gate as before: the share of the box's energy that the fitted
+// tone explains, Re(C S*) / (2 en), 0.5 for a pure tone (= |S|^2 / (w en) without an image).
+static inline void v3_palimg(const ardsp_v3scratch_t *sc, const int lo, const int hi, const int w, const float sr, const float si,
+                             const float en, float *u, float *v) {
+    float qr = sc->qr[W_(hi)] - sc->qr[W_(lo)], qi = sc->qi[W_(hi)] - sc->qi[W_(lo)];
+    const float fw = (float)w, q2 = qr * qr + qi * qi, qm = 0.8f * fw;
+    if (q2 > qm * qm) { const float k = qm / sqrtf(q2); qr *= k; qi *= k; }
+    const float den = fw * fw - (qr * qr + qi * qi);
+    const float cr = (fw * sr - (qr * sr + qi * si)) / den, ci = (fw * si - (qi * sr - qr * si)) / den;
+    float gate = ((cr * sr + ci * si) / (en + 1e-9f) - 0.2f) * 6.67f;
+    gate = gate < 0 ? 0 : gate > 1 ? 1 : gate;
+    *u = cr * gate; *v = ci * gate;
+}
+struct v3cstate { float ar, ai, aw, ae; uint32_t s, sprev; int L5, j5, cprev; int64_t t1; float qr, qi; };
 static __attribute__((noinline)) int v3_chroma_products(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const int *segc,
                                                         struct v3cstate *cs, int i5, const int i4, const int notch, const uint32_t kread) {
     const int rc = pl->rc, thr = 125 - (7 * rc) % 125;             // (read period; k = 3 from this phase on: 53 at 46)
@@ -1178,6 +1227,7 @@ static __attribute__((noinline)) int v3_chroma_products(ardsp_v3scratch_t *sc, c
     uint16_t *const sidx = sc->sidx; const int64_t *const nxt = pl->nxt; const uint32_t kn = pl->kn;
     float ar = cs->ar, ai = cs->ai, aw = cs->aw, ae = cs->ae; uint32_t s = cs->s, sprev = cs->sprev;
     int L5 = cs->L5, j5 = cs->j5, cprev = cs->cprev; int64_t t1 = cs->t1;
+    float qr = cs->qr, qi = cs->qi; const int img = pl->palimg; float *const pqr = sc->qr, *const pqi = sc->qi;
     for (; i5 < i4; i5++) {
         const int i = i5, j = j5;
         if (j == 1) t1 = nxt[L5] - 14 * rc;
@@ -1195,14 +1245,16 @@ static __attribute__((noinline)) int v3_chroma_products(ardsp_v3scratch_t *sc, c
             unsigned ix = (sprev + ((s - sprev) >> 1)) >> 22;
             float hp = (f1[W_(i)] - st[W_(i)].fs3) * g;
             ar += hp * CL[ix]; ai -= hp * CL[(ix - 256) & 1023]; aw += 1; ae += hp * hp;
+            if (img) { const unsigned i2 = (2u * ix) & 1023u; qr += CL[i2]; qi -= CL[(i2 - 256u) & 1023u]; }
             if (notch) sidx[i] = (uint16_t)ix;
         } else if (notch) sidx[i] = 0xffff;
         struct v3pre *const z = &pz[W_(i + 1)];
         z->r = ar; z->i = ai; z->w = aw; z->e = ae;
+        if (img) { pqr[W_(i + 1)] = qr; pqi[W_(i + 1)] = qi; }
         sprev = s;
         if (++j5 == 16) { j5 = 1; L5++; }
     }
-    cs->ar = ar; cs->ai = ai; cs->aw = aw; cs->ae = ae; cs->s = s; cs->sprev = sprev; cs->L5 = L5; cs->j5 = j5; cs->cprev = cprev; cs->t1 = t1;
+    cs->ar = ar; cs->ai = ai; cs->aw = aw; cs->ae = ae; cs->s = s; cs->sprev = sprev; cs->L5 = L5; cs->j5 = j5; cs->cprev = cprev; cs->t1 = t1; cs->qr = qr; cs->qi = qi;
     return i5;
 }
 
@@ -1723,8 +1775,8 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
     static const ardsp_smp_t none = {0, 0, 0, 0, 0, 0, 0};
     // progress of the stages (steps below the cursor are done)
     int i4 = 2, i5 = 0, i5b = 0;
-    struct v3cstate cs = {0, 0, 0, 0, 0, 0, 0, 1, -2, 0};          // chroma products (pass 5)
-    pz[0].r = pz[0].i = pz[0].w = pz[0].e = 0;
+    struct v3cstate cs = {0, 0, 0, 0, 0, 0, 0, 1, -2, 0, 0, 0};    // chroma products (pass 5)
+    pz[0].r = pz[0].i = pz[0].w = pz[0].e = 0; sc->qr[0] = sc->qi[0] = 0;
     struct v3rstate rs = {0, 0, 1, 0, 0};                          // resampler (pass 6)
     const int l5x = pl->l5x;                                       // (weak-signal assist: softer below the C/N threshold)
     const float *const l5r = pl->rc != 46 ? v3_l5_rc(pl->rc, l5x) : NULL;                       // (another read rate: its own taps)
@@ -2051,9 +2103,12 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
                     float u = 0, v = 0;
                     if (w >= 4) {
                         float sr = zh->r - zl->r, si = zh->i - zl->i, en = zh->e - zl->e;
-                        float gate = ((sr * sr + si * si) / ((float)w * en + 1e-9f) - 0.2f) * 6.67f;
-                        gate = gate < 0 ? 0 : gate > 1 ? 1 : gate;
-                        u = sr * inv[w] * gate; v = si * inv[w] * gate;
+                        if (pl->palimg) v3_palimg(sc, lo, hi, w, sr, si, en, &u, &v);   // (PAL: the image taken out)
+                        else {
+                            float gate = ((sr * sr + si * si) / ((float)w * en + 1e-9f) - 0.2f) * 6.67f;
+                            gate = gate < 0 ? 0 : gate > 1 ? 1 : gate;
+                            u = sr * inv[w] * gate; v = si * inv[w] * gate;
+                        }
                     }
                     st[W_(i)].cu = u; st[W_(i)].cv = v;
                     if (sidx[i] != 0xffff) {
@@ -2065,7 +2120,7 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
                 // chroma is slow (the box is ~1 us wide): evaluate it at every fourth step and hold
                 for (; i5b < n && (all || i5b + 7 <= i5); i5b += 4) {
 #ifdef V3_NEON
-                    if (i5b >= 2 && i5b + 19 <= n && (all || i5b + 19 <= i5) && W_(i5b) <= V3_WIN - 16) {   // four evaluations at once
+                    if (!pl->palimg && i5b >= 2 && i5b + 19 <= n && (all || i5b + 19 <= i5) && W_(i5b) <= V3_WIN - 16) {   // four at once (PAL: the plain loop)
                         v3p5_box4(st, pz, i5b); i5b += 12; continue;
                     }
 #endif
@@ -2079,9 +2134,12 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
                         // Colour only where the high-passed signal really is a subcarrier: |sum|^2 / (w * energy) is
                         // 0.5 for a pure tone at the subcarrier and ~1/w for edges (lettering) and noise.
                         float sr = zh->r - zl->r, si = zh->i - zl->i, en = zh->e - zl->e;
-                        float gate = ((sr * sr + si * si) / ((float)w * en + 1e-9f) - 0.2f) * 6.67f;
-                        gate = gate < 0 ? 0 : gate > 1 ? 1 : gate;
-                        u = sr * inv[w] * gate; v = si * inv[w] * gate;
+                        if (pl->palimg) v3_palimg(sc, lo, hi, w, sr, si, en, &u, &v);   // (PAL: the image taken out)
+                        else {
+                            float gate = ((sr * sr + si * si) / ((float)w * en + 1e-9f) - 0.2f) * 6.67f;
+                            gate = gate < 0 ? 0 : gate > 1 ? 1 : gate;
+                            u = sr * inv[w] * gate; v = si * inv[w] * gate;
+                        }
                     }
                     for (int k = i; k < i + 4 && k < n; k++) { st[W_(k)].cu = u; st[W_(k)].cv = v; }
                 }

@@ -32,6 +32,10 @@ static double exp_y(double t, double setup) { return 255 * pow(t * kw_(setup) / 
 static double off_u(void) { return 0.30 * A.temp + 0.20 * A.tint; }
 static double off_v(void) { return -0.26 * A.temp + 0.25 * A.tint; }
 static double setup_now;
+// The radio's line pauses (samples missing), as the stream has them: 0 none; 1 PER LINE / hold B in PAL (48 cycles a
+// read, 730-cycle lattice: 2.75 .. 6.55 us after the sync edge on every line, the burst's first two thirds gone);
+// 2 chain A (46 cycles: 2.25 .. 5.25 us, and on two lines of each six, the USB frame's gap, the whole burst gone)
+static int pauses;
 
 static void on_field(void *u, const uint8_t *luma, int lines, int pal_, double line_us, int parity, uint64_t no) {
     (void)u; (void)line_us; (void)parity; (void)no; (void)pal_;
@@ -111,6 +115,11 @@ static int run(int pal, double dfhz, double setup, int mode, int black, int fiel
         const double noise = ((seed >> 16) & 0x7fff) / 32768.0 - 0.5;    // (a little noise: the level tests want some)
         ardsp_smp_t *o = &blk[nb++];
         o->vt = o->vv = (float)(v + 0.02 * noise); o->cu = (float)cr; o->cv = (float)ci; o->ok = 1; o->ps = 0; o->pc = 0;
+        if (pauses) {
+            const long long ln = (long long)(t / H); const int l6 = (int)(ln % 6); const double us_ = tl * 1e6;
+            const double p0 = pauses == 1 ? 2.75 : l6 == 5 ? 2.75 : 2.25, p1 = pauses == 1 ? 6.55 : l6 == 4 ? 8.25 : l6 == 5 ? 7.25 : 5.25;
+            if (us_ >= p0 && us_ < p1) { o->ok = 0; o->vt = o->vv = 0; o->cu = o->cv = 0; }
+        }
         if (nb == 4096) { ardsp_push_block(gd, blk, nb); nb = 0; }
     }
     if (nb) ardsp_push_block(gd, blk, nb);
@@ -130,8 +139,9 @@ static int run(int pal, double dfhz, double setup, int mode, int black, int fiel
             else printf("  %-8s Y %+5.1f   hue %+6.1f deg   saturation %.3f\n", names[b], y, hh, s);
         }
     }
-    printf("%s, subcarrier %+5.0f Hz, setup %3.1f IRE (Black level %s), %s: %3d fields; burst loop %s at %+.1f Hz, burst window %.2f..%.2f us; "
+    printf("%s, subcarrier %+5.0f Hz, setup %3.1f IRE (Black level %s), %s%s: %3d fields; burst loop %s at %+.1f Hz, burst window %.2f..%.2f us; "
            "luma %+.1f, hue %+.1f deg, saturation %.3f: %s\n", pal ? "PAL " : "NTSC", dfhz, setup, black < 0 ? "AUTO" : black ? "7.5" : "0", mode == 2 ? "LEGACY  " : "STANDARD",
+           pauses == 1 ? ", line pause to 6.55 us" : pauses == 2 ? ", 46-cycle pauses" : "",
            M.measured, c.locked ? "locked" : "off", c.sc_hz, c.win0_us, c.win1_us, my, mh, ms, mode == 2 ? "(not checked)" : bad ? "FAIL" : "ok");
     return bad;
 }
@@ -139,13 +149,16 @@ static int run(int pal, double dfhz, double setup, int mode, int black, int fiel
 int main(int argc, char **argv) {
     // the decoder's own maths only: no level table, no burst-level turn (the device calibration)
     setenv("ARDSP_NOCLUT", "1", 1); setenv("ARDSP_BURSTCAL", "0", 1); setenv("ARDSP_SWEEP", "1", 1);
+    if (getenv("CB_PAUSES")) pauses = atoi(getenv("CB_PAUSES"));       // (one case with the radio's pauses: CB_PAUSES=1 or 2)
     if (argc >= 4) return run(!strcmp(argv[1], "PAL"), atof(argv[2]), atof(argv[3]), argc > 4 ? atoi(argv[4]) : 0, argc > 5 ? atoi(argv[5]) : -1, 120, 1) != 0;
     // cases: the camera's subcarrier 0, +78 (the camera of the recordings), +-300 Hz (+-84 ppm) off the receiver's;
-    // NTSC with setup and the Black level AUTO; NTSC without setup and the Black level 0 IRE; PAL at 0 and +200 Hz
-    static const struct { int pal; double df, setup; int black; } cs[] = {{0, 0, 7.5, -1}, {0, 78, 7.5, -1}, {0, 300, 7.5, -1}, {0, -300, 7.5, -1},
-                                                                          {0, 0, 0, 0}, {1, 0, 0, -1}, {1, 200, 0, -1}};
+    // NTSC with setup and the Black level AUTO; NTSC without setup and the Black level 0 IRE; PAL at 0 and +200 Hz;
+    // PAL with the radio's line pauses (PER LINE's; chain A's with the USB frame's gaps)
+    static const struct { int pal; double df, setup; int black, pauses; } cs[] = {{0, 0, 7.5, -1, 0}, {0, 78, 7.5, -1, 0}, {0, 300, 7.5, -1, 0},
+        {0, -300, 7.5, -1, 0}, {0, 0, 0, 0, 0}, {1, 0, 0, -1, 0}, {1, 200, 0, -1, 0}, {1, 80, 0, -1, 1}, {1, -150, 0, -1, 2}};
     int fails = 0;
-    for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) fails += run(cs[i].pal, cs[i].df, cs[i].setup, 0, cs[i].black, 120, 0) != 0;
+    for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) { pauses = cs[i].pauses; fails += run(cs[i].pal, cs[i].df, cs[i].setup, 0, cs[i].black, 120, 0) != 0; }
+    pauses = 0;
     // the adjustments (NTSC, setup 7.5, the subcarrier 78 Hz off; luma checked after them, colour as gain and turn
     // against the expected ones, the Cb / Cr offsets taken off first; the bars stay inside 0..255 after each)
     static const adj_t as[] = {{40, 100, 100, 0, 100, 100, 0, 0}, {-20, 120, 100, 0, 100, 100, 0, 0}, {0, 100, 50, 0, 100, 100, 0, 0},

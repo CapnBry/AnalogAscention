@@ -22,10 +22,44 @@ adjusts everything colour-related, keeps three presets and offers a goggle-like 
   The burst is measured on its plateau (the window follows the burst's envelope, at least 1 us wide). U and V =
   chroma / burst x the burst's amplitude (20 IRE; PAL 150 of 700 mV), scaled like the luma above the setup (SMPTE 170M
   scales all but the burst by 0.925), to Cb = (B - Y) / 1.772, Cr = (R - Y) / 1.402 at 255 per 100 %. PAL: the V
-  switch of each line from the burst; U from the sum of two lines, V from their difference (phase errors become a
-  small loss of saturation; no hue). Colour killer: no burst followed, or one that does not hold its phase.
+  switch a flip-flop, its phase voted by the bursts; U from the sum of two lines, V from their difference (phase
+  errors become a small loss of saturation; no hue); the chroma's image taken out (below). Colour killer: no burst
+  followed, or one that does not hold its phase.
 - `make colourtest` checks all of this against synthetic 75 % colour bars (NTSC with and without setup, PAL; the
-  subcarrier off by up to 300 Hz): luma, hue within 1 degree, saturation within 2 %.
+  subcarrier off by up to 300 Hz; PAL also with the radio's line pauses, PER LINE's and chain A's with the USB
+  frame's gaps): luma, hue within 1 degree, saturation within 2 %.
+
+### PAL (2026-12-03)
+
+Until then PAL colour was checked on synthetic bars only, which go straight into the tracker. With a real PAL camera
+three things went wrong; each is fixed in the decoder (NTSC output byte for byte as before: all 142 NTSC stream recordings
+under sessions/ on x86, three of them also with the box's aarch64 build under qemu):
+
+- **Black and white in PER LINE and hold B.** Those loops read every 48 cycles on a 730-cycle lattice; a PAL line
+  (25600 cycles) leaves 50 over, and the line pause runs a lattice step longer, to about 6.5 us after the sync edge
+  (from the stamps: NTSC's pauses of E1, the old image's of X1). The burst window (5.75 .. 7.1 us) then has fewer
+  than 6 samples on every line, no burst is ever taken and the colour killer keeps the picture grey, while the
+  status still shows the burst numbers of the last burst it took. Now, when the window comes short, the valid
+  samples of the burst's whole extent (5.9 .. 7.7 us) count: colour with pauses ending up to 7.0 us (emulated on
+  the recordings X1, XL1, S1: no colour before, the same colour as without the pause after).
+- **The V switch.** It was taken from each line's own burst, and a line without a burst sample (two lines in six
+  with chain A: the USB frame's own gap) kept the line before's: V inverted on a third of the lines, red for green
+  in bands two rows high (27 - 34 % of the lines of X1 rf / XL1 cf / S1 f1 had the wrong switch). Now a flip-flop
+  inverts it every line; the bursts only vote on its phase (seven lines against it flip it).
+- **The subcarrier's image.** A step's high-passed value is h = Re(C e^(j theta)), so a chroma box of w steps
+  measures S = (w C + Q C*) / 2 with Q = sum e^(-2j theta). For NTSC |Q| / w is 0.2 - 0.3 (2 fsc lands 1.5 MHz from
+  the read rate); for PAL 2 fsc = 8.87 MHz lands 0.17 MHz from 8.7 MHz reads: |Q| / w 0.89 at 46 cycles, 0.5 - 0.66 at
+  48. Each box then saw one direction of the colour only, turning with the reads' phase against the subcarrier: the
+  burst's length swung 0.1 .. 0.8 down a field and the loop's subcarrier came out anywhere from -4 to +123 Hz on
+  recordings of the same camera. Now C / 2 = (w S - Q S*) / (w^2 - |Q|^2), |Q| / w capped at 0.8 (the weak
+  direction's noise grows as 1 / (1 - |Q| / w); at C/N 13 dB 0.8 adds 20 % chroma noise, 0.9 would add 75 %); the
+  loop now finds +76 .. +91 Hz on every recording. The box's four-at-once NEON evaluation is left out in PAL.
+- Result, X1 rf (20 fields, a still scene; hue = atan2(Cr, Cb)): the orange wing hue 138 -> 122 deg, saturation
+  52 -> 88 (the owner's reference receiver, same camera: 129 deg, 107), field-to-field sd 8.6 -> 4.1; white ceiling
+  3.4 -> 1.4 levels of colour.
+
+`ARDSP_PALCOL` (environment, default 7): bit 1 the flip-flop, bit 2 the burst beside the pause, bit 4 the image;
+0 is the decode before.
 
 Not in the default (environment, for experts and old recordings): `ARDSP_CLUT=1` the colour-against-brightness table
 (`tr_s` / `tg`: its shape was fitted against captures of one camera; it may describe the receiver's LO notch, which
