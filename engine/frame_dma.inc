@@ -459,6 +459,7 @@ static int dma_narrow(ardsp_tbd_t *tb, const uint16_t *s, int k, int64_t s0, int
     return n;
 }
 
+static int dma_tb_slow(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMATB") || atoi(getenv("ARDSP_DMATB")) != 0; return v; }
 int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dplan_t *pl,
                    uint16_t *buf, float *tt, int cap) {
     DPROF0();
@@ -478,6 +479,25 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
     if (!tb->have || tb->T < 15 || tb->T > 40) {
         if (!(tb->T >= 15 && tb->T <= 40)) { tb->T = tb->T0 > 0 ? tb->T0 : 24.766; tb->c_abs = -1; }
         tb->A = (double)mc; tb->S = it; tb->it_p = it; tb->mc_p = mc; tb->nst = 0;
+    } else if (tb->nst >= 16 && dma_tb_slow()) {
+        // (settled: a type 2 loop on the stamps, slow. The stamps jitter far more than the reads: on the owner's VTX
+        // (2026-12-04, sample path DMA from the menu) by 1063 cycles sd, in a swing of +-2000 every ~30 frames, while the
+        // reads were steady to 0.9 holds (32 cycles) a frame by the hold count. At a quarter a frame that swing went
+        // into the picture's time axis: the flywheel saw sync pulses tens of samples off and acquired afresh, a lock
+        // lost every few seconds (the live recording replayed: 9 fades and 4 lock losses in 0.75 s before, 1 and 1 now,
+        // the same as with the stamps replaced by a straight line). Now the anchor 1/128 a frame, the rate g1^2 / 4
+        // (critically damped); faster for its first frames. ARDSP_DMATB=0: the earlier smoothing; ARDSP_DMATBG: 1/g1.)
+        const int ag = tb->nst++; static double gs = -1; if (gs < 0) gs = getenv("ARDSP_DMATBG") ? atof(getenv("ARDSP_DMATBG")) : 128;
+        const double g1 = ag < 64 ? 1.0 / 16 : ag < 256 ? 1.0 / 64 : 1.0 / gs, g2 = g1 * g1 / 4;
+        const int64_t di = it - tb->S;
+        const double pred = tb->A + (double)di * tb->T, err = (double)mc - pred;
+        if (fabs(err) > 20000.0 || di > 4000000 || di <= 0) { tb->A = (double)mc; tb->nst = 0; }   // (a jump: start afresh)
+        else {
+            tb->A = pred + g1 * err;
+            const double Tn_ = tb->T + g2 * err / (double)di;
+            if (Tn_ >= 15 && Tn_ <= 40) tb->T = Tn_;
+        }
+        tb->S = it; tb->it_p = it; tb->mc_p = mc;
     } else {
         const int64_t di = it - tb->it_p;
         if (di > 500 && di < 4000000) {

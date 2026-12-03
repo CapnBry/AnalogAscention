@@ -125,6 +125,13 @@ static int stream_mode = 27;
 static int sample_dma;                              // this run's sample path (1 = DMA)
 static volatile int dma_chain;                      // the chain the DMA reads now (0 A, 1 B)
 static uint64_t d_flagged, d_badw, d_errs, d_switch, d_lost_radio, d_kept, d_reads, d_narrowf;
+// The DMA path decodes in real time only with the narrow filter codes (DMA-N: 11.2 MS/s kept, ~8.4 MS/s decoded on the
+// box). With the wide code 4 (DMA-W: 16 MS/s, a native-sample decision per read) the box gets ~1.6 MS/s through, drops
+// ~80 % of the frames and never holds a lock: the owner's "doesn't sync at all" (2026-12-04, Narrow filter AUTO, which
+// keeps the wide filter on a good signal). So on the DMA path the receive filter is narrow (code 3) whatever the Narrow
+// filter setting (OFF / AUTO / ALWAYS), the channel search included. AA_DMA_WIDE=1: the setting as on the CPU path (test).
+static int dma_wide_ok;
+static int dma_narrow_only(void) { return sample_dma && !dma_wide_ok; }
 static int dma_request(int chain) {
     uint8_t in[12] = {0}; in[0] = 29;
     const uint32_t tap = chain ? 0x0a110e74u : 0x0a110e78u;
@@ -976,7 +983,7 @@ static void rx_tick(const ardsp_stats_t *st) {
     }
     if (scanning() || ardsp_rxfilter_pending(dsp)) return;           // (one change at a time; the search tunes wide)
     // narrow filter
-    const int mode = narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
+    const int mode = dma_narrow_only() ? 2 : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
     if (mode == 0 && rx_narrow) { rx_set_narrow(0); hold_n = 20; return; }
     if (mode == 2 && !rx_narrow) { rx_set_narrow(1); hold_n = 20; return; }
     if (mode == 1 && !narrow_auto_old) {
@@ -1137,7 +1144,7 @@ static void scan_start(void) {
     memset(scan.amp, 0, sizeof scan.amp); memset(scan.level, 0, sizeof scan.level);
     scan.old_khz = cur_khz; scan.old_gain = fixed_gain; scan.nhit = 0; scan.done = 0; scan.idx = 0; scan.phase = 1;
     fixed_gain = SCAN_GAIN;
-    rx_narrow = 0;                                                    // (the search measures in the wide filter; rx_tune tells the demodulator)
+    rx_narrow = dma_narrow_only();                                    // (the search measures in the wide filter, DMA: narrow; rx_tune tells the demodulator)
     rx_tune(scan_mhz[0] * 1000); scan.t_next = now_ms() + 220;         // (the gain thread needs a moment to set it)
     scan.active = 1;
 }
@@ -1472,6 +1479,8 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
                 r ? ": this radio image has no DMA stream (the DMA-stream variant is needed); sample path CPU" : "");
         if (r) { sample_dma = 0; stream(0); }                        // (an image without it: the CPU path, as always)
         else streaming = 1;
+        dma_wide_ok = getenv("AA_DMA_WIDE") && atoi(getenv("AA_DMA_WIDE")) == 1;
+        if (!r) fprintf(stderr, "aa: sample path DMA: receive filter %s\n", dma_wide_ok ? "as the Narrow filter setting (AA_DMA_WIDE=1; wide is not real time)" : "NARROW (code 3) whatever the Narrow filter setting");
     }
     if (!sample_dma) {
         if (stream(1)) { fprintf(stderr, "aa: stream start failed\n"); return start_failed(); }
