@@ -630,9 +630,9 @@ static void *agc(void *arg) {
 // reply.
 static volatile int lsync_sent, ant_want, div_want, weak_want, hold_want;
 // the weak-signal decoder's parts and the narrow filter's colour (ardsp_set_weak_decoder, ardsp_set_narrow_colour): all on
-// since 0.1.0-beta6 (settings in beta5; the owner flew with them on, 2026-12-04), each acting only below its C/N
-// threshold. aa_set_weak_decoder / aa_set_narrow_colour and the debug hooks still change them; ARDSP_RLEV / ARDSP_CR /
-// ARDSP_LOWSYNC / ARDSP_NCOLOUR win.
+// since 0.1.0-beta4 (menu settings in the development builds before it; the owner flew with them on, 2026-12-04), each
+// acting only below its C/N threshold. aa_set_weak_decoder / aa_set_narrow_colour and the debug hooks still change
+// them; ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC / ARDSP_NCOLOUR win.
 static volatile int ws_rlev = 1, ws_cr = 1, ws_lowsync = 1, ncol_want = 1;
 // AA_LSYNC_LATB=N (diversity option, 0 = off, the default): the lattice sent while every stream line is a 48-cycle one
 // (hold B, and PER LINE diversity), instead of AA_LSYNC_LAT. The radio's B and per-line loops take 727 + 733 cycles for

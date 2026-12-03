@@ -194,11 +194,12 @@ static const int gamma_v3[11] = { 70, 75, 80, 85, 95, 100, 105, 115, 125, 130, 1
  *   of this version, unless the file has the new keys too.
  * - version 3 (0.1.0-beta3): the same keys with narrower ranges, taken over as they are, except "gamma" (-5..+5:
  *   converted, table above) and "black_level" (-1 was AUTO; 0 and 75 stay), in the slots too.
- * - version 4 (0.1.0-beta4): "field_display" 0 / 1 was the only choice there was (STEADY OSD the default, written to
- *   every file): left out, the Field display starts at STEADY (2), the new default.
- * - version 5 (0.1.0-beta5): "narrow_filter", "weak_assist" and "fade_hold_ms" at 0 (OFF, the default then, written to
- *   every file) move to the new defaults (AUTO, AUTO, 1 s: the settings the owner flew with, 2026-12-04); another choice
- *   is kept. "narrow_colour", "robust_levels", "click_repair" and "low_signal_sync" are no settings any more (always on).
+ * - version 4 (test build 0.1.0-beta4-test1): "field_display" 0 / 1 was the only choice there was (STEADY OSD the
+ *   default, written to every file): left out, the Field display starts at STEADY (2), the new default.
+ * - version 5 (test build 0.1.0-beta4-test2 and the development builds after it): "narrow_filter", "weak_assist" and
+ *   "fade_hold_ms" at 0 (OFF, the default then, written to every file) move to the new defaults of version 6
+ *   (0.1.0-beta4: AUTO, AUTO, 1 s, the settings the owner flew with, 2026-12-04); another choice is kept.
+ *   "narrow_colour", "robust_levels", "click_repair" and "low_signal_sync" are no settings any more (always on).
  * Preset slots: "slotN_<key>" (N = 1..3) for each picture setting a slot holds, "slotN_used: 1". */
 static int conv_v3(int id, long v)
 {

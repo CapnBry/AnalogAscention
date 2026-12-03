@@ -94,8 +94,8 @@ void aa_set_fade_hold(int ms);
 /* The weak-signal decoder's parts (each acts only below its C/N threshold; -1 leaves one as it is): rlev robust tracker
    levels 0 off / 1 on; cr click repair 0 the older rule (with the weak-signal assist only) / 1 the median rule; lowsync
    low-C/N sync acquisition 0 with the narrow filter only / 1 with both. The engine started with 0, 0, 0 (the decoder of
-   0.1.0-beta4 until beta5; 1, 1, 1 since: no menu setting any more; ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC win). Colour
-   with the narrow filter: 0 off, 1 on (the default; ARDSP_NCOLOUR wins). */
+   the development builds before 0.1.0-beta4); 1, 1, 1 since 0.1.0-beta4: no menu setting any more (ARDSP_RLEV /
+   ARDSP_CR / ARDSP_LOWSYNC win). Colour with the narrow filter: 0 off, 1 on (the default; ARDSP_NCOLOUR wins). */
 void aa_set_weak_decoder(int rlev, int cr, int lowsync);
 void aa_set_narrow_colour(int on);
 /* (test) where the LO AFC holds the sync tip, MHz above the LO, wide / narrow (0: as it is; AA_AFC_WIDE / _NARROW) */

@@ -1,7 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-beta4 (2026-12-04, pre-release)
 
+The reception release: both antennas used (diversity per line), the narrow filter with AUTO, the weak-signal decoder,
+fast sync after a fade, PAL lock and colour, Field display STEADY, the wider picture controls, and a reception log
+next to every recording. The defaults are the settings the owner flew with on 2026-12-04 (settings version 6). Tested
+on the PC (the full test suite) and on one Caddx Ascent VRX Pro with the HDMI capture card (an NTSC and a PAL camera,
+one VTX), and flown by the owner with these defaults. Not measured yet: range against a standard analog receiver.
+Still open: DVR recordings are clamped to 16..235 while tagged full range; a few dots at the picture's left edge in
+Diversity PER LINE; the narrow filter can leave dark patches on bright OSD lettering with some transmitters; Sample
+path DMA (experimental) gives a grainier black-and-white picture and uses far more CPU than the standard path.
+
+- Packaging: the Buildroot package and the release carry the radio image's DMA-stream variant too
+  (`analogascention-dmastream.img`, `121c035b...`, installed next to `analogascention.img`), so SIGNAL > Sample path
+  DMA works on an fpvOS image; with a local checkout it is installed when `firmware/` has it. The add-on bundle keeps
+  the default image only (Sample path DMA falls back to the standard path there).
 - Narrow filter AUTO, faster (sessions/2026-12-04/narrowfast/NOTES.md).
   - Decided every 10 ms on the gain thread (was 50 ms), and the gain's 150 ms pause after a change no longer stops it:
     that pause made 11 of the owner's 66 takeovers 205 - 235 ms. Box: request -> filter taken 10 - 21 ms (was 50 - 61,

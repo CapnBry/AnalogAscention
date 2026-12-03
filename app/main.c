@@ -891,7 +891,7 @@ static void ops_tune(void *u, int khz) { (void)u; aa_tune(khz); fprintf(stderr, 
 // (drmout.c sets them at start: they outlive the program). The standard decode is the only mode; ARDSP_PICMODE=2
 // (environment) gives version 0.1.0's look, for comparing old recordings.
 static aa_picture_t pic = {0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
-// SIGNAL > RECEPTION TESTS > Sample path: the DMA path needs the radio image's DMA-stream variant, which the mode switch
+// SIGNAL > RECEPTION > Sample path: the DMA path needs the radio image's DMA-stream variant, which the mode switch
 // (analogascention-ctl) loads at its start from this setting (the settings file's sample_path); so a change restarts
 // the receiver: 4 s after the last step (the row is stepped live), the settings written first, then "ctl restart"
 // (AA_CTL: the ctl that started this run, else the board's), which stops and starts again without going back to HD.

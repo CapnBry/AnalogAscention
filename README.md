@@ -3,7 +3,7 @@
 **An analog 5.8 GHz FPV receiver for the Caddx Ascent VRX Pro: the digital HD ground station also receives analog
 video, shown on HDMI.**
 
-`version 0.1.0-beta3 (pre-release)` · `hardware: Caddx Ascent VRX Pro` · `runs on: fpvOS` · `licence: GPL-3.0-or-later` · `status: public beta`
+`version 0.1.0-beta4 (pre-release)` · `hardware: Caddx Ascent VRX Pro` · `runs on: fpvOS` · `licence: GPL-3.0-or-later` · `status: public beta`
 
 <p align="center">
   <img src="docs/images/live-colour.jpg" width="480"
@@ -64,45 +64,45 @@ mode, on [fpvOS](https://github.com/gehee/fpvOS), switched in and out from the m
 
 ## Features
 
-Items marked **next** are in the development branch (`main`) and in the next test image, not in 0.1.0-beta3. The
+Items marked **new** came with 0.1.0-beta4 (they were not in 0.1.0-beta3). The
 full list of menu settings with their defaults is in **[docs/FEATURES.md](docs/FEATURES.md)**.
 
 ### Picture
 
 - **NTSC and PAL colour**, decoded by the TV standard: black, white and colour from every line's own sync and colour
   burst, no numbers tuned to one camera. NTSC is the most tested; PAL lock and colour were checked with a real PAL
-  camera on the HDMI capture (**next**).
+  camera on the HDMI capture (**new**).
 - **Picture controls** in the decoder itself, so they add no delay and recordings get them too: brightness,
   contrast, saturation, hue, gamma, black and white level, highlights roll-off, white balance (colour temperature
   and tint), sharpness, noise reduction, colour on/off; three preset slots; a **Goggle look** preset measured
-  against an ImmersionRC rapidFIRE and an RX5808 EVO (the wider ranges, white balance and Goggle look are **next**).
+  against an ImmersionRC rapidFIRE and an RX5808 EVO (the wider ranges, white balance and Goggle look are **new**).
 - **Aspect** 4:3 (pillarbox), 16:9 (stretch) or ZOOM; mirror, flip, negative.
-- **Field display STEADY** (**next**): picture and OSD lettering stand still, with no added delay.
+- **Field display STEADY** (**new**): picture and OSD lettering stand still, with no added delay.
 - The flight controller's OSD lettering is decoded cleanly, including transmitters with a small FM deviation
   (BetaFPV Air / C03; fixed in 0.1.0-beta3, confirmed by a tester).
 
 ### Reception
 
-- **Two-antenna diversity** (**next**): the box has two receive chains; the radio compares both antennas in every
+- **Two-antenna diversity** (**new**): the box has two receive chains; the radio compares both antennas in every
   line's pause and takes the picture from the stronger one (selection diversity: the two signals are not
   combined). Measured on the box (2026-12-03, NTSC, a shadow moved over the antennas by hand): fields locked
   **88.6 %** with diversity per line, 73.7 % per frame, 20.5 % on one antenna. Up to and including 0.1.0-beta3 the
   analog mode received on one antenna only.
-- **Narrow filter** (**next**, AUTO by default): at the edge of range the radio's filter can be cut to about half
+- **Narrow filter** (**new**, AUTO by default): at the edge of range the radio's filter can be cut to about half
   its width, about 3 dB less noise. A softer picture with pale colour, but one that holds where the wide filter gives
   snow. AUTO goes narrow within about 50 ms of the wide picture failing and back to wide for colour as soon as the
   level allows; the radio takes the change 10 - 25 ms after the decision (measured on the box). Measured at the range edge (VTX in pit mode, C/N 7 to 9 dB, still scene, HDMI
   capture): temporal noise 12.2 narrow against 28 to 56 wide, 0 lock losses in 58 s against 29 and more.
-- **Weak-signal decoder** (**next**, always on): robust levels, click repair and low-signal sync, each active only
+- **Weak-signal decoder** (**new**, always on): robust levels, click repair and low-signal sync, each active only
   below its signal threshold, so a strong picture is unchanged. In an offline benchmark (real recordings with added noise):
   +0.4 to +6.1 dB picture quality (luma PSNR) at 10 to 4 dB C/N, lock held down to 4 dB instead of 6.
-- **Fast sync and fade flywheel** (**next**): through a short drop-out (a hand over the antennas, the quad turning)
+- **Fast sync and fade flywheel** (**new**): through a short drop-out (a hand over the antennas, the quad turning)
   the receiver keeps line, field and colour timing running instead of locking onto the noise. On the box, after
   drop-outs of 0.3 to 3 s, the picture was back in the first captured frame, in place and in colour (before: 100 to
   650 ms of grey, torn or rolling frames). Offline: cold start to a right picture 79 to 136 ms, a transmitter
   switched on 67 to 113 ms.
 - **No false picture on an empty channel**: black-and-white static and a NO SIGNAL marker; 0 seconds of false lock
-  in 10 minutes per filter mode on the box (**next**; 0.1.0-beta3 was also checked for 10 minutes on an empty
+  in 10 minutes per filter mode on the box (**new**; 0.1.0-beta3 was also checked for 10 minutes on an empty
   channel).
 - Automatic gain, automatic fine tuning (±3 MHz, or by hand), automatic NTSC / PAL detection.
 
@@ -158,7 +158,7 @@ screen's refresh in step with the camera; it made one monitor flicker, so it sta
   box's hardware encoder, at 4, 6 or 8 Mbit/s, to the SD card.
 - Recordings can be played on the box (pause, 10 s and 60 s seeks) and deleted from the menu.
 - Pause on signal loss or keep recording the static; an optional REC mark with the time.
-- A reception log (`.csv`, one line per field: lock, C/N, both antennas) next to each recording (**next**).
+- A reception log (`.csv`, one line per field: lock, C/N, both antennas) next to each recording (**new**).
 
 ### Band scan and channels
 
@@ -166,7 +166,7 @@ screen's refresh in step with the camera; it made one monitor flicker, so it sta
 - **Auto search** over all 88 channels in 7.8 s (measured on the box), or over the 48 common ones. It lists only
   channels where a video picture locks, so Wi-Fi and digital links are left out, with the signal of every channel
   as bars and the standard of each find.
-- Channel change: the picture back 79 and 110 ms after the retune (two hops on the box, **next**).
+- Channel change: the picture back 79 and 110 ms after the retune (two hops on the box, **new**).
 
 <p align="center">
   <img src="docs/images/ui-search.png" width="640" alt="The auto search result screen">
@@ -224,7 +224,7 @@ receiver, except the colour look.
 Short version, for the test image (details and the other ways in **[docs/INSTALL.md](docs/INSTALL.md)**):
 
 1. Download the test image from [Releases](https://github.com/abdukir/AnalogAscention/releases)
-   (for 0.1.0-beta3: `fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta3.img.xz`).
+   (for 0.1.0-beta4: [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta4/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4.img.xz)).
 2. Flash it to a microSD card as you would an fpvOS release
    ([fpvOS's install guide](https://github.com/gehee/fpvOS/blob/main/docs/INSTALL.md)), and boot.
 3. fpvOS's menu > RADIO > Analog Receiver. Back to HD: the receiver's SYSTEM > Back to HD.
@@ -270,9 +270,11 @@ saves to an [issue](https://github.com/abdukir/AnalogAscention/issues/new/choose
 - **Switching takes seconds**, not an instant.
 - **One unit measured.** Several constants were measured on the development unit; other units are expected to
   behave the same.
-- **Known issues in 0.1.0-beta3:** DVR recordings are clamped to video levels (16 to 235) while tagged full range,
-  so players show crushed blacks and clipped whites; one slow Back to HD was seen on the test card; reception on one
-  antenna only and PAL lock losses (both fixed for the next build).
+- **Known issues in 0.1.0-beta4:** DVR recordings are clamped to video levels (16 to 235) while tagged full range,
+  so players show crushed blacks and clipped whites; a few dots at the picture's left edge with Diversity PER LINE;
+  SIGNAL > Sample path DMA (experimental) gives a grainier black-and-white picture than the standard path; one slow
+  Back to HD was seen once, on the 0.1.0-beta3 test card. Fixed since 0.1.0-beta3: reception on one antenna only,
+  PAL lock losses.
 - The narrow filter can leave dark patches on bright OSD lettering with some transmitters (a limit of the radio's
   filter width).
 
@@ -280,8 +282,8 @@ saves to an [issue](https://github.com/abdukir/AnalogAscention/issues/new/choose
 
 Open work, roughly in order. None of it is promised by a date.
 
-- The next test image and pre-release with the reception work (diversity, narrow filter, weak-signal decoder, fast
-  sync), with the defaults set from testers' results.
+- Testers' results with 0.1.0-beta4 (range, the narrow filter AUTO's switching, diversity), and the defaults tuned
+  from them.
 - AnalogAscention in an fpvOS release; the integration inside kestrel-gnd (gehee/kestrel-gnd#21).
 - Field range tests against standard receivers, and a glass-to-glass latency measurement.
 - DVR: full-range recordings.
@@ -310,7 +312,7 @@ the normal HD firmware on the way out.
 **Does it work on the regular Ascent VRX?** It is not expected to: the receiver needs about three fast CPU cores.
 
 **Does it work with PAL cameras?** Yes. NTSC is the most tested; PAL lock and colour were checked with a real PAL
-camera for the next build.
+camera for 0.1.0-beta4.
 
 **What happens if analog mode crashes?** The box goes back to HD by itself.
 
