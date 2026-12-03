@@ -69,11 +69,13 @@ typedef struct {
     double Tn, pr; float zr, zi, psi; uint16_t xp;        // narrow codes: hold (cycles, reads), the repeats' phase (see the plan), last read
     double t_next;                                         // output grid: the next sample's time (cycles)
     volatile float c_abs;                                  // wide: native sample of a read at t = floor(7 t / 125 + c_abs); -1 unknown
+    double tcn, Th; int hc_have, hc_age, zrun; int64_t pre_i[64];        // narrow: the hold count's time of the next kept sample (cycles), hold period; the pre tail's reads
 } ardsp_tbd_t;
 typedef struct {
     int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg;
     int64_t t0; float T, Tn, tr0, fstep, g, qa, qb, dI, dQ, wtop, a2rec, c_prev; double sc0, fsc; float fir[9];
     int c_ok; volatile float *c_out;                       // (wide: the native clock's phase, from and for the frames around)
+    int unif; float tu0;                                   // narrow: the samples are uniform, tt[i] = tu0 + i Tn (the hold count)
 } ardsp_dplan_t;
 typedef struct ardsp_dscratch ardsp_dscratch_t;
 ardsp_dscratch_t *ardsp_dma_scratch_new(void);
