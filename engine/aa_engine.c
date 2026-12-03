@@ -956,6 +956,7 @@ static void rx_tick(const ardsp_stats_t *st) {
     const double now = now_s();
     const int pic = picture_flag(st);
     if (pic) t_pic = now; else if (t_pic >= t_nopic && !pic) t_nopic = now;
+    if (st->fade) t_nopic = now;                                      // (a fade the line loop coasts through: not a lost picture)
     if (cur_gain < 0) return;
     const double cn = rx_cn(st);
     narrow_cn += 0.3 * (cn - narrow_cn);
@@ -985,6 +986,11 @@ static void rx_tick(const ardsp_stats_t *st) {
     if (mode == 1 && !narrow_auto_old) {
         if (fail_cn > -99) fail_cn -= 0.2 * 0.05;
         if (hold_n > 0) { hold_n--; dn_n = up_n = 0; }                  // (after a change: the gain control settles first)
+        else if (!rx_narrow && st->fade) dn_n = 0;                    // (AUTO holds the wide filter through a fade: the line
+                                                                      // loop coasts on the camera's timing and the picture comes back
+                                                                      // on the next frame in colour; narrow would only cost the colour
+                                                                      // and the lettering after a hand over the antenna. The rules
+                                                                      // below apply again once the fade has ended or is given up.)
         else if (!rx_narrow) {
             // (a picture lost: narrow_loss_s after a picture of the last 5 s; 1 s when there was none, so that a
             // slow first acquisition on a moderate signal does not count as the wide filter's failure)
