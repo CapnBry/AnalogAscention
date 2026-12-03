@@ -326,7 +326,14 @@ static int dma_narrow(ardsp_tbd_t *tb, const uint16_t *s, int k, int64_t s0, int
         // runs close together would otherwise share their holds)
         int na = 0, hprev = lo0; const float on = 0.4f * Thf;
         for (int c = 0; c < nca; c++) {
-            const int p = cand[c]; float dd; int lo = p - DMA_W > lo0 ? p - DMA_W : lo0, hi = p + DMA_W < n ? p + DMA_W : n;
+            const int p = cand[c], ty = ctyp[c];
+            if (__builtin_expect(ty != 3 && p >= lo0 + DMA_W && p + DMA_W <= n, 1)) {   // (most: as below, without branches)
+                const float d0 = dW * (float)(R[p + DMA_W] + R[p - DMA_W] - 2 * R[p]) - thW;
+                act[na] = (int16_t)c; clo[na] = (int16_t)(p - DMA_W); chi[na] = (int16_t)(p + DMA_W); cdd[na] = d0;
+                na += ty == 2 ? d0 < -on : d0 > on;
+                continue;
+            }
+            float dd; int lo = p - DMA_W > lo0 ? p - DMA_W : lo0, hi = p + DMA_W < n ? p + DMA_W : n;
             if (ctyp[c] == 3) {
                 int hn = n; for (int c2 = c + 1; c2 < nca; c2++) if (ctyp[c2] == 3) { hn = cand[c2]; break; }
                 if (lo < hprev) lo = hprev;
@@ -560,15 +567,18 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
         }
     }
     DPROF(20, "plan levels");
+    const float al_fr = al;
     {   // C/N from the envelope ripple, I/Q balance: as v3, over windows of 15 samples about as far apart as the CPU's reads
         // (wide: every second read; narrow: the kept samples). One window in 60 samples (the reader's time: ~40 windows a
         // frame, the ripple's spread the same; a frame's median from fewer)
-        int hist[64] = {0}, tot = 0; const int st = narrow ? 1 : 2, c = pl->chain;
+        // Without the fade hold (which needs each frame's ripple) every second frame only, its updates twice as large.
+        int hist[64] = {0}, tot = 0; const int st = narrow ? 1 : 2, c = pl->chain, cn_now = d->hold_ms > 0 || !(tb->cn_skip++ & 1);
+        const float al = d->hold_ms > 0 ? al_fr : 2 * al_fr;
         const float qa = d->iqbal ? d->iq_a : 0, qb = d->iqbal ? d->iq_b : 0, oi = d->dcx[c][0], oq = d->dcx[c][1];
         double sii = 0, sqq = 0, siq = 0; int sn = 0;
         // (eight windows at a time: their samples gathered sixteen to a window, the sixteenth a pad, then the sums as
         // plain loops the vectorizer takes)
-        for (int wb = pl->npre; wb + 15 * st <= n; ) {
+        for (int wb = cn_now ? pl->npre : n; wb + 15 * st <= n; ) {
             float A1[128], A2[128], LI[128], LQ[128], LX[128]; uint8_t ZC[128]; uint16_t xb[128]; int nw = 0;
             for (; nw < 8 && wb + 15 * st <= n; nw++, wb += 60 * st) {
                 for (int j = 0; j < 15; j++) xb[16 * nw + j] = buf[wb + j * st];

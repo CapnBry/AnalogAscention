@@ -69,7 +69,7 @@ typedef struct {
     double Tn, pr; float zr, zi, psi; uint16_t xp;        // narrow codes: hold (cycles, reads), the repeats' phase (see the plan), last read
     double t_next;                                         // output grid: the next sample's time (cycles)
     volatile float c_abs;                                  // wide: native sample of a read at t = floor(7 t / 125 + c_abs); -1 unknown
-    double tcn, Th; int hc_have, hc_age, zrun; int64_t pre_i[64];        // narrow: the hold count's time of the next kept sample (cycles), hold period; the pre tail's reads
+    double tcn, Th; int hc_have, hc_age, zrun, cn_skip; int64_t pre_i[64];        // narrow: the hold count's time of the next kept sample (cycles), hold period; the pre tail's reads
 } ardsp_tbd_t;
 typedef struct {
     int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg;
