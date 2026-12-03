@@ -403,12 +403,13 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
         const int wk = d->weak_assist, weak = v3_rx_weak(d);
         d->lowsnr_now = weak;                                      // (the tracker's part, the stronger noise filter, follows it)
         pl->cr = v3_cr >= 0 ? v3_cr : 3;                          // (click repair: on while weak, assist or not)
+        if (v3_cr < 0 && d->ws_cr == 0) pl->cr = wk;               // (the menu's Click repair OFF: the older rule, assist only)
         {   // (the narrow filter's picture: from a lower C/N on. make rxbench --recs ntsc-n1,ntsc-n2, 2026-12-04: CR=3 costs
             // 0.5 dB of PSNR at 12 dB of C/N and 0.2 at 10, gains from 8 down: +4 .. +10 points of lines kept at 6 - 4 dB.
             // ARDSP_NCR_CN: below this estimated C/N, 10.5 dB, the plan's envelope-ripple estimate)
             static float ncr_rip = -1;
             if (ncr_rip < 0) ncr_rip = (float)pow(10.0, -((getenv("ARDSP_NCR_CN") ? atof(getenv("ARDSP_NCR_CN")) : 10.5) + 3.0) / 20.0);
-            if (nar && v3_cr < 0 && !(d->ripple > ncr_rip)) pl->cr = 0;
+            if (nar && v3_cr < 0 && d->ws_cr != 0 && !(d->ripple > ncr_rip)) pl->cr = 0;
         }
         const int l5on = v3_l5low_env ? v3_l5low_on : wk;
         pl->lowcn = (pl->cr || v3_ci || l5on || d->nrauto || wk) && weak; pl->amp2 = d->amp * d->amp;
