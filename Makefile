@@ -7,6 +7,8 @@
 #   make rxbench         the weak-signal benchmark (replays with noise, 20 .. 0 dB C/N): prints its table
 #   make dmaperf         the DMA stream's stage 1 cost per pass (build/dmaperf here, build/dmaperf-a64 for the box)
 #   make snowtest        no lock on the box's real snow (recordings with the VTX off; skipped without the corpus)
+#   make acqbench        time to picture after each kind of event (cold start, retune, fade, VTX on, channel away and back)
+#   make acqtest         the same against its regression limits (strong signal)
 #   make BOARD=name      another board file from app/boards/
 CROSS   ?= aarch64-linux-gnu-
 CC      := $(CROSS)gcc
@@ -84,6 +86,14 @@ build/rxbench: tools/rxbench.c engine/ardsp.c engine/frame_dma.inc engine/ardsp.
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Iengine -o $@ tools/rxbench.c engine/ardsp.c engine/aa_latdbg.c -lm
 
+# time to picture (tools/acqbench.py, build/rxbench event): per event ms to lock, first field, first right field, colour
+# lock; options in ACQBENCH, e.g. ACQBENCH="--events drop:300:1500 --cn 999,8 --env ARDSP_FADE=0". AA_SESSIONS=DIR:
+# the recordings' sessions folder when not ../sessions (a worktree)
+acqbench: build/rxbench
+	python3 -I tools/acqbench.py $(ACQBENCH)
+acqtest: build/rxbench
+	python3 -I tools/acqbench.py --check
+
 # the DMA stream's stage 1 cost (tools/dmaperf.c): build/dmaperf for this machine, build/dmaperf-a64 for the box (static;
 # both with the per-pass timers). Run: dmaperf REC.bin [repeat] [max_frames] on AADR recordings
 dmaperf: build/dmaperf build/dmaperf-a64
@@ -105,4 +115,4 @@ snowtest: build/rxfile
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest rxlogtest rxbench snowtest dmaperf clean
+.PHONY: all splice tools test apptest colourtest rxlogtest rxbench acqbench acqtest snowtest dmaperf clean

@@ -740,6 +740,222 @@ static void find_glyphs(void) {
 }
 static int cmp_ls(const void *a, const void *b) { const double x = ((const lin_t *)a)->ls, y = ((const lin_t *)b)->ls; return x < y ? -1 : x > y; }
 
+// ---------------------------------------------------------------- events (time to picture)
+// rxbench event REC.bin cn seed KIND [args] : what a pilot sees, timed from the moment the signal is there to the first
+// field of a right picture. The recording is repeated without a break in the camera's timing (each copy a whole number
+// of video frames long, its stamps moved on by exactly that time: the line and field phase run on as a real
+// transmitter's would), so losses of any length can be made. Kinds (times in ms of stream):
+//   cold               the receiver starts on the signal (stream start)
+//   retune T           ardsp_retune() at T, the signal stays (a channel change to a live channel; the radio's own
+//                      retune time is not in it)
+//   drop T D           the carrier gone (noise only, the receiver's gain held) from T for D ms, then back
+//   appear N           noise only for the first N ms, then the signal (VTX switched on, or coming into range)
+//   chan T D           noise from T for D ms with ardsp_retune() at T and again at T + D (away to an empty channel, back)
+// The picture of each field is scored against a clean decode of the same stretch of the recording (a warm one: the
+// same frames decoded clean with the same history; cold: warm), luma PSNR; a field is "right" from min(its run's steady PSNR - 4, 20 dB) on, steady = median of the
+// run's last 40 % of fields. Prints one line of key=value: times from the event (signal back) to the first lock
+// (t_lock), the tracker's stages, the first field handed out under lock (t_field), the first right field (t_ok), the
+// picture flag (t_solid), vertical lock (t_vlock); the time locked while there was only noise (false_ms).
+typedef struct { int src, copy, noise; } vfr_t;
+static double ev_lcyc;                                             // the camera's line period (radio cycles)
+static int ev_flines;                                              // lines of a video frame (525 / 625)
+static frm_t *sfr; static int nsfr;                                // the source recording
+static double ev_ms(int f) { return (double)(uint32_t)(fr[f].h[3] - fr[0].h[3]) / 400e3; }
+static void ev_build(const vfr_t *v, int n, double D) {            // fr[] = the virtual frames
+    fr = calloc((size_t)n, sizeof *fr); nfr = n;
+    for (int i = 0; i < n; i++) {
+        const frm_t *s = &sfr[v[i].src]; const uint32_t sh = (uint32_t)(int64_t)llround(D * v[i].copy);
+        memcpy(fr[i].h, s->h, sizeof s->h); fr[i].h[3] += sh; fr[i].h[4] += sh;
+        fr[i].ln = malloc((size_t)s->h[2] * 32); memcpy(fr[i].ln, s->ln, (size_t)s->h[2] * 32);
+        for (uint32_t L = 0; L < s->h[2]; L++) fr[i].ln[16 * L] = (uint16_t)(fr[i].ln[16 * L] + (uint16_t)sh);
+    }
+}
+static void ev_snow(int f, double pc) {                            // frame f: noise only, at the carrier's power
+    const uint8_t *chl = line_chain(f); const double sig = sqrt(pc / 2);
+    uint16_t prev_in = fr[f].ln[1], prev_out = prev_in;
+    for (uint32_t L = 0; L < fr[f].h[2]; L++) for (int j = 1; j < 16; j++) {
+        uint16_t *p = &fr[f].ln[16 * L + j]; const uint16_t x = *p;
+        const int frozen = (L || j > 1) && x == prev_in; prev_in = x;
+        const int I = iq_i(x), Q = iq_q(x);
+        if (frozen) { *p = prev_out; continue; }
+        if (I * I + Q * Q < 64) { prev_out = x; continue; }
+        // (RXB_DEAD=1: nothing at all, the receiver's gain at 0 as with the box's gain hook: every read the same, the
+        // DC point, which the stream takes for the capture's pauses: no samples)
+        static int dead = -1; if (dead < 0) dead = getenv("RXB_DEAD") ? atoi(getenv("RXB_DEAD")) : 0;
+        if (dead) { *p = mk_iq(dc_i[chl[L]], dc_q[chl[L]]); prev_out = *p; continue; }
+        uint16_t y = mk_iq(dc_i[chl[L]] + sig * grand(), dc_q[chl[L]] + sig * grand());
+        if (y == prev_out) y ^= 0x0001;
+        *p = y; prev_out = y;
+    }
+}
+typedef struct { int src, lines; uint8_t *y; } evref_t;
+static evref_t *evr; static int nevr, cevr, ev_keep, ev_src, ev_pic_n; static double ev_t, ev_te, ev_tfield = -1, ev_tok_c = -1;
+typedef struct { double t, psnr; int pic; } evf_t;
+static evf_t *evf; static int nevf, cevf;
+static void ev_field(void *u, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t no) {
+    (void)u; (void)pal; (void)line_us; (void)parity; (void)no;
+    ardsp_stats_t s; ardsp_stats(gd, &s);
+    if (ev_keep) {                                                 // the reference: warm fields, by source frame
+        if (!s.locked || !s.solid) return;
+        if (nevr == cevr) { cevr = cevr ? 2 * cevr : 512; evr = realloc(evr, (size_t)cevr * sizeof *evr); }
+        evref_t *r = &evr[nevr++]; r->src = ev_src; r->lines = lines; r->y = malloc((size_t)lines * ARDSP_COLS); memcpy(r->y, luma, (size_t)lines * ARDSP_COLS);
+        return;
+    }
+    if (nevf == cevf) { cevf = cevf ? 2 * cevf : 512; evf = realloc(evf, (size_t)cevf * sizeof *evf); }
+    evf_t *e = &evf[nevf++]; e->t = ev_t; e->pic = s.locked; e->psnr = -1;
+    if (!s.locked) return;
+    const evref_t *r = NULL;
+    for (int k = 0; k < nevr; k++) if (abs(evr[k].lines - lines) <= 1 && abs(evr[k].src - ev_src) <= 1 && (!r || abs(evr[k].src - ev_src) < abs(r->src - ev_src))) r = &evr[k];
+    if (!r) return;
+    // (the best of the picture in place and one row up or down: a first field a line off - the provisional vertical
+    // anchor, until the exact one - is a picture)
+    double best = -1;
+    for (int dy = -1; dy <= 1; dy++) {
+        double se = 0, np = 0;
+        for (int y = 4; y < (lines < r->lines ? lines : r->lines) - 4; y++) {
+            const uint8_t *a = luma + y * ARDSP_COLS, *b = r->y + (y + dy) * ARDSP_COLS;
+            for (int x = 16; x < 704; x++) { const int dd = (int)a[x] - (int)b[x]; se += (double)dd * dd; }
+            np += 688;
+        }
+        const double ps = se > 0 ? 10 * log10(255.0 * 255 * np / se) : 99;
+        if (ps > best) best = ps;
+    }
+    e->psnr = best;
+    if (getenv("RXB_DIFF")) {                                      // (what differs: mean level, and the best shift of a few pixels / rows)
+        double md = 0, np = (double)(lines - 8) * 688; for (int y = 4; y < lines - 4; y++) for (int x = 16; x < 704; x++) md += (int)luma[y * ARDSP_COLS + x] - (int)r->y[y * ARDSP_COLS + x];
+        double best = 1e30; int bx_ = 0, by_ = 0;
+        for (int dy = -2; dy <= 2; dy++) for (int dx = -4; dx <= 4; dx++) {
+            double s2 = 0; for (int y = 8; y < lines - 8; y++) for (int x = 24; x < 696; x++) { const int dd = (int)luma[y * ARDSP_COLS + x] - (int)r->y[(y + dy) * ARDSP_COLS + x + dx]; s2 += (double)dd * dd; }
+            if (s2 < best) { best = s2; bx_ = dx; by_ = dy; }
+        }
+        fprintf(stderr, "diff t %.1f mean %+.2f best shift x %+d y %+d psnr there %.1f\n", ev_t, md / np, bx_, by_, 10 * log10(255.0 * 255 * (lines - 16) * 672.0 / best));
+    }
+}
+static int cmpd(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+static int event_main(int argc, char **argv) {
+    if (argc < 6) { fprintf(stderr, "rxbench event REC.bin cn seed KIND [args] (cold | retune T | drop T D | appear N | chan T D)\n"); return 2; }
+    const double cn = atof(argv[3]); const long seed = atol(argv[4]); const char *kind = argv[5];
+    const double A1 = argc > 6 ? atof(argv[6]) : 0, A2 = argc > 7 ? atof(argv[7]) : 0;
+    const double tail = getenv("RXB_TAIL") ? atof(getenv("RXB_TAIL")) : 800;   // ms of signal after the event
+    sfr = fr; nsfr = nfr;
+    // 1. the camera's line period: a clean decode of the recording, its line starts (grid samples) against the line count
+    {
+        snprintf(hl_path, sizeof hl_path, "%s/rxbench.%d.hlog", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+        setenv("ARDSP_HLOG", hl_path, 1);
+        ardsp_t *d = ardsp_new(8.4e6, NULL, NULL, NULL); unsetenv("ARDSP_HLOG");
+        static ardsp_smp_t sm[16384]; ardsp_tb3_t tb; memset(&tb, 0, sizeof tb);
+        for (int f = 0; f < nfr; f++) { tb_from(&tb, fr[f].h); const int m = ardsp_frame_v3(d, &tb, fr[f].ln, (int)fr[f].h[2], fr[f].h[3], sm, 16384); ardsp_push_block(d, sm, m); }
+        ardsp_stats_t s; ardsp_stats(d, &s); ev_flines = s.pal ? 625 : 525;
+        fflush(NULL); FILE *h = fopen(hl_path, "r"); char b[512];
+        double sx = 0, sy = 0, sxx = 0, sxy = 0, n = 0; static double xs[400000], ys[400000]; int nn = 0;
+        while (h && fgets(b, sizeof b, h)) {
+            unsigned long long sl; int syn; double ls;
+            if (sscanf(b, "%llu %d %lf", &sl, &syn, &ls) == 3 && syn && nn < 400000) { xs[nn] = (double)sl; ys[nn] = ls; nn++; }
+        }
+        if (h) fclose(h);
+        unlink(hl_path); ardsp_free(d);
+        // (the last 60 %, one stretch without a lock loss: the line count and the starts move together)
+        const int i0 = nn * 4 / 10;
+        for (int i = i0; i < nn; i++) { sx += xs[i]; sy += ys[i]; sxx += xs[i] * xs[i]; sxy += xs[i] * ys[i]; n++; }
+        const double b1 = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+        ev_lcyc = b1 * 400.0 / 8.4;
+        double rs = 0; for (int i = i0; i < nn; i++) { const double r = ys[i] - (sy / n + b1 * (xs[i] - sx / n)); rs += r * r; }
+        fprintf(stderr, "event: line %.6f us (%.3f cycles), residual %.3f samples rms, %d lines, %s\n", ev_lcyc / 400.0, ev_lcyc, sqrt(rs / (n > 0 ? n : 1)), nn, s.pal ? "PAL" : "NTSC");
+        if (!(b1 > 500 && b1 < 560) || sqrt(rs / n) > 2.0) { fprintf(stderr, "event: no clean line period in %s\n", argv[2]); return 1; }
+    }
+    // 2. a copy: the source frames within a whole number of video frames from the first
+    const double span = (double)(uint32_t)(sfr[nsfr - 1].h[3] - sfr[0].h[3]);
+    const int M = (int)floor(span / (ev_flines * ev_lcyc)); const double D = M * ev_flines * ev_lcyc;
+    // (a frame covers its start .. end stamp: the next copy's first frame must begin after this copy's last one ends)
+    const double f0len = (double)(uint32_t)(sfr[0].h[3] - sfr[0].h[4]);
+    int ncp = 0; while (ncp < nsfr && (double)(uint32_t)(sfr[ncp].h[3] - sfr[0].h[3]) < D - f0len) ncp++;
+    if (M < 1) { fprintf(stderr, "event: recording too short\n"); return 1; }
+    const double cms = D / 400e3;                                      // a copy's length in ms
+    // 3. the event stream: [0, total) ms; noise intervals; retunes
+    double nz0 = -1, nz1 = -1, rt[2] = {-1, -1}, te = 0;
+    if (!strcmp(kind, "cold")) te = 0;
+    else if (!strcmp(kind, "retune")) { rt[0] = te = A1; }
+    else if (!strcmp(kind, "drop")) { nz0 = A1; nz1 = te = A1 + A2; }
+    else if (!strcmp(kind, "appear")) { nz0 = 0; nz1 = te = A1; }
+    else if (!strcmp(kind, "chan")) { nz0 = rt[0] = A1; nz1 = rt[1] = te = A1 + A2; }
+    else { fprintf(stderr, "event: unknown kind %s\n", kind); return 2; }
+    const double total = te + tail;
+    // the stream starts at a whole copy so that its first frame is a copy's first; (cold: the first copy as it is)
+    const int ncopies = (int)ceil(total / cms) + 1;
+    vfr_t *v = malloc(sizeof *v * (size_t)ncopies * ncp); int n = 0;
+    for (int c = 0; c < ncopies; c++) for (int i = 0; i < ncp; i++) v[n++] = (vfr_t){i, c, 0};
+    ev_build(v, n, D);
+    int nend = nfr; for (int f = 0; f < nfr; f++) if (ev_ms(f) > total) { nend = f; break; }
+    nfr = nend;
+    // 4. the reference: the same frames, clean, decoded with the same history (cold: one copy more before them, so
+    // that it is warm); fields by their frame in the event stream
+    {
+        const int lead = !strcmp(kind, "cold") ? ncp : 0, n = lead + nend; vfr_t *w = malloc(sizeof *w * (size_t)n);
+        for (int i = 0; i < n; i++) w[i] = (vfr_t){i % ncp, i / ncp, 0};
+        frm_t *keep = fr; const int nkeep = nfr;
+        ev_build(w, n, D); free(w);
+        ev_keep = 1; gd = ardsp_new(8.4e6, ev_field, NULL, NULL);
+        static ardsp_smp_t sm[16384]; ardsp_tb3_t tb; memset(&tb, 0, sizeof tb);
+        for (int f = 0; f < nfr; f++) {
+            ev_src = f - lead;
+            tb_from(&tb, fr[f].h); const int m = ardsp_frame_v3(gd, &tb, fr[f].ln, (int)fr[f].h[2], fr[f].h[3], sm, 16384); ardsp_push_block(gd, sm, m);
+        }
+        ardsp_free(gd); ev_keep = 0;
+        for (int f = 0; f < nfr; f++) free(fr[f].ln);
+        free(fr); fr = keep; nfr = nkeep;
+    }
+    carrier_power();
+    const double pc = carrier_power();
+    rng_s = 0x9E3779B97F4A7C15ull ^ (uint64_t)seed * 0xD1B54A32D192ED03ull; for (int i = 0; i < 10; i++) urand();
+    if (cn < 900) add_noise(cn, 0);                                   // the signal's own C/N, everywhere
+    for (int f = 0; f < nfr; f++) { const double t = ev_ms(f); v[f].noise = nz0 >= 0 && t >= nz0 && t < nz1; if (v[f].noise) ev_snow(f, pc); }
+    // 5. decode (RXB_EVHLOG=FILE: its per-line log, ARDSP_HLOG's format)
+    if (getenv("RXB_EVHLOG")) setenv("ARDSP_HLOG", getenv("RXB_EVHLOG"), 1);
+    gd = ardsp_new(8.4e6, ev_field, NULL, NULL);
+    unsetenv("ARDSP_HLOG");
+    if (getenv("RX_STD")) ardsp_set_standard(gd, atoi(getenv("RX_STD")));
+    if (getenv("RX_WEAK")) ardsp_set_weak_assist(gd, atoi(getenv("RX_WEAK")));
+    if (getenv("RX_HOLD")) ardsp_set_fade_hold(gd, atoi(getenv("RX_HOLD")));
+    static ardsp_smp_t sm[16384]; ardsp_tb3_t tb; memset(&tb, 0, sizeof tb);
+    double t_lock = -1, t_solid = -1, t_vlock = -1, t_col = -1, t_st[4] = {-1, -1, -1, -1}, false_ms = 0, tprev = 0; int rti = 0, prev_lk = 0;
+    long hl0 = -1;
+    for (int f = 0; f < nfr; f++) {
+        const double t = ev_ms(f); ev_t = t; ev_src = f;
+        while (rti < 2 && rt[rti] >= 0 && t >= rt[rti]) { ardsp_retune(gd); rti++; }
+        tb_from(&tb, fr[f].h); const int m = ardsp_frame_v3(gd, &tb, fr[f].ln, (int)fr[f].h[2], fr[f].h[3], sm, 16384); ardsp_push_block(gd, sm, m);
+        ardsp_stats_t s; ardsp_stats(gd, &s);
+        if (prev_lk && v[f].noise) false_ms += t - tprev;
+        if (t >= te) {
+            if (hl0 < 0) hl0 = (long)s.hlost;
+            if (s.stage >= 0 && s.stage < 4 && t_st[s.stage] < 0) t_st[s.stage] = t - te;
+            if (s.locked && t_lock < 0) t_lock = t - te;
+            if (s.locked && s.solid && s.lev_ok && t_solid < 0) t_solid = t - te;
+            if (s.locked && s.vlock && t_vlock < 0) t_vlock = t - te;
+            ardsp_colour_t ci; ardsp_colour_info(gd, &ci);
+            if (s.locked && ci.locked && t_col < 0) t_col = t - te;
+        }
+        prev_lk = s.locked; tprev = t;
+    }
+    ardsp_stats_t s; ardsp_stats(gd, &s);
+    // steady picture: the median PSNR of the last 40 % of the fields after the event
+    double t_field = -1, t_ok = -1, steady = -1; int nf = 0, f0 = -1;
+    for (int k = 0; k < nevf; k++) if (evf[k].t >= te) { if (f0 < 0) f0 = k; nf++; }
+    if (nf > 5) {
+        double *ps = malloc(sizeof *ps * (size_t)nf); int np = 0;
+        for (int k = f0 + nf * 6 / 10; k < nevf; k++) ps[np++] = evf[k].pic ? evf[k].psnr : -1;
+        qsort(ps, (size_t)np, sizeof *ps, cmpd); steady = ps[np / 2]; free(ps);
+        for (int k = f0; k < nevf; k++) {
+            if (evf[k].pic && t_field < 0) t_field = evf[k].t - te;
+            if (evf[k].pic && evf[k].psnr >= (steady - 4 < 20 ? steady - 4 : 20) && steady > 0 && t_ok < 0) t_ok = evf[k].t - te;
+        }
+    }
+    if (getenv("RXB_FIELDS")) for (int k = 0; k < nevf; k++) fprintf(stderr, "field t %.1f (%+.1f) pic %d psnr %.1f\n", evf[k].t, evf[k].t - te, evf[k].pic, evf[k].psnr);
+    printf("mode=event kind=%s a1=%.0f a2=%.0f cn=%.1f seed=%ld te=%.1f t_boot=%.1f t_settle=%.1f t_acq=%.1f t_lock=%.1f t_field=%.1f t_ok=%.1f t_solid=%.1f t_vlock=%.1f t_col=%.1f steady=%.2f false_ms=%.1f hlost=%ld copy_ms=%.1f\n",
+           kind, A1, A2, cn, seed, te, t_st[0], t_st[1], t_st[2], t_lock, t_field, t_ok, t_solid, t_vlock, t_col, steady, false_ms, (long)s.hlost - hl0, cms);
+    (void)ev_pic_n; (void)ev_tfield; (void)ev_tok_c; (void)ev_te;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: rxbench ref REC.bin OUT.ref [dev] | run|cold REC.bin REF.ref cn seed [dev] | runf NOISY.bin REF.ref [cn seed] | syn REC.bin OUT.bin cpu|dma w|n cn seed [onset_ms] [dev] | dev REC.bin OUT.bin dev | noise REC.bin OUT.bin cn seed | shift REC.bin OUT.bin frame mhz\n");
@@ -747,6 +963,7 @@ int main(int argc, char **argv) {
     }
     const char *mode = argv[1];
     if (is_dma(argv[2])) load_dma(argv[2]); else load(argv[2]);
+    if (!strcmp(mode, "event")) { if (ndfr) { fprintf(stderr, "rxbench event: AAR3 recordings only\n"); return 2; } return event_main(argc, argv); }
     if (!strcmp(mode, "syn")) {
         // syn REC.bin OUT.bin cpu|dma w|n cn seed [onset_ms] [dev]: the recording's picture through a sample path (above)
         if (argc < 8 || ndfr) { fprintf(stderr, "rxbench syn: REC.bin (AAR3) OUT.bin cpu|dma w|n cn seed [onset_ms] [dev]\n"); return 2; }
