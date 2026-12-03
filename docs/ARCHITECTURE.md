@@ -81,6 +81,16 @@ with the engines held restarts the step).
   (two or three native samples apart, known exactly from the stamps), so the FM step between two reads has two or
   three candidate frequencies; the decision uses the read phase, the allowed range of each part of the line, and
   the neighbours.
+- Sample path (`aa_config_t.sample_path`, `AA_SAMPLE_PATH=cpu|dma`; default CPU). CPU: the above. DMA (optional,
+  needs the radio image built with `firmware/open8030-analog-dmastream.patch`, which the ctl loads as
+  `analogascention-dmastream.img` when the setting asks for it): the radio's DMA reads one chain's tap without line
+  pauses, 16.15 MS/s in frames 'AAD1' of 4032 reads. `frame_dma.inc` (included by `ardsp.c`, outside the splice)
+  is its stage 1: time base from the frames' stamps, the native index of each read (k = 1 or 2 native samples a
+  step, told from the step's frequency and a tracked read phase), de-duplication of the narrow codes' held values,
+  then phase -> frequency on a 16.8 MS/s grid, luma / chroma filters and the 8.4 MS/s output the tracker takes
+  unchanged. Diversity there is per field (a switch loses ~816 reads), timed into the vertical blanking. On an image
+  without the DMA stream (it accepts the request but sends no 'AAD1' frame within 0.5 s) the engine runs the CPU
+  path.
 - Without a lock the tracker shows the demodulator's output on a free-running raster (snow), as an analog receiver
   does. A lock needs a sync pulse in the folded line and measurable sync edges; colour needs a coherent burst.
 

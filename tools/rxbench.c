@@ -211,6 +211,7 @@ static int fit_c(size_t a, size_t b, const int *gapbin) {          // native-sam
     while (sc[(hi + 1) % 125] == bs && hi - lo < 124) hi++;
     return (((lo + hi) / 2) % 125 + 125) % 125;
 }
+static int syn_keep; static double *syn_fq, syn_f0; static int *syn_kq;   // (syn: the steps of scale_dev)
 static size_t sh_from = (size_t)-1; static double sh_mhz;          // (shift: from this read on, by sh_mhz)
 static void scale_dev(double dev) {
     carrier_power(); read_times();
@@ -301,6 +302,11 @@ static void scale_dev(double dev) {
     }
     free(cf); free(cost); free(from); free(ncand); free(idx);
     const double f0 = ksum ? fsum / ksum : 0;
+    if (syn_keep) {                                                // (syn: keep the steps' frequencies, rebuild nothing)
+        syn_fq = fq; syn_kq = kq; syn_f0 = f0;
+        fprintf(stderr, "rxbench syn: window %.2f .. %.2f MHz, f0 %.2f, steps %ld\n", wlo, whi, f0, nst);
+        free(cc); free(sa); free(am); free(sq); free(srr); free(angs); return;
+    }
     // rebuild: phase of each run starts at the original's; frozen reads repeat the last output; off reads stay
     uint16_t *out = malloc(nrd * sizeof *out); double ph = 0;
     for (size_t i = 0; i < nrd; i++) {
@@ -323,6 +329,232 @@ static void scale_dev(double dev) {
             dev, ns, bl * 0.1, wlo, whi, f0, nst, nst ? 100.0 * namb / nst : 0, nst ? 100.0 * nout / nst : 0);
     free(out); free(fq); free(kq); free(cc); free(sa); free(am); free(sq); free(srr); free(angs);
 }
+
+// ---------------------------------------------------------------- synthetic sample paths (syn)
+// The same picture through each of the radio's sample paths, with the noise where it enters on the air: ahead of the
+// channel filter. From a clean recording, scale_dev's per-step frequencies give the transmitted frequency track
+// (linear between the steps' centres, across the line pauses too: the track is the truth, whatever reads it). It is
+// made into the radio's native stream: 22.4 MS/s FM of constant amplitude, complex white Gaussian noise added, the
+// channel filter (a 41-tap windowed sinc, -6 dB at +-8.7 MHz: code 4, "wide"; +-5.1 MHz: code 3, "narrow", whose tap
+// holds each value for 35.85 cycles: 11.16 MS/s), the receiver's off times (the recording's sweep holes) zero, the gain
+// loop's scaling to the recording's power, 8-bit rounding. Then it is read
+//   cpu: at the recording's own read times (46 or 48.5 cycles, line pauses; its frozen reads repeat) -> AAR3 records
+//   dma: by the radio's DMA (AAD1 frames of 4032 reads in AADR records, as aadmarec writes them): every RXB_DMA_T
+//        cycles (24.766), on a bounded random walk (RXB_DMA_WALK cycles per read, 0.4) with a delay at every 1024-read
+//        block (RXB_DMA_HIC cycles, 5): the timing measured on the box (sessions/2026-12-04/dmaengine/NOTES.md)
+// C/N: carrier / noise power in the wide filter's noise bandwidth (the same noise density for both filters: the
+// narrow one passes 2.3 dB less of it). The narrow filter's runs move the track 2 MHz up as the receiver's narrow
+// mode moves its LO (the signal in the filter's middle); decode those with ARDSP_NARROW=1. The track carries what the
+// recording's 8.7 MS/s reads saw (video to ~4.3 MHz): the comparison is of noise and timing, not of resolution.
+static float *nat_i, *nat_q; static int64_t nat_n0; static size_t nat_len;   // filtered native stream (22.4 MS/s grid)
+static int64_t (*holes)[2]; static int nholes;
+static int in_hole(double t) {
+    int lo = 0, hi = nholes;
+    while (lo < hi) { const int m = (lo + hi) / 2; if (holes[m][1] < t) lo = m + 1; else hi = m; }
+    return lo < nholes && holes[lo][0] <= t && t <= holes[lo][1];
+}
+static void lp_design(double fc, double *h, int L) {                // windowed sinc (Blackman), -6 dB at fc (MHz), DC gain 1
+    double s = 0;
+    for (int k = -L; k <= L; k++) {
+        const double x = 2 * fc / FS * k, sn = k ? sin(M_PI * x) / (M_PI * x) : 1, w = 0.42 + 0.5 * cos(M_PI * k / (L + 1)) + 0.08 * cos(2 * M_PI * k / (L + 1));
+        h[k + L] = 2 * fc / FS * sn * w; s += h[k + L];
+    }
+    for (int k = 0; k <= 2 * L; k++) h[k] /= s;
+}
+static const double *trk_tc, *trk_tf; static size_t trk_n; static double trk_lp;
+static double *trk_e; static size_t trk_ne;                       // sync leading edges of the track (times)
+// a gap no earlier line fills: the CPU path's pauses are at the same place on every line (2.25 .. 5.25 us after the
+// sync's leading edge on chain A, 2.75 .. 6.55 PER LINE): over the sync tip's end and the back porch. A sync's trailing
+// edge in the gap (4.7 us after the leading one) is put there: the tip's level until then, the porch's after it;
+// any other gap: the straight line across
+static double trk_gap(size_t p, double u) {
+    const double a = trk_tc[p], b = trk_tc[p + 1];
+    size_t lo = 0, hi = trk_ne;
+    while (lo < hi) { const size_t m = (lo + hi) / 2; if (trk_e[m] <= a) lo = m + 1; else hi = m; }
+    if (lo > 0) {
+        const double te = trk_e[lo - 1] + 1880.0;                  // (4.7 us)
+        if (te > a && te < b) { const double x = (u - te) / 60.0 + 0.5; const double w = x < 0 ? 0 : x > 1 ? 1 : x; return trk_tf[p] + w * (trk_tf[p + 1] - trk_tf[p]); }
+    }
+    return trk_tf[p] + (trk_tf[p + 1] - trk_tf[p]) * (u - a) / (b - a);
+}
+// the track at time t: between two step centres that are at most 150 cycles apart (no pause between them), else from up
+// to `back` lines earlier (NAN when none of them was read; back 4: the straight line across as the last resort)
+static double trk_at(double t, int back) {
+    for (int b = 0; b <= (back > 3 ? 3 : back); b++) {
+        const double u = t - b * trk_lp;
+        size_t lo = 0, hi = trk_n;
+        while (lo < hi) { const size_t m = (lo + hi) / 2; if (trk_tc[m] <= u) lo = m + 1; else hi = m; }
+        if (lo == 0 || lo >= trk_n) continue;
+        const size_t p = lo - 1;
+        if (trk_tc[p + 1] - trk_tc[p] <= 150) return trk_tf[p] + (trk_tf[p + 1] - trk_tf[p]) * (u - trk_tc[p]) / (trk_tc[p + 1] - trk_tc[p]);
+        if (back > 3) return trk_gap(p, u);
+    }
+    if (back > 3) return t <= trk_tc[0] ? trk_tf[0] : trk_tf[trk_n - 1];
+    return NAN;
+}
+static int cmpf(const void *x, const void *y) { const float a = *(const float *)x, b = *(const float *)y; return a < b ? -1 : a > b; }
+static double nat_gain;                                            // gain loop: to the recording's power
+static inline void nat_at(double t, int narrow, float *I, float *Q) {   // the tap's value at radio time t (cycles)
+    if (in_hole(t)) { *I = *Q = 0; return; }
+    if (!narrow) {
+        const int64_t n = (int64_t)floor(t * 7.0 / 125.0) - nat_n0;
+        if (n < 0 || (size_t)n >= nat_len) { *I = *Q = 0; return; }
+        *I = nat_i[n]; *Q = nat_q[n]; return;
+    }
+    const double Th = 35.85, tl = floor(t / Th) * Th, x = tl * 7.0 / 125.0 - (double)nat_n0;   // (the hold's latch time)
+    const int64_t n = (int64_t)floor(x); const float w = (float)(x - (double)n);
+    if (n < 0 || (size_t)n + 1 >= nat_len) { *I = *Q = 0; return; }
+    *I = nat_i[n] + w * (nat_i[n + 1] - nat_i[n]); *Q = nat_q[n] + w * (nat_q[n + 1] - nat_q[n]);
+}
+static uint16_t q8(float I, float Q) { return mk_iq(nat_gain * I, nat_gain * Q); }
+static void syn_native(double cn, int narrow, double dev) {
+    syn_keep = 1; scale_dev(1.0);
+    // the track: (time, MHz) at each resolved step's middle
+    size_t nt = 0; double *tc = malloc(nrd * sizeof *tc), *tf = malloc(nrd * sizeof *tf);
+    const double sh = narrow ? 2.0 : 0.0;
+    for (size_t i = 1; i < nrd; i++) {
+        if (rd[i].brk || !syn_kq[i]) continue;
+        tc[nt] = 0.5 * (double)(rd[i - 1].t + rd[i].t); tf[nt] = syn_f0 + dev * (syn_fq[i] - syn_f0) + sh;
+        if (nt && tc[nt] <= tc[nt - 1]) continue;
+        nt++;
+    }
+    // the receiver's off times: runs of off reads (|z| < 8), from the read before to the read after
+    nholes = 0; int hcap = 0;
+    for (size_t i = 0; i < nrd; i++) {
+        const int I = iq_i(rd[i].x), Q = iq_q(rd[i].x);
+        if (I * I + Q * Q >= 64) continue;
+        size_t j = i; while (j + 1 < nrd && iq_i(rd[j + 1].x) * iq_i(rd[j + 1].x) + iq_q(rd[j + 1].x) * iq_q(rd[j + 1].x) < 64) j++;
+        if (nholes == hcap) { hcap = hcap ? 2 * hcap : 256; holes = realloc(holes, (size_t)hcap * sizeof *holes); }
+        holes[nholes][0] = i ? rd[i - 1].t + 1 : rd[i].t; holes[nholes][1] = j + 1 < nrd ? rd[j + 1].t - 1 : rd[j].t; nholes++;
+        i = j;
+    }
+    // native stream
+    const int L = 20; double h[41]; lp_design(narrow ? 5.1 : 8.7, h, L);
+    double hw[41], e2 = 0; lp_design(8.7, hw, L); for (int k = 0; k < 41; k++) e2 += hw[k] * hw[k];
+    const double A = 64.0, sig = cn < 900 ? sqrt(A * A / pow(10, cn / 10) / e2) : 0;   // (complex noise: sig^2 per native sample)
+    nat_n0 = (int64_t)floor((double)rd[0].t * 7.0 / 125.0) - L - 2;
+    const int64_t n1 = (int64_t)ceil((double)rd[nrd - 1].t * 7.0 / 125.0) + L + 2;
+    nat_len = (size_t)(n1 - nat_n0);
+    float *ri = malloc(nat_len * sizeof *ri), *rq = malloc(nat_len * sizeof *rq);
+    nat_i = malloc(nat_len * sizeof *nat_i); nat_q = malloc(nat_len * sizeof *nat_q);
+    // Where the recording has no reads (the CPU path's line pauses, 1 - 4 us of every line; its receiver-off times) the
+    // track is taken from the same place one line earlier (two, three), where that was read: a line is much like the
+    // one before (and sync, porch and burst are the same on every line), a straight line across the gap is not (it made
+    // ramps of the sync edges that only a reader without pauses saw). The line: NTSC's or PAL's, whichever repeats better.
+    trk_tc = tc; trk_tf = tf; trk_n = nt;
+    {   // sync leading edges: upward crossings of the middle between the tip (99th percentile) and blanking (90th)
+        float *srt = malloc(nt * sizeof *srt); size_t ns_ = 0;
+        for (size_t q = 0; q < nt; q += 7) srt[ns_++] = (float)tf[q];
+        qsort(srt, ns_, sizeof *srt, cmpf);
+        const double thr = 0.5 * (srt[(size_t)(0.99 * ns_)] + srt[(size_t)(0.90 * ns_)]);
+        free(srt);
+        trk_e = malloc(nt / 8 * sizeof *trk_e + 64); trk_ne = 0;
+        for (size_t q = 1; q < nt && trk_ne < nt / 8; q++)
+            if (tf[q - 1] < thr && tf[q] >= thr && tc[q] - tc[q - 1] <= 150) {
+                const double e_ = tc[q - 1] + (tc[q] - tc[q - 1]) * (thr - tf[q - 1]) / (tf[q] - tf[q - 1]);
+                if (!trk_ne || e_ - trk_e[trk_ne - 1] > 4000) trk_e[trk_ne++] = e_;   // (one per sync: 10 us apart at least)
+            }
+        fprintf(stderr, "rxbench syn: %zu sync edges (threshold %.2f MHz)\n", trk_ne, thr);
+    }
+    {
+        double e[2] = {0, 0}; const double lp[2] = {63.5556 * 400, 64.0 * 400};
+        for (int s_ = 0; s_ < 2; s_++) for (size_t q = 1000; q + 1 < nt; q += 97) {
+            const double a = trk_at(tc[q] - lp[s_], 0); if (!isnan(a)) e[s_] += fabs(a - tf[q]);
+        }
+        trk_lp = e[0] <= e[1] ? lp[0] : lp[1];
+        fprintf(stderr, "rxbench syn: line %.4f us (repeat error NTSC %.0f, PAL %.0f)\n", trk_lp / 400, e[0], e[1]);
+    }
+    double ph = 0;
+    for (size_t n = 0; n < nat_len; n++) {
+        const double t = (double)(nat_n0 + (int64_t)n) * 125.0 / 7.0;
+        double f = trk_at(t, 3); if (isnan(f)) f = trk_at(t, 4);
+        ph += 2 * M_PI * f / FS; if (ph > M_PI) ph -= 2 * M_PI; else if (ph < -M_PI) ph += 2 * M_PI;
+        ri[n] = (float)(A * cos(ph) + sig * M_SQRT1_2 * grand()); rq[n] = (float)(A * sin(ph) + sig * M_SQRT1_2 * grand());
+    }
+    double pw = 0; long npw = 0;
+    for (size_t n = 0; n < nat_len; n++) {
+        double a = 0, b = 0;
+        if (n >= (size_t)L && n + L < nat_len) for (int k = -L; k <= L; k++) { a += h[k + L] * ri[n + k]; b += h[k + L] * rq[n + k]; }
+        nat_i[n] = (float)a; nat_q[n] = (float)b;
+        if ((n & 15) == 0 && !in_hole((double)(nat_n0 + (int64_t)n) * 125.0 / 7.0)) { pw += a * a + b * b; npw++; }
+    }
+    free(ri); free(rq); free(tc); free(tf);
+    const double pc = carrier_power();
+    nat_gain = sqrt(pc / (npw ? pw / npw : 1));
+    fprintf(stderr, "rxbench syn: %s filter, C/N %.1f dB (wide noise bandwidth), %zu native samples, %d holes, gain %.3f\n",
+            narrow ? "narrow" : "wide", cn, nat_len, nholes, nat_gain);
+}
+static void syn_cpu(int narrow, FILE *o) {
+    uint16_t *out = malloc(nrd * sizeof *out);
+    for (size_t i = 0; i < nrd; i++) {
+        const int I = iq_i(rd[i].x), Q = iq_q(rd[i].x);
+        if (i && rd[i].x == rd[i - 1].x) { out[i] = out[i - 1]; continue; }   // (the recording's frozen reads)
+        if (I * I + Q * Q < 64) { out[i] = rd[i].x; continue; }
+        float a, b; nat_at((double)rd[i].t, narrow, &a, &b);
+        uint16_t y = q8(a, b);
+        if (i && y == out[i - 1]) y ^= 0x0001;
+        out[i] = y;
+    }
+    size_t k = 0;
+    for (int f = 0; f < nfr; f++) {
+        if (!fr_ok[f]) continue;
+        for (uint32_t L = 0; L < fr[f].h[2]; L++) for (int j = 1; j < 16; j++) if (k < nrd) fr[f].ln[16 * L + j] = out[k++];
+        fwrite(fr[f].h, 4, 8, o); fwrite(fr[f].ln, 32, fr[f].h[2], o);
+    }
+    free(out);
+}
+static void syn_dma(int narrow, FILE *o) {
+    const double Tm = getenv("RXB_DMA_T") ? atof(getenv("RXB_DMA_T")) : 24.766, sw = getenv("RXB_DMA_WALK") ? atof(getenv("RXB_DMA_WALK")) : 0.4,
+                 hic = getenv("RXB_DMA_HIC") ? atof(getenv("RXB_DMA_HIC")) : 5.0;
+    const double t0 = (double)rd[0].t + 0.5, t1 = (double)rd[nrd - 1].t;
+    const int K = 4032; static uint8_t buf[46 + 2 * 4096];
+    double w = 0; uint32_t seq = 0; int64_t j = 0;
+    FILE *truth = getenv("RXB_TRUTH") ? fopen(getenv("RXB_TRUTH"), "wb") : NULL; int64_t tr_last = (int64_t)floor(t0 * 7.0 / 125.0) - 1;   // (RXB_TRUTH: each read's true k, for ARDSP_DMATRUTH)
+    while (t0 + (double)j * Tm < t1) {
+        uint8_t *p = buf; memcpy(p, "AAD1", 4);
+        double tl = 0;
+        for (int i = 0; i < K; i++, j++) {
+            if ((j & 1023) == 0) w += hic;                          // (the next block's descriptor)
+            w = w * (1.0 - 1.0 / 2000.0) + sw * grand();
+            const double t = t0 + (double)j * Tm + w; tl = t;
+            float a, b; nat_at(t, narrow, &a, &b);
+            if (truth) { const int64_t nn = (int64_t)floor(t * 7.0 / 125.0); const uint8_t kq_ = (uint8_t)(nn - tr_last < 0 ? 0 : nn - tr_last > 9 ? 9 : nn - tr_last); fputc(kq_, truth); tr_last = nn; }
+            uint16_t y = in_hole(t) ? 0 : q8(a, b);
+            if (!y && !in_hole(t)) y = 1;
+            p[46 + 2 * i] = (uint8_t)y; p[47 + 2 * i] = (uint8_t)(y >> 8);
+        }
+        const uint32_t first = (uint32_t)(j - K), extra = (uint32_t)(urand() * 400), items = (uint32_t)j + extra;
+        const uint32_t mc = (uint32_t)(int64_t)(tl + extra * Tm + urand() * 64);
+        const uint32_t hv[5] = {seq++, (uint32_t)K, first, mc, items};
+        memcpy(p + 4, hv, 20);
+        p[24] = narrow ? 31 : 29; p[25] = 0; p[26] = 0; p[27] = 0;
+        const uint32_t z4[3] = {0, 0, (uint32_t)(narrow ? 3 : 4) << 8}; memcpy(p + 28, z4, 12);
+        memset(p + 40, 0, 6);
+        const uint32_t len = 46 + 2 * K; const uint64_t ns = (uint64_t)(tl / 0.4);
+        fwrite("AADR", 1, 4, o); fwrite(&len, 4, 1, o); fwrite(&ns, 8, 1, o); fwrite(p, 1, len, o);
+    }
+    if (truth) fclose(truth);
+}
+// DMA recordings (AADR records of AAD1 frames) for decode
+typedef struct { uint8_t *p; uint32_t len; } dfr_t;
+static dfr_t *dfr; static int ndfr;
+static int load_dma(const char *path) {
+    FILE *in = fopen(path, "rb"); if (!in) { perror(path); exit(1); }
+    uint32_t h[4]; int cap = 0;
+    while (fread(h, 4, 4, in) == 4 && h[0] == 0x52444141u) {
+        uint8_t *b = malloc(h[1] + 2);
+        if (!b || fread(b, 1, h[1], in) != h[1]) { free(b); break; }
+        if (ndfr == cap) { cap = cap ? 2 * cap : 1024; dfr = realloc(dfr, (size_t)cap * sizeof *dfr); }
+        dfr[ndfr].p = b; dfr[ndfr].len = h[1]; ndfr++;
+    }
+    fclose(in);
+    return ndfr;
+}
+static int is_dma(const char *path) {
+    FILE *in = fopen(path, "rb"); char m[4] = {0}; if (!in) return 0;
+    const int r = fread(m, 1, 4, in) == 4 && !memcmp(m, "AADR", 4); fclose(in); return r;
+}
+static uint32_t dma_mc(int f) { ardsp_dmahdr_t h; const uint16_t *s; return ardsp_dma_parse(dfr[f].p, (int)dfr[f].len, &h, &s) ? h.mcycle : 0; }
 
 // ---------------------------------------------------------------- decode
 typedef struct { uint32_t no, lines, solid, frm, lse; uint8_t *y; } fld_t;         // frm: the stream frame it was made in; lse: its last line's start (grid samples)
@@ -406,12 +638,22 @@ static dec_t decode(void) {
     if (getenv("RX_WEAK")) ardsp_set_weak_assist(gd, atoi(getenv("RX_WEAK")));
     static ardsp_smp_t sm[16384]; ardsp_tb3_t tb; memset(&tb, 0, sizeof tb);
     uint64_t tcyc = 0; uint32_t last = 0; int prev = 0, ever = 0; double t_loss = 0, cn_sum = 0; long weak_n = 0;
-    for (int f = 0; f < nfr; f++) {
-        tb_from(&tb, fr[f].h); cur_frm = f;
-        const int m = ardsp_frame_v3(gd, &tb, fr[f].ln, (int)fr[f].h[2], fr[f].h[3], sm, 16384);
-        ardsp_push_block(gd, sm, m);
-        if (f) tcyc += (uint32_t)(fr[f].h[3] - last);
-        last = fr[f].h[3];
+    static ardsp_tbd_t tbd;
+    for (int f = 0; f < (ndfr ? ndfr : nfr); f++) {
+        cur_frm = f;
+        uint32_t stamp;
+        if (ndfr) {                                                // (a DMA recording: the DMA stage 1)
+            ardsp_dmahdr_t dh; const uint16_t *ds;
+            if (!ardsp_dma_parse(dfr[f].p, (int)dfr[f].len, &dh, &ds)) continue;
+            const int m = ardsp_frame_dma(gd, &tbd, &dh, ds, sm, 16384);
+            ardsp_push_block(gd, sm, m); stamp = dh.mcycle;
+        } else {
+            tb_from(&tb, fr[f].h);
+            const int m = ardsp_frame_v3(gd, &tb, fr[f].ln, (int)fr[f].h[2], fr[f].h[3], sm, 16384);
+            ardsp_push_block(gd, sm, m); stamp = fr[f].h[3];
+        }
+        if (f) tcyc += (uint32_t)(stamp - last);
+        last = stamp;
         const double tms = tcyc / 400e3;
         ardsp_stats_t s; ardsp_stats(gd, &s);
         const int lk = s.locked && s.solid && s.lev_ok;
@@ -498,11 +740,33 @@ static int cmp_ls(const void *a, const void *b) { const double x = ((const lin_t
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: rxbench ref REC.bin OUT.ref [dev] | run|cold REC.bin REF.ref cn seed [dev] | dev REC.bin OUT.bin dev | noise REC.bin OUT.bin cn seed | shift REC.bin OUT.bin frame mhz\n");
+        fprintf(stderr, "usage: rxbench ref REC.bin OUT.ref [dev] | run|cold REC.bin REF.ref cn seed [dev] | runf NOISY.bin REF.ref [cn seed] | syn REC.bin OUT.bin cpu|dma w|n cn seed [onset_ms] [dev] | dev REC.bin OUT.bin dev | noise REC.bin OUT.bin cn seed | shift REC.bin OUT.bin frame mhz\n");
         return 2;
     }
     const char *mode = argv[1];
-    load(argv[2]);
+    if (is_dma(argv[2])) load_dma(argv[2]); else load(argv[2]);
+    if (!strcmp(mode, "syn")) {
+        // syn REC.bin OUT.bin cpu|dma w|n cn seed [onset_ms] [dev]: the recording's picture through a sample path (above)
+        if (argc < 8 || ndfr) { fprintf(stderr, "rxbench syn: REC.bin (AAR3) OUT.bin cpu|dma w|n cn seed [onset_ms] [dev]\n"); return 2; }
+        const int dma = !strcmp(argv[4], "dma"), nar = argv[5][0] == 'n';
+        const double cn = atof(argv[6]), on_ms = argc > 8 ? atof(argv[8]) : 0, dev = argc > 9 ? atof(argv[9]) : 1.0;
+        rng_s = 0x9E3779B97F4A7C15ull ^ (uint64_t)atol(argv[7]) * 0xD1B54A32D192ED03ull; for (int i = 0; i < 10; i++) urand();
+        if (on_ms > 0 && cn < 900) {                               // (noise only from on_ms into the stream: two native streams, spliced)
+            syn_native(999, nar, dev);
+            float *ci = nat_i, *cq = nat_q; const size_t len = nat_len; const double g = nat_gain;
+            syn_native(cn, nar, dev);
+            const double gn = nat_gain; nat_gain = g;              // (before the onset the clean stream at its gain)
+            const int64_t cut = (int64_t)(((double)rd[0].t + on_ms * 400e3) * 7.0 / 125.0) - nat_n0;
+            const float a = (float)(gn / g);                       // (after it: carrier + noise held at the clean power)
+            for (size_t n = 0; n < len; n++) {
+                if ((int64_t)n < cut) { nat_i[n] = ci[n]; nat_q[n] = cq[n]; } else { nat_i[n] *= a; nat_q[n] *= a; }
+            }
+            free(ci); free(cq);
+        } else syn_native(cn, nar, dev);
+        FILE *o = fopen(argv[3], "wb"); if (!o) { perror(argv[3]); return 1; }
+        if (dma) syn_dma(nar, o); else syn_cpu(nar, o);
+        fclose(o); return 0;
+    }
     if (!strcmp(mode, "shift")) {
         if (argc < 6) return 2;
         const int f_at = atoi(argv[4]); sh_mhz = atof(argv[5]);
@@ -546,12 +810,15 @@ int main(int argc, char **argv) {
         const dec_t r = decode();
         write_ref(argv[3], &r);
         ardsp_stats_t s; ardsp_stats(gd, &s);
-        printf("ref fields=%d solid=%ld lines=%zu g=%.3f cn_est=%.1f pal=%d\n", nfl, r.solid_fields, nli, s.gap_mhz, r.cn_est, s.pal);
+        printf("ref fields=%d solid=%ld lines=%zu g=%.3f cn_est=%.1f pal=%d first_ms=%.1f\n", nfl, r.solid_fields, nli, s.gap_mhz, r.cn_est, s.pal, r.first_ms);
         return 0;
     }
-    const int cold = !strcmp(mode, "cold");
-    if ((strcmp(mode, "run") && !cold) || argc < 6) { fprintf(stderr, "rxbench: bad arguments\n"); return 2; }
-    const double cn = atof(argv[4]); const long seed = atol(argv[5]); const double dev = argc > 6 ? atof(argv[6]) : 1.0;
+    const int cold = !strcmp(mode, "cold"), file = !strcmp(mode, "runf");
+    if ((strcmp(mode, "run") && !cold && !file) || argc < (file ? 4 : 6)) { fprintf(stderr, "rxbench: bad arguments\n"); return 2; }
+    // runf NOISY.bin REF.ref [cn seed]: a recording that has its noise already (syn), scored as run from 100 ms after the
+    // reference's first lock (syn's onset_ms must be at or before that: rxbench ref prints first_ms); cn, seed: labels
+    const double cn = file ? (argc > 4 ? atof(argv[4]) : 999) : atof(argv[4]); const long seed = argc > 5 ? atol(argv[5]) : 0;
+    const double dev = !file && argc > 6 ? atof(argv[6]) : 1.0;
     read_ref(argv[3]); find_glyphs();
     rng_s = 0x9E3779B97F4A7C15ull ^ (uint64_t)seed * 0xD1B54A32D192ED03ull; for (int i = 0; i < 10; i++) urand();
     if (dev != 1.0) scale_dev(dev);
@@ -560,13 +827,13 @@ int main(int argc, char **argv) {
     onset = 0;
     if (!cold) {
         uint64_t tc = 0; double t_first = -1;
-        for (int f = 1; f < nfr && ref_first >= 0; f++) {
-            tc += (uint32_t)(fr[f].h[3] - fr[f - 1].h[3]);
+        for (int f = 1; f < (ndfr ? ndfr : nfr) && ref_first >= 0; f++) {
+            tc += ndfr ? (uint32_t)(dma_mc(f) - dma_mc(f - 1)) : (uint32_t)(fr[f].h[3] - fr[f - 1].h[3]);
             if (f == ref_first) t_first = tc / 400e3;
             if (t_first >= 0 && tc / 400e3 >= t_first + 100) { onset = f; break; }
         }
     }
-    if (cn < 900) add_noise(cn, onset);
+    if (cn < 900 && !file) add_noise(cn, onset);
     const dec_t r = decode();
     // lines: each of the reference's solid lines is kept when this decode put a line within 2 grid samples (0.24 us,
     // ~3 pixels) of it with the same field line (the picture's line where it belongs, whatever the lock flag says);
@@ -584,7 +851,7 @@ int main(int argc, char **argv) {
     long ref_solid = 0; for (int k = 0; k < nrf; k++) ref_solid += rf[k].solid != 0 && (int)rf[k].frm >= onset;
     const double mse = n_px ? se_y / n_px : 0;
     printf("mode=%s cn=%.1f seed=%ld dev=%.3f onset_ms=%.1f kept=%.4f sync=%.4f fields=%.4f losses=%d relocks=%d relock_ms=%.1f relock_max=%.1f censored=%d first_ms=%.1f psnr=%.3f mse=%.3f cmp=%ld glyphs=%ld glyph_bad=%ld nbox=%d cn_est=%.2f weak=%.1f hlost=%ld t=%.3f big=%.5f big_mse=%.4f\n",
-           cold ? "cold" : "warm", cn, seed, dev, r.onset_ms, nref ? (double)kept / nref : 0, nref_s ? (double)sync / nref_s : 0, ref_solid ? (double)r.solid_fields / ref_solid : 0,
+           cold ? "cold" : file ? "file" : "warm", cn, seed, dev, r.onset_ms, nref ? (double)kept / nref : 0, nref_s ? (double)sync / nref_s : 0, ref_solid ? (double)r.solid_fields / ref_solid : 0,
            r.lossn, r.relock_n, r.relock_n ? r.relock_sum / r.relock_n : 0, r.relock_max, r.censored, r.first_ms,
            !ncmp ? -1.0 : mse > 0 ? 10 * log10(255.0 * 255 / mse) : 99, mse, ncmp, glyph_n, glyph_bad, nbx, r.cn_est, r.weak_pct, r.hlost, r.t_s, n_px ? n_big / n_px : 0, se_y > 0 ? se_big / se_y : 0);
     return 0;

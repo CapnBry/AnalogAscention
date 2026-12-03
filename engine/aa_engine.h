@@ -45,6 +45,10 @@ typedef struct {
                                  lock acquired / lost, and errors: the default) */
     void (*poll)(void *user); /* called every 50 ms from a low-priority housekeeping thread (may be NULL) */
     void *user;
+    int sample_path;          /* 0 = CPU reads in stream lines (the default, any analog radio image); 1 = DMA stream
+                                 (16.15 MS/s without pauses: the radio image variant built with
+                                 firmware/open8030-analog-dmastream.patch; without it the CPU path is used). The
+                                 environment's AA_SAMPLE_PATH=cpu|dma overrides it. */
 } aa_config_t;
 void aa_config_default(aa_config_t *c);
 
@@ -129,6 +133,7 @@ typedef struct {
     double lines_b_pct;       /* share of stream lines from antenna B since the start */
     int narrow;               /* the narrow receive filter is in use */
     int afc_khz;              /* LO correction of the AFC (kHz) */
+    int sample_path;          /* the run's sample path: 0 CPU, 1 DMA */
 } aa_status_t;
 void aa_get_status(aa_status_t *st);
 

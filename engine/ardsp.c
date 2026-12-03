@@ -2404,6 +2404,7 @@ int ardsp_frame_v3(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, u
 }
 
 // ---------------------------------------------------------------- stage 2: sync, levels, fields
+#include "frame_dma.inc"   // (stage 1 of the DMA stream: after v3, whose options it shares; outside splice.py's span)
 static void set_windows(ardsp_t *d) {
     double W = d->wrap_mhz, g = d->g, u = d->unit_mhz;
     double mtop = (W - 3.5 * g) / 2; if (mtop < 0.5) mtop = 0.5; if (mtop > 1.5) mtop = 1.5;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Part of AnalogAscention.
-// rxfile: run ardsp (v3) over a raw stream recording (the receiver's /tmp/analogascention-rec hook, see aa_engine.c);
+// rxfile: run ardsp (v3, or the DMA stage 1 for 'AADR' recordings) over a raw stream recording (the receiver's /tmp/analogascention-rec hook, see aa_engine.c);
 // write fields as PGM (line-doubled; RX_COLOR: PPM, RX_RAW: the field's own luma and chroma) and print stats.
 //   rxfile REC.bin OUTPREFIX [max_fields_to_write] [skip_fields]
 #include <stdint.h>
@@ -130,6 +130,27 @@ int main(int argc, char **argv) {
             if (getenv("RX_HOLES")) {                  // RX_HOLES: every sweep hole the demodulator reports (ardsp_hole)
                 static int hc_; float hfl; int hv, hp; double hpos; const int c_ = ardsp_hole(d, &hfl, &hv, &hp, &hpos);
                 if (c_ != hc_) { printf("hole %d frame %d field line %.2f valid %d\n", c_, fno, hfl, hv); hc_ = c_; }
+            }
+            fno++;
+            continue;
+        }
+        if (h[0] == 0x52444141u) {                     // DMA stream record (aadmarec): 'AADR', len, u64 receive time; an AAD1 frame
+            static uint8_t fr[2 * 8192 + 64]; static ardsp_tbd_t tbd; static ardsp_smp_t dm[16384]; ardsp_dmahdr_t dh; const uint16_t *ds;
+            if (h[1] > sizeof fr || fread(fr, 1, h[1], in) != h[1]) break;
+            if (!ardsp_dma_parse(fr, (int)h[1], &dh, &ds)) continue;
+            if (fno == retune_at) ardsp_retune(d);
+            const int m3 = ardsp_frame_dma(d, &tbd, &dh, ds, dm, 16384);
+            struct timespec ta, tb_; if (timing) clock_gettime(CLOCK_MONOTONIC, &ta);
+            ardsp_push_block(d, dm, m3); total += dh.k;
+            if (timing) { clock_gettime(CLOCK_MONOTONIC, &tb_); t_push += (tb_.tv_sec - ta.tv_sec) * 1e9 + (tb_.tv_nsec - ta.tv_nsec); }
+            if (fno) tcyc += (uint32_t)(dh.mcycle - lastend);
+            lastend = dh.mcycle;
+            if (locklog) {
+                const double tl = tcyc / (63.556e-6 * 400e6);
+                ardsp_stats_t s_; ardsp_stats(d, &s_);
+                const int l_ = s_.locked, so_ = s_.solid && s_.lev_ok;
+                if (l_ != pl_ || so_ != ps_) printf("lockev frame %d t %.1f lines: locked %d solid %d hlost %llu\n", fno, tl, l_, so_, (unsigned long long)s_.hlost);
+                pl_ = l_; ps_ = so_;
             }
             fno++;
             continue;

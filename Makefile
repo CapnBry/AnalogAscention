@@ -15,6 +15,7 @@ CFLAGS  ?= -O3 -ffast-math -mcpu=cortex-a55 -Wall
 DEFS    := -DAA_VERSION=\"$(VERSION)\"
 
 ENGINE  := engine/aa_engine.c engine/ardsp.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c
+ENGINE_INC := engine/frame_dma.inc
 UI      := ui/ui.c ui/ui_draw.c ui/osd.c ui/settings.c ui/chan.c ui/stbtt_impl.c
 APP     := app/main.c app/drmout.c app/modepick.c app/vlock.c app/dvr.c app/audio.c app/fieldout.c app/boards/$(BOARD).c
 
@@ -32,7 +33,7 @@ endif
 
 all: build/analogascention
 
-build/analogascention: $(APP) $(ENGINE) $(UI) app/dvr.h app/audio.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/vlock.h app/fieldout.h VERSION
+build/analogascention: $(APP) $(ENGINE) $(ENGINE_INC) $(UI) app/dvr.h app/audio.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/vlock.h app/fieldout.h VERSION
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(DEFS) -pthread -o $@ $(APP) $(ENGINE) $(UI) $(LINK) -lm
 
@@ -41,7 +42,7 @@ splice:
 	python3 engine/splice.py
 
 tools: build/rxfile
-build/rxfile: engine/rxfile.c engine/ardsp.c engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+build/rxfile: engine/rxfile.c engine/ardsp.c engine/frame_dma.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
 	@mkdir -p build
 	$(HOSTCC) -O2 -w -o $@ engine/rxfile.c engine/ardsp.c engine/aa_latdbg.c -lm
 
@@ -77,7 +78,7 @@ rxlogtest:
 # --variant weak:RX_WEAK=1")
 rxbench: build/rxbench
 	python3 -I tools/rxbench.py $(RXBENCH)
-build/rxbench: tools/rxbench.c engine/ardsp.c engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+build/rxbench: tools/rxbench.c engine/ardsp.c engine/frame_dma.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Iengine -o $@ tools/rxbench.c engine/ardsp.c engine/aa_latdbg.c -lm
 

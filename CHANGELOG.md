@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Sample path DMA (expert option, off by default; sessions/2026-12-04/dmaengine/NOTES.md). `aa_config_t.sample_path` /
+  `AA_SAMPLE_PATH=cpu|dma`: with the radio image's DMA-stream variant (`firmware/open8030-analog-dmastream.patch`,
+  loaded by the ctl as `analogascention-dmastream.img` from AA_FWDIR when the setting asks for it; not packaged yet)
+  the engine reads one chain's tap at 16.15 MS/s without line pauses. New stage 1 `engine/frame_dma.inc`: AAD1 frames
+  (holes, lost counts, chain switches), time base from the frame stamps, the wide code's native index per read (k = 1
+  / 2, told from the step and a tracked read phase), de-duplication of the narrow codes' held values, rate-agnostic
+  demod on a 16.8 MS/s grid, the same 8.4 MS/s output for the unchanged tracker. Diversity in DMA mode is per field,
+  timed into the vertical blanking (a switch loses ~816 reads). An image without the DMA stream (no 'AAD1' frame
+  within 0.5 s of the request) makes the engine use the CPU path. rxfile replays AADR recordings; rxbench `syn` /
+  `runf` model the DMA sampling with the box's measured read jitter. The CPU path is byte-identical to before (7
+  recordings).
+  - Picture (rxbench, synthetic): DMA-N (narrow code, de-duplicated) +5.7 / +6.2 dB luma PSNR at 4 dB C/N and
+    +1.3 / +2.7 dB at 8 dB over the CPU path (NTSC / PAL); DMA-W is worse than the CPU path (k decisions); above
+    ~12 dB both DMA paths are below the CPU path (residual timing).
+  - **Not usable yet on the box: the decoder does not keep up** (see NOTES: CPU per mode). Diversity model: per-field
+    switching keeps only the slow (shadowing) part of the two-antenna gain; per-line selection on the CPU path is far
+    ahead in fading. The CPU path stays the default.
+  - Found on the box (noise only, VTX off; not from this change): with the low-C/N sync acquisition on for the wide
+    filter (ARDSP_LOWSYNC, default since the weak-signal change) the CPU path shows LOCK on the snow in 32 % of the
+    seconds (147 of 460); with ARDSP_LOWSYNC=0 in 1.3 % (2 of 149). rxbench's synthetic noise does not show it.
+  - Engine threads are named (`aa-reader`, `aa-worker1..3`, `aa-track`, ...) for per-thread CPU figures.
+
 - Weak signal: three demodulator changes, on by default and only below their C/N thresholds (byte-identical above them
   and on every strong recording; no added latency, all per line). make rxbench, the four wide recordings, luma PSNR
   against before: +0.4 / +1.0 / +1.8 / +3.5 / +5.1 / +6.1 dB at 10 / 8 / 7 / 6 / 5 / 4 dB of C/N (6 dB: 17.3 -> 20.7 dB,

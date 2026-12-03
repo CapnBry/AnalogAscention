@@ -11,6 +11,10 @@
 BIN=${AA_BIN:-/usr/bin/analogascention}
 FWDIR=${AA_FWDIR:-/lib/firmware}
 IMG=${AA_IMG:-analogascention.img}
+# The sample path DMA (AA_SAMPLE_PATH=dma, in the environment or a test-settings file below) needs the radio image's
+# DMA-stream variant, IMG_DMA (firmware/open8030-analog-dmastream.patch); it is used when it is there (and AA_IMG is
+# not given). Without it the receiver runs the CPU path on the image above.
+IMG_DMA=${AA_IMG_DMA:-analogascention-dmastream.img}
 # The radio config is not shipped (its content is the radio vendor's, see docs/THIRD_PARTY.md): it is made at each
 # start from the box's own HD config, CFG_SRC, with its channel list replaced by the one frequency the analog
 # receiver starts on (it retunes by itself afterwards), and put where the kernel's firmware loader finds it.
@@ -142,6 +146,23 @@ load_testenv() {
     done
 }
 
+# The radio image for the sample path asked for (see IMG_DMA): the environment's AA_SAMPLE_PATH, else the last one in
+# the test-settings files. Read before the radio comes up (load_testenv runs later, at each start of the receiver).
+pick_image() {
+    [ -z "$AA_IMG" ] || return 0
+    sp=$AA_SAMPLE_PATH
+    if [ -z "$sp" ]; then
+        for f in "$TESTENV" "$DVRENV"; do
+            [ -f "$f" ] || continue
+            v=$(tr -d '\r' < "$f" | sed -n 's/^AA_SAMPLE_PATH=\([a-z]*\)$/\1/p' | tail -n 1)
+            [ -z "$v" ] || sp=$v
+        done
+    fi
+    [ "$sp" = dma ] || return 0
+    if [ -f "$FWDIR/$IMG_DMA" ]; then IMG=$IMG_DMA; echo "sample path DMA: radio image $IMG" >> "$LOG"
+    else echo "sample path DMA asked for, but $FWDIR/$IMG_DMA is missing: $IMG (the receiver uses the CPU path)" >> "$LOG"; fi
+}
+
 # The receiver, restarted if it dies; after three quick deaths back to HD. Runs in a session of its own
 # (started by start), so it outlives whoever ran start.
 supervise() {
@@ -201,6 +222,7 @@ restore() {
 start() {
     if p=$(supervisor); then say "already running (supervisor $p)"; return 0; fi
     if [ -n "$(receivers)" ]; then say "a receiver is running without a supervisor: stop first"; return 1; fi
+    pick_image
     # Everything is checked, and the radio config made, before HD is touched: a missing or unexpected file leaves
     # the box in HD.
     [ -x "$BIN" ] || { fail "$BIN missing: staying in HD"; return 1; }

@@ -55,6 +55,34 @@ ardsp_v3scratch_t *ardsp_v3_scratch_new(void);
 int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, uint32_t endstamp, ardsp_v3plan_t *pl, int cap);
 int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_t *lines, ardsp_smp_t *out);
 
+// Stage 1 for the DMA stream ('AAD1', radio image variant 121c035b; engine/frame_dma.inc): one frame of k tap samples read
+// by the radio's DMA (16.15 MS/s, no pauses; filter codes 0-3 repeat 31 % of the values, which are dropped on a tracked
+// hold grid). Same output as v3: grid samples for ardsp_consume / ardsp_push_block. plan() in frame order (time base,
+// de-duplication, levels), work() in any worker.
+typedef struct { uint32_t seq, k, first, mcycle, items, lost, busy, r9f8; int mode, chain, flags, level, maxgap, maxfill, bad; } ardsp_dmahdr_t;   // the AAD1 header's fields
+// parse one AAD1 frame (len bytes at p): 1 and the header, *smp = its k samples (I low byte, Q high); 0 if it is not one
+int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t **smp);
+typedef struct {
+    int have, s_have, mc_have, chain, narrow, npre, nt_have, gh; uint64_t s_hi, mc_hi; uint32_t s_last, mc_last;
+    double T, T0, A; int64_t S, s_next, it_p, mc_p; int nst;   // read period (cycles; T0: a start value), anchor: sample S was read at A; last stamp
+    uint16_t pre_s[64]; double pre_t[64];                  // the frame before's last samples, their times (for filters and vote)
+    double Tn, pr; float zr, zi, psi; uint16_t xp;        // narrow codes: hold (cycles, reads), the repeats' phase (see the plan), last read
+    double t_next;                                         // output grid: the next sample's time (cycles)
+    volatile float c_abs;                                  // wide: native sample of a read at t = floor(7 t / 125 + c_abs); -1 unknown
+} ardsp_tbd_t;
+typedef struct {
+    int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg;
+    int64_t t0; float T, Tn, tr0, fstep, g, qa, qb, dI, dQ, wtop, a2rec, c_prev; double sc0, fsc; float fir[9];
+    int c_ok; volatile float *c_out;                       // (wide: the native clock's phase, from and for the frames around)
+} ardsp_dplan_t;
+typedef struct ardsp_dscratch ardsp_dscratch_t;
+ardsp_dscratch_t *ardsp_dma_scratch_new(void);
+// buf, tt: room for k + 64 samples and their times (filled by the plan, read by the work); returns the grid samples
+int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dplan_t *pl,
+                   uint16_t *buf, float *tt, int cap);
+int ardsp_dma_work(ardsp_dscratch_t *sc, const ardsp_dplan_t *pl, const uint16_t *buf, const float *tt, ardsp_smp_t *out);
+int ardsp_frame_dma(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_smp_t *out, int cap);
+
 // Stage 2 (DSP thread): grid samples -> sync, levels, fields, callbacks.
 void ardsp_push_block(ardsp_t *d, const ardsp_smp_t *s, int n);
 // Direct path (several threads): the frame-order thread reserves room for a block in the sample ring, a worker
