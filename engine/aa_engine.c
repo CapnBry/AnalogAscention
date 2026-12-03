@@ -532,15 +532,22 @@ static void record_if_asked(void) {
 #define AGC_HINT0 0x3c                       // (where every run's automatic gain starts)
 // (narrow receive filter, LO AFC, stalled-step guard: see "narrow receive filter" below; called by the gain thread)
 static void rx_tick(const ardsp_stats_t *st);
+static void rx_fast(const ardsp_stats_t *st);
 static void rx_gain_set(int hint, double amp);
 static int scanning(void);                           // (a channel search is running: defined with it)
 static int fixed_gain = -1, agc_hint = AGC_HINT0;
 static void *agc(void *arg) {
     (void)arg; pin(3);
     set_gain(fixed_gain >= 0 ? fixed_gain : agc_hint, 1);
-    int hi_n = 0, lo_n = 0;
+    int hi_n = 0, lo_n = 0, sub = 0; double agc_quiet = 0;
+    // (10 ms steps: the narrow filter's AUTO decision every step (rx_fast); the gain, the hooks and rx_tick every fifth,
+    // 50 ms as before. A gain change is followed by 150 ms without gain decisions, no longer by a sleep: the sleep held
+    // the filter decision too, 200 - 235 ms between ticks after every gain change, box log 2026-12-04)
     while (running) {
-        usleep(50000);
+        usleep(10000);
+        if (sweep_ok && !scanning()) { ardsp_stats_t sf; ardsp_stats(dsp, &sf); rx_fast(&sf); }
+        if (++sub < 5) continue;
+        sub = 0;
         if (cfg.poll) cfg.poll(cfg.user);
         int manual = fixed_gain;
         FILE *gf = NULL;
@@ -555,6 +562,7 @@ static void *agc(void *arg) {
         ardsp_stats_t st; ardsp_stats(dsp, &st);
         if (sweep_ok) rx_tick(&st);
         if (sweep_ok) {
+            if (now_s() < agc_quiet) continue;                         // (a change's result: see below)
             // Sweep mode: the receiver has no gain control of its own any more (the amplitude follows the received
             // level: 7 .. 64 while somebody walks about the room), and a change costs nothing: it is written without
             // a reply and takes effect at the next restart, in the vertical blanking. So follow the level: outside
@@ -584,7 +592,7 @@ static void *agc(void *arg) {
             if (fade_gain >= 0 && nh > fade_gain + 6) nh = fade_gain + 6 > agc_hint ? fade_gain + 6 : agc_hint;
             if (nh != cur_gain) { set_gain(nh, 0); agc_hint = nh; rx_gain_set(nh, st.amp); }
             hi_n = lo_n = 0;
-            usleep(150000);
+            agc_quiet = now_s() + 0.15;                                // (150 ms to see the result)
             continue;
         }
         hi_n = (st.clip_pct > 2 || st.amp > 95) ? hi_n + 1 : 0;
@@ -793,23 +801,13 @@ static volatile int cur_khz = 5740000; static int lo_off_khz = -3000;
 // Filter code and synthesizer word go out in one no-reply POKE, right after a sweep hole, and the radio takes both at
 // its next one (the vertical blanking); the demodulator moves its levels by the 2 MHz at that moment instead of
 // learning them afresh (ardsp_set_rxfilter): no lost line. Its picture profile changes at the same moment.
-// narrow_want (menu SIGNAL > RECEPTION TESTS > Narrow filter, aa_set_narrow): 0 off, 1 AUTO, 2 ALWAYS.
-// AUTO prefers the wide filter (colour, clean lettering) and goes narrow only while the wide one has lost the picture
-// (owner, 2026-12-04: "the old way had colour most of the time"; a hand over the antenna: "it takes a couple of seconds
-// to switch back ... all the switching should be as fast as possible"). One tick = 50 ms (the gain thread):
-//  - wide -> narrow: no picture for narrow_loss_s (0.2 s) while the level is below narrow_up_db + 6 dB (a lost picture on
-//    a strong signal is not the filter's business), or the level below narrow_dn_db (4 dB) for 2 ticks (a deep fade:
-//    the wide filter cannot hold it), or the level falling by narrow_drop_db (6 dB) within 0.25 s to below narrow_up_db
-//    (9 dB: a hand over the antenna; narrow before the wide picture is gone). The level the wide filter failed at is
-//    remembered (fail_cn);
-//  - narrow -> wide: the level above narrow_up_db (9 dB) and above fail_cn + narrow_margin_db (2 dB) for 2 ticks; fail_cn
-//    is forgotten at 0.2 dB a second (the wide filter is tried again when the level has not got worse, every ~10 s at
-//    the edge of range at most);
-//  - 0.2 s between changes (the gain control settles). The level reacts in one or two ticks (cn_fast).
-// The switch itself costs no lock: filter and LO in one no-reply write after a sweep hole, taken by the radio at its
-// next step restart (vertical blanking), the demodulator's levels moved at the line where the samples show it
-// ("taken over after N ms" in the log). AA_NARROW_AUTO=1: the earlier rule (level only: narrow below 9 dB for 0.3 s,
-// wide above 13 dB for 1 s, 2 s between changes). AA_NARROW_DN / _UP / _LOSS_MS / _MARGIN / _DROP (0: off): the thresholds.
+// narrow_want (menu SIGNAL > RECEPTION > Narrow filter, aa_set_narrow): 0 off, 1 AUTO, 2 ALWAYS. AUTO prefers the wide
+// filter (colour, clean lettering) and goes narrow only while the wide one fails (owner, 2026-12-04: "the old way had
+// colour most of the time"; a hand over the antenna: "all the switching should be as fast as possible"); the rule is
+// rx_fast's (below, every 10 ms on the gain thread). The switch itself: filter and LO in one no-reply write, taken by
+// the radio at its next step restart (the sweep hole), the demodulator's levels moved there ("taken over after N ms"
+// in the log). AA_NARROW_AUTO=1: the earlier rule (level only: narrow below 9 dB for 0.3 s, wide above 13 dB for 1 s,
+// 2 s between changes). AA_NARROW_DN / _UP / _LOSS_MS / _MARGIN / _DROP (0: off): the thresholds.
 // The level: each chain's amplitude against that chain's own noise at the gain in use (rx_cn); the noise reference
 // (amplitude at hint 85, 1.05 dB per count) is measured by the receiver itself whenever there is no carrier
 // (rx_nref_tick), starting from the VRX Pro's (chain A 29, chain B 33).
@@ -817,7 +815,7 @@ static volatile int narrow_want;                     // the menu's choice (kept 
 static int narrow_env = -1;                          // AA_NARROW (test switch; the prototype's numbers: 1 always, 2 adaptive)
 static int rx_narrow, narrow_code = 3, narrow_lo_khz = -1000, wide_code = 4;
 static double narrow_dn_db = 4.0, narrow_up_db = 9.0, narrow_cn = 99;
-static double narrow_loss_s = 0.2, narrow_margin_db = 2.0, narrow_drop_db = 6.0; static int narrow_auto_old;   // (AUTO: see above)
+static double narrow_loss_s = 0.04, narrow_margin_db = 2.0, narrow_drop_db = 6.0, narrow_toggle_s; static int narrow_auto_old;   // (AUTO: see above)
 static double sw_t0; static int sw_to;
 static double fail_cn = -99;                           // (AUTO: the level the wide filter last lost the picture at; reset by a tune)                  // (a switch asked at sw_t0, to sw_to: logged when the demodulator takes it)
 static double nref[2] = {29.0, 33.0}; static int nref_n[2];   // noise amplitude at hint 85, per chain; calibration ticks
@@ -843,22 +841,25 @@ static int rx_tune_code(int khz) {
 // hole after it, a field later (ardsp_set_rxfilter counts on that); without holes seen (a weak signal hides them) at once.
 static int hole_seen_n; static double hole_seen_t;                  // (the last hole count and when it changed: rx_tick)
 static int holes_now(void) { float fl; int v, pal; double pos; return ardsp_hole(dsp, &fl, &v, &pal, &pos); }
-static void rx_after_hole(void) {
+// Returns the count of the hole the radio will take it at (the one after the hole just seen), 0 when not known.
+static int rx_after_hole(void) {
     const int c = holes_now();
     if (c != hole_seen_n) { hole_seen_n = c; hole_seen_t = now_s(); }
-    if (c == 0 || now_s() - hole_seen_t > 0.1) return;                // (none in the last 0.1 s: they are not seen)
-    for (int i = 0; i < 40 && running; i++) { usleep(1000); if (holes_now() != c) break; }
+    if (c == 0 || now_s() - hole_seen_t > 0.1) return 0;              // (none in the last 0.1 s: they are not seen)
+    int seen = 0;
+    for (int i = 0; i < 40 && running; i++) { usleep(1000); if (holes_now() != c) { seen = 1; break; } }
     hole_seen_n = holes_now(); hole_seen_t = now_s();
+    return seen ? hole_seen_n + 1 : 0;
 }
 static int told_narrow;                                               // (the profile the demodulator was last told)
 // filter (narrow) and LO (AFC offset) at once; the demodulator is told how far its levels move
 static void rx_move(int narrow, int afc) {
     if (!sweep_ok || !dsp || (narrow == rx_narrow && afc == afc_khz)) return;
     const int old = rx_lo_off();
-    rx_after_hole();
+    const int hole = rx_after_hole();
     if (narrow != rx_narrow) narrow_switches++; else afc_moves++;
     rx_narrow = narrow; afc_khz = afc;
-    ardsp_set_rxfilter(dsp, narrow, (rx_lo_off() - old) / 1000.0);   // (vt = LO - f: the levels move with the LO)
+    ardsp_set_rxfilter_at(dsp, narrow, (rx_lo_off() - old) / 1000.0, hole);   // (vt = LO - f: the levels move with the LO)
     told_narrow = narrow;
     rx_tune_code(cur_khz);
 }
@@ -973,49 +974,13 @@ static void rx_tick(const ardsp_stats_t *st) {
         if (c != hole_seen_n) { hole_seen_n = c; hole_seen_t = now; }
         else if (c > 0 && now - hole_seen_t > 1.0 && pic && narrow_cn > 20 && now > g1_quiet) { g1_check("no sweep hole for a second"); hole_seen_t = now; }
     }
-    static double cn_fast = 99, cn_hist[5]; static int cn_hi, lost_told;
-    cn_fast += 0.6 * (cn - cn_fast);
-    const double cn_ago = cn_hist[cn_hi]; cn_hist[cn_hi] = cn_fast; cn_hi = (cn_hi + 1) % 5;   // (cn_ago: 0.25 s ago)
-    if (sw_t0 > 0 && !ardsp_rxfilter_pending(dsp)) {
-        fprintf(stderr, "aa: receive filter %s taken over after %.0f ms (%s)\n", sw_to ? "NARROW" : "wide", 1000.0 * (now - sw_t0), pic ? "picture" : "no picture");
-        sw_t0 = 0;
-    }
     if (scanning() || ardsp_rxfilter_pending(dsp)) return;           // (one change at a time; the search tunes wide)
     // narrow filter
     const int mode = narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
     if (mode == 0 && rx_narrow) { rx_set_narrow(0); hold_n = 20; return; }
     if (mode == 2 && !rx_narrow) { rx_set_narrow(1); hold_n = 20; return; }
     if (mode == 1 && !narrow_auto_old) {
-        if (fail_cn > -99) fail_cn -= 0.2 * 0.05;
-        if (hold_n > 0) { hold_n--; dn_n = up_n = 0; }                  // (after a change: the gain control settles first)
-        else if (!rx_narrow && st->fade) dn_n = 0;                    // (AUTO holds the wide filter through a fade: the line
-                                                                      // loop coasts on the camera's timing and the picture comes back
-                                                                      // on the next frame in colour; narrow would only cost the colour
-                                                                      // and the lettering after a hand over the antenna. The rules
-                                                                      // below apply again once the fade has ended or is given up.)
-        else if (!rx_narrow) {
-            // (a picture lost: narrow_loss_s after a picture of the last 5 s; 1 s when there was none, so that a
-            // slow first acquisition on a moderate signal does not count as the wide filter's failure)
-            const double lost_s = pic ? 0.0 : now - t_nopic;
-            const int lost_long = lost_s >= (now - t_pic < 5.0 ? narrow_loss_s : 1.0), lost = lost_long && cn_fast < narrow_up_db + 6.0;
-            const int drop = narrow_drop_db > 0 && pic && cn_ago < 90 && cn_ago - cn_fast >= narrow_drop_db && cn_fast < narrow_up_db;
-            dn_n = cn_fast < narrow_dn_db ? dn_n + 1 : 0;
-            if (lost_long && !lost && !lost_told) { fprintf(stderr, "aa: AUTO: wide lost the picture at a level of %.1f dB: kept (strong)\n", cn_fast); lost_told = 1; }
-            if (pic) lost_told = 0;
-            if (lost || drop || dn_n >= 2) {
-                fail_cn = cn_fast > fail_cn ? cn_fast : fail_cn;
-                fprintf(stderr, "aa: AUTO: wide %s (level %.1f dB, %.1f 0.25 s before; no picture for %.2f s): narrow\n",
-                        lost ? "lost the picture" : drop ? "level falling fast" : "in a deep fade", cn_fast, cn_ago, lost_s);
-                rx_set_narrow(1); hold_n = 4; dn_n = up_n = 0; return;
-            }
-        } else {
-            const double need = narrow_up_db > fail_cn + narrow_margin_db ? narrow_up_db : fail_cn + narrow_margin_db;
-            up_n = cn_fast > need ? up_n + 1 : 0;
-            if (up_n >= 2) {
-                fprintf(stderr, "aa: AUTO: level %.1f dB over %.1f: wide\n", cn_fast, need);
-                rx_set_narrow(0); hold_n = 4; dn_n = up_n = 0; return;
-            }
-        }
+        hold_n = 0;                                                   // (AUTO: rx_fast, every 10 ms)
     } else if (mode == 1) {                                          // (AA_NARROW_AUTO=1: the rule before 2026-12-04)
         if (hold_n > 0) { hold_n--; dn_n = up_n = 0; }                  // (after a change: the gain control settles first)
         else {
@@ -1040,6 +1005,98 @@ static void rx_tick(const ardsp_stats_t *st) {
             rx_move(rx_narrow, na);
         }
         afc_n = 0; afc_err = 0; afc_hold = 10;
+    }
+}
+// AUTO, every 10 ms in the gain thread (2026-12-04, owner: "we need the narrow mode switching be a lot faster"). Before,
+// on the 50 ms tick: no picture flag for 0.2 s, then the switch; and every gain change stopped the tick for 150 ms (the
+// box log: "no picture for 0.20 - 0.26 s", takeovers logged 205 - 235 ms late). Now:
+//  - wide -> narrow when the wide filter fails: no picture flag for narrow_loss_s (40 ms; it drops when the line loop
+//    falls back from the sync edge to the template); the lock lost, the share of picture lines with their sync edge
+//    measured in place (ardsp_stats_t.edgeq) below narrow_q (0.3), or a fade the line loop coasts through while the level
+//    still says a carrier is there (above narrow_fade_floor, 0 dB: a weak carrier in the noise), each for narrow_q_ms
+//    (20 ms); 1 s instead when there was no picture in the last 5 s. Nothing received at all (the level at the floor) is
+//    a hand over the antenna: held wide as before, the picture comes back in colour. Not on a strong signal (the level
+//    >= narrow_strong_db, 15 dB: not the filter's business, logged once "kept (strong)"). Before the picture goes: the
+//    level falling by narrow_drop_db (6 dB) within 0.25 s to below narrow_up_db, or below narrow_dn_db for 20 ms.
+//    (make rxbench noise + rxfile RX_QLOG, the four wide recordings x 3 seeds, 2026-12-04: no 40 ms gap in the picture
+//    flag at 9 dB C/N and above; 0.5 - 1.8 a second from 6 dB down, where edgeq is 0.2 - 0.8; the per-line sync pulse
+//    vote, syncq, stays above 0.9 down to 4 - 6 dB: it tells a carrier, not a failing filter)
+//  - narrow -> wide when the level is above max(narrow_up_db, fail_cn + narrow_margin_db) for 30 ms (~25 ms level filter).
+//  The level: the lower of rx_cn (amplitude) and the envelope's C/N (below).
+//  - 100 ms between changes (the gain control and the levels settle). fail_cn: the level the wide filter last failed at
+//    (+ the margin: hysteresis; a wide filter failing again moves it up, it decays 0.2 dB a second, cleared by a tune).
+// The switch: rx_set_narrow (after the next sweep hole, taken by the radio at the one after). Logged: the reason, the
+// takeover, the first picture after it, and the switches of the last minute.
+static double narrow_q = 0.3, narrow_q_ms = 20, narrow_fade_floor = 0.0, narrow_strong_db = 15.0;
+static double nsw_t[64]; static int nsw_n;                           // (the last switches' times: the count per minute)
+static int rx_switches_minute(double now) {
+    int n = 0; for (int i = 0; i < 64 && i < nsw_n; i++) n += now - nsw_t[i] < 60.0;
+    return n;
+}
+static void rx_fast(const ardsp_stats_t *st) {
+    static double t_pic = -99, t_bad0 = -1, t_up0 = -1, t_dn0 = -1, t_sw = -99, cnf = 99, hist[25], t_ask = 0; static int hi, told_strong, ask_to;
+    const double now = now_s();
+    const int pic = picture_flag(st);
+    if (pic) t_pic = now;
+    if (sw_t0 > 0 && !ardsp_rxfilter_pending(dsp)) {
+        fprintf(stderr, "aa: receive filter %s taken over after %.0f ms (%s; t %.3f)\n", sw_to ? "NARROW" : "wide", 1000.0 * (now - sw_t0), pic ? "picture" : "no picture", now);
+        sw_t0 = 0;
+    }
+    if (t_ask > 0 && !ardsp_rxfilter_pending(dsp) && pic) {
+        fprintf(stderr, "aa: AUTO: %s picture %.0f ms after the decision (%d switches in the last minute; t %.3f)\n", ask_to ? "narrow" : "wide", 1000.0 * (now - t_ask), rx_switches_minute(now), now);
+        t_ask = 0;
+    }
+    if (t_ask > 0 && now - t_ask > 3.0) t_ask = 0;
+    if (cur_gain < 0 || scanning() || ardsp_rxfilter_pending(dsp)) { t_bad0 = t_up0 = t_dn0 = -1; return; }
+    // the level: the lower of the two estimates. rx_cn (amplitude against the receiver's noise at the gain in use) does
+    // not see noise the receiver adds after its gain (a carrier sunk into the radio's own floor: the box's gain-held
+    // fades read 16 dB there); the envelope's ripple (ardsp, ~20 ms) sees every noise but cannot go below ~7 dB. In the
+    // narrow filter the envelope is measured behind it: 2.5 dB less noise, taken back to the wide filter's 20 MHz.
+    const double cn_rip = st->cn_db > 0 ? st->cn_db - (rx_narrow ? 2.5 : 0.0) : 99, cl = rx_cn(st), cn = cl < cn_rip ? cl : cn_rip;
+    cnf += 0.35 * (cn - cnf);                                         // (~25 ms)
+    const double ago = hist[hi]; hist[hi] = cnf; hi = (hi + 1) % 25;   // (0.25 s ago)
+    const int mode = narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
+    if (narrow_toggle_s > 0) {                                        // (test switch AA_NARROW_TOGGLE)
+        if (now - t_sw >= narrow_toggle_s) { fprintf(stderr, "aa: AUTO: toggle to %s (t %.3f)\n", rx_narrow ? "wide" : "narrow", now); rx_set_narrow(!rx_narrow); t_sw = now_s(); t_ask = t_sw; ask_to = rx_narrow; }
+        return;
+    }
+    if (mode != 1 || narrow_auto_old) { t_bad0 = t_up0 = t_dn0 = -1; return; }
+    if (fail_cn > -99) fail_cn -= 0.2 * 0.01;
+    if (now - t_sw < 0.1) { t_bad0 = t_up0 = t_dn0 = -1; return; }
+    if (!rx_narrow) {
+        const int tracking = st->stage == 3, recent = now - t_pic < 5.0;
+        int bad; const char *why; double need_s = narrow_q_ms * 1e-3;
+        if (st->fade) { bad = cnf > narrow_fade_floor; why = "coasts through a fade with a carrier there"; }
+        else if (!tracking) { bad = 1; why = "lost the lock"; }
+        else if (!pic) { bad = 1; why = "lost the picture"; need_s = narrow_loss_s; }
+        else { bad = st->edgeq < narrow_q; why = "sync edges failing"; }
+        if (!recent) need_s = 1.0;                                    // (no picture in the last 5 s: a slow first acquisition
+                                                                      // on a moderate signal is not the wide filter's failure)
+        if (!bad) t_bad0 = -1; else if (t_bad0 < 0) t_bad0 = now;
+        const double bad_s = t_bad0 < 0 ? 0 : now - t_bad0;
+        const int lost_long = bad && bad_s >= need_s;
+        const int strong = cnf >= narrow_strong_db;
+        const int lost = lost_long && !strong;
+        const int drop = narrow_drop_db > 0 && pic && ago < 90 && ago - cnf >= narrow_drop_db && cnf < narrow_up_db;
+        if (cnf < narrow_dn_db) { if (t_dn0 < 0) t_dn0 = now; } else t_dn0 = -1;
+        const int deep = t_dn0 >= 0 && now - t_dn0 >= 0.02 && !(st->fade && cnf <= narrow_fade_floor);
+        if (lost_long && strong && !told_strong) { fprintf(stderr, "aa: AUTO: wide %s at a level of %.1f dB (envelope %.1f dB): kept (strong)\n", why, cnf, st->cn_db); told_strong = 1; }
+        if (pic && !bad) told_strong = 0;
+        if (lost || drop || deep) {
+            fail_cn = cnf > fail_cn ? cnf : fail_cn;
+            fprintf(stderr, "aa: AUTO: wide %s (t %.3f, edges %.2f, level %.1f dB, %.1f 0.25 s before, envelope %.1f dB; %.0f ms): narrow\n",
+                    lost ? why : drop ? "level falling fast" : "in a deep fade", now, st->edgeq, cnf, ago, st->cn_db, 1000.0 * bad_s);
+            rx_set_narrow(1); t_sw = now_s(); t_ask = t_sw; ask_to = 1; nsw_t[nsw_n++ % 64] = now;
+            t_bad0 = t_up0 = t_dn0 = -1;
+        }
+    } else {
+        const double need = narrow_up_db > fail_cn + narrow_margin_db ? narrow_up_db : fail_cn + narrow_margin_db;
+        if (cnf > need) { if (t_up0 < 0) t_up0 = now; } else t_up0 = -1;
+        if (t_up0 >= 0 && now - t_up0 >= 0.03) {
+            fprintf(stderr, "aa: AUTO: level %.1f dB over %.1f: wide (t %.3f)\n", cnf, need, now);
+            rx_set_narrow(0); t_sw = now_s(); t_ask = t_sw; ask_to = 0; nsw_t[nsw_n++ % 64] = now;
+            t_bad0 = t_up0 = t_dn0 = -1;
+        }
     }
 }
 static int rx_tune(int khz) {
@@ -1387,6 +1444,11 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_NARROW_LOSS_MS")) narrow_loss_s = atof(getenv("AA_NARROW_LOSS_MS")) / 1000.0;
     if (getenv("AA_NARROW_MARGIN")) narrow_margin_db = atof(getenv("AA_NARROW_MARGIN"));
     if (getenv("AA_NARROW_DROP")) narrow_drop_db = atof(getenv("AA_NARROW_DROP"));
+    if (getenv("AA_NARROW_Q")) narrow_q = atof(getenv("AA_NARROW_Q"));
+    if (getenv("AA_NARROW_TOGGLE")) narrow_toggle_s = atof(getenv("AA_NARROW_TOGGLE"));   // (test: narrow <-> wide every that many s)
+    if (getenv("AA_NARROW_Q_MS")) narrow_q_ms = atof(getenv("AA_NARROW_Q_MS"));
+    if (getenv("AA_NARROW_FADE_FLOOR")) narrow_fade_floor = atof(getenv("AA_NARROW_FADE_FLOOR"));
+    if (getenv("AA_NARROW_STRONG")) narrow_strong_db = atof(getenv("AA_NARROW_STRONG"));
     sw_t0 = 0;
     if (getenv("AA_NARROW_NREF")) nref[0] = nref[1] = atof(getenv("AA_NARROW_NREF"));
     nref_cal = !getenv("AA_NREF_CAL") || atoi(getenv("AA_NREF_CAL")) != 0;
