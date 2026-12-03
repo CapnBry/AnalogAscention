@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- Faster sync: the picture after a fade, a VTX switched on, a retune and a cold start comes back much sooner
+  (sessions/2026-12-04/fastsync/NOTES.md). Offline times: make acqbench (tools/acqbench.py, the owner's four wide
+  recordings, medians, ms from the moment the signal is there to the first right field), old -> new.
+  - Fade flywheel (ARDSP_FADE=0: off). A hand over the antenna or a turn of the quad: before, the tracker took the
+    noise for sync pulses for up to ~0.5 s, its levels followed the noise, and when the carrier came back the lock was
+    lost and acquired from cold, often twice. Now ~32 lines without sync pulses where the lock has them (tip and back
+    porch at the lock's levels; a line with next to no samples, as with nothing received, counts as none) start a
+    fade: levels and template go back to the last good stretch, lines and fields coast at the camera's rate, nothing
+    is learned from the noise and no loss counter runs; 16 of 32 lines with pulses in place end it with the vertical
+    and colour lock it had. A pulse elsewhere (another transmitter) is acquired at once; after ARDSP_FADEMS (5000) ms
+    the lock is given up. The receiver reports no lock while it coasts (NO SIGNAL after 0.5 s as before). Carrier gone
+    300 ms: 39 / 71 / 125 -> 29 / 25 / 36 ms (clean / 12 / 8 dB); 1.5 s: 124 / never in half the runs / 151 -> 29 /
+    25 / 45; colour back 1 - 2 ms after (was 6 - 21); locked on noise 300 - 475 ms -> 2 - 40. On the box (gain held
+    at 0 for 0.3 - 3 s, capture card at 60 fps): the picture is back in the first frame, in place and in colour (was
+    100 - 650 ms of grey, torn and rolling black-and-white frames).
+  - Boot check on in the receiver (ARDSP_BOOTCHK; was on only offline): a VTX switched on / back in range after
+    noise locked within 2 ms on the noise's stale window and lost it again: never (in half the runs) / 479 ms -> 67 /
+    99 - 113 ms.
+  - Provisional vertical anchor (ARDSP_VPROV=0: off): the first start of the equalising pulses after a lock sets the
+    field line at once instead of after the loop has settled and three readings agree: first field 106 -> 60 ms; right
+    picture cold start 129 / 223 / 185 -> 79 / 99 / 136, retune to a live channel 139 -> 69, channel away 150 ms and
+    back 129 -> 55. The first fields may be a line off until the exact anchor (no vertical lock until then).
+  - Gain in a fade: the automatic gain goes at most 6 counts above the lock's while the tracker coasts (it would
+    follow the noise up and the returning carrier clip for a few steps; not yet seen on the box); clipping over 10 %
+    is acted on at the first reading.
+  - The log says per acquisition "ardsp: picture N ms after the <loss|retune|start> (lock M ms, ...)" and per fade
+    "ardsp: fade of N ms bridged" (stream time).
+  - make acqbench / make acqtest: time to picture per event (rxbench event: cold, retune, drop, appear, chan;
+    RXB_DEAD=1 nothing received instead of noise) and its regression limits. snowtest: 0.0 % locked on snow in every
+    kind; rxbench: lock held without loss down to 4 dB (before: none), PSNR +0.05 .. +3.5 dB.
 - DMA-N (sample path DMA, narrow code; still the expert option, off by default) runs in real time on the box, and its
   picture no longer stops at ~31 dB (sessions/2026-12-04/dmaopt/NOTES.md).
   - Timing from the hold count: kept sample j is at tc + j Th on the radio's 35.85-cycle hold clock instead of at its
