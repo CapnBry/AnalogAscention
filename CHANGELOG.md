@@ -62,6 +62,19 @@
     /etc/analogascention.conf when no test setting names one.
   - CPU path byte-identical to before on the eight recordings (rxfile luma, chroma and stats), with and without the
     menu's defaults.
+- Fix: Sample path DMA never synced with Narrow filter AUTO (sessions/2026-12-04/dmafix/NOTES.md). On a good signal
+  AUTO keeps the wide filter, and on the DMA path wide is DMA-W, decoded at ~1.6 of 16 MS/s (~80 % of frames dropped):
+  the lock was lost all the time and the screen stayed black. The DMA path now always receives with the narrow filter
+  (code 3), the channel search included, whatever the Narrow filter setting (log: "aa: sample path DMA: receive filter
+  NARROW"; AA_DMA_WIDE=1: the setting as on the CPU path, a test). On the box: LOCK within ~60 ms, 8.4 MS/s.
+  - DMA time base: the radio's frame stamps jitter far more on the box than the reads do (1063 cycles sd in a +-2000
+    swing every ~30 frames, against ~32 cycles for the reads by the hold count); settled, the anchor now follows them
+    at 1/128 a frame and the rate critically damped (ARDSP_DMATB=0: the earlier smoothing). The owner's live DMA
+    recordings replayed: lock losses 4 / 3 -> 1 / 5, fades 9 / 21 -> 1 / 0, sync edge sd 1.38 / 1.43 -> 1.11 / 1.08
+    samples; live ~3.7 -> ~0.5 losses a second. The synthetic DMA streams unchanged (edge sd 0.22).
+  - Still worse than the standard path on the owner's VTX: the sync edge 1.1 samples sd against 0.3 - 0.4 on the CPU
+    path (steps of ~3.6 samples once a line or so, not found), no colour, grainier picture; the reader thread uses
+    85 - 89 % of core 3. The Sample path setting stays an experiment; the standard path is the one to use.
 - DMA-N (sample path DMA, narrow code; still the expert option, off by default) runs in real time on the box, and its
   picture no longer stops at ~31 dB (sessions/2026-12-04/dmaopt/NOTES.md).
   - Timing from the hold count: kept sample j is at tc + j Th on the radio's 35.85-cycle hold clock instead of at its
