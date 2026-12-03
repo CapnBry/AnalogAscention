@@ -420,7 +420,9 @@ static void *reader(void *arg) {
 }
 // demod workers: FM-demodulate planned frames; any worker takes any frame
 static void *worker(void *arg) {
-    pin(1 + (int)(intptr_t)arg);
+    // (sample path DMA: the reader's plan takes most of core 3, and a worker there, starved by it, would hold up the
+    // frames after its own; that worker goes to core 0, with the tracker)
+    { const int c = 1 + (int)(intptr_t)arg; pin(sample_dma && c == 3 && !getenv("AA_DMA_W3CORE3") ? 0 : c); }
     // ahead of everything ordinary on the box (shells, loggers, network): a worker that loses its core for a few
     // milliseconds means dropped blocks. Not real-time: a worker may use its whole core, and the kernel stops
     // real-time threads that do for 50 ms in every second.
