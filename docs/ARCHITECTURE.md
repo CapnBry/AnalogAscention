@@ -51,7 +51,10 @@ cycles (a first version that put the chain into the stamp ran 10-12 cycles a str
 box). The host (`frame_v3.inc`) takes each line's chain from the byte-40 mask: that chain's DC offset, and the step
 across a change (in the blanking) dropped.
 Reception log (`engine/aa_rxlog.c`, DVR > Reception log): a CSV line per field next to each recording; `tools/rxlog_stats.py`.
-Weak-signal assist and fade hold: `ardsp.h` (`ardsp_set_weak_assist`, `ardsp_set_fade_hold`).
+Weak-signal assist and fade hold: `ardsp.h` (`ardsp_set_weak_assist`, `ardsp_set_fade_hold`). On below their
+thresholds of estimated C/N whatever the menu says (byte-identical above them): the tracker's levels from the samples near
+the levels already known (`rlev_mean`, ARDSP_RLEV), click repair in the demodulator (pass 3b, ARDSP_CR=3) and low-C/N sync
+acquisition (`lowsync_on`, ARDSP_LOWSYNC).
 Narrow receive filter (SIGNAL > RECEPTION TESTS > Narrow filter; research/firmware_re/DEEPDIVE.txt E): the measurement
 step's channel filter is BB+0x9f8[10:8] (4 = +-8.7 MHz, 3 = +-4.3 MHz). `aa_engine.c` (`rx_tick`, gain thread) decides
 (AUTO: C/N from each chain's level against that chain's own noise, which the receiver measures whenever there is no
@@ -61,7 +64,7 @@ LO step: while it is pending the plan widens its frequency ranges by it, and the
 (sync, blanking, window centres) at the line where the sync tip shows up on the new level, so no line is lost
 (`rf_step`, `rf_apply` in `ardsp.c`). The narrow profile, switched at the same line: the k = 3 steps' ranges kept
 inside the filter's band (ARDSP_NBAND, `frame_v3.inc`), the OSD edge repair off, the softer luma filter (ARDSP_NLUMA),
-low-C/N sync acquisition (ARDSP_LOWSYNC) and a black-and-white picture (ARDSP_NCOLOUR: the filter passes one colour
+click repair only below 10.5 dB of estimated C/N (ARDSP_NCR_CN) and a black-and-white picture (ARDSP_NCOLOUR: the filter passes one colour
 sideband; that colour is further from the truth than none). ARDSP_NPROFILE=0: the prototype's picture. The same level shift carries the LO AFC (the tracked sync
 tip held at 0.65 MHz above the LO, 2.65 narrow, +-50 kHz dead band, 300 kHz a step) and the stalled-step guard
 (deep dive G1: no hole for a second, or a gain change without effect, checked against the live gain word; one POKE

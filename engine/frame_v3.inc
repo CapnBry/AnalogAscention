@@ -21,12 +21,14 @@
 int64_t v3prof[8]; int v3prof_on = -1; int64_t v3prof_frames;
 static int v3dbg_hk, v3_kdata, v3_smoothc, v3_bdbg, v3_adbg, v3_kdbg;
 static float v3_holeflat = 0.45f; static int v3_holek = 4, v3_stallk = 6, v3_noacqfill, v3_noc4;
-// Reception experiments (research/reception, all off by default; active only while the signal is weak: the video SNR
-// below ARDSP_RXCN dB, default 15; 99 = always; see v3_rx_weak()):
-//   ARDSP_CR=1   alias ("click") repair: a step 2/3-native-sample alias away from where both neighbours agree is put back
-//   ARDSP_CI=1   impulse concealment: an isolated outlier step whose carrier was weak takes its neighbours' mean
-static int v3_cr = -1, v3_ci; static float v3_cr_big = 0.55f, v3_cr_agree = 0.25f, v3_ci_big = 2.0f, v3_ci_w = 0.35f, v3_ci_agree = 1.0f;
-// (the menu's Weak signal assist = AUTO, ardsp_set_weak_assist(): CR = 1 and L5LOW = 0.5 unless the variables say otherwise;
+// Reception options (research/reception; active only while the signal is weak: the video SNR below ARDSP_RXCN dB, default
+// 15; 99 = always; see v3_rx_weak()):
+//   ARDSP_CR=3   (the default) click repair: a step far from the median of the steps around it takes the alias nearest
+//                that median, if one is near it (pass 3b); 1: the older rule (a step an alias away from where both
+//                neighbours agree; the weak-signal assist's until 2026-12-04), 0: off
+//   ARDSP_CI=1   impulse concealment: an isolated outlier step whose carrier was weak takes its neighbours' mean (off)
+static int v3_cr = -1, v3_ci; static float v3_cr_near = 0.4f, v3_cr_big = 0.55f, v3_cr_agree = 0.25f, v3_ci_big = 2.0f, v3_ci_w = 0.35f, v3_ci_agree = 1.0f;
+// (the menu's Weak signal assist = AUTO, ardsp_set_weak_assist(): L5LOW = 0.5 unless the variables say otherwise;
 // the tracker's part, the stronger noise filter, in ardsp.c)
 static float v3_l5a, v3_l5b, v3_l5c;                       // luma filter of ARDSP_VSMOOTH=2 (see v3 init)
 static void v3_set_l5(double G) {                          // G = its gain at 2 MHz (sharpness)
@@ -67,6 +69,7 @@ static void v3_rx_init(void) {                            // the reception optio
     if (getenv("ARDSP_CR")) v3_cr = atoi(getenv("ARDSP_CR"));
     if (getenv("ARDSP_CR_BIG")) v3_cr_big = (float)atof(getenv("ARDSP_CR_BIG"));
     if (getenv("ARDSP_CR_AGREE")) v3_cr_agree = (float)atof(getenv("ARDSP_CR_AGREE"));
+    if (getenv("ARDSP_CR_NEAR")) v3_cr_near = (float)atof(getenv("ARDSP_CR_NEAR"));
     if (getenv("ARDSP_CI")) v3_ci = atoi(getenv("ARDSP_CI"));
     if (getenv("ARDSP_CI_BIG")) v3_ci_big = (float)atof(getenv("ARDSP_CI_BIG"));
     if (getenv("ARDSP_CI_W")) v3_ci_w = (float)atof(getenv("ARDSP_CI_W"));
@@ -399,7 +402,14 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
         v3_rx_init();
         const int wk = d->weak_assist, weak = v3_rx_weak(d);
         d->lowsnr_now = weak;                                      // (the tracker's part, the stronger noise filter, follows it)
-        pl->cr = v3_cr >= 0 ? v3_cr : wk;
+        pl->cr = v3_cr >= 0 ? v3_cr : 3;                          // (click repair: on while weak, assist or not)
+        {   // (the narrow filter's picture: from a lower C/N on. make rxbench --recs ntsc-n1,ntsc-n2, 2026-12-04: CR=3 costs
+            // 0.5 dB of PSNR at 12 dB of C/N and 0.2 at 10, gains from 8 down: +4 .. +10 points of lines kept at 6 - 4 dB.
+            // ARDSP_NCR_CN: below this estimated C/N, 10.5 dB, the plan's envelope-ripple estimate)
+            static float ncr_rip = -1;
+            if (ncr_rip < 0) ncr_rip = (float)pow(10.0, -((getenv("ARDSP_NCR_CN") ? atof(getenv("ARDSP_NCR_CN")) : 10.5) + 3.0) / 20.0);
+            if (nar && v3_cr < 0 && !(d->ripple > ncr_rip)) pl->cr = 0;
+        }
         const int l5on = v3_l5low_env ? v3_l5low_on : wk;
         pl->lowcn = (pl->cr || v3_ci || l5on || d->nrauto || wk) && weak; pl->amp2 = d->amp * d->amp;
         pl->l5x = l5on && pl->lowcn; d->weak_active = pl->lowcn;
@@ -1633,18 +1643,49 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
             // towards them is much closer than the step itself, the alias is taken (ARDSP_CR). An outlier that is not an
             // alias but whose carrier was weak (both samples' harmonic |z|^2 below ARDSP_CI_W of the mean) takes the
             // neighbours' mean (ARDSP_CI). Neither changes a step whose neighbours disagree (an edge, a stroke).
-            if (pl->lowcn && (pl->cr || v3_ci)) {
+            if (pl->lowcn && pl->cr >= 3) {
+                // ARDSP_CR=3: the alias nearest to what the neighbours say. The click of an FM discriminator near its
+                // threshold: one sample's noise turns its phase by about a turn against the next, and the step lands one
+                // alias (22.4 / k MHz) away - anywhere in the range, not only near its ends (rxbench at 6 dB of C/N: 1.4 % of
+                // the three-sample steps, 0.4 % of the two-sample ones; their neighbours agree within a quarter alias for
+                // only 37 % of them, so CR=1 repairs few). Here a step more than ARDSP_CR_BIG of an alias from the median
+                // of the up to four steps around it (two before, already repaired, two after in this line) takes the alias
+                // nearest that median when it lies within ARDSP_CR_NEAR (0.4) of an alias of it. An edge has the median
+                // between its two sides, a stroke of lettering the median of its outline: neither is an alias away.
+                // (Cost: a step within ARDSP_CR_BIG of every one of those steps is within it of their median too and is
+                // passed without the sort - nearly all of them: the rest about 2 ns a step on the host.)
+                const float bg2 = v3_cr_big * P2, bg3 = v3_cr_big * P3;
+                for (int q = b0 + 1; q < i; q++) {
+                    if (!stv[q] || kk[q] < 2 || kk[q] > 3) continue;
+                    float v[4]; int nv = 0;
+                    if (q - 2 >= 0 && stv[q - 2]) v[nv++] = f1[W_(q - 2)];
+                    if (stv[q - 1]) v[nv++] = f1[W_(q - 1)];
+                    if (q + 1 < i && stv[q + 1]) v[nv++] = f1[W_(q + 1)];
+                    if (q + 2 < i && stv[q + 2]) v[nv++] = f1[W_(q + 2)];
+                    if (nv < 2) continue;
+                    {   const float x = f1[W_(q)], bg = kk[q] == 2 ? bg2 : bg3; int far = 0;
+                        for (int a_ = 0; a_ < nv; a_++) far |= fabsf(x - v[a_]) > bg;
+                        if (!far) continue; }
+                    for (int a_ = 1; a_ < nv; a_++) { const float t = v[a_]; int b_ = a_ - 1; while (b_ >= 0 && v[b_] > t) { v[b_ + 1] = v[b_]; b_--; } v[b_ + 1] = t; }
+                    const float pr = nv & 1 ? v[nv >> 1] : 0.5f * (v[(nv >> 1) - 1] + v[nv >> 1]);
+                    const float P = kk[q] == 2 ? P2 : P3, dv = f1[W_(q)] - pr;
+                    if (fabsf(dv) <= v3_cr_big * P) continue;
+                    const float alt = f1[W_(q)] - P * floorf(dv / P + 0.5f);
+                    if (fabsf(alt - pr) < v3_cr_near * P) f1[W_(q)] = alt;
+                }
+            }
+            if (pl->lowcn && ((pl->cr && pl->cr < 3) || v3_ci)) {
                 const float Gq = pl->g > 0.5f ? pl->g : 1.8f;
                 for (int q = b0 + 1; q + 1 < i; q++) {
                     if (!(stv[q - 1] & stv[q] & stv[q + 1]) || kk[q] < 2 || kk[q] > 3) continue;
                     const float a = f1[W_(q - 1)], b = f1[W_(q + 1)], r = 0.5f * (a + b), dv = f1[W_(q)] - r, ad = fabsf(dv);
                     const float P = kk[q] == 2 ? P2 : P3, ab = fabsf(a - b);
-                    if (pl->cr && ab < v3_cr_agree * P && ad > v3_cr_big * P) {
+                    if (pl->cr && pl->cr < 3 && ab < v3_cr_agree * P && ad > v3_cr_big * P) {
                         const float alt = f1[W_(q)] - P * floorf(dv / P + 0.5f);
                         if (fabsf(alt - r) < 0.5f * ad) { f1[W_(q)] = alt; continue; }
                     }
                     // (ARDSP_CR=2: also a pair of steps, both an alias away from the agreeing steps on either side)
-                    if (pl->cr >= 2 && q + 2 < i && stv[q + 2] && kk[q + 1] >= 2 && kk[q + 1] <= 3) {
+                    if (pl->cr == 2 && q + 2 < i && stv[q + 2] && kk[q + 1] >= 2 && kk[q + 1] <= 3) {
                         const float b2 = f1[W_(q + 2)], r2 = 0.5f * (a + b2), P1 = kk[q + 1] == 2 ? P2 : P3;
                         const float d0 = f1[W_(q)] - r2, d1 = f1[W_(q + 1)] - r2;
                         if (fabsf(a - b2) < v3_cr_agree * P && fabsf(d0) > v3_cr_big * P && fabsf(d1) > v3_cr_big * P1 && (d0 > 0) == (d1 > 0)) {

@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- Weak signal: three demodulator changes, on by default and only below their C/N thresholds (byte-identical above them
+  and on every strong recording; no added latency, all per line). make rxbench, the four wide recordings, luma PSNR
+  against before: +0.4 / +1.0 / +1.8 / +3.5 / +5.1 / +6.1 dB at 10 / 8 / 7 / 6 / 5 / 4 dB of C/N (6 dB: 17.3 -> 20.7 dB,
+  OSD errors 27 -> 13 %); lock held down to 4 dB (was 6), picture usable down to 4 (was 6), and a cold lock acquired
+  down to 4 dB (was 7, 740 ms; now 147 / 179 / 581 / 681 ms at 8 / 6 / 5 / 4 dB). Narrow filter: +1.2 dB and +10
+  points of lines kept at 6 dB, lock held down to 3 dB (was 7); a 0.63x-deviation VTX: +5.0 dB at 6 dB. CPU: none at
+  strong signal; while weak +9 % of the decoder's time on the host (the click repair, in the workers).
+  - Robust tracker levels (ARDSP_RLEV: 2 default, below ARDSP_RLEV_CN = 16 dB; 1 always; 0 off): the sync tip,
+    blanking and black are means of only the samples within ARDSP_RLEV_X = 0.75 sync heights of their last value
+    (ardsp.c rlev_mean). Before, near the threshold the back porch's clicks wrapped whitewards and pulled blanking up
+    by ~25 IRE at 6 dB: a dark picture with crushed blacks was the largest error at low C/N.
+  - Click repair ARDSP_CR=3 (the new default; 1 the older rule, 0 off): a step more than half an alias from the median
+    of the four around it takes the alias nearest that median, if within ARDSP_CR_NEAR = 0.4 of it (frame_v3.inc pass
+    3b). Active below 15 dB of video SNR with or without the weak-signal assist; with the narrow filter only below
+    ARDSP_NCR_CN = 10.5 dB (it costs 0.5 dB at 12 there). +0.3 .. +0.8 dB on top of the levels, more lines kept narrow.
+  - Low-C/N sync acquisition (ARDSP_LOWSYNC) now on with the wide filter too (it was narrow only); no false lock on
+    noise alone (rxbench -3 .. -20 dB).
+  - The weak-signal assist (menu, AUTO) keeps the stronger noise filter and L5LOW; click repair is no longer its own.
+    Together: +5.5 dB at 6 dB (was +2.0).
+  - Tried and left off (sessions/2026-12-04/demod/NOTES.md): impulse concealment ARDSP_CI (fewer lines kept), leaving
+    a click's sample out (OSD strokes lost; removed), noise-adaptive temporal NR tables (within 0.5 dB of the assist's,
+    motion smear the same).
+  - rxbench: big= / big_mse= (share and error of pixels 64 or more levels off).
 - Weak-signal benchmark: make rxbench replays the owner's NTSC and PAL recordings (camera and OSD) with complex
   Gaussian noise on the radio's I/Q, 20 .. 0 dB C/N, and prints lines kept, fields locked, lock losses and relock
   time, luma PSNR and OSD glyph errors per step (tools/rxbench.c, tools/rxbench.py; --dev scales the FM deviation,

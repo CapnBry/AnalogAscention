@@ -63,6 +63,7 @@ struct ardsp {
     float bw0, bw1, benv[20];
     // stats / options
     uint64_t s_samples, s_lines, s_hsync, s_coast, s_broad, s_hlost, s_vresync, s_vshift; int last_field_lines;
+    int rlev; float rlev_x, rlev_rip;            // low-C/N level estimation (rlev_mean, rlev_on)
     int dbg, fullline; FILE *lf; double hofs, gain, black_ire, pgain; float last_corr, last_vfrac; int last_found;
     double err_sum; int err_n;
     volatile float amp, clip, ripple;                    // signal level diagnostics (reader thread)
@@ -132,6 +133,26 @@ static double vmean(const ardsp_t *d, int64_t a, int64_t b, int *cnt) {     // l
     *cnt = c;
     return c ? s / c : 0;
 }
+// Level estimation at low C/N (ARDSP_RLEV; see rlev_on()): the mean of the valid samples (vt, or vv) of [a, b) that lie
+// within +-x of the level expected there (ref). Near the FM threshold a step's phase noise carries it past the end of
+// its frequency range now and then, and it comes out one alias (7.47 or 11.2 MHz) away: on the back porch, whose
+// blanking level sits 1.7 MHz under the picture range's top, often (the colour burst's peaks are closer still). Those
+// steps pulled the plain mean of the porch whitewards: at 6 dB of C/N by 1.2 MHz (25 IRE), and with it the black
+// level of every line and the sync height (40 IRE read 6 % high) - a picture far too dark, its blacks clipped. Returns
+// the plain mean when fewer than half the samples are near ref (the level has really moved: an LO step, a new scene's
+// carrier offset) or there are none; *cnt counts all valid samples, as vmean / circ_mean do.
+static double rlev_mean(const ardsp_t *d, int64_t a, int64_t b, double ref, double x, int vv, int *cnt) {
+    double s = 0, si = 0; int c = 0, ci = 0;
+    for (int64_t i = a; i < b; i++) {
+        const int r = R(i); if (!d->rb[r].ok) continue;
+        const double v = vv ? d->rb[r].vv : d->rb[r].vt;
+        s += v; c++;
+        if (v >= ref - x && v <= ref + x) { si += v; ci++; }
+    }
+    *cnt = c;
+    return 2 * ci >= c && ci ? si / ci : c ? s / c : 0;
+}
+static inline int rlev_on(const ardsp_t *d) { return d->lev_init && d->g > 0.5 && (d->rlev == 1 || (d->rlev == 2 && d->ripple > d->rlev_rip)); }
 
 // angle of (x, y) in units of 1/65536 turn, [-32768, 32768)
 static inline int32_t atan2_u(float y, float x) {
@@ -380,6 +401,11 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
             d->weak_assist = getenv("ARDSP_WEAK") ? atoi(getenv("ARDSP_WEAK")) != 0 : 0;
             d->hold_ms = getenv("ARDSP_HOLD") ? atoi(getenv("ARDSP_HOLD")) : 0; d->lost_n = -1;
             d->sprk = getenv("ARDSP_SPRK") ? atoi(getenv("ARDSP_SPRK")) : 0;
+            // levels at low C/N (rlev_mean): ARDSP_RLEV 0 off, 1 always, 2 below ARDSP_RLEV_CN dB of estimated C/N;
+            // ARDSP_RLEV_X: how far from the expected level a sample still counts, in sync heights (40 IRE)
+            d->rlev = getenv("ARDSP_RLEV") ? atoi(getenv("ARDSP_RLEV")) : 2;
+            d->rlev_x = getenv("ARDSP_RLEV_X") ? (float)atof(getenv("ARDSP_RLEV_X")) : 0.75f;
+            d->rlev_rip = (float)pow(10.0, -((getenv("ARDSP_RLEV_CN") ? atof(getenv("ARDSP_RLEV_CN")) : 16.0) + 3.0) / 20.0);
             d->rip_on = (float)pow(10.0, -((getenv("ARDSP_RXCN") ? atof(getenv("ARDSP_RXCN")) : 16.0) + 3.0) / 20.0);
         }
     }
@@ -588,12 +614,14 @@ int ardsp_frame_knots(ardsp_t *d, ardsp_tb_t *tb, const uint16_t *s, int n, cons
 int64_t v3prof[8]; int v3prof_on = -1; int64_t v3prof_frames;
 static int v3dbg_hk, v3_kdata, v3_smoothc, v3_bdbg, v3_adbg, v3_kdbg;
 static float v3_holeflat = 0.45f; static int v3_holek = 4, v3_stallk = 6, v3_noacqfill, v3_noc4;
-// Reception experiments (research/reception, all off by default; active only while the signal is weak: the video SNR
-// below ARDSP_RXCN dB, default 15; 99 = always; see v3_rx_weak()):
-//   ARDSP_CR=1   alias ("click") repair: a step 2/3-native-sample alias away from where both neighbours agree is put back
-//   ARDSP_CI=1   impulse concealment: an isolated outlier step whose carrier was weak takes its neighbours' mean
-static int v3_cr = -1, v3_ci; static float v3_cr_big = 0.55f, v3_cr_agree = 0.25f, v3_ci_big = 2.0f, v3_ci_w = 0.35f, v3_ci_agree = 1.0f;
-// (the menu's Weak signal assist = AUTO, ardsp_set_weak_assist(): CR = 1 and L5LOW = 0.5 unless the variables say otherwise;
+// Reception options (research/reception; active only while the signal is weak: the video SNR below ARDSP_RXCN dB, default
+// 15; 99 = always; see v3_rx_weak()):
+//   ARDSP_CR=3   (the default) click repair: a step far from the median of the steps around it takes the alias nearest
+//                that median, if one is near it (pass 3b); 1: the older rule (a step an alias away from where both
+//                neighbours agree; the weak-signal assist's until 2026-12-04), 0: off
+//   ARDSP_CI=1   impulse concealment: an isolated outlier step whose carrier was weak takes its neighbours' mean (off)
+static int v3_cr = -1, v3_ci; static float v3_cr_near = 0.4f, v3_cr_big = 0.55f, v3_cr_agree = 0.25f, v3_ci_big = 2.0f, v3_ci_w = 0.35f, v3_ci_agree = 1.0f;
+// (the menu's Weak signal assist = AUTO, ardsp_set_weak_assist(): L5LOW = 0.5 unless the variables say otherwise;
 // the tracker's part, the stronger noise filter, in ardsp.c)
 static float v3_l5a, v3_l5b, v3_l5c;                       // luma filter of ARDSP_VSMOOTH=2 (see v3 init)
 static void v3_set_l5(double G) {                          // G = its gain at 2 MHz (sharpness)
@@ -634,6 +662,7 @@ static void v3_rx_init(void) {                            // the reception optio
     if (getenv("ARDSP_CR")) v3_cr = atoi(getenv("ARDSP_CR"));
     if (getenv("ARDSP_CR_BIG")) v3_cr_big = (float)atof(getenv("ARDSP_CR_BIG"));
     if (getenv("ARDSP_CR_AGREE")) v3_cr_agree = (float)atof(getenv("ARDSP_CR_AGREE"));
+    if (getenv("ARDSP_CR_NEAR")) v3_cr_near = (float)atof(getenv("ARDSP_CR_NEAR"));
     if (getenv("ARDSP_CI")) v3_ci = atoi(getenv("ARDSP_CI"));
     if (getenv("ARDSP_CI_BIG")) v3_ci_big = (float)atof(getenv("ARDSP_CI_BIG"));
     if (getenv("ARDSP_CI_W")) v3_ci_w = (float)atof(getenv("ARDSP_CI_W"));
@@ -966,7 +995,14 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
         v3_rx_init();
         const int wk = d->weak_assist, weak = v3_rx_weak(d);
         d->lowsnr_now = weak;                                      // (the tracker's part, the stronger noise filter, follows it)
-        pl->cr = v3_cr >= 0 ? v3_cr : wk;
+        pl->cr = v3_cr >= 0 ? v3_cr : 3;                          // (click repair: on while weak, assist or not)
+        {   // (the narrow filter's picture: from a lower C/N on. make rxbench --recs ntsc-n1,ntsc-n2, 2026-12-04: CR=3 costs
+            // 0.5 dB of PSNR at 12 dB of C/N and 0.2 at 10, gains from 8 down: +4 .. +10 points of lines kept at 6 - 4 dB.
+            // ARDSP_NCR_CN: below this estimated C/N, 10.5 dB, the plan's envelope-ripple estimate)
+            static float ncr_rip = -1;
+            if (ncr_rip < 0) ncr_rip = (float)pow(10.0, -((getenv("ARDSP_NCR_CN") ? atof(getenv("ARDSP_NCR_CN")) : 10.5) + 3.0) / 20.0);
+            if (nar && v3_cr < 0 && !(d->ripple > ncr_rip)) pl->cr = 0;
+        }
         const int l5on = v3_l5low_env ? v3_l5low_on : wk;
         pl->lowcn = (pl->cr || v3_ci || l5on || d->nrauto || wk) && weak; pl->amp2 = d->amp * d->amp;
         pl->l5x = l5on && pl->lowcn; d->weak_active = pl->lowcn;
@@ -2200,18 +2236,49 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
             // towards them is much closer than the step itself, the alias is taken (ARDSP_CR). An outlier that is not an
             // alias but whose carrier was weak (both samples' harmonic |z|^2 below ARDSP_CI_W of the mean) takes the
             // neighbours' mean (ARDSP_CI). Neither changes a step whose neighbours disagree (an edge, a stroke).
-            if (pl->lowcn && (pl->cr || v3_ci)) {
+            if (pl->lowcn && pl->cr >= 3) {
+                // ARDSP_CR=3: the alias nearest to what the neighbours say. The click of an FM discriminator near its
+                // threshold: one sample's noise turns its phase by about a turn against the next, and the step lands one
+                // alias (22.4 / k MHz) away - anywhere in the range, not only near its ends (rxbench at 6 dB of C/N: 1.4 % of
+                // the three-sample steps, 0.4 % of the two-sample ones; their neighbours agree within a quarter alias for
+                // only 37 % of them, so CR=1 repairs few). Here a step more than ARDSP_CR_BIG of an alias from the median
+                // of the up to four steps around it (two before, already repaired, two after in this line) takes the alias
+                // nearest that median when it lies within ARDSP_CR_NEAR (0.4) of an alias of it. An edge has the median
+                // between its two sides, a stroke of lettering the median of its outline: neither is an alias away.
+                // (Cost: a step within ARDSP_CR_BIG of every one of those steps is within it of their median too and is
+                // passed without the sort - nearly all of them: the rest about 2 ns a step on the host.)
+                const float bg2 = v3_cr_big * P2, bg3 = v3_cr_big * P3;
+                for (int q = b0 + 1; q < i; q++) {
+                    if (!stv[q] || kk[q] < 2 || kk[q] > 3) continue;
+                    float v[4]; int nv = 0;
+                    if (q - 2 >= 0 && stv[q - 2]) v[nv++] = f1[W_(q - 2)];
+                    if (stv[q - 1]) v[nv++] = f1[W_(q - 1)];
+                    if (q + 1 < i && stv[q + 1]) v[nv++] = f1[W_(q + 1)];
+                    if (q + 2 < i && stv[q + 2]) v[nv++] = f1[W_(q + 2)];
+                    if (nv < 2) continue;
+                    {   const float x = f1[W_(q)], bg = kk[q] == 2 ? bg2 : bg3; int far = 0;
+                        for (int a_ = 0; a_ < nv; a_++) far |= fabsf(x - v[a_]) > bg;
+                        if (!far) continue; }
+                    for (int a_ = 1; a_ < nv; a_++) { const float t = v[a_]; int b_ = a_ - 1; while (b_ >= 0 && v[b_] > t) { v[b_ + 1] = v[b_]; b_--; } v[b_ + 1] = t; }
+                    const float pr = nv & 1 ? v[nv >> 1] : 0.5f * (v[(nv >> 1) - 1] + v[nv >> 1]);
+                    const float P = kk[q] == 2 ? P2 : P3, dv = f1[W_(q)] - pr;
+                    if (fabsf(dv) <= v3_cr_big * P) continue;
+                    const float alt = f1[W_(q)] - P * floorf(dv / P + 0.5f);
+                    if (fabsf(alt - pr) < v3_cr_near * P) f1[W_(q)] = alt;
+                }
+            }
+            if (pl->lowcn && ((pl->cr && pl->cr < 3) || v3_ci)) {
                 const float Gq = pl->g > 0.5f ? pl->g : 1.8f;
                 for (int q = b0 + 1; q + 1 < i; q++) {
                     if (!(stv[q - 1] & stv[q] & stv[q + 1]) || kk[q] < 2 || kk[q] > 3) continue;
                     const float a = f1[W_(q - 1)], b = f1[W_(q + 1)], r = 0.5f * (a + b), dv = f1[W_(q)] - r, ad = fabsf(dv);
                     const float P = kk[q] == 2 ? P2 : P3, ab = fabsf(a - b);
-                    if (pl->cr && ab < v3_cr_agree * P && ad > v3_cr_big * P) {
+                    if (pl->cr && pl->cr < 3 && ab < v3_cr_agree * P && ad > v3_cr_big * P) {
                         const float alt = f1[W_(q)] - P * floorf(dv / P + 0.5f);
                         if (fabsf(alt - r) < 0.5f * ad) { f1[W_(q)] = alt; continue; }
                     }
                     // (ARDSP_CR=2: also a pair of steps, both an alias away from the agreeing steps on either side)
-                    if (pl->cr >= 2 && q + 2 < i && stv[q + 2] && kk[q + 1] >= 2 && kk[q + 1] <= 3) {
+                    if (pl->cr == 2 && q + 2 < i && stv[q + 2] && kk[q + 1] >= 2 && kk[q + 1] <= 3) {
                         const float b2 = f1[W_(q + 2)], r2 = 0.5f * (a + b2), P1 = kk[q + 1] == 2 ? P2 : P3;
                         const float d0 = f1[W_(q)] - r2, d1 = f1[W_(q + 1)] - r2;
                         if (fabsf(a - b2) < v3_cr_agree * P && fabsf(d0) > v3_cr_big * P && fabsf(d1) > v3_cr_big * P1 && (d0 > 0) == (d1 > 0)) {
@@ -2841,7 +2908,9 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     }
     double w = (d->pal ? 52.0 : 52.6) * us * scale;
     if (d->fullline) { a0 = -6.0 * us; w = L; }
-    int c3; double bl = vmean(d, a + (int64_t)(d->Ls + 1.0 * us), a + (int64_t)(d->Ls + 3.4 * us), &c3);
+    int c3; double bl;
+    if (rlev_on(d) && d->bv_init) bl = rlev_mean(d, a + (int64_t)(d->Ls + 1.0 * us), a + (int64_t)(d->Ls + 3.4 * us), d->Bv, d->rlev_x * g, 1, &c3);
+    else bl = vmean(d, a + (int64_t)(d->Ls + 1.0 * us), a + (int64_t)(d->Ls + 3.4 * us), &c3);
     if (c3 >= 8) { d->Bv = d->bv_init ? d->Bv + 0.3f * ((float)bl - d->Bv) : (float)bl; d->bv_init = 1; }
     // black: the back porch (blanking, clamped per line) plus the black level; white: 100 IRE / 700 mV above blanking,
     // from the sync height (pic_apply). (LEGACY: 2.8 IRE above blanking, white at 102.8 IRE, both standards.)
@@ -3146,9 +3215,11 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     }
 }
 
-// Low-C/N sync acquisition (ARDSP_LOWSYNC: 1 on, 0 off; by default on with the narrow receive filter's profile only,
-// where it holds the lock 1 dB further down and acquires one at 4 - 5 dB: make rxbench RXBENCH="--recs ntsc-n1"; the wide
-// filter's pictures stay as they were). The loop holds a lock on the sync edge down
+// Low-C/N sync acquisition (ARDSP_LOWSYNC: 1 on, the default, 0 off; until 2026-12-04 with the narrow receive filter's
+// profile only, where it holds the lock 1 dB further down and acquires one at 4 - 5 dB: make rxbench RXBENCH="--recs
+// ntsc-n1". With the low-C/N levels (rlev_mean) it does the same with the wide filter: make rxbench, cold starts, median
+// time to the first lock 147 / 179 / 581 / 681 ms at 8 / 6 / 5 / 4 dB of C/N, where without it under half the runs locked
+// at 7 dB and below; no lock on noise alone, -3 .. -20 dB). The loop holds a lock on the sync edge down
 // to 5 - 6 dB of C/N (make rxbench), but acquires one, from cold or after a loss, only from about 8 - 9 dB: until it
 // has run 1500 lines on the edge (ll_ok), every line whose edge test fails counts towards the fall-back to the
 // template (120 net), and at low C/N that comes before the 300 lines the picture flag needs, again and again. With
@@ -3159,10 +3230,10 @@ static int lowsync_on(const ardsp_t *d) {
     static int on = -1; static float rip;
     if (on < 0) {
         rip = (float)pow(10.0, -((getenv("ARDSP_LOWSYNC_CN") ? atof(getenv("ARDSP_LOWSYNC_CN")) : 11.0) + 3.0) / 20.0);
-        on = getenv("ARDSP_LOWSYNC") ? atoi(getenv("ARDSP_LOWSYNC")) : -1;
-        if (on < 0 && getenv("ARDSP_NPROFILE") && !atoi(getenv("ARDSP_NPROFILE"))) on = 0;   // (the prototype's picture: as it was)
+        on = getenv("ARDSP_LOWSYNC") ? atoi(getenv("ARDSP_LOWSYNC")) != 0 : 1;
+        if (!getenv("ARDSP_LOWSYNC") && getenv("ARDSP_NPROFILE") && !atoi(getenv("ARDSP_NPROFILE"))) on = 0;   // (the narrow prototype's picture: as it was)
     }
-    return (on > 0 || (on < 0 && d->narrow)) && d->ripple > rip;
+    return on != 0 && d->ripple > rip;
 }
 static void lose_lock(ardsp_t *d, const char *why) {
     d->s_hlost++; d->lost_n = d->n; d->hold_fields = 0; d->lost_why = why;
@@ -3323,7 +3394,7 @@ static void track(ardsp_t *d) {
         // not count towards the fall-back while that average stays within 2 samples: the tip on the notch is no
         // reason to give up the lock or the picture.
         int tuse = 0; double e_t = 0;
-        // (ARDSP_LOWSYNC, prototype, off by default: below ARDSP_LOWSYNC_CN dB of estimated C/N the same template
+        // (ARDSP_LOWSYNC, on by default: below ARDSP_LOWSYNC_CN dB of estimated C/N the same template
         // nudge already before the loop has run 1500 lines on the edge, and three times the patience before the
         // fall-back to the template: so the loop can (re)acquire where it can hold. See lowsync_on().)
         const int lows = lowsync_on(d);
@@ -3432,7 +3503,12 @@ static void track(ardsp_t *d) {
         // levels at the tracked sync, wrap-invariant: tip, back porch, front porch
         int c1, c2, c3;
         double tip, bp, fp;
-        if (d->linear) {
+        if (rlev_on(d)) {                                        // (low C/N: the samples near the levels known)
+            const double x = d->rlev_x * d->g;
+            tip = rlev_mean(d, m0 + (int64_t)(0.7 * us), m0 + (int64_t)(d->Ls - 0.7 * us), d->Sc, x, 0, &c1);
+            bp = rlev_mean(d, m0 + (int64_t)(d->Ls + 1.0 * us), m0 + (int64_t)(d->Ls + 3.4 * us), d->Sc - d->g, x, 0, &c2);
+            fp = rlev_mean(d, m0 - (int64_t)(1.5 * us), m0 - (int64_t)(0.4 * us), d->Sc - d->g, x, 0, &c3);
+        } else if (d->linear) {
             tip = wmean(d, m0 + (int64_t)(0.7 * us), m0 + (int64_t)(d->Ls - 0.7 * us), &c1);
             bp = wmean(d, m0 + (int64_t)(d->Ls + 1.0 * us), m0 + (int64_t)(d->Ls + 3.4 * us), &c2);
             fp = wmean(d, m0 - (int64_t)(1.5 * us), m0 - (int64_t)(0.4 * us), &c3);

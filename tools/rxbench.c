@@ -334,7 +334,7 @@ static ardsp_t *gd;
 static fld_t *rf; static int nrf, ref_first; static lin_t *rl; static size_t nrl;
 typedef struct { int x0, x1, y0, y1, ink; } box_t;
 static box_t *bx; static int nbx;
-static double se_y, n_px; static long glyph_n, glyph_bad, ncmp, nsolid_f;
+static double se_y, n_px, se_big, n_big; static long glyph_n, glyph_bad, ncmp, nsolid_f;
 static int cur_frm, onset;                                         // the frame being decoded; the first noisy frame
 
 // the reference's field at the same place in the stream: a field is known by where its last line started (the grid is
@@ -366,7 +366,7 @@ static void on_field(void *u, const uint8_t *luma, int lines, int pal, double li
     ncmp++;
     for (int y = 4; y < lines - 4; y++) {                          // the picture: rows 4 .. lines-4, columns 16 .. 703
         const uint8_t *a = luma + y * ARDSP_COLS, *b = r->y + y * ARDSP_COLS;
-        for (int x = 16; x < 704; x++) { const int dd = (int)a[x] - (int)b[x]; se_y += (double)dd * dd; }
+        for (int x = 16; x < 704; x++) { const int dd = (int)a[x] - (int)b[x]; se_y += (double)dd * dd; if (dd >= 64 || dd <= -64) { se_big += (double)dd * dd; n_big++; } }
         n_px += 688;
     }
     for (int k = 0; k < nbx; k++) {                                // OSD glyphs: ink (>= 128) against the reference's
@@ -583,9 +583,9 @@ int main(int argc, char **argv) {
     }
     long ref_solid = 0; for (int k = 0; k < nrf; k++) ref_solid += rf[k].solid != 0 && (int)rf[k].frm >= onset;
     const double mse = n_px ? se_y / n_px : 0;
-    printf("mode=%s cn=%.1f seed=%ld dev=%.3f onset_ms=%.1f kept=%.4f sync=%.4f fields=%.4f losses=%d relocks=%d relock_ms=%.1f relock_max=%.1f censored=%d first_ms=%.1f psnr=%.3f mse=%.3f cmp=%ld glyphs=%ld glyph_bad=%ld nbox=%d cn_est=%.2f weak=%.1f hlost=%ld t=%.3f\n",
+    printf("mode=%s cn=%.1f seed=%ld dev=%.3f onset_ms=%.1f kept=%.4f sync=%.4f fields=%.4f losses=%d relocks=%d relock_ms=%.1f relock_max=%.1f censored=%d first_ms=%.1f psnr=%.3f mse=%.3f cmp=%ld glyphs=%ld glyph_bad=%ld nbox=%d cn_est=%.2f weak=%.1f hlost=%ld t=%.3f big=%.5f big_mse=%.4f\n",
            cold ? "cold" : "warm", cn, seed, dev, r.onset_ms, nref ? (double)kept / nref : 0, nref_s ? (double)sync / nref_s : 0, ref_solid ? (double)r.solid_fields / ref_solid : 0,
            r.lossn, r.relock_n, r.relock_n ? r.relock_sum / r.relock_n : 0, r.relock_max, r.censored, r.first_ms,
-           !ncmp ? -1.0 : mse > 0 ? 10 * log10(255.0 * 255 / mse) : 99, mse, ncmp, glyph_n, glyph_bad, nbx, r.cn_est, r.weak_pct, r.hlost, r.t_s);
+           !ncmp ? -1.0 : mse > 0 ? 10 * log10(255.0 * 255 / mse) : 99, mse, ncmp, glyph_n, glyph_bad, nbx, r.cn_est, r.weak_pct, r.hlost, r.t_s, n_px ? n_big / n_px : 0, se_y > 0 ? se_big / se_y : 0);
     return 0;
 }

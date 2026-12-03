@@ -124,7 +124,7 @@ typedef struct {
     double clip_pct;
     int gain;                 /* current radio gain value */
     uint64_t frames, frames_lost, blocks_dropped, lock_losses, fields;
-    int weak_active;          /* the weak-signal assist is acting now */
+    int weak_active;          /* the low-C/N processing is acting now (click repair; the weak-signal assist when on) */
     uint64_t held_frames;     /* stream frames the fade hold has held so far */
     double lines_b_pct;       /* share of stream lines from antenna B since the start */
     int narrow;               /* the narrow receive filter is in use */

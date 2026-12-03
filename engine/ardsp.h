@@ -80,7 +80,7 @@ typedef struct {
     double burst_mhz;                         // colour burst amplitude seen (0 = none)
     double cn_db;                             // carrier-to-noise estimate from the envelope ripple (dB)
     double amp, clip_pct;                     // mean I/Q amplitude (0..180) and % of clipped samples
-    int weak_active;                          // the weak-signal assist is acting now (C/N below its threshold)
+    int weak_active;                          // the low-C/N processing is acting now (video SNR below its threshold: click repair, and the weak-signal assist when it is on)
     uint64_t held_frames;                     // stream frames held by the fade hold so far
     uint64_t fallbacks;                       // times the line loop fell back from the sync edge to the template
     const char *lost_why;                     // reason of the last lock loss (hlost), "" before the first
