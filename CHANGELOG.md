@@ -100,6 +100,20 @@
   0.8 MHz and the sync tips onto the radio's LO notch; the sweep-hole detector no longer takes the broad pulses for the
   hole, acquisition fills the empty fold bins, and the line loop keeps the measured line length through missing edges.
   The log says why a lock was lost ("aa: at Ns: N fall-back(s) ..., N lock loss(es) (last: reason)").
+- Radio image, optional DMA-stream variant (`firmware/open8030-analog-dmastream.patch`, image `121c035b...`, beside
+  the unchanged default `33b712bc...`).
+  - **New stream modes.** STREAM modes 29 / 31 (and 35, a USB test) stream one chain's sample tap read by the AR8030's
+    DMA controller. A circular linked list fills a 40 KiB ring, and the frames are sent zero-copy.
+  - **Rate.** 16.15 MS/s, every 24.77 radio cycles, with no line or request pauses. 32.5 MB/s over USB, against a
+    44.6 MB/s ceiling.
+  - **Chains.** Chain A or B is chosen by tap address and can be switched without a stop.
+  - **Narrow codes 0-3.** The tap's repeats are left in the stream for the host to drop by timing
+    (`sessions/2026-12-04/dmastream/ENGINE_INTERFACE.md`).
+  - **Safety.** The DMA's source, destinations and list items are checked in the code before the channel is enabled
+    and at every frame. Any error or stop switches the DMA controller off.
+  - **Layout.** Every function and data object keeps its address and size from `33b712bc...`.
+  - **Removed.** CAPTURE 0x43 / 0x44 / 0x49 are gone in this variant.
+  - **Engine.** The engine does not use the variant yet.
 
 ## 0.1.0-beta3 (2026-11-30, pre-release)
 

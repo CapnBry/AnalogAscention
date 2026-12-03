@@ -138,6 +138,75 @@ different input: the patch, the profile, or the toolchain.
 A newer Open8030 needs the patch rebased; a system that builds Open8030 itself (fpvOS does, in its `open8030`
 package) can apply `open8030-analog.patch` in that build instead of running this script.
 
+## The DMA-stream variant (optional, for development)
+
+`open8030-analog-dmastream.patch` replaces `open8030-analog.patch`. It is the same patch plus a sample stream read
+by the chip's DMA controller instead of the CPU loop. Its image:
+
+    121c035be4b29a95ae727ea091024d87c25e29511ad5f43014fc500daf1ea989  analogascention.img   (DMA-stream variant)
+
+This is also in `analogascention-dmastream.img.sha256`. The default image, its patch and its checksum above are
+unchanged; the receiver uses the default.
+
+### What it does
+
+- **The stream.** STREAM (0x0c5a0045) gains three modes:
+  - 29: DMA stream of one chain's tap. BB+0xe78 is chain A; BB+0xe74 (its high half) is chain B.
+  - 31: the same, marked for the narrow filter codes 0-3, where the host drops the tap's repeats.
+  - 35: a USB test, frames without samples.
+- **How it reads.** One DW_ahb_dmac channel reads the tap every 24.77 radio cycles (16.15 MS/s), without end, into a
+  ring of 10 blocks of 1024 words in `aa_buf`. The blocks are chained by a circular linked list.
+- **Sending.** The main loop packs the ring into "AAD1" frames of 4032 16-bit I/Q samples and sends them zero-copy.
+  - The capture never pauses: no line pause, no request pause.
+  - Lost samples are counted and shown in the frame's sample index.
+- **Chain switch.** The same mode with the other tap switches the chain at a block boundary, without a stop.
+- **CPU modes.** All CPU modes (AAS3) are as in the default image, so the receiver runs on it unchanged.
+- **Removed requests.** CAPTURE 0x43, 0x44 and 0x49 are not in this image; their code space holds the DMA code. 0x42
+  is refused while a DMA mode runs.
+- **The frame format and the host's side** are in `sessions/2026-12-04/dmastream/ENGINE_INTERFACE.md`.
+
+### Safety
+
+- **Checked in the code before the channel is enabled, and again at every frame:**
+  - the DMA reads only BB+0xe78 or BB+0xe74, at a fixed address;
+  - it writes only its ring inside `aa_buf`, within [0x204000, 0x2b0000);
+  - its list items lie in `aa_cmd` and link only to each other.
+- **Anything else** (an error, a stall, a stop, a mode change) switches the channel and the controller off.
+- **Register accesses.** Only the DW_ahb_dmac registers named in the patch are accessed, at constant offsets.
+- **Receive only.** Nothing is transmitted.
+
+### Layout
+
+- Every function and data object keeps the address and size it has in `33b712bc...`.
+- The DMA code takes the places of the unused `ar_aa_capture2`/`3` and `ar_aa_capture4`, padded to their sizes as
+  assembled and as linked. `receive` and `main` are padded back to theirs.
+- Bytes differ only inside those functions and in two read-only tables (`receive`'s jump table, the 28-byte constant
+  table).
+
+### Measured on the box
+
+No signal; `sessions/2026-12-04/dmastream/NOTES.md`.
+
+| Measurement | Result |
+|---|---|
+| Sample rate, chains A and B | 16.15 MS/s, 32.49 MB/s over USB |
+| USB ceiling (mode 35) | 44.6 MB/s |
+| Radio CPU in the stream service | 82 % chain A, 91 % chain B |
+| 21 minutes of chain A | 20.35 G samples: 0 gaps, 0 lost, 0 driver drops, DMA off after the stop |
+| Line pauses (index gaps) | none in any DMA run; only at requested chain switches (~0.8k samples) |
+| CPU modes (default) | same rate and pause share as `33b712bc` |
+
+### Build it
+
+```sh
+mkdir -p /tmp/dms && cp build.sh /tmp/dms/
+cp open8030-analog-dmastream.patch /tmp/dms/open8030-analog.patch
+cp analogascention-dmastream.img.sha256 /tmp/dms/analogascention.img.sha256
+bash /tmp/dms/build.sh            # -> /tmp/dms/analogascention.img, checked against the variant's sha256
+```
+
+The build is reproducible: `build.sh` in a fresh workdir gave the same bytes.
+
 ## The radio config is not here
 
 The radio driver uploads a JSON config together with the image (`BB_CFG`). That config's content is the radio
