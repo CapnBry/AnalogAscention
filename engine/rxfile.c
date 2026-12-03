@@ -142,6 +142,12 @@ int main(int argc, char **argv) {
             static uint8_t fr[2 * 8192 + 64]; static ardsp_tbd_t tbd; static ardsp_smp_t dm[16384]; ardsp_dmahdr_t dh; const uint16_t *ds;
             if (h[1] > sizeof fr || fread(fr, 1, h[1], in) != h[1]) break;
             if (!ardsp_dma_parse(fr, (int)h[1], &dh, &ds)) continue;
+            {   // RX_DMADROP=P: drop P % of the frames at random before the plan, as the engine's reader does when its queue
+                // is full (an overloaded decoder); RX_DMADROP_SEED
+                static int dp = -1; static uint32_t rs;
+                if (dp < 0) { dp = getenv("RX_DMADROP") ? atoi(getenv("RX_DMADROP")) : 0; rs = getenv("RX_DMADROP_SEED") ? (uint32_t)atoi(getenv("RX_DMADROP_SEED")) : 1; }
+                if (dp > 0) { rs = rs * 1664525u + 1013904223u; if ((int)((rs >> 8) % 100u) < dp) continue; }
+            }
             if (fno == retune_at) ardsp_retune(d);
             const int m3 = ardsp_frame_dma(d, &tbd, &dh, ds, dm, 16384);
             struct timespec ta, tb_; if (timing) clock_gettime(CLOCK_MONOTONIC, &ta);

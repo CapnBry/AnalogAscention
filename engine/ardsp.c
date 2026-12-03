@@ -30,7 +30,7 @@ struct ardsp {
     // block (the block's writer makes them); bstart[] holds the first index of the recent blocks, newest = bw.
     int64_t bstart[NBLK]; int bw; int64_t w_n, pb_end; double pb_s; unsigned pb_c;
     int64_t n;
-    int state, boot_try; double bc, bs; int64_t bn, settle_until, acq_from;
+    int state, boot_try; double bc, bs; int64_t bn, settle_until, acq_from, acq_xfrom, acq_wait; double acq_ext;
     // horizontal
     double line_len, Ls, next_sync, avg_line_us; int64_t line_start; int misses, avg_n;
     float T[TMAX], Tv[TMAX]; int TL, TPRE; float cref;
@@ -3616,6 +3616,8 @@ static void acquire(ardsp_t *d) {
     int64_t a = d->acq_from;
     if (d->n - a > RING - ARDSP_RING_AHEAD - 64) a = d->n - (RING - ARDSP_RING_AHEAD - 64);
     static float prof[2][1200]; static int cnt[2][1200];
+    // (ext: the fold made longer than NFOLD lines, when the one before found its span mostly without samples: below)
+    const double ext = d->acq_xfrom == d->acq_from && d->acq_ext > 1 ? d->acq_ext : 1; int64_t fend = a;
     double us = 1e-6 * d->fs, bestsd = -1; int bs = 0;
     // the standards to try: both, or only the one set by hand (ardsp_set_standard)
     const int st0 = d->std_force ? d->std_force - 1 : 0, st1 = d->std_force ? d->std_force - 1 : 1;
@@ -3629,8 +3631,9 @@ static void acquire(ardsp_t *d) {
         const double L = (st ? 64.0 : 63.556) * us; const int Li = (int)L;
         if (Li >= 1200) return;
         memset(prof[st], 0, sizeof prof[st]); memset(cnt[st], 0, sizeof cnt[st]);
-        int64_t end = a + (int64_t)(NFOLD * L);
+        int64_t end = a + (int64_t)(NFOLD * L * ext);
         if (end > d->n) end = d->n;
+        if (st == st0) fend = end;
         float *const pf = prof[st]; int *const pc = cnt[st];
         int64_t x0 = 0; const int64_t xe = end - a;
         for (double q = 0; x0 < xe; q += 1) {
@@ -3656,6 +3659,25 @@ static void acquire(ardsp_t *d) {
                 m += seg;
             }
             x0 += n;
+        }
+    }
+    {   // A fold whose span is mostly without samples of its own: frames the decoder dropped (an overloaded reader
+        // drops whole frames; the plan fills their time with empty samples) or holes. Each bin's mean then comes from
+        // a few samples, the folded line is that much noisier, and on snow its best 4.7 us window passed the sync
+        // test now and then (DMA-N with 77 % of the frames dropped: tip - mean 0.49 MHz typical against 0.24, a pass in
+        // ~200 attempts; the low-C/N sync acquisition then held the lock: LOCK on snow in 20 - 60 % of the seconds,
+        // live and offline with RX_DMADROP). The fold is made longer instead, to about the samples of a full one (at
+        // most 3.4 times: the ring's history), and the test waits for it. Not when 70 % of the span has samples (the
+        // CPU path's capture pauses, sweep holes): unchanged there. ARDSP_ACQFULL=0: as before.
+        static int acqfull = -1; if (acqfull < 0) acqfull = getenv("ARDSP_ACQFULL") ? atoi(getenv("ARDSP_ACQFULL")) != 0 : 1;
+        const double Lw = (st0 ? 64.0 : 63.556) * us, want = NFOLD * Lw; double nr = 0;
+        for (int i = 0; i < (int)Lw; i++) nr += cnt[st0][i];
+        if (acqfull && nr < 0.7 * want && ext < 3.4 && fend > a) {
+            double e2 = nr >= 1 ? ext * want / nr : 3.4; if (e2 > 3.4) e2 = 3.4;
+            if (e2 > 1.1 * ext) {
+                d->acq_xfrom = d->acq_from; d->acq_ext = e2; d->acq_wait = a + (int64_t)(NFOLD * 64.0 * us * e2) + 1;
+                return;                                              // (no attempt: acq_from stays, the fold longer next time)
+            }
         }
     }
     for (int st = st0; st <= st1; st++) {
@@ -3812,7 +3834,7 @@ static inline void step(ardsp_t *d, int64_t n) {
         if (n >= d->settle_until) { d->state = ST_ACQ; d->acq_from = n; }
         break;
     case ST_ACQ:
-        if (n >= d->acq_from + (int64_t)((NFOLD + 1) * 64.1e-6 * d->fs)) {
+        if (n >= d->acq_from + (int64_t)((NFOLD + 1) * 64.1e-6 * d->fs) && (d->acq_xfrom != d->acq_from || n >= d->acq_wait)) {
             if (d->prof) { int64_t t0 = prof_ns(); acquire(d); d->p_acq += prof_ns() - t0; d->n_acq++; d->n_acqfail += d->state != ST_TRACK; } else acquire(d);
         }
         break;
