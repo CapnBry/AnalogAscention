@@ -11,6 +11,12 @@
 //   rxbench cold REC.bin REF.ref cn seed [dev]         the same with the noise from the start (time to the first lock)
 //   rxbench dev REC.bin OUT.bin dev                    write the deviation-scaled recording (for rxfile)
 //   rxbench noise REC.bin OUT.bin cn seed              write the recording with the noise of a run (from the start)
+//   rxbench shift REC.bin OUT.bin frame mhz            write the recording with its frequency moved by mhz (in the
+//                                                      demodulator's terms, vt = LO - f: + = the levels go up) from the
+//                                                      first sweep hole at or after that stream frame on: an LO move
+//                                                      as the radio takes it (the narrow filter's switch: 2 MHz; the
+//                                                      AFC's steps), for rxfile RX_SWITCH. Prints the frame of that
+//                                                      hole and of the one before (where the receiver would ask).
 // cn: carrier / added noise power per sample in dB (999: none). seed: noise seed. dev: FM deviation scale (1: as
 // recorded; 0.63 turns the owner's 1.9 MHz / 40 IRE VTX into a BetaFPV-like 1.19).
 //
@@ -141,15 +147,15 @@ static void add_noise(double cn, int from) {                       // (frames fr
 // Read times from the engine's own plan (stamps rounded to the bus clock, the read period, the odd-line correction).
 #define FS 22.4
 typedef struct { int64_t t; uint16_t x; uint8_t chain, use, brk; } rd_t;   // brk: a new run starts here (pause, hole, freeze, chain)
-static rd_t *rd; static size_t nrd; static uint8_t *fr_ok;
+static rd_t *rd; static size_t nrd; static uint8_t *fr_ok; static size_t *fr_rd0;   // (fr_rd0: a frame's first read)
 static uint8_t *am, *sq, *srr; static float *angs;                 // per read: 7 t mod 125; per step: 7 dt = 125 sq + srr, its angle
 static void read_times(void) {
     ardsp_t *d = ardsp_new(8.4e6, NULL, NULL, NULL);
     ardsp_tb3_t tb; memset(&tb, 0, sizeof tb);
     static ardsp_v3plan_t pl;
-    size_t cap = 0; nrd = 0; fr_ok = calloc((size_t)nfr, 1);
+    size_t cap = 0; nrd = 0; fr_ok = calloc((size_t)nfr, 1); fr_rd0 = calloc((size_t)nfr + 1, sizeof *fr_rd0);
     for (int f = 0; f < nfr; f++) {
-        const int nl = (int)fr[f].h[2]; tb_from(&tb, fr[f].h);
+        const int nl = (int)fr[f].h[2]; tb_from(&tb, fr[f].h); fr_rd0[f] = nrd;
         if (!ardsp_v3_plan(d, &tb, fr[f].ln, nl, fr[f].h[3], &pl, 16384)) continue;
         fr_ok[f] = 1;
         const uint8_t *chl = line_chain(f);
@@ -159,7 +165,7 @@ static void read_times(void) {
             r->t = pl.nxt[L] - (int64_t)(15 - j) * pl.rc; r->x = fr[f].ln[16 * L + j]; r->chain = chl[L];
         }
     }
-    ardsp_free(d);
+    ardsp_free(d); fr_rd0[nfr] = nrd;
     // runs: a read starts a new run after a gap (line pause), at a chain change, or after an unusable read
     for (size_t i = 0; i < nrd; i++) {
         const int I = iq_i(rd[i].x), Q = iq_q(rd[i].x);
@@ -205,6 +211,7 @@ static int fit_c(size_t a, size_t b, const int *gapbin) {          // native-sam
     while (sc[(hi + 1) % 125] == bs && hi - lo < 124) hi++;
     return (((lo + hi) / 2) % 125 + 125) % 125;
 }
+static size_t sh_from = (size_t)-1; static double sh_mhz;          // (shift: from this read on, by sh_mhz)
 static void scale_dev(double dev) {
     carrier_power(); read_times();
     // stretches between freezes / holes (c is constant inside one)
@@ -302,7 +309,7 @@ static void scale_dev(double dev) {
         if (I * I + Q * Q < 64) { out[i] = r->x; continue; }
         const double a = I - dc_i[r->chain], b = Q - dc_q[r->chain], amp = sqrt(a * a + b * b);
         if (r->brk || !kq[i]) ph = atan2(b, a);
-        else ph += 2 * M_PI * (f0 + dev * (fq[i] - f0)) * kq[i] / FS;
+        else ph += 2 * M_PI * (f0 + dev * (fq[i] - f0) + (i >= sh_from ? sh_mhz : 0)) * kq[i] / FS;   // (the I/Q rotate the other way: vt = LO - f)
         uint16_t y = mk_iq(dc_i[r->chain] + amp * cos(ph), dc_q[r->chain] + amp * sin(ph));
         if (i && y == out[i - 1]) y ^= 0x0001;
         out[i] = y;
@@ -491,11 +498,36 @@ static int cmp_ls(const void *a, const void *b) { const double x = ((const lin_t
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: rxbench ref REC.bin OUT.ref [dev] | run|cold REC.bin REF.ref cn seed [dev] | dev REC.bin OUT.bin dev | noise REC.bin OUT.bin cn seed\n");
+        fprintf(stderr, "usage: rxbench ref REC.bin OUT.ref [dev] | run|cold REC.bin REF.ref cn seed [dev] | dev REC.bin OUT.bin dev | noise REC.bin OUT.bin cn seed | shift REC.bin OUT.bin frame mhz\n");
         return 2;
     }
     const char *mode = argv[1];
     load(argv[2]);
+    if (!strcmp(mode, "shift")) {
+        if (argc < 6) return 2;
+        const int f_at = atoi(argv[4]); sh_mhz = atof(argv[5]);
+        // the sweep holes: runs of 8+ receiver-off reads (|z| < 8); the shift starts after the first one from f_at
+        read_times();
+        size_t prev_end = 0, run = 0; int prev_f = -1, hole_f = -1;
+        for (size_t i = 0; i < nrd; i++) {
+            const int I = iq_i(rd[i].x), Q = iq_q(rd[i].x);
+            if (I * I + Q * Q < 64) { run++; continue; }
+            if (run >= 8) {
+                int f = 0; while (f + 1 < nfr && fr_rd0[f + 1] <= i) f++;
+                if (fr_rd0[f_at < nfr ? f_at : nfr - 1] <= i) { sh_from = i; hole_f = f; break; }
+                prev_end = i; prev_f = f;
+            }
+            run = 0;
+        }
+        (void)prev_end;
+        free(rd); rd = NULL; free(fr_ok); free(fr_rd0);
+        if (sh_from == (size_t)-1) { fprintf(stderr, "rxbench shift: no hole after frame %d\n", f_at); return 1; }
+        scale_dev(1.0);
+        printf("shift %+.3f MHz from read %zu: hole in frame %d (the one before: frame %d)\n", sh_mhz, sh_from, hole_f, prev_f);
+        FILE *o = fopen(argv[3], "wb"); if (!o) { perror(argv[3]); return 1; }
+        for (int f = 0; f < nfr; f++) { fwrite(fr[f].h, 4, 8, o); fwrite(fr[f].ln, 32, fr[f].h[2], o); }
+        fclose(o); return 0;
+    }
     if (!strcmp(mode, "dev") || !strcmp(mode, "noise")) {
         if (mode[0] == 'd') scale_dev(atof(argv[4]));
         else {

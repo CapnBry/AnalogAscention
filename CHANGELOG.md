@@ -11,7 +11,29 @@
   15 dB with 1 dB of hysteresis (was: C/N below 16). A BetaFPV-like VTX (1.19) gets it ~2.8 dB of C/N earlier: +0.4 ..
   +0.9 dB more PSNR at 15 .. 17 dB; the owner's VTX as before (within 0.1 dB, never worse). ARDSP_RXSNR=0: the old
   test. Byte-identical with the defaults and at strong signal.
-- ARDSP_LOWSYNC=1 (prototype, off): sync acquisition at low C/N, below 11 dB of estimated C/N (ardsp.c lowsync_on()).
+- ARDSP_LOWSYNC (prototype): sync acquisition at low C/N, below 11 dB of estimated C/N (ardsp.c lowsync_on()). On
+  by default with the narrow filter's picture only (holds the lock 1 dB further down there); off otherwise.
+- SIGNAL > RECEPTION TESTS > Narrow filter OFF (default) / AUTO / ALWAYS (settings key narrow_filter; the file stays
+  version 5). The radio's measurement step takes a +-4.3 MHz channel filter instead of +-8.7 MHz (BB+0x9f8[10:8] = 3)
+  with the LO 1 MHz instead of 3 MHz below the channel: about 3 dB more C/N at the range edge (in pit mode a picture
+  where the wide filter gives snow), but a black-and-white, softer picture. AUTO: narrow while the level says less
+  than 9 dB of C/N, wide again above 13 dB; the level is each antenna chain's amplitude against that chain's own
+  noise, which the receiver measures while there is no signal. The switch is glitch-free: filter and LO go out in
+  one write right after a sweep hole and the decoder moves its levels by the LO step at the line where the signal
+  shows it (emulated on the 2026-12-03 recordings, both directions: no line lost, no lock loss; the retune it
+  replaces lost 1000 - 3500 lines). The narrow picture: luma ranges kept inside the filter's band, the softer luma
+  filter, no colour (+12 .. +22 points of lines kept at 5 - 6 dB of C/N against the prototype's decoding, +0.4 ..
+  +1.2 dB luma PSNR). The channel search measures in the wide filter. Wide-filter pictures are byte-identical.
+  Test switches: AA_NARROW (1 always, 2 AUTO, 0 off; over the menu), AA_NARROW_DN / _UP, ARDSP_NPROFILE=0 (the
+  prototype's picture), ARDSP_NCOLOUR=1, ARDSP_NLUMA, ARDSP_NBAND. make rxbench RXBENCH="--recs ntsc-n1,ntsc-n2
+  --self-ref" benchmarks it; rxbench shift and rxfile RX_SWITCH emulate a switch.
+- LO AFC: the tracked sync tip steers the LO (0.65 MHz above it, 2.65 with the narrow filter; +-50 kHz dead band,
+  300 kHz a step, +-1.5 MHz in all), so a dark picture's sync tips stay off the receiver's notch at the LO; each
+  step is the same level shift (no visible step; the old retune lost ~1000 lines). AA_AFC=0: off.
+- Gain: the automatic gain stops at hint 97 (above it the radio's gain word is 0 anyway).
+- Stalled measurement step guard (deep dive G1): no sweep hole for a second on a strong signal, or a gain change
+  without effect, is checked once against the live gain word; if the step has stopped, one write with the radio's
+  engines held restarts it (logged; at most every 3 s; AA_G1GUARD=0: off).
 
 - PICTURE: wide ranges - Brightness -100 .. +100, Contrast 0 .. 300 %, Saturation 0 .. 400 %, Hue +-180 degrees, Gamma
   0.30 .. 3.00 (a real gamma), Black level AUTO or -5.0 .. +20.0 IRE in 0.5 IRE steps, and new rows White level

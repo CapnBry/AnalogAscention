@@ -215,7 +215,7 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
     d->unit_mhz = V3_FR_MHZ / 65536.0f; d->wrap_mhz = V3_FR_MHZ;
     float fr_amp = 0, fr_rip = -1;                                 // this frame's carrier level and envelope ripple (fade hold)
     {   // level diagnostics and I/Q DC offset
-        int cl = 0, cnt = 0, dn = 0, dnb = 0; float am = 0, si = 0, sq = 0, sib = 0, sqb = 0, thr = 0.4f * d->amp;
+        int cl = 0, cnt = 0, dn = 0, dnb = 0, cntc[2] = {0, 0}; float am = 0, amc[2] = {0, 0}, si = 0, sq = 0, sib = 0, sqb = 0, thr = 0.4f * d->amp;
         const float off = 0.25f * d->amp;
         for (int L = 0; L < nl; L += 2) {
             int weak = 0; const int chl = tb->perline ? pl->chl[L] : tb->ant & 1;
@@ -223,7 +223,7 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
                 uint16_t x = lines[16 * L + j];
                 int I = (int8_t)(x & 0xff), Q = (int8_t)(x >> 8), ai = abs(I), aq = abs(Q);
                 float a = (ai > aq ? ai + 0.4f * aq : aq + 0.4f * ai);
-                cl += (ai >= 126 || aq >= 126); am += a; cnt++; weak += a < off;
+                cl += (ai >= 126 || aq >= 126); am += a; cnt++; weak += a < off; amc[chl] += a; cntc[chl]++;
                 if (x != lines[16 * L + j - 1] && a > thr) { si += I; sq += Q; dn++; if (chl) { sib += I; sqb += Q; dnb++; } }
             }
             // Sweep mode: the receiver switches off for about a line when its measurement step restarts. Six
@@ -240,6 +240,7 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
             }
         }
         d->amp += 0.05f * (am / cnt - d->amp); d->clip += 0.05f * (100.0f * cl / cnt - d->clip);
+        for (int c = 0; c < 2; c++) if (cntc[c] >= 6) d->amp_ch[c] += 0.05f * (amc[c] / cntc[c] - d->amp_ch[c]);   // (each chain on its own lines)
         // (one offset per receive chain: with antenna diversity, stream mode 25, the chain changes from frame to frame)
         if (!tb->perline) { if (dn > 50) { float *o = d->dcx[tb->ant & 1]; o[0] += 0.02f * (si / dn - o[0]); o[1] += 0.02f * (sq / dn - o[1]); } }
         else {   // (per-line chains: each chain's own lines)
@@ -373,7 +374,24 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
             } else { d->hold_us = 0; if (!bad) d->amp_ref += 0.002f * (fr_amp - d->amp_ref); }
         } else d->amp_ref = 0;
     }
-    pl->nl = nl; pl->t0 = t0; pl->Ct = rc == 46 ? d->Ct : (int32_t)lrint(d->Ct * (rc / 46.0)); pl->vsmooth = d->vsmooth;   // (Ct: per 46-cycle step)
+    // The levels and the window centre as one snapshot: the tracker may be moving them for a receive filter / LO change
+    // (ardsp_set_rxfilter, rf_apply in ardsp.c). While such a change is pending, its shift (rf_dl) widens the ranges below.
+    double Sc_; int32_t Ct_; int rf_pend, nar; double rf_dl;
+    for (;;) {
+        const int s0 = __atomic_load_n(&d->rf_seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1) continue;
+        Sc_ = d->Sc; Ct_ = d->Ct; nar = d->narrow;
+        rf_pend = __atomic_load_n(&d->rf_gen, __ATOMIC_ACQUIRE) != __atomic_load_n(&d->rf_done, __ATOMIC_ACQUIRE);
+        rf_dl = rf_pend ? d->rf_dmhz : 0;
+        if (__atomic_load_n(&d->rf_seq, __ATOMIC_ACQUIRE) == s0) break;
+    }
+    if (rf_pend) Ct_ += (int32_t)lrint(0.5 * rf_dl / d->unit_mhz);       // (the coarse window halfway)
+    {   // (ARDSP_NPROFILE=0: the narrow filter's samples decoded as the wide filter's - the prototype's picture, for A/B)
+        static int np = -1; if (np < 0) np = getenv("ARDSP_NPROFILE") ? atoi(getenv("ARDSP_NPROFILE")) != 0 : 1;
+        nar = nar && np;
+    }
+    pl->narrow = nar;
+    pl->nl = nl; pl->t0 = t0; pl->Ct = rc == 46 ? Ct_ : (int32_t)lrint(Ct_ * (rc / 46.0)); pl->vsmooth = d->vsmooth;   // (Ct: per 46-cycle step)
     pl->g = (float)d->g; pl->edgedir = d->edgedir;
     pl->qa = d->iqbal ? (int)lrintf(4096.0f * d->iq_a) : 0; pl->qb = d->iqbal ? (int)lrintf(4096.0f * d->iq_b) : 0;
     pl->lev_ok = d->lev_init && d->lev_good >= 60 && d->g > 0.8;
@@ -385,10 +403,17 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
         const int l5on = v3_l5low_env ? v3_l5low_on : wk;
         pl->lowcn = (pl->cr || v3_ci || l5on || d->nrauto || wk) && weak; pl->amp2 = d->amp * d->amp;
         pl->l5x = l5on && pl->lowcn; d->weak_active = pl->lowcn;
+        {   // narrow filter (ARDSP_NLUMA): its luma filter, 0 = the usual one, 1 = the weak-signal assist's softer one always
+            // (default), 2 = that one while weak. make rxbench on the narrow recordings (ntsc-n1, ntsc-n2), 2026-12-03:
+            // +0.4 .. +1.2 dB of luma PSNR from 12 down to 3 dB of C/N, lines and lock as with the usual filter; against
+            // the wide filter's picture of the same scene the luma error drops 9 - 14 % (clean, 10 and 7 dB).
+            static int nl5 = -1; if (nl5 < 0) nl5 = getenv("ARDSP_NLUMA") ? atoi(getenv("ARDSP_NLUMA")) : 1;
+            if (nar && (nl5 == 1 || (nl5 == 2 && weak))) pl->l5x = 1;
+        }
     }
     { float t = d->ampgate * d->amp * 16.0f; pl->a2thr = (int32_t)(t * t); }
     { float t = d->recgate * d->amp * 16.0f; pl->a2rec = (int32_t)(t * t); }
-    pl->f_lo = (float)(d->Sc - d->r_lo * d->g); pl->f_hi = (float)(d->Sc + d->r_hi * d->g);
+    pl->f_lo = (float)(Sc_ - d->r_lo * d->g); pl->f_hi = (float)(Sc_ + d->r_hi * d->g);
     {   // colour subcarrier: cycles per native sample as a 32-bit phase step; gain lost by a step that averages
         // k native samples (Dirichlet kernel), compensated when it is not too deep
         double x = (d->pal ? 4.43361875 : 3.579545) / 22.4;
@@ -402,9 +427,9 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
     {   // unwrap helpers, in angle units: `over` = height of the top band that can be wrapped over-white (from just
         // above the sync tip to the window top), `bright` = distance from the window bottom to mid grey
         double u = d->unit_mhz, g = d->g > 0.5 ? d->g : 1.8;
-        double tip_top = d->lev_init ? d->Sc + 0.35 * g : 1e9;                     // no sync levels yet: feature off
-        double top = d->Ct * u + V3_FR_MHZ / 2, bot = d->Ct * u - V3_FR_MHZ / 2;
-        double mid = d->lev_init ? d->Sc - g - 1.25 * g : -1e9;                    // 50 IRE
+        double tip_top = d->lev_init ? Sc_ + 0.35 * g : 1e9;                     // no sync levels yet: feature off
+        double top = Ct_ * u + V3_FR_MHZ / 2, bot = Ct_ * u - V3_FR_MHZ / 2;
+        double mid = d->lev_init ? Sc_ - g - 1.25 * g : -1e9;                    // 50 IRE
         pl->over = top > tip_top ? (int32_t)((top - tip_top) / u) : 0;
         pl->bright = mid > bot ? (int32_t)((mid - bot) / u) : 0;
         if (rc != 46) { pl->over = (int32_t)lrint(pl->over * (rc / 46.0)); pl->bright = (int32_t)lrint(pl->bright * (rc / 46.0)); }
@@ -464,7 +489,7 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
         double wr = 0;                                                                 // learned reach below Sc (MHz)
         static const float wire[4] = {145, 160, 175, 190};
         pl->wl = NULL;
-        for (int j = 0; j < 4; j++) pl->wt[j] = (float)(d->Sc - (1.0 + wire[j] / 40.0) * G);
+        for (int j = 0; j < 4; j++) pl->wt[j] = (float)(Sc_ - (1.0 + wire[j] / 40.0) * G);
         if (osdwin & 2) {
             uint32_t c[5]; for (int j = 0; j < 5; j++) c[j] = __atomic_load_n(&d->wl[j], __ATOMIC_RELAXED);
             if (!pl->lev_ok) { d->wl_hit = -1; d->wl_hold = 0; memcpy(d->wl_seen, c, sizeof c); }
@@ -487,15 +512,15 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
             }
         }
         if (wr > yb) yb = wr < zb ? wr : zb;
-        pl->zlo[0] = (float)(d->Sc - zb); pl->zhi[0] = pl->zlo[0] + (float)span;            // picture
-        pl->zlo[1] = (float)(d->Sc + d->ztop * G - span); pl->zhi[1] = (float)(d->Sc + d->ztop * G); // sync, vertical interval
+        pl->zlo[0] = (float)(Sc_ - zb); pl->zhi[0] = pl->zlo[0] + (float)span;            // picture
+        pl->zlo[1] = (float)(Sc_ + d->ztop * G - span); pl->zhi[1] = (float)(Sc_ + d->ztop * G); // sync, vertical interval
         // Steps over three or more native samples can only tell frequencies 7.47 MHz (157 IRE) or less apart, so
         // for them the range is cut down to what can really occur at that place. Picture: 4 IRE above the sync
         // tip's level .. 44 IRE over white; only the extremes of edge overshoot (deeper than 13 IRE below blanking
         // against more than 21 IRE over white) are then still two-valued. Around the sync pulse and in the
         // vertical interval: 56 IRE below blanking .. 58 IRE above the tip, which is always single-valued. (The
         // picture's white end reaches further with ARDSP_OSDWIN, above.)
-        pl->ylo[0] = (float)(d->Sc - yb); pl->yhi[0] = (float)(d->Sc - d->k3_hi * G);
+        pl->ylo[0] = (float)(Sc_ - yb); pl->yhi[0] = (float)(Sc_ - d->k3_hi * G);
         {   // OSD lettering (field report 2026-11-29, ARDSP_OSDFIX, 1 = on, the default; 0 = as before): levels for the
             // two-candidate rule in pass 3b. 20 IRE below blanking, and 80 IRE (white side). Only above a C/N of
             // ARDSP_OSDFIX_CN dB (12; the plan's envelope-ripple estimate): far below it, noise dips taken for strokes
@@ -505,18 +530,18 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
                 osdfix = getenv("ARDSP_OSDFIX") ? atoi(getenv("ARDSP_OSDFIX")) != 0 : 1;
                 rip_max = (float)pow(10.0, -((getenv("ARDSP_OSDFIX_CN") ? atof(getenv("ARDSP_OSDFIX_CN")) : 12.0) + 3.0) / 20.0);
             }
-            pl->osdfix = osdfix && !(d->ripple > rip_max); pl->osd_b20 = (float)(d->Sc - 0.5 * G); pl->osd_w30 = (float)(d->Sc - 3.0 * G);
+            pl->osdfix = osdfix && !(d->ripple > rip_max); pl->osd_b20 = (float)(Sc_ - 0.5 * G); pl->osd_w30 = (float)(Sc_ - 3.0 * G);
         }
-        pl->ylo[1] = (float)(d->Sc - (2.4 - d->yup) * G); pl->yhi[1] = (float)(d->Sc + (1.45 + d->yup) * G);
+        pl->ylo[1] = (float)(Sc_ - (2.4 - d->yup) * G); pl->yhi[1] = (float)(Sc_ + (1.45 + d->yup) * G);
         pl->ylo[2] = pl->f_lo; pl->yhi[2] = pl->f_hi;
         if (osdwin & 1) {   // no zones (one range for all): the same from its top, 1.1 x 40 IRE above the tip
             const double top = d->r_hi * G;
-            if (10.8 - top > d->r_lo * G) pl->f_lo = (float)(d->Sc + top + 0.4 - 11.2);
-            if (P3d - 0.01 - top > d->r_lo * G) pl->ylo[2] = (float)(d->Sc + top + 0.01 - P3d);
+            if (10.8 - top > d->r_lo * G) pl->f_lo = (float)(Sc_ + top + 0.4 - 11.2);
+            if (P3d - 0.01 - top > d->r_lo * G) pl->ylo[2] = (float)(Sc_ + top + 0.01 - P3d);
         }
         if (wr > 0) {       // (and the learned white extent, at most as far as its two-sample range)
-            const double w2 = wr < d->Sc - pl->f_lo ? wr : d->Sc - pl->f_lo;
-            if (d->Sc - w2 < pl->ylo[2]) pl->ylo[2] = (float)(d->Sc - w2);
+            const double w2 = wr < Sc_ - pl->f_lo ? wr : Sc_ - pl->f_lo;
+            if (Sc_ - w2 < pl->ylo[2]) pl->ylo[2] = (float)(Sc_ - w2);
         }
         // Only with a fresh vertical anchor (its pulses were seen in the last ~15 fields): with a stale one the
         // vertical interval would be taken for picture, its pulses cut off by the picture range and never found again.
@@ -539,6 +564,32 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
                 pl->nsz++;
             }
         }
+    }
+    if (rf_pend) {
+        // A receive filter / LO change is on its way (ardsp_set_rxfilter): this frame's samples may be on either side of
+        // it, so every range covers both (each level shifted by rf_dl or not). The two-sample ranges (11.2 MHz) hold the
+        // signal either way; the three-sample ones become two-valued where they overlap, settled by the neighbours.
+        const float lo_ = (float)(rf_dl < 0 ? rf_dl : 0), hi_ = (float)(rf_dl > 0 ? rf_dl : 0);
+        for (int z = 0; z < 3; z++) { pl->ylo[z] += lo_; pl->yhi[z] += hi_; }
+        pl->f_hi += hi_; pl->osdfix = 0;
+    } else if (nar) {
+        // (make rxbench, ntsc-n1 / ntsc-n2 with noise, against the same samples decoded as the wide filter's - the
+        // prototype: lines kept +12 .. +22 points at 5 - 6 dB of C/N, fields locked +16 .. +60 points at 4 - 5 dB; a
+        // band of 5.5 MHz or none was worse in lines kept.)
+        // Narrow receive filter (aa_engine.c): nothing reaches the demodulator from beyond the filter's edges, +-4.35 MHz
+        // from the LO (-3 dB at +-4.3; vt is measured from the LO). Each three-sample range is cut to that band (and
+        // the sync range moved down into it), so that it is single-valued: the plain phase step, no two candidates,
+        // no OSD edge rule (its overshoots are not there: the filter took them).
+        static float bh = -1;
+        if (bh < 0) bh = getenv("ARDSP_NBAND") ? (float)atof(getenv("ARDSP_NBAND")) : 4.75f;   // (the band's half-width for the ranges, MHz)
+        const float P3f = V3_FS_MHZ / 3.0f - 0.01f;
+        for (int z = 0; z < 3 && bh > 0; z++) {                       // (ARDSP_NBAND=0: the ranges as in the wide filter)
+            if (pl->yhi[z] > bh) pl->yhi[z] = bh;
+            if (pl->ylo[z] < -bh) pl->ylo[z] = -bh;
+            if (pl->yhi[z] - pl->ylo[z] > P3f) pl->ylo[z] = pl->yhi[z] - P3f;
+        }
+        static int nosd = -1; if (nosd < 0) nosd = getenv("ARDSP_NOSDFIX") ? atoi(getenv("ARDSP_NOSDFIX")) : 0;   // (1: keep the OSD edge rule)
+        if (!nosd) pl->osdfix = 0;
     }
     // Where in the field did the receiver switch off? Broad pulses: with a dark picture the FM transmitter's carrier
     // (AC-coupled: the picture's mean moves it, here 0.78 MHz between the owner's scene and a covered lens) puts the

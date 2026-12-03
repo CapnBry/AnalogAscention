@@ -88,6 +88,7 @@ enum ui_setting_id {
     UI_SET_WEAK_ASSIST,     /* 0 off, 1 auto (acts below ~15 dB video SNR)                    0 */
     UI_SET_FADE_HOLD,       /* last picture through a fade or a lost lock: 0 off, else ms (250, 500, 1000)  0 */
     UI_SET_RXLOG,           /* reception log: 0 off, 1 with each recording, 2 always          1 */
+    UI_SET_NARROW,          /* narrow receive filter: 0 off, 1 auto (weak signal only), 2 always  0 */
     UI_SET_COUNT
 };
 

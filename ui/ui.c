@@ -66,6 +66,7 @@ static const ui_row_t rows_signal[] = {
     { ROW_HEADER, 0,                "RECEPTION TESTS", NULL },
     { ROW_SET,    UI_SET_DIVERSITY, "Diversity",      "Test: how AUTO picks. FRAME as before, LAST-LINE PROBE decides later, PER LINE every line." },
     { ROW_SET,    UI_SET_WEAK_ASSIST, "Weak signal assist", "Test: AUTO smooths noise and sparkles on a weak signal; a strong picture is unchanged." },
+    { ROW_SET,    UI_SET_NARROW,    "Narrow filter",  "Test: AUTO halves the receive filter on a weak signal (more range, less colour); ALWAYS keeps it narrow." },
     { ROW_SET,    UI_SET_FADE_HOLD, "Fade hold",      "Test: keeps the last picture through a short fade instead of noise or static." },
 };
 

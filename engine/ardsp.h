@@ -49,7 +49,7 @@ typedef struct { int have; uint64_t hi; uint32_t raw_last; double t_next; int mo
 typedef struct { float vt, vv, cu, cv, ps; uint16_t pc, ok; } ardsp_smp_t;   // ok: bit 0 data, bit 1 next to a step filled in across a pause, bit 2 from a stream line of uncertain timing (ARDSP_POSTPAUSE: line timing only, not the picture)
 int ardsp_frame_v3(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, uint32_t endstamp, ardsp_smp_t *out, int cap);
 // The same in two parts, for several demod threads: plan() in frame order (cheap), work() anywhere.
-typedef struct { int nl, m_pre, m_main, dI, dQ, vsmooth, chroma, lev_ok; uint32_t kn; float gk[8], f_lo, f_hi; int32_t a2thr, a2rec; int dbg_m, fill, qa, qb, edgedir; float g; int nsz; float zlo[2], zhi[2], ylo[3], yhi[3], zt0[16], zt1[16]; int32_t Ct, over, bright; float tr0, fstep; int64_t t0; int64_t nxt[256]; int osdfix; float osd_b20, osd_w30; uint32_t *wl; float wt[4]; int lowcn; float amp2; int perline, dIc[2], dQc[2], hold, cr, l5x; uint8_t chl[256]; int rc; uint8_t lbad[256]; int nbad; int palimg; uint8_t ppb[256]; int npb; } ardsp_v3plan_t;   // (lowcn .. l5x: reception options, frame_v3.inc; rc: the frame's read period in cycles, 46 or chain B's; lbad, nbad: ARDSP_LHOLD's stream lines left out; palimg: PAL, the chroma's image taken out; ppb, npb: ARDSP_POSTPAUSE's stream lines kept out of the picture)   // wl, wt: the white-extent statistic (frame_v3.inc)
+typedef struct { int nl, m_pre, m_main, dI, dQ, vsmooth, chroma, lev_ok; uint32_t kn; float gk[8], f_lo, f_hi; int32_t a2thr, a2rec; int dbg_m, fill, qa, qb, edgedir; float g; int nsz; float zlo[2], zhi[2], ylo[3], yhi[3], zt0[16], zt1[16]; int32_t Ct, over, bright; float tr0, fstep; int64_t t0; int64_t nxt[256]; int osdfix; float osd_b20, osd_w30; uint32_t *wl; float wt[4]; int lowcn; float amp2; int perline, dIc[2], dQc[2], hold, cr, l5x; uint8_t chl[256]; int rc; uint8_t lbad[256]; int nbad; int palimg; uint8_t ppb[256]; int npb; int narrow; } ardsp_v3plan_t;   // (lowcn .. l5x: reception options, frame_v3.inc; rc: the frame's read period in cycles, 46 or chain B's; lbad, nbad: ARDSP_LHOLD's stream lines left out; palimg: PAL, the chroma's image taken out; ppb, npb: ARDSP_POSTPAUSE's stream lines kept out of the picture)   // wl, wt: the white-extent statistic (frame_v3.inc)
 typedef struct ardsp_v3scratch ardsp_v3scratch_t;
 ardsp_v3scratch_t *ardsp_v3_scratch_new(void);
 int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, uint32_t endstamp, ardsp_v3plan_t *pl, int cap);
@@ -84,6 +84,9 @@ typedef struct {
     uint64_t held_frames;                     // stream frames held by the fade hold so far
     uint64_t fallbacks;                       // times the line loop fell back from the sync edge to the template
     const char *lost_why;                     // reason of the last lock loss (hlost), "" before the first
+    double amp_ch[2];                         // mean I/Q amplitude per receive chain (A, B), each over its own stream lines
+    int narrow, rf_pending;                   // the narrow-filter picture profile is in use; a filter / LO change is pending
+    uint64_t rf_moves;                        // filter / LO changes taken over so far (ardsp_set_rxfilter)
 } ardsp_stats_t;
 void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st);
 // Sweep mode: number of receiver-off holes seen so far (one per restart of the radio's measurement step); for the
@@ -97,6 +100,19 @@ int ardsp_line_timing(const ardsp_t *d, double *t, double *per, int *field_line,
 // The radio was tuned to another channel: drop the lock and everything learned about the old signal (levels,
 // line and field timing, colour reference) and acquire afresh. May be called from any thread.
 void ardsp_retune(ardsp_t *d);
+// The radio's receive filter or LO was changed without a retune (aa_engine.c: the narrow filter, the LO's AFC). The
+// change reaches the samples at the radio's next measurement-step restart (the sweep hole, in the vertical blanking),
+// which the caller cannot time to the sample: the tracker finds it in the signal itself. lo_shift_mhz: how far the LO
+// moved (new - old, MHz; every level moves by as much: vt = LO - f). narrow: the narrow filter's picture profile from
+// that moment (1) or the normal one (0). The lock, the line and field timing and the colour reference are kept; the
+// levels, the window centres and the sync's references are moved by lo_shift_mhz in the vertical blanking. A shift of
+// 0.6 MHz or more is found on the sync tips of the lines that follow (two lines in a row 0.7 x the shift away from the
+// old level and near the new); a smaller one is taken at field line 19 of the field after the one the call came in
+// (the caller writes the radio right after a sweep hole, see aa_engine.c); without a lock it is taken a field later
+// and acquisition starts afresh. Until then the demodulator's ranges cover both. One change at a time: a call while
+// one is pending replaces it. May be called from any thread.
+void ardsp_set_rxfilter(ardsp_t *d, int narrow, double lo_shift_mhz);
+int  ardsp_rxfilter_pending(const ardsp_t *d);
 // What is shown while there is no lock: 0 = black-and-white snow from the demodulator on a free-running raster
 // (as an analog receiver does), 1 = black, 2 = nothing (the last picture stays).
 void ardsp_set_nosignal(ardsp_t *d, int mode);

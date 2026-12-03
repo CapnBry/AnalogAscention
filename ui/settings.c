@@ -33,6 +33,7 @@ static const ui_choice_t c_divers[]    = { { 0, "FRAME" }, { 1, "LAST-LINE PROBE
 static const ui_choice_t c_offauto[]   = { { 0, "OFF" }, { 1, "AUTO" } };
 static const ui_choice_t c_hold[]      = { { 0, "OFF" }, { 250, "0.25 s" }, { 500, "0.5 s" }, { 1000, "1 s" } };
 static const ui_choice_t c_rxlog[]     = { { 0, "OFF" }, { 1, "WITH DVR" }, { 2, "ALWAYS" } };
+static const ui_choice_t c_narrow[]    = { { 0, "OFF" }, { 1, "AUTO" }, { 2, "ALWAYS" } };
 
 #define CH(arr) arr, (int)(sizeof arr / sizeof arr[0])
 #define NUM(min, max) min, max, NULL, 0
@@ -85,6 +86,8 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_WEAK_ASSIST]     = { "weak_assist",     "Weak signal assist", 0, 0, 0, CH(c_offauto), 1, 0, NULL, 0, 0 },
     [UI_SET_FADE_HOLD]       = { "fade_hold_ms",    "Fade hold",       0, 0, 0, CH(c_hold),     1, 0, NULL, 0, 0 },
     [UI_SET_RXLOG]           = { "reception_log",   "Reception log",   1, 0, 0, CH(c_rxlog),    1, 0, NULL, 0, 0 },
+    /* (new in 0.1.0-beta5; a file without the key gets the default: no new settings version needed) */
+    [UI_SET_NARROW]          = { "narrow_filter",   "Narrow filter",   0, 0, 0, CH(c_narrow),   1, 0, NULL, 0, 0 },
     [UI_SET_WHITE_LEVEL]     = { "white_level_ire", "White level",     100,  NUM(50, 150),         0, 0, " IRE", 0, 1, STEP(1), BIG(10) },
     [UI_SET_COLOUR_TEMP]     = { "colour_temp",     "Colour temp",     0,    NUM(-50, 50),         0, 0, NULL, 1, 1, STEP(1), BIG(10) },
     [UI_SET_TINT]            = { "tint",            "Tint",            0,    NUM(-50, 50),         0, 0, NULL, 1, 1, STEP(1), BIG(10) },

@@ -66,6 +66,9 @@ void aa_request_stop(void);               /* from a signal handler: makes aa_run
 int  aa_tune(int khz);
 int  aa_tuned_khz(void);
 void aa_set_lo_offset(int khz);
+/* Narrow receive filter (SIGNAL > RECEPTION TESTS): 0 off, 1 AUTO (narrow on a weak signal only), 2 ALWAYS. Taken at
+ * the next gain-thread tick, glitch-free (the demodulator moves its levels with the LO; no lost line). */
+void aa_set_narrow(int mode);
 void aa_set_gain(int gain);               /* -1 = automatic */
 /* Receive chain: 0 = automatic (antenna diversity, the default), 1 = hold antenna A, 2 = hold antenna B. Takes
  * effect within 0.2 s without interrupting the stream, on a radio image that supports it (aa_can_force_antenna();
@@ -124,6 +127,8 @@ typedef struct {
     int weak_active;          /* the weak-signal assist is acting now */
     uint64_t held_frames;     /* stream frames the fade hold has held so far */
     double lines_b_pct;       /* share of stream lines from antenna B since the start */
+    int narrow;               /* the narrow receive filter is in use */
+    int afc_khz;              /* LO correction of the AFC (kHz) */
 } aa_status_t;
 void aa_get_status(aa_status_t *st);
 

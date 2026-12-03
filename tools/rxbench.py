@@ -21,11 +21,13 @@ step; the scores count from there. acq is a second run per seed with the noise f
 Options
   --cn LIST         C/N steps in dB (default 20,16,14,12,10,9,8,7,6,5,4,3,2,1,0)
   --seeds N         noise seeds per recording and step (default 3)
-  --recs LIST       recordings: names below or paths of raw recordings (default all four)
+  --recs LIST       recordings: names below or paths of raw recordings (default the four of the wide filter; ntsc-n1,
+                    ntsc-n2: the narrow filter's, decoded with its profile)
   --dev X           FM deviation scale (1 = as recorded; 0.63: the owner's 1.9 MHz / 40 IRE VTX made BetaFPV-like, 1.19)
   --variant SPEC    NAME or NAME:VAR=VALUE[,VAR=VALUE...] (receiver environment, e.g. weak:RX_WEAK=1); repeatable, each
                     gets its table, and from the second on a difference table against the first. Default: base (none).
   --no-cold         skip the acquisition runs
+  --self-ref        score each variant against its own clean decode (default: the defaults' clean decode)
   --by-std          also print the tables per standard
   -j N              parallel runs (default: CPUs)
   --sessions DIR    where the recordings are (default ../sessions next to the repository)
@@ -46,6 +48,15 @@ RECS = {
     'pal-f':   ('2026-12-02/chainb-hw/out/X1/rf.bin', 'PAL', 'FRAME diversity'),
     'pal-pl':  ('2026-12-02/chainb-hw/out/X1/rp.bin', 'PAL', 'PER LINE diversity'),
 }
+DEFAULT_RECS = list(RECS)
+# Narrow receive filter (BB+0x9f8[10:8] = 3, LO 1 MHz below the channel; box 2026-12-03, strong signal, PER LINE): not in
+# the default set. Each run, and its reference, gets the narrow profile (ARDSP_NARROW=1) unless the variant says
+# otherwise (ARDSP_NARROW=0: the narrow prototype's picture, the wide profile on narrow samples).
+RECS.update({
+    'ntsc-n1': ('2026-12-03/narrow/rec/s_narrow_1.bin', 'NTSC', 'narrow filter, PER LINE'),
+    'ntsc-n2': ('2026-12-03/narrow/rec/s_narrow_2.bin', 'NTSC', 'narrow filter, PER LINE'),
+})
+REC_ENV = {'ntsc-n1': {'ARDSP_NARROW': '1'}, 'ntsc-n2': {'ARDSP_NARROW': '1'}}
 CN_DEFAULT = [20, 16, 14, 12, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
 
 
@@ -66,8 +77,8 @@ def run(args, env):
 
 
 def main(argv):
-    o = {'cn': CN_DEFAULT, 'seeds': 3, 'recs': list(RECS), 'dev': 1.0, 'variants': [], 'cold': True, 'bystd': False,
-         'jobs': os.cpu_count() or 4, 'sessions': os.path.join(os.path.dirname(ROOT), 'sessions'), 'csv': None}
+    o = {'cn': CN_DEFAULT, 'seeds': 3, 'recs': list(DEFAULT_RECS), 'dev': 1.0, 'variants': [], 'cold': True, 'bystd': False,
+         'selfref': False, 'jobs': os.cpu_count() or 4, 'sessions': os.path.join(os.path.dirname(ROOT), 'sessions'), 'csv': None}
     i = 0
     while i < len(argv):
         a = argv[i]; v = argv[i + 1] if i + 1 < len(argv) else None
@@ -77,6 +88,7 @@ def main(argv):
         elif a == '--dev': o['dev'] = float(v); i += 1
         elif a == '--variant': o['variants'].append(v); i += 1
         elif a == '--no-cold': o['cold'] = False
+        elif a == '--self-ref': o['selfref'] = True
         elif a == '--by-std': o['bystd'] = True
         elif a == '-j': o['jobs'] = int(v); i += 1
         elif a == '--sessions': o['sessions'] = v; i += 1
@@ -107,17 +119,21 @@ def main(argv):
             return (name, out, std)
         with concurrent.futures.ThreadPoolExecutor(o['jobs']) as ex: recs = list(ex.map(mkdev, recs))
     # references: the clean decode with the defaults, made by this build
-    def mkref(rec):
-        ref = os.path.join(WORK, rec[0] + ('_dev%.3f' % o['dev'] if o['dev'] != 1.0 else '') + '.ref')
-        run(['ref', rec[1], ref], clean_env()); return ref
-    with concurrent.futures.ThreadPoolExecutor(o['jobs']) as ex: refs = dict(zip([r[0] for r in recs], ex.map(mkref, recs)))
+    # (--self-ref: each variant's own clean decode, so that a variant that changes the picture is scored on its noise)
+    def mkref(key):
+        vi, rec = key
+        ref = os.path.join(WORK, rec[0] + ('_dev%.3f' % o['dev'] if o['dev'] != 1.0 else '') + ('_v%d' % vi if vi >= 0 else '') + '.ref')
+        env = dict(REC_ENV.get(rec[0], {}), **(variants[vi][1] if vi >= 0 else {}))
+        run(['ref', rec[1], ref], clean_env(env)); return ref
+    keys = [(vi if o['selfref'] else -1, r) for vi in (range(len(variants)) if o['selfref'] else [-1]) for r in recs]
+    with concurrent.futures.ThreadPoolExecutor(o['jobs']) as ex: refs = dict(zip([(k[0], k[1][0]) for k in keys], ex.map(mkref, keys)))
     jobs = []
     for vi, (vn, venv) in enumerate(variants):
         for name, path, std in recs:
             for cn in o['cn']:
                 for s in range(1, o['seeds'] + 1):
                     for mode in (['run', 'cold'] if o['cold'] else ['run']):
-                        jobs.append((vi, name, std, cn, s, mode, [mode, path, refs[name], '%g' % cn, str(s)], clean_env(venv)))
+                        jobs.append((vi, name, std, cn, s, mode, [mode, path, refs[(vi if o['selfref'] else -1, name)], '%g' % cn, str(s)], clean_env(dict(REC_ENV.get(name, {}), **venv))))
     res = []
     with concurrent.futures.ThreadPoolExecutor(o['jobs']) as ex:
         for j, line in zip(jobs, ex.map(lambda j: run(j[6], j[7]), jobs)):

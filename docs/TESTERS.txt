@@ -33,7 +33,8 @@ In live view press OK, choose MENU, then LEFT / RIGHT for the tabs, UP / DOWN fo
 "SIGNAL > RECEPTION TESTS > Diversity" means: tab SIGNAL, section RECEPTION TESTS, row Diversity.
 
 BACK TO NORMAL
-SIGNAL > RECEPTION TESTS: Diversity FRAME, Weak signal assist OFF, Fade hold OFF. PICTURE > Reset picture.
+SIGNAL > RECEPTION TESTS: Diversity FRAME, Weak signal assist OFF, Narrow filter OFF, Fade hold OFF.
+PICTURE > Reset picture.
 
 
 TEST SESSIONS
@@ -46,7 +47,7 @@ up, turn, come back. Then once behind an obstacle (a tree line, a building) and 
 same antennas.
 
 S1  Baseline
-    Set: SIGNAL > RECEPTION TESTS > Diversity FRAME, Weak signal assist OFF, Fade hold OFF.
+    Set: SIGNAL > RECEPTION TESTS > Diversity FRAME, Weak signal assist OFF, Narrow filter OFF, Fade hold OFF.
     Fly: the route.
     Note: where the picture starts to break up, and where it is lost.
 
@@ -72,6 +73,13 @@ S5  Hold the picture through drop-outs
     Fly: the same route, with the obstacle part.
     Watch for: in a short drop-out the last picture stays on screen, frozen, instead of static. Tell us whether that
     helps you or bothers you, and whether 0.5 s feels too long or too short.
+
+S5b Narrow filter
+    Set: Diversity PER LINE, Weak signal assist AUTO, Narrow filter AUTO, Fade hold OFF.
+    Fly: the same route, and spend some time at the edge of range.
+    Watch for: at the edge the receiver halves its filter: the picture should hold further (about 3 dB, a third
+    more distance) but with less colour and softer lettering. The change itself should not show (no jump, no lost
+    line). A strong picture should look exactly as before. Narrow filter ALWAYS is for comparing on the bench only.
 
 S6  Picture and colour (on the bench, no flying)
     Point the camera at something colourful with the flight controller's OSD on screen. Compare, one at a time:
@@ -100,5 +108,6 @@ Per session (S1 .. S6)
   S3: range better / same / worse than S1: | worst moment: | anything odd:
   S4: weak picture better / same / worse than S2: | worst moment: | anything odd:
   S5: the frozen picture in drop-outs helps / bothers / no difference: | worst moment: | anything odd:
+  S5b: range better / same / worse than S4: | colour at the edge: | did you see the switch (when): | anything odd:
   S6: Level colour fix ON or OFF looks better: | Goggle look: | Field display you prefer:
 Files attached (recording + .csv per session, Diagnostic capture .zip files):

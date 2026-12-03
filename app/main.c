@@ -926,6 +926,7 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_DIVERSITY:  aa_set_diversity(v); break;                    // (reception tests: research/reception)
         case UI_SET_WEAK_ASSIST: aa_set_weak_assist(v); break;
         case UI_SET_FADE_HOLD:  aa_set_fade_hold(v); break;
+        case UI_SET_NARROW:     aa_set_narrow(v); break;
         case UI_SET_RXLOG:      rxlog_mode = v; break;                         // (rxlog_poll starts and stops it)
         default: break;                               // start-up is the mode switch's; DVR quality is read at REC; the rest is the UI's own
     }
@@ -1121,11 +1122,12 @@ static void cmd_if_asked(void) {
     else if (!strncmp(ln, "display", 7)) display_report("app: display");
     else if (sscanf(ln, "aspect %d", &a) == 1) { drmout_aspect(&out, a); fprintf(stderr, "app: aspect %d\n", a); }
     else if (sscanf(ln, "antenna %d", &a) == 1) { aa_set_antenna(a); fprintf(stderr, "app: antenna %d (radio can hold one: %d)\n", a, aa_can_force_antenna()); }
-    // (reception tests: "diversity N" 0 frame / 1 last-line probe / 2 per line, "weak N", "hold MS", "rxlog N" 0 off / 1 with
-    // recordings / 2 always; the menu not told)
+    // (reception tests: "diversity N" 0 frame / 1 last-line probe / 2 per line, "weak N", "hold MS", "narrow N" 0 off / 1 auto /
+    // 2 always, "rxlog N" 0 off / 1 with recordings / 2 always; the menu not told)
     else if (sscanf(ln, "diversity %d", &a) == 1) { aa_set_diversity(a); fprintf(stderr, "app: diversity %d (radio can: %d)\n", a, aa_can_diversity_scheme()); }
     else if (sscanf(ln, "weak %d", &a) == 1) { aa_set_weak_assist(a); fprintf(stderr, "app: weak signal assist %d\n", a); }
     else if (sscanf(ln, "hold %d", &a) == 1) { aa_set_fade_hold(a); fprintf(stderr, "app: fade hold %d ms\n", a); }
+    else if (sscanf(ln, "narrow %d", &a) == 1) { aa_set_narrow(a); fprintf(stderr, "app: narrow filter %d\n", a); }
     else if (sscanf(ln, "rxlog %d", &a) == 1) { rxlog_mode = a; fprintf(stderr, "app: reception log mode %d\n", a); }
     // (picture test: "fields N" the Field display for the run, 0 STEADY OSD, 1 STEADY PICTURE, 2 STEADY, -1 the menu's
     // again; the menu not told. The hook file "bob" still wins: STEADY PICTURE while it is there)

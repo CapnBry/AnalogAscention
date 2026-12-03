@@ -1457,20 +1457,28 @@ static void test_followups(void)
     ui_free(ui);
 
     /* RECEPTION TESTS: Diversity only with a radio image that can switch per line (st.can_diversity); keys, defaults,
-       Fade hold's values in ms, Reception log in the DVR tab before Recording mark */
+       Fade hold's values in ms, Narrow filter between Weak signal assist and Fade hold, Reception log in the DVR tab
+       before Recording mark */
     {
-        int has_div = 0, has_weak = 0, has_hold = 0, log_before_mark = 0;
+        int has_div = 0, has_weak = 0, has_hold = 0, log_before_mark = 0, narrow_at = -1, weak_at = -1, hold_at = -1;
         for (int i = 0; i < ui_tabs[2].nrows; i++) {
             has_div |= ui_tabs[2].rows[i].id == UI_SET_DIVERSITY && ui_tabs[2].rows[i].kind == ROW_SET;
             has_weak |= ui_tabs[2].rows[i].id == UI_SET_WEAK_ASSIST && ui_tabs[2].rows[i].kind == ROW_SET;
             has_hold |= ui_tabs[2].rows[i].id == UI_SET_FADE_HOLD && ui_tabs[2].rows[i].kind == ROW_SET;
+            if (ui_tabs[2].rows[i].kind == ROW_SET) {
+                if (ui_tabs[2].rows[i].id == UI_SET_NARROW) narrow_at = i;
+                if (ui_tabs[2].rows[i].id == UI_SET_WEAK_ASSIST) weak_at = i;
+                if (ui_tabs[2].rows[i].id == UI_SET_FADE_HOLD) hold_at = i;
+            }
         }
+        CHECK(weak_at >= 0 && narrow_at > weak_at && hold_at > narrow_at, "Narrow filter row between Weak signal assist and Fade hold");
         for (int i = 0; i + 1 < ui_tabs[3].nrows; i++)
             log_before_mark |= ui_tabs[3].rows[i].id == UI_SET_RXLOG && ui_tabs[3].rows[i + 1].id == UI_SET_REC_MARK;
         CHECK(has_div && has_weak && has_hold && log_before_mark, "reception test rows in SIGNAL, Reception log before Recording mark in DVR");
         ui = fresh(NULL);
-        CHECK(ui_get(ui, UI_SET_DIVERSITY) == 2 && ui_get(ui, UI_SET_WEAK_ASSIST) == 0 && ui_get(ui, UI_SET_FADE_HOLD) == 0 && ui_get(ui, UI_SET_RXLOG) == 1,
-              "reception tests default: PER LINE, assist OFF, hold OFF, log WITH DVR");
+        CHECK(ui_get(ui, UI_SET_DIVERSITY) == 2 && ui_get(ui, UI_SET_WEAK_ASSIST) == 0 && ui_get(ui, UI_SET_FADE_HOLD) == 0 && ui_get(ui, UI_SET_RXLOG) == 1 &&
+              ui_get(ui, UI_SET_NARROW) == 0, "reception tests default: PER LINE, assist OFF, hold OFF, log WITH DVR, narrow filter OFF");
+        CHECK(!strcmp(ui_setting_key(UI_SET_NARROW), "narrow_filter"), "narrow filter key");
         CHECK(!strcmp(ui_setting_key(UI_SET_DIVERSITY), "diversity") && !strcmp(ui_setting_key(UI_SET_WEAK_ASSIST), "weak_assist") &&
               !strcmp(ui_setting_key(UI_SET_FADE_HOLD), "fade_hold_ms") && !strcmp(ui_setting_key(UI_SET_RXLOG), "reception_log"), "reception test keys");
         const ui_row_t dv = { ROW_SET, UI_SET_DIVERSITY, "Diversity", NULL };

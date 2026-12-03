@@ -359,6 +359,10 @@ static void record_if_asked(void) {
 // Manual: -g HINT, the menu, or (debug hook "gain") a file /tmp/analogascention-gain holding HINT (0..127); -1 or no
 // file = automatic.
 #define AGC_HINT0 0x3c                       // (where every run's automatic gain starts)
+// (narrow receive filter, LO AFC, stalled-step guard: see "narrow receive filter" below; called by the gain thread)
+static void rx_tick(const ardsp_stats_t *st);
+static void rx_gain_set(int hint, double amp);
+static int scanning(void);                           // (a channel search is running: defined with it)
 static int fixed_gain = -1, agc_hint = AGC_HINT0;
 static void *agc(void *arg) {
     (void)arg; pin(3);
@@ -371,8 +375,14 @@ static void *agc(void *arg) {
         FILE *gf = NULL;
         if (debug_hooks) { request_if_asked(); record_if_asked(); gf = fopen(AA_HOOK "gain", "r"); }
         if (gf) { char ln[64]; if (fgets(ln, sizeof ln, gf)) { long g = strtol(ln, NULL, 0); if (g >= 0 && g <= 127) manual = (int)g; } fclose(gf); }
-        if (manual >= 0) { if (manual != cur_gain) set_gain(manual, 1); agc_hint = manual; hi_n = lo_n = 0; continue; }
+        if (manual >= 0) {
+            if (manual != cur_gain) set_gain(manual, 1);
+            agc_hint = manual; hi_n = lo_n = 0;
+            if (sweep_ok && !scanning()) { ardsp_stats_t st; ardsp_stats(dsp, &st); rx_tick(&st); }   // (filter, AFC: with a set gain too)
+            continue;
+        }
         ardsp_stats_t st; ardsp_stats(dsp, &st);
+        if (sweep_ok) rx_tick(&st);
         if (sweep_ok) {
             // Sweep mode: the receiver has no gain control of its own any more (the amplitude follows the received
             // level: 7 .. 64 while somebody walks about the room), and a change costs nothing: it is written without
@@ -388,8 +398,9 @@ static void *agc(void *arg) {
             if (hi_n >= 2 && st.clip_pct > 10 && step > -10) step = -10;
             if (step > 14) step = 14;
             if (step < -16) step = -16;
-            int nh = agc_hint + step; if (nh < 0) nh = 0; if (nh > 127) nh = 127;
-            if (nh != cur_gain) { set_gain(nh, 0); agc_hint = nh; }
+            // (hint 97 and above all give the same gain word, 0: the loop would only wind up there; deep dive A1)
+            int nh = agc_hint + step; if (nh < 0) nh = 0; if (nh > 97) nh = 97;
+            if (nh != cur_gain) { set_gain(nh, 0); agc_hint = nh; rx_gain_set(nh, st.amp); }
             hi_n = lo_n = 0;
             usleep(150000);
             continue;
@@ -586,15 +597,205 @@ static void *sweepctl(void *arg) {
 // the new frequency. The LO sits 3 MHz below the channel (the receiver has a notch at its LO; the sync tip then lies
 // about 1 MHz above it).
 static volatile int cur_khz = 5740000; static int lo_off_khz = -3000;
+// ---- narrow receive filter, LO AFC, stalled-step guard ----------------------------------------------------------
+// Narrow filter (deep dive 2026-12-03, research/firmware_re/DEEPDIVE.txt E). The measurement step takes its channel
+// filter from BB+0x9f8[10:8]: 4 = 20 MHz (+-8.7 MHz, the default), 3 = +-4.3 MHz, 2 = +-2.2 MHz. Code 3 lets through
+// 2.1 - 2.9 dB less noise: in pit mode at 3 m a locked picture where code 4 gives snow; but it cuts the FM sidebands
+// (colour, lettering edges), so it is for weak signals. The signal has to sit in the middle of the narrow filter: the
+// LO goes from 3 MHz to 1 MHz below the channel (sync tip ~2.7 MHz below the LO instead of 0.7, peak white ~3.9 above).
+// Filter code and synthesizer word go out in one no-reply POKE, right after a sweep hole, and the radio takes both at
+// its next one (the vertical blanking); the demodulator moves its levels by the 2 MHz at that moment instead of
+// learning them afresh (ardsp_set_rxfilter): no lost line. Its picture profile changes at the same moment.
+// narrow_want (menu SIGNAL > RECEPTION TESTS > Narrow filter, aa_set_narrow): 0 off, 1 AUTO, 2 ALWAYS. AUTO: narrow
+// while the level says C/N (in 20 MHz) < narrow_dn_db for 0.3 s, wide again above narrow_up_db for 1 s, 2 s between
+// changes. The level: each chain's amplitude against that chain's own noise at the gain in use (rx_cn); the noise
+// reference (amplitude at hint 85, 1.05 dB per count) is measured by the receiver itself whenever there is no carrier
+// (rx_nref_tick), starting from the VRX Pro's (chain A 29, chain B 33).
+static volatile int narrow_want;                     // the menu's choice (kept across runs, as the other reception options)
+static int narrow_env = -1;                          // AA_NARROW (test switch; the prototype's numbers: 1 always, 2 adaptive)
+static int rx_narrow, narrow_code = 3, narrow_lo_khz = -1000, wide_code = 4;
+static double narrow_dn_db = 9.0, narrow_up_db = 13.0, narrow_cn = 99;
+static double nref[2] = {29.0, 33.0}; static int nref_n[2];   // noise amplitude at hint 85, per chain; calibration ticks
+static int narrow_switches, afc_moves, g1_kicks;
+// LO AFC (deep dive B3): the demodulator's frequency axis is the LO's (vt = LO - f) and the receiver has a notch at the
+// LO. The sync tip belongs afc_tip MHz above it (wide 0.65, where the 3 MHz offset puts the owner's VTX; narrow 2.65,
+// the narrow filter's centre); a dark picture moves the VTX's carrier by ~0.8 MHz and the tips onto the notch. The
+// tracked sync tip (ardsp_stats_t.sync_mhz) steers the LO, slowly (0.5 s), with a +-50 kHz dead band, at most 300 kHz a
+// move, +-1.5 MHz in all; each move is a level shift for the demodulator too (no visible step). AA_AFC=0: off.
+static int afc_on = 1, afc_khz; static double afc_err, afc_wide = 0.65, afc_narrow = 2.65;
+static int rx_lo_off(void) { return lo_off_khz + (rx_narrow ? narrow_lo_khz + 3000 : 0) + afc_khz; }
+static int rx_tune_code(int khz) {
+    if (khz < 4900000 || khz > 6100000 || !dsp) return -1;            // (!dsp: not running, no radio to tell)
+    const uint64_t n = (uint64_t)(khz + rx_lo_off()) * 16777216ull / 20000ull;
+    const uint32_t ip = (uint32_t)(n >> 24), fr = (uint32_t)(n & 0xffffffu), ctrl = (ip >> 8) & 1;
+    const uint32_t t[9] = {0x908, ctrl << 16 | (ip & 255u) << 24, 0xffff0000u,
+                           0x90c, ((fr >> 16) & 255u) | ((fr >> 8) & 255u) << 8 | (fr & 255u) << 16, 0x00ffffffu,
+                           0x9f8, (uint32_t)(rx_narrow ? narrow_code : wide_code) << 8, 0x700u};
+    // (the filter code only in sweep mode with a choice: as before otherwise, two words)
+    return poke(2, sweep_ok && (narrow_want || narrow_env > 0 || rx_narrow || wide_code != 4) ? 3 : 2, t, NULL);
+}
+// Wait (up to 40 ms) for the next sweep hole the demodulator reports, so that a change written now is taken at the
+// hole after it, a field later (ardsp_set_rxfilter counts on that); without holes seen (a weak signal hides them) at once.
+static int hole_seen_n; static double hole_seen_t;                  // (the last hole count and when it changed: rx_tick)
+static int holes_now(void) { float fl; int v, pal; double pos; return ardsp_hole(dsp, &fl, &v, &pal, &pos); }
+static void rx_after_hole(void) {
+    const int c = holes_now();
+    if (c != hole_seen_n) { hole_seen_n = c; hole_seen_t = now_s(); }
+    if (c == 0 || now_s() - hole_seen_t > 0.1) return;                // (none in the last 0.1 s: they are not seen)
+    for (int i = 0; i < 40 && running; i++) { usleep(1000); if (holes_now() != c) break; }
+    hole_seen_n = holes_now(); hole_seen_t = now_s();
+}
+static int told_narrow;                                               // (the profile the demodulator was last told)
+// filter (narrow) and LO (AFC offset) at once; the demodulator is told how far its levels move
+static void rx_move(int narrow, int afc) {
+    if (!sweep_ok || !dsp || (narrow == rx_narrow && afc == afc_khz)) return;
+    const int old = rx_lo_off();
+    rx_after_hole();
+    if (narrow != rx_narrow) narrow_switches++; else afc_moves++;
+    rx_narrow = narrow; afc_khz = afc;
+    ardsp_set_rxfilter(dsp, narrow, (rx_lo_off() - old) / 1000.0);   // (vt = LO - f: the levels move with the LO)
+    told_narrow = narrow;
+    rx_tune_code(cur_khz);
+}
+static void rx_set_narrow(int on) {
+    if (!sweep_ok || on == rx_narrow) return;
+    // (the AFC offset is kept: it is the transmitter's offset, the same in both filters)
+    rx_move(on, afc_khz);
+    fprintf(stderr, "aa: receive filter %s (level says C/N %.1f dB in 20 MHz)\n", on ? "NARROW (code 3)" : "wide (code 4)", narrow_cn);
+}
+// C/N (dB, in the wide filter's 20 MHz) from the level: chain c's amplitude against its noise at hint h
+static double rx_cn_chain(double amp, int c, int h) {
+    if (h > 97) h = 97;
+    const double an = nref[c] * (rx_narrow ? 0.75 : 1.0) * pow(10.0, 1.05 * (h - 85) / 20.0);
+    const double r2 = 0.8 * (amp / an) * (amp / an) - 1.0;
+    return (r2 > 0.05 ? 10.0 * log10(r2) : -13.0) - (rx_narrow ? 2.5 : 0.0);
+}
+static uint64_t rxc_lines, rxc_linesb; static double rxc_share_b = 0.5;
+static double rx_cn(const ardsp_stats_t *st) {
+    {   // which chains the stream lines come from (diversity, or an antenna held): a chain without lines has no level
+        const uint64_t l = r_lines - rxc_lines, lb = r_linesb - rxc_linesb;
+        if (l > 2000) { rxc_share_b = (double)lb / (double)l; rxc_lines = r_lines; rxc_linesb = r_linesb; }
+    }
+    double cn = -99;
+    for (int c = 0; c < 2; c++) {
+        const double share = c ? rxc_share_b : 1.0 - rxc_share_b;
+        if (share < 0.05 || st->amp_ch[c] < 1) continue;
+        const double x = rx_cn_chain(st->amp_ch[c], c, cur_gain);
+        if (x > cn) cn = x;
+    }
+    if (cn < -90) cn = rx_cn_chain(st->amp, 0, cur_gain);
+    if (st->clip_pct > 1) cn = 40;
+    return cn;
+}
+// Noise reference, measured: no picture for 1 s, the envelope says noise (ripple C/N estimate at its floor, ~7 dB), the
+// gain automatic and not clipping: each chain's amplitude, taken back to hint 85. The ripple estimate cannot tell noise
+// from a carrier a few dB above it, and a carrier only adds: the reference follows the measurement down at once and up
+// only slowly (the lowest level seen wins), within 0.7 .. 1.4 x the VRX Pro's numbers (+-3 dB). AA_NREF_CAL=0: fixed.
+static int nref_cal = 1;
+static void rx_nref_tick(const ardsp_stats_t *st, double nopic_s) {
+    if (!nref_cal || nopic_s < 1.0 || st->cn_db > 8.5 || st->clip_pct > 0.2 || cur_gain < 60 || cur_gain > 97 || scanning()) return;
+    static const double def[2] = {29.0, 33.0};
+    for (int c = 0; c < 2; c++) {
+        const double share = c ? rxc_share_b : 1.0 - rxc_share_b;
+        if (share < 0.2 || st->amp_ch[c] < 2) continue;
+        double m = st->amp_ch[c] / (rx_narrow ? 0.75 : 1.0) / pow(10.0, 1.05 * (cur_gain - 85) / 20.0);
+        if (m < 0.7 * def[c] || m > 1.4 * def[c]) continue;
+        nref[c] += (m < nref[c] ? 0.2 : 0.005) * (m - nref[c]); nref_n[c]++;
+        if (nref_n[c] == 20 || nref_n[c] % 2000 == 0) fprintf(stderr, "aa: noise reference chain %c: %.1f at hint 85 (measured)\n", 'A' + c, nref[c]);
+    }
+}
+// Stalled measurement step (deep dive G1): the step stopped restarting; the stream runs on without its holes, but the
+// gain and the synthesizer words are only taken at a restart, so gain and tuning are frozen. Two signs: no hole for a
+// second while the signal is strong enough to show them, or a gain change of 4+ counts that did not move the amplitude
+// by half as much within 0.3 s. Either is checked once against the live gain word (PEEK BB+0x014, chain A's byte:
+// 255 - h, 217 - h, 105 - h or 0 for hint h; deep dive A1); if it is not the hint's, one POKE with the radio's engines
+// held restarts the step. At most every 3 s. AA_G1GUARD=0: off.
+static int g1_on = 1; static int g1_hint = -1, g1_ticks; static double g1_amp0, g1_db, g1_last, g1_quiet;
+static void rx_gain_set(int hint, double amp) {
+    const int d = hint - g1_hint;
+    if (g1_hint >= 0 && abs(d) >= 4) { g1_amp0 = amp; g1_db = 1.05 * d; g1_ticks = 6; }
+    g1_hint = hint;
+}
+static int peek_word(uint32_t off, uint32_t *v) {
+    uint8_t in[8], o[64]; uint32_t got = 0; const uint32_t a = 0x0a110000u + off, n = 1;
+    memcpy(in, &a, 4); memcpy(in + 4, &n, 4);
+    pthread_mutex_lock(&req_mu);
+    int r = arlink_request(0x0c5a0040, in, 8, o, sizeof o, &got, 2000);
+    pthread_mutex_unlock(&req_mu);
+    if (r || got < 4) return -1;
+    *v = le32(o); return 0;
+}
+static int gain_word(int h) { return h <= 26 ? 255 - h : h <= 42 ? 217 - h : h <= 96 ? 105 - h : 0; }
+static void g1_check(const char *why) {
+    if (!g1_on || now_s() - g1_last < 3.0 || cur_gain < 0) return;
+    g1_last = now_s();
+    uint32_t w = 0;
+    if (peek_word(0x014, &w)) { fprintf(stderr, "aa: step check (%s): gain word not readable\n", why); return; }
+    const int want = gain_word(cur_gain), got = (int)(w & 0xff);
+    if (abs(got - want) <= 1) { g1_quiet = now_s() + 30.0; return; }  // (the step runs: the sign was the signal's; the read
+                                                                      // costs the stream 3 lines: not again for 30 s)
+    const uint32_t t[3] = {0x9f8, (uint32_t)cur_gain << 24, 0xff000000u}; uint32_t back[1] = {0};
+    const int r = poke(1, 1, t, back);                                // (flags 1: the radio's engines held: the step restarts)
+    g1_kicks++;
+    fprintf(stderr, "aa: measurement step stalled (%s; gain word 0x%02x, hint %d wants 0x%02x): restarted -> %d\n", why, got, cur_gain, want, r);
+}
+static void rx_tick(const ardsp_stats_t *st) {
+    static double t_pic, t_nopic; static int dn_n, up_n, hold_n, afc_n, afc_hold;
+    const double now = now_s();
+    const int pic = st->solid && st->lev_ok;
+    if (pic) t_pic = now; else if (t_pic >= t_nopic && !pic) t_nopic = now;
+    if (cur_gain < 0) return;
+    const double cn = rx_cn(st);
+    narrow_cn += 0.3 * (cn - narrow_cn);
+    rx_nref_tick(st, pic ? 0.0 : now - t_nopic);
+    // stalled-step guard
+    if (g1_ticks > 0 && --g1_ticks == 0) {
+        const double moved = st->amp > 0.5 && g1_amp0 > 0.5 ? 20.0 * log10(st->amp / g1_amp0) : 0;
+        if (fabs(moved) < 0.5 * fabs(g1_db) && st->clip_pct < 1) g1_check("gain change without effect");
+    }
+    {
+        const int c = holes_now();
+        if (c != hole_seen_n) { hole_seen_n = c; hole_seen_t = now; }
+        else if (c > 0 && now - hole_seen_t > 1.0 && pic && narrow_cn > 20 && now > g1_quiet) { g1_check("no sweep hole for a second"); hole_seen_t = now; }
+    }
+    if (scanning() || ardsp_rxfilter_pending(dsp)) return;           // (one change at a time; the search tunes wide)
+    // narrow filter
+    const int mode = narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
+    if (mode == 0 && rx_narrow) { rx_set_narrow(0); hold_n = 20; return; }
+    if (mode == 2 && !rx_narrow) { rx_set_narrow(1); hold_n = 20; return; }
+    if (mode == 1) {
+        if (hold_n > 0) { hold_n--; dn_n = up_n = 0; }                  // (after a change: the gain control settles first)
+        else {
+            dn_n = !rx_narrow && narrow_cn < narrow_dn_db ? dn_n + 1 : 0;
+            up_n = rx_narrow && narrow_cn > narrow_up_db ? up_n + 1 : 0;
+            if (dn_n >= 6) { rx_set_narrow(1); hold_n = 40; return; }      // 0.3 s below: narrow
+            if (up_n >= 20) { rx_set_narrow(0); hold_n = 40; return; }     // 1 s above: wide again
+        }
+    } else hold_n = 0;
+    // AFC on the tracked sync tip
+    if (!afc_on || !pic || !st->lev_ok) { afc_n = 0; afc_err = 0; return; }
+    const double e = st->sync_mhz - (rx_narrow ? afc_narrow : afc_wide);
+    afc_err += 0.1 * (e - afc_err);
+    if (afc_hold > 0) { afc_hold--; return; }
+    afc_n = fabs(afc_err) > 0.05 ? afc_n + 1 : 0;
+    if (afc_n >= 10) {                                                // 0.5 s outside the dead band
+        int k = (int)lrint(-afc_err * 1000.0);                        // (vt = LO - f: the LO moves by -error)
+        k = k > 300 ? 300 : k < -300 ? -300 : k;
+        int na = afc_khz + k; na = na > 1500 ? 1500 : na < -1500 ? -1500 : na;
+        if (na != afc_khz) {
+            if (cfg.verbose) fprintf(stderr, "aa: AFC: sync tip %.2f MHz from the LO, LO %+d kHz (now %+d)\n", st->sync_mhz, na - afc_khz, na);
+            rx_move(rx_narrow, na);
+        }
+        afc_n = 0; afc_err = 0; afc_hold = 10;
+    }
+}
 static int rx_tune(int khz) {
     if (khz < 4900000 || khz > 6100000 || !dsp) return -1;            // (!dsp: not running, no radio to tell)
-    const uint64_t n = (uint64_t)(khz + lo_off_khz) * 16777216ull / 20000ull;
-    const uint32_t ip = (uint32_t)(n >> 24), fr = (uint32_t)(n & 0xffffffu), ctrl = (ip >> 8) & 1;
-    const uint32_t t[6] = {0x908, ctrl << 16 | (ip & 255u) << 24, 0xffff0000u,
-                           0x90c, ((fr >> 16) & 255u) | ((fr >> 8) & 255u) << 8 | (fr & 255u) << 16, 0x00ffffffu};
-    const int r = poke(2, 2, t, NULL);
+    afc_khz = 0;                                                      // (another transmitter, maybe: its own offset)
     cur_khz = khz;
+    const int r = rx_tune_code(khz);
     ardsp_retune(dsp);                                       // levels, line lock and vertical lock start afresh
+    if (rx_narrow != told_narrow) { ardsp_set_rxfilter(dsp, rx_narrow, 0.0); told_narrow = rx_narrow; }   // (the profile, no shift)
     return r;
 }
 
@@ -614,6 +815,7 @@ static struct {
     float amp[SCAN_N]; unsigned char level[SCAN_N];
     int nhit; scan_hit_t hit[8];
 } scan;
+static int scanning(void) { return scan.active; }
 #define SCAN_GAIN 46
 static unsigned char scan_level(float amp) {              // 0..100: 2.5 per dB above an amplitude of 5
     const double db = 20.0 * log10((amp > 5 ? amp : 5) / 5.0);
@@ -624,6 +826,7 @@ static void scan_start(void) {
     memset(scan.amp, 0, sizeof scan.amp); memset(scan.level, 0, sizeof scan.level);
     scan.old_khz = cur_khz; scan.old_gain = fixed_gain; scan.nhit = 0; scan.done = 0; scan.idx = 0; scan.phase = 1;
     fixed_gain = SCAN_GAIN;
+    rx_narrow = 0;                                                    // (the search measures in the wide filter; rx_tune tells the demodulator)
     rx_tune(scan_mhz[0] * 1000); scan.t_next = now_ms() + 220;         // (the gain thread needs a moment to set it)
     scan.active = 1;
 }
@@ -871,6 +1074,27 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         fprintf(stderr, "aa: sweep-step frame program (0x%x ticks) -> %d%s\n", sweep_dur, r, r ? " (old firmware? using the broadcast receive)" : "");
     }
     if (sweep_ok && !getenv("ARDSP_SWEEP")) { setenv("ARDSP_SWEEP", "1", 0); set_env_sweep = 1; }   // colour table of that receive path
+    rx_narrow = 0; told_narrow = 0; narrow_cn = 99; narrow_switches = afc_moves = g1_kicks = 0; afc_khz = 0;
+    hole_seen_n = 0; hole_seen_t = 0; g1_hint = -1; g1_ticks = 0; g1_last = g1_quiet = 0;
+    wide_code = cfg.bwcode >= 0 && cfg.bwcode <= 5 ? cfg.bwcode : 4;
+    if (sweep_ok && wide_code != 4) {   // -b / AA_BWCODE: SETBW (above) writes user 8's word; the step's filter is user 11's, BB+0x9f8[10:8]
+        const uint32_t t[3] = {0x9f8, (uint32_t)wide_code << 8, 0x700u}; uint32_t back[1] = {0};
+        int r = poke(1, 1, t, back); fprintf(stderr, "aa: step filter code %d -> %d, reg9f8=0x%08x\n", wide_code, r, back[0]);
+    }
+    narrow_env = getenv("AA_NARROW") ? atoi(getenv("AA_NARROW")) : -1;   // (test switch over the menu's choice)
+    if (getenv("AA_NARROW_CODE")) narrow_code = atoi(getenv("AA_NARROW_CODE"));
+    if (getenv("AA_NARROW_LO")) narrow_lo_khz = atoi(getenv("AA_NARROW_LO"));
+    if (getenv("AA_NARROW_DN")) narrow_dn_db = atof(getenv("AA_NARROW_DN"));
+    if (getenv("AA_NARROW_UP")) narrow_up_db = atof(getenv("AA_NARROW_UP"));
+    if (getenv("AA_NARROW_NREF")) nref[0] = nref[1] = atof(getenv("AA_NARROW_NREF"));
+    nref_cal = !getenv("AA_NREF_CAL") || atoi(getenv("AA_NREF_CAL")) != 0;
+    afc_on = !getenv("AA_AFC") || atoi(getenv("AA_AFC")) != 0;
+    if (getenv("AA_AFC_WIDE")) afc_wide = atof(getenv("AA_AFC_WIDE"));
+    if (getenv("AA_AFC_NARROW")) afc_narrow = atof(getenv("AA_AFC_NARROW"));
+    g1_on = !getenv("AA_G1GUARD") || atoi(getenv("AA_G1GUARD")) != 0;
+    if (narrow_env >= 0 || narrow_want) fprintf(stderr, "aa: narrow filter %s (code %d, LO %d kHz from the channel, AUTO below %.1f / above %.1f dB)\n",
+        narrow_env >= 0 ? (narrow_env == 1 ? "ALWAYS (AA_NARROW)" : narrow_env == 2 ? "AUTO (AA_NARROW)" : "off (AA_NARROW)") : narrow_want == 2 ? "ALWAYS" : "AUTO",
+        narrow_code, narrow_lo_khz, narrow_dn_db, narrow_up_db);
     dsp = ardsp_new(FS_OUT, aa_eng_field, (ardsp_line_cb)sink.line, sink.user);
     if (!dsp) return start_failed();
     if (weak_want) ardsp_set_weak_assist(dsp, 1);                    // (reception options set before the start: kept)
@@ -915,6 +1139,7 @@ void aa_request_stop(void) { running = 0; }
 
 int  aa_tune(int khz) { rxl_options_changed(); return rx_tune(khz); }
 int  aa_tuned_khz(void) { return cur_khz; }
+void aa_set_narrow(int mode) { narrow_want = mode < 0 ? 0 : mode > 2 ? 2 : mode; rxl_options_changed(); }
 void aa_set_lo_offset(int khz) { if (khz != lo_off_khz) { lo_off_khz = khz; rx_tune(cur_khz); } }
 void aa_set_gain(int gain) { fixed_gain = gain; if (scan.active) scan.old_gain = gain; }
 void aa_set_sharpness(int level) { ardsp_set_sharpness(dsp, level); }
@@ -965,10 +1190,11 @@ static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, doubl
 }
 static char rxlog_note[256];
 static void rxlog_opts(char *b, size_t n) {
-    snprintf(b, n, "diversity %s, antenna %s, weak signal assist %s, fade hold %d ms, bandwidth code %d, radio image level %d, tuned %d kHz, LO %+d kHz, gain %s%s%s",
+    const int nm = narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
+    snprintf(b, n, "diversity %s, antenna %s, weak signal assist %s, fade hold %d ms, narrow filter %s, bandwidth code %d, radio image level %d, tuned %d kHz, LO %+d kHz, gain %s%s%s",
              div_want == 2 ? "PER LINE" : div_want == 1 ? "LAST-LINE PROBE" : "FRAME", ant_want == 1 ? "A" : ant_want == 2 ? "B" : "AUTO",
-             weak_want ? "AUTO" : "OFF", hold_want, cfg.bwcode, fw_level, cur_khz, lo_off_khz, fixed_gain < 0 ? "auto" : "fixed",
-             rxlog_note[0] ? ", " : "", rxlog_note);
+             weak_want ? "AUTO" : "OFF", hold_want, nm == 2 ? "ALWAYS" : nm == 1 ? "AUTO" : "OFF", cfg.bwcode, fw_level, cur_khz, lo_off_khz,
+             fixed_gain < 0 ? "auto" : "fixed", rxlog_note[0] ? ", " : "", rxlog_note);
 }
 int  aa_rxlog_start(const char *path, const char *note) { snprintf(rxlog_note, sizeof rxlog_note, "%s", note ? note : ""); return rxl_start(path, NULL, AA_VER_, rxlog_opts); }
 void aa_rxlog_stop(void) { rxl_stop(); }
@@ -981,6 +1207,7 @@ void aa_get_status(aa_status_t *o) {
     o->locked = st.solid && st.lev_ok; o->pal = st.pal; o->antenna = last_ant; o->cn_db = st.cn_db;
     o->amplitude = st.amp; o->clip_pct = st.clip_pct; o->gain = cur_gain;
     o->frames = r_frames; o->frames_lost = r_lost; o->blocks_dropped = r_dropped; o->lock_losses = st.hlost; o->fields = st.fields;
+    o->narrow = rx_narrow; o->afc_khz = afc_khz;
     o->weak_active = st.weak_active; o->held_frames = st.held_frames; o->lines_b_pct = r_lines ? 100.0 * (double)r_linesb / (double)r_lines : 0;
 }
 
@@ -1043,7 +1270,10 @@ int aa_diag_info(char *b, size_t n) {
        have_lsync_th, lsync_sent, at_us, lat, latoff, nlines);
     { ardsp_stats_t st2; ardsp_stats(dsp, &st2);
       DI("reception tests: diversity %d (radio can: %d), weak signal assist %d (acting %d), fade hold %d ms (%llu frames held), reception log %d, stream lines from B %.1f %%\n",
-         div_want, fw_level >= 2, weak_want, st2.weak_active, hold_want, (unsigned long long)st2.held_frames, rxl_active(), r_lines ? 100.0 * (double)r_linesb / (double)r_lines : 0.0); }
+         div_want, fw_level >= 2, weak_want, st2.weak_active, hold_want, (unsigned long long)st2.held_frames, rxl_active(), r_lines ? 100.0 * (double)r_linesb / (double)r_lines : 0.0);
+      DI("narrow filter: want %d (AA_NARROW %d), now %s (code %d / %d), level C/N %.1f dB, switches %d; AFC %+d kHz (%d moves, %s); noise ref A %.1f (%d) B %.1f (%d); chain amp A %.1f B %.1f; stalled-step restarts %d; demodulator level moves %llu%s\n",
+         narrow_want, narrow_env, rx_narrow ? "NARROW" : "wide", narrow_code, wide_code, narrow_cn, narrow_switches, afc_khz, afc_moves, afc_on ? "on" : "off",
+         nref[0], nref_n[0], nref[1], nref_n[1], st2.amp_ch[0], st2.amp_ch[1], g1_kicks, (unsigned long long)st2.rf_moves, st2.rf_pending ? " (one pending)" : ""); }
     DI("stream: frames %llu, lost %llu, dropped %llu, filled %llu, gaps %llu (%llu us), bytes %llu\n", (unsigned long long)r_frames,
        (unsigned long long)r_lost, (unsigned long long)r_dropped, (unsigned long long)r_filled, (unsigned long long)r_gaps,
        (unsigned long long)r_gap_us, (unsigned long long)r_bytes);

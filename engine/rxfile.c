@@ -99,6 +99,14 @@ int main(int argc, char **argv) {
             if (fread(h2, 4, 4, in) != 4 || nl > 253 || fread(ln, 32, nl, in) != nl) break;
             tb3.mode = (int)(h2[2] & 0xff); tb3.ant = (int)(h2[2] >> 16) & 1; tb3.perline = (int)(h2[2] >> 17) & 1; tb3.plmask = (h2[2] >> 18) & 1 ? (int)(0x100 | h2[2] >> 24) : 0;
             if (fno == retune_at) ardsp_retune(d);
+            if (getenv("RX_SWITCH")) {                 // RX_SWITCH=FRAME:NARROW:MHZ[,...]: ardsp_set_rxfilter at those frames (the
+                                                       // receive filter's switch / an AFC step; with rxbench shift's recording)
+                for (const char *q = getenv("RX_SWITCH"); q && *q; ) {
+                    int f_ = 0, n_ = 0; double m_ = 0;
+                    if (sscanf(q, "%d:%d:%lf", &f_, &n_, &m_) == 3 && f_ == fno) { ardsp_set_rxfilter(d, n_, m_); printf("rxfilter narrow %d shift %+.3f MHz asked at frame %d\n", n_, m_, fno); }
+                    q = strchr(q, ','); if (q) q++;
+                }
+            }
             if (getenv("RX_STDAT")) {                  // RX_STDAT=FRAME:MODE[,FRAME:MODE...]: set the standard at those frames
                 for (const char *q = getenv("RX_STDAT"); q && *q; ) {
                     int f_ = 0, m_ = 0; if (sscanf(q, "%d:%d", &f_, &m_) == 2 && f_ == fno) { ardsp_set_standard(d, m_); printf("standard %d at frame %d\n", m_, fno); }
@@ -148,6 +156,7 @@ int main(int argc, char **argv) {
            (unsigned long long)st.coasted, (unsigned long long)st.broad, (unsigned long long)st.fields, st.last_field_lines,
            st.pal ? "PAL" : "NTSC", st.line_us, (unsigned long long)st.hlost, (unsigned long long)st.vresync);
     printf("burst amplitude %.3f MHz\n", st.burst_mhz);
+    if (getenv("RX_SWITCH")) printf("rxfilter: narrow %d, level moves %llu, pending %d\n", st.narrow, (unsigned long long)st.rf_moves, st.rf_pending);
 #ifndef RX_NO_PIC
     if (getenv("RX_COLINFO")) {          // (a line of its own, only on request: the regression scripts compare the lines above)
         ardsp_colour_t ci; ardsp_colour_info(d, &ci);
