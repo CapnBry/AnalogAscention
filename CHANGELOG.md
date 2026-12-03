@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- DMA-N (sample path DMA, narrow code; still the expert option, off by default) runs in real time on the box, and its
+  picture no longer stops at ~31 dB (sessions/2026-12-04/dmaopt/NOTES.md).
+  - Timing from the hold count: kept sample j is at tc + j Th on the radio's 35.85-cycle hold clock instead of at its
+    read's time (the DMA's reads wander by tens of cycles). Where the count can go wrong (each equal read, each end of
+    the receiver's off time) the step in the reads' mean offset from the count says by how many holds; those are
+    undone largest first. rxbench, luma PSNR against the ideal reference: 33.1 -> 38.5 dB (NTSC) and 33.2 -> 38.8
+    (PAL) at 20 dB C/N; over the CPU path (wide) +6.3 / +6.9 dB at 4 dB, +3.2 / +4.7 at 8, +4.7 / +5.0 at 12, -0.9 /
+    +1.3 at 20 (NTSC / PAL). Known limit: a stream with no noise at all (synthetic, quantisation only) loses the count
+    on NTSC (28 dB); fine at 50 dB C/N.
+  - Speed on the box (A55, us for 250 us of signal, strong / noise): plan (reader) 256 / 250 -> 162 / 166, work 1003 /
+    1216 -> 311 / 374. NEON and ARDSP_SCALAR give the same bits. With the DMA path the third worker runs on core 0
+    (with the tracker) instead of core 3 (with the reader), where it held up every frame after its own
+    (AA_DMA_W3CORE3=1: as before).
+  - On the box, noise only (VTX off), 11 min: 8.38 of 8.4 MS/s decoded (0.1 % of the frames dropped, 0.15 % lost on
+    USB; before: 1.8 MS/s), workers 64 / 66 / 42 %, tracker 38 %, the reader (all plans, core 3) 86 %, box 77 %, SoC
+    62 C; read -> consumed p50 / p90 / p99 1.16 / 1.67 / 2.15 ms (CPU path 1.44 / 1.91 / 2.40); LOCK on snow 0 of
+    672 s. The reader is the limit (aim was 80 %).
+  - Fix: false LOCK on snow while the decoder drops frames (seen live: DMA-W, overloaded, LOCK in 221 of 361 s;
+    DMA-N before this change in 19 %). A dropped frame's time is filled with empty samples, so acquire()'s fold had
+    a fraction of its samples and its noise passed the sync test now and then. A fold whose span is less than 70 %
+    samples is now made longer (up to 3.4x) to about a full fold's samples. rxfile RX_DMADROP=P drops P % of the
+    DMA frames before the plan (offline: 21 - 56 % locked at 77 % drops -> 0 %). Unchanged otherwise (CPU path
+    byte-identical; ARDSP_ACQFULL=0: as before).
+  - DMA-W stays below the CPU path in picture and needs ~6 cores (work 1.45-1.59 ms a 250-us frame): narrow is the
+    DMA mode (NOTES, section 5).
+  - make dmaperf: the DMA stage 1's cost per pass on AADR recordings (build/dmaperf, build/dmaperf-a64 for the box).
+  - CPU path byte-identical (7 recordings).
+
 - Fix: LOCK on snow (no transmitter) with the low-C/N sync acquisition (sessions/2026-12-04/snowlock/NOTES.md). On the
   box with the VTX off, the receiver showed LOCK in 74 % of the status seconds wide, 55 % narrow ALWAYS and 56 % AUTO
   (32 % in the first measurement): the no-signal screen came and went, and a "PAL" lock could change the display mode.
