@@ -271,8 +271,15 @@ static int dma_narrow(ardsp_tbd_t *tb, const uint16_t *s, int k, int64_t s0, int
         }
         // the candidates in order: each equal read at the sample it went to (kept: its own; dropped: the next), each end
         // of the off time at its first sample; an equal read at the same sample as an end of the off time is that end's
-        int h = 0;
-        for (int e = 0; e < ne; e++) {
+        int h = 0, e0 = 0;
+        if (nh == 0 && istop == k) {                                     // (no end of the off time: the equal reads only)
+            for (; e0 < ne; e0++) {
+                const int i = eqi[e0], gi = i >> 3, b = i & 7, km = gkm[gi];
+                cand[nca + e0] = (int16_t)(ngrp[gi] + pcl[km][b]); ctyp[nca + e0] = (uint8_t)(1 + (km >> b & 1));
+            }
+            nca += ne;
+        }
+        for (int e = e0; e < ne; e++) {
             const int i = eqi[e]; if (i >= istop) break;
             const int gi = i >> 3, b = i & 7, km = gkm[gi], p = ngrp[gi] + pcl[km][b];
             while (h < nh && hcp[h] <= p) { while (nca && cand[nca - 1] == hcp[h]) nca--; cand[nca] = hcp[h++]; ctyp[nca++] = 3; }
@@ -479,8 +486,18 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
     const double T = tb->T;
     pl->chain = h->chain & 1; pl->T = (float)T;
     // ---- wide or narrow: the share of repeated values among the receiver-on reads
-    int nrep = 0, non = 0;
-    for (int i = 1; i < k; i++) { const int nz = s[i] != 0; non += nz; nrep += nz & (s[i] == s[i - 1]); }
+    int nrep = 0, non = 0, i_ = 1;
+#ifdef V3_NEON
+    {   // (eight reads at a time: lane counts, at most k / 8 each)
+        uint16x8_t an = vdupq_n_u16(0), ar = vdupq_n_u16(0);
+        for (; i_ + 8 <= k; i_ += 8) {
+            const uint16x8_t x = vld1q_u16(s + i_), nz = vtstq_u16(x, x);
+            an = vsubq_u16(an, nz); ar = vsubq_u16(ar, vandq_u16(nz, vceqq_u16(x, vld1q_u16(s + i_ - 1))));
+        }
+        non = (int)vaddlvq_u16(an); nrep = (int)vaddlvq_u16(ar);
+    }
+#endif
+    for (int i = i_; i < k; i++) { const int nz = s[i] != 0; non += nz; nrep += nz & (s[i] == s[i - 1]); }
     const int narrow = non > 200 && nrep * 100 > non * 15;
     if (narrow != tb->narrow) contig = 0, tb->npre = 0;
     tb->narrow = narrow; pl->wide = !narrow;
@@ -544,7 +561,8 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
     }
     DPROF(20, "plan levels");
     {   // C/N from the envelope ripple, I/Q balance: as v3, over windows of 15 samples about as far apart as the CPU's reads
-        // (wide: every second read; narrow: the kept samples)
+        // (wide: every second read; narrow: the kept samples). One window in 60 samples (the reader's time: ~40 windows a
+        // frame, the ripple's spread the same; a frame's median from fewer)
         int hist[64] = {0}, tot = 0; const int st = narrow ? 1 : 2, c = pl->chain;
         const float qa = d->iqbal ? d->iq_a : 0, qb = d->iqbal ? d->iq_b : 0, oi = d->dcx[c][0], oq = d->dcx[c][1];
         double sii = 0, sqq = 0, siq = 0; int sn = 0;
@@ -552,7 +570,7 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
         // plain loops the vectorizer takes)
         for (int wb = pl->npre; wb + 15 * st <= n; ) {
             float A1[128], A2[128], LI[128], LQ[128], LX[128]; uint8_t ZC[128]; uint16_t xb[128]; int nw = 0;
-            for (; nw < 8 && wb + 15 * st <= n; nw++, wb += 30 * st) {
+            for (; nw < 8 && wb + 15 * st <= n; nw++, wb += 60 * st) {
                 for (int j = 0; j < 15; j++) xb[16 * nw + j] = buf[wb + j * st];
                 xb[16 * nw + 15] = 0;
             }
