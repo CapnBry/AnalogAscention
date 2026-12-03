@@ -109,8 +109,11 @@ int main(int argc, char **argv) {
             if (getenv("RX_SWITCH")) {                 // RX_SWITCH=FRAME:NARROW:MHZ[,...]: ardsp_set_rxfilter at those frames (the
                                                        // receive filter's switch / an AFC step; with rxbench shift's recording)
                 for (const char *q = getenv("RX_SWITCH"); q && *q; ) {
-                    int f_ = 0, n_ = 0; double m_ = 0;
-                    if (sscanf(q, "%d:%d:%lf", &f_, &n_, &m_) == 3 && f_ == fno) { ardsp_set_rxfilter(d, n_, m_); printf("rxfilter narrow %d shift %+.3f MHz asked at frame %d\n", n_, m_, fno); }
+                    int f_ = 0, n_ = 0, h_ = 0; double m_ = 0;   // (:1 after the shift: the hole after the last one seen, as the receiver asks)
+                    if (sscanf(q, "%d:%d:%lf:%d", &f_, &n_, &m_, &h_) >= 3 && f_ == fno) {
+                        float hf_; int hv_, hp_; double hpos_; const int hn_ = h_ ? ardsp_hole(d, &hf_, &hv_, &hp_, &hpos_) + 1 : 0;
+                        ardsp_set_rxfilter_at(d, n_, m_, hn_); printf("rxfilter narrow %d shift %+.3f MHz asked at frame %d (hole %d)\n", n_, m_, fno, hn_);
+                    }
                     q = strchr(q, ','); if (q) q++;
                 }
             }
@@ -134,6 +137,10 @@ int main(int argc, char **argv) {
                 const int l_ = s_.locked, so_ = s_.solid && s_.lev_ok;
                 if (l_ != pl_ || so_ != ps_) printf("lockev frame %d t %.1f lines: locked %d solid %d hlost %llu\n", fno, tl, l_, so_, (unsigned long long)s_.hlost);
                 pl_ = l_; ps_ = so_;
+            }
+            if (getenv("RX_QLOG")) {                   // RX_QLOG: per frame the sync quality and the picture flag (AUTO's inputs)
+                ardsp_stats_t s_; ardsp_stats(d, &s_);
+                printf("q %.2f %.3f %d %d %d %d %.1f %.3f\n", tl * 63.556e-3, s_.syncq, s_.sync32, s_.solid && s_.lev_ok, s_.fade, s_.stage, s_.cn_db, s_.edgeq);
             }
             if (getenv("RX_HOLES")) {                  // RX_HOLES: every sweep hole the demodulator reports (ardsp_hole)
                 static int hc_; float hfl; int hv, hp; double hpos; const int c_ = ardsp_hole(d, &hfl, &hv, &hp, &hpos);

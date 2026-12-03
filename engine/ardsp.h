@@ -119,6 +119,12 @@ typedef struct {
     uint64_t rf_moves;                        // filter / LO changes taken over so far (ardsp_set_rxfilter)
     int stage, vlock;                         // acquisition stage (0 boot statistics, 1 settle, 2 acquisition, 3 tracking); vertical lock
     int fade; uint64_t fades;                 // coasting through a fade on the lock's timing (locked is 0 meanwhile); fades so far
+    // Sync quality, per line (the fade flywheel's vote: tip and back porch at the lock's levels where the lock puts the
+    // pulse): syncq = the share of the last ~64 voting lines that had it (0 when not tracking), sync32 = of the last 32,
+    // syncq_n = votes so far
+    // edgeq = the share of the last ~64 picture lines (outside the vertical interval, the loop on the edge) whose sync
+    // edge was measured within 2.5 samples of the loop (0 when not tracking): what the loop lives on
+    float syncq, edgeq; int sync32; uint64_t syncq_n;
 } ardsp_stats_t;
 void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st);
 // Sweep mode: number of receiver-off holes seen so far (one per restart of the radio's measurement step); for the
@@ -144,6 +150,11 @@ void ardsp_retune(ardsp_t *d);
 // and acquisition starts afresh. Until then the demodulator's ranges cover both. One change at a time: a call while
 // one is pending replaces it. May be called from any thread.
 void ardsp_set_rxfilter(ardsp_t *d, int narrow, double lo_shift_mhz);
+// The same, with the sweep hole the radio takes it at (the count ardsp_hole() will report for it: the caller wrote the
+// radio right after hole N was reported, so N + 1): the levels move on the first line that starts after that hole (the
+// demodulator's own reading of the moment, above, stays as a fall-back when the hole is not seen); not locked, the
+// acquisition starts afresh there. hole 0: as ardsp_set_rxfilter.
+void ardsp_set_rxfilter_at(ardsp_t *d, int narrow, double lo_shift_mhz, int hole);
 int  ardsp_rxfilter_pending(const ardsp_t *d);
 // What is shown while there is no lock: 0 = black-and-white snow from the demodulator on a free-running raster
 // (as an analog receiver does), 1 = black, 2 = nothing (the last picture stays).

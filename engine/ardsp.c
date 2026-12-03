@@ -49,6 +49,8 @@ struct ardsp {
     int64_t ev_n0; const char *ev_why; double ev_lock; uint64_t ev_f0;   // acquisition timing for the log (ardsp: picture ... after ...)
     // fade flywheel (track_fade): the carrier gone under a lock; the last good levels and template (snapshot)
     int fade, fade_on, fd_n, fd_good; uint32_t fd_hist; int64_t fade_n0, fade_max, fd_acq_from; uint64_t s_fades, s_fade_back;
+    // sync quality (ardsp_stats_t.syncq): the share of the last ~64 voting lines with their sync pulse where the lock says
+    float sq, eq; uint64_t sq_n;   // (eq: the share of the last ~64 picture lines whose sync edge was measured in place)
     struct { double Sc, g, line_len, toff, tedge, tip_avg; float S, B, cref; int TL, TPRE, ok; float T[TMAX]; } fsnap;   // the boot's circular mean; stale-window check (acquire())
     int64_t hole_qt[8]; int hole_qn[8], hole_qk;   // sweep-hole candidates of the frame being planned: start, sampled lines
     int ll_ok; double tmpl_e;                       // line length learnt on the sync edge (since the last lock loss); template error, averaged
@@ -89,8 +91,12 @@ struct ardsp {
     // row, rf_old: on the old one since field line 19, rf_lines: lines since, rf_pass / rf_need: passages of field line
     // 19, rf_n0: sample at the request when not tracking); narrow: the profile in force (the plan reads it)
     volatile int rf_gen, rf_narrow_req, rf_done, rf_seq; volatile double rf_dmhz; volatile int narrow;
+    // (ardsp_set_rxfilter_at: the sweep hole the radio takes the change at, by its count; its place in the stream once
+    // the plan has seen it, -1 before)
+    volatile int rf_hole_want; volatile int64_t rf_hole_at;
     int nprof, ncol, nosdc, nosde; float ncore, nsat, ncoh, nhue;               // (the narrow filter's chroma profile: see ardsp_new)
-    int rf_seen, rf_cnt, rf_old, rf_lines, rf_pass, rf_need; int64_t rf_n0; uint64_t rf_moves;
+    int rf_seen, rf_cnt, rf_old, rf_lines, rf_pass, rf_need; int64_t rf_n0; uint64_t rf_moves; const char *rf_how;
+    int64_t rf_at_n; int rf_pull;   // (the sample count at the last filter change; ARDSP_RFPULL, see acquire)
     volatile float amp_ch[2];                    // mean amplitude per receive chain (plan, every other stream line)
     // the weak-signal decoder's parts as the receiver's menu sets them (ardsp_set_weak_decoder; -1 = the built-in
     // default or the ARDSP_ variable): ws_cr click repair (0 the older rule, only with the assist; 3 the median rule),
@@ -370,6 +376,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     aa_lat_init();                                                    // AA_LATDBG=1: latency records (aa_latdbg.h)
     d->nozone = getenv("ARDSP_NOZONE") != NULL;
     d->linedbg = getenv("ARDSP_LINEDBG") != NULL;
+    d->rf_pull = getenv("ARDSP_RFPULL") ? atoi(getenv("ARDSP_RFPULL")) : 2; d->rf_at_n = -1000000000;
     d->blankstale = getenv("ARDSP_BLANKSTALE") != NULL;
     // Highlights of the LEGACY look: straight up to 160, then a soft knee (white, 250, comes out near 222; 150 IRE
     // near 232), as the reference receiver showed them. ARDSP_KNEE=0: straight, clipped at 255. (The curve itself is
@@ -1239,6 +1246,7 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
         if (valid && pos >= 2.0f && pos < 7.0f && d->hole_qn[k] < 9) continue;     // broad pulses
         d->hole_last = ht; d->hole_pos = e;
         d->hole_fl = pos; d->hole_valid = valid; d->hole_cnt++;
+        if (d->rf_hole_want > 0 && d->hole_cnt == d->rf_hole_want) d->rf_hole_at = (int64_t)e;   // (a filter / LO change taken there)
     }
     d->hole_qk = 0;
     // For line-synchronous capture (stream mode 27): the tracker's last line start as a time on the radio's cycle
@@ -3297,7 +3305,7 @@ static void lose_lock(ardsp_t *d, const char *why) {
     d->vprov = 0;
     d->wd_lines = d->wd_found = 0;
     d->bootchk_done = 0;
-    d->fade = 0; d->fd_good = 0; d->fd_n = 0; d->fd_hist = 0; d->fsnap.ok = 0;
+    d->fade = 0; d->fd_good = 0; d->fd_n = 0; d->fd_hist = 0; d->fsnap.ok = 0; d->sq = 0;
 }
 
 // One line's sync pulse where the loop says it is (q: the sync's leading edge, grid sample): the tip's start
@@ -3502,7 +3510,7 @@ static void track(ardsp_t *d) {
             }
         }
         d->last_err = use ? e_use : 0; d->hl_flags = use | e_ok << 1 | tok << 2 | lows << 3;
-        if (!fast && !invbi) { d->ne_lines++; d->ne_ok += e_ok; }
+        if (!fast && !invbi) { d->ne_lines++; d->ne_ok += e_ok; d->eq += ((float)(e_ok && fabs(e_use) <= 2.5) - d->eq) * (1.0f / 64.0f); }
         if (fast) d->pll_fast--;
         else if (!invbi) {
             // clearly off (or no edge to be found) for a while: back to the template and the fast loop
@@ -3660,6 +3668,7 @@ static void track(ardsp_t *d) {
         start = d->next_sync;
         d->steady = 0;
         d->s_coast++;
+        if (!invbi && d->pll_fast == 0) d->eq -= d->eq * (1.0f / 64.0f);   // (no sync pulse found: no edge either)
         if (++d->misses > 600) { d->le_exact = start; emit_line(d, d->line_start, (int64_t)start, 0); d->line_start = (int64_t)start; d->ls_exact = start; lose_lock(d, "no sync"); return; }
     }
     const int vote = invbi ? -1 : line_vote(d, (int64_t)floor(start + 0.5));
@@ -3733,6 +3742,7 @@ static void fade_snap(ardsp_t *d, int save) {
 // (tracking, every line with a vote): the last 32 lines' votes; a good stretch is kept, a dead one starts the fade
 static void fade_vote(ardsp_t *d, int v) {
     d->fd_hist = d->fd_hist << 1 | (uint32_t)(v != 0);
+    d->sq += ((float)(v != 0) - d->sq) * (1.0f / 64.0f); d->sq_n++;
     if (d->fd_n < 32) d->fd_n++;
     if (d->fd_n < 32 || !d->fade_on) return;
     const int pc = popc32(d->fd_hist);
@@ -3764,7 +3774,7 @@ static void track_fade(ardsp_t *d) {
     d->pub_ls = start; d->pub_fl = d->field_line; d->pub_tg = d->lexp_toggle;
     d->next_sync = start + d->line_len;
     d->track_at = (int64_t)(d->next_sync + 0.03 * d->line_len) + (d->TL - d->TPRE) + 4;
-    if (v >= 0) d->fd_hist = d->fd_hist << 1 | (uint32_t)v;
+    if (v >= 0) { d->fd_hist = d->fd_hist << 1 | (uint32_t)v; d->sq += ((float)v - d->sq) * (1.0f / 64.0f); d->sq_n++; }
     if (popc32(d->fd_hist) >= 16) { fade_back(d, "pulses back in place"); return; }
     if (d->n - d->fade_n0 > d->fade_max) { d->fade = 0; lose_lock(d, "fade too long"); return; }
     // the acquisition's test on the last 57 lines (in place: only a pass changes anything)
@@ -3933,7 +3943,14 @@ static void acquire(ardsp_t *d) {
         // starts up to ~1 us after the tracked sync edge, and its line is the nominal one: 2 us either way is "here".)
         double dp = fmod(d->next_sync - (double)a, L) - (double)si; dp -= L * floor(dp / L + 0.5);
         if (bs == d->pal && fabs(dp) <= 2.0 * us) {
+            if (d->dbg) fprintf(stderr, "dbg: fade: the pulse %.1f samples from the flywheel's, %.0f ms after the filter change" NL, dp, (double)(d->n - d->rf_at_n) / d->fs * 1e3);
             fade_back(d, "acquisition test");
+            // Within a second of a filter change: the line loop pulls in on the template (pll_fast), from where the pulse
+            // is now. (Box 2026-12-04: after narrow -> wide the votes failed line after line, the fade ended by this test
+            // 20 - 30 times in a row, the loop never caught up on the edge: a lock lost or AUTO back to narrow. ARDSP_RFPULL=0:
+            // off, 1: only here, 2 (default): at every filter change too, rf_apply. Box, narrow <-> wide every 1.5 s at a good
+            // signal, 14 - 15 changes: 0 / 1 / 2 = lock lost 23 / 17 / 3, fades 344 / 42 / 10; HDMI frames disturbed 148 / - / 92)
+            if (d->rf_pull && d->n - d->rf_at_n < (int64_t)d->fs) { d->pll_fast = 150; d->pll_age = 0; d->pll_big = 0; }
             return;
         }
         fprintf(stderr, "ardsp: fade: a sync pulse %.1f samples from the flywheel's (%s): acquired afresh" NL, dp, bs ? "PAL" : "NTSC");
@@ -3980,6 +3997,7 @@ static void acquire(ardsp_t *d) {
     d->line_start = (int64_t)(first + kk * L); d->ls_exact = first + kk * L;
     d->next_sync = first + (kk + 1) * L;
     if (d->ev_n0 >= 0 && d->ev_lock < 0) { d->ev_lock = (double)(d->n - d->ev_n0) / d->fs * 1e3; d->ev_f0 = d->fields; }
+    d->sq = 0.75f; d->eq = 0.75f;                                   // (sync quality: a fresh lock starts as fair)
     d->state = ST_TRACK; d->misses = 0; d->lev_bad = 0; d->pll_fast = 300; d->pll_big = 0; d->pll_age = 0; d->toff = 0; d->tmpl_e = 0;
     d->ne_lines = d->ne_ok = d->ne_bad = 0;
     d->track_at = (int64_t)(d->next_sync + 0.03 * d->line_len) + (d->TL - d->TPRE) + 4;
@@ -4045,7 +4063,9 @@ void ardsp_ring_fill_empty(ardsp_t *d, int64_t start, int n) {
     ardsp_ring_commit(d, start, n);
 }
 void ardsp_retune(ardsp_t *d) { d->retune_req = 1; }
-void ardsp_set_rxfilter(ardsp_t *d, int narrow, double lo_shift_mhz) {
+void ardsp_set_rxfilter(ardsp_t *d, int narrow, double lo_shift_mhz) { ardsp_set_rxfilter_at(d, narrow, lo_shift_mhz, 0); }
+void ardsp_set_rxfilter_at(ardsp_t *d, int narrow, double lo_shift_mhz, int hole) {
+    d->rf_hole_at = -1; d->rf_hole_want = hole > 0 ? hole : 0;
     d->rf_narrow_req = narrow != 0; d->rf_dmhz = lo_shift_mhz;
     __atomic_add_fetch(&d->rf_gen, 1, __ATOMIC_SEQ_CST);
 }
@@ -4062,18 +4082,24 @@ static void rf_apply(ardsp_t *d) {
     d->narrow = d->rf_narrow_req;
     __atomic_store_n(&d->rf_done, gen, __ATOMIC_RELEASE);                // (inside the odd stretch: the plan sees both or neither)
     __atomic_add_fetch(&d->rf_seq, 1, __ATOMIC_SEQ_CST);
-    if (d->dbg) fprintf(stderr, "dbg: receive filter %s, LO %+.3f MHz, taken over at line %llu (field line %d, %d lines after the request, %d on the new level)" NL,
-                        d->narrow ? "narrow" : "wide", dl, (unsigned long long)d->s_lines, d->field_line, d->rf_lines, d->rf_cnt);
-    d->rf_seen = 0; d->rf_moves++;
+    if (d->dbg) fprintf(stderr, "dbg: receive filter %s, LO %+.3f MHz, taken over at line %llu (field line %d, %d lines after the request, %d on the new level, %s)" NL,
+                        d->narrow ? "narrow" : "wide", dl, (unsigned long long)d->s_lines, d->field_line, d->rf_lines, d->rf_cnt, d->rf_how ? d->rf_how : "?");
+    d->rf_seen = 0; d->rf_moves++; d->rf_how = NULL; d->rf_at_n = d->n;
+    if (d->rf_pull >= 2 && fabs(dl) >= 0.6 && d->state == ST_TRACK) { d->pll_fast = 150; d->pll_age = 0; d->pll_big = 0; }
+    d->rf_hole_want = 0; d->rf_hole_at = -1;
 }
 // (tracker, once per line while a change is looked for) see ardsp_set_rxfilter
 static void rf_step(ardsp_t *d) {
     d->rf_lines++;
+    {   // the radio's step restarted with the new words at that hole: the line that starts after it has the new levels
+        const int64_t h = d->rf_hole_at;
+        if (h >= 0 && d->next_sync >= (double)h) { d->rf_how = "at its sweep hole"; rf_apply(d); return; }
+    }
     const int big = fabs(d->rf_dmhz) >= 0.6;
     if (d->vlock && d->field_line == 19) { d->rf_pass++; d->rf_old = 0; }
-    if (big && d->rf_cnt >= 2) { rf_apply(d); return; }
-    if (d->vlock && d->rf_need > 0 && d->rf_pass >= d->rf_need && (!big || (d->field_line >= 24 && d->rf_old < 2))) { rf_apply(d); return; }
-    if (d->rf_lines > (big ? 800 : 300)) rf_apply(d);                    // (no vertical lock, or never seen: a field or three)
+    if (big && d->rf_cnt >= 2) { d->rf_how = "on the levels"; rf_apply(d); return; }
+    if (d->vlock && d->rf_need > 0 && d->rf_pass >= d->rf_need && (!big || (d->field_line >= 24 && d->rf_old < 2))) { d->rf_how = "at field line 19"; rf_apply(d); return; }
+    if (d->rf_lines > (big ? 800 : 300)) { d->rf_how = "after the longest wait"; rf_apply(d); }   // (no vertical lock, or never seen: a field or three)
 }
 void ardsp_set_nosignal(ardsp_t *d, int mode) { d->nosig_mode = mode; }
 void ardsp_set_standard(ardsp_t *d, int mode) { d->std_req = mode == 1 || mode == 2 ? mode : 0; }
@@ -4288,7 +4314,10 @@ void ardsp_consume(ardsp_t *d, int64_t start, int n) {
             // (field line 19 once more if the tracker is still before it: the radio takes the change at the hole after next)
             d->rf_need = d->state == ST_TRACK && d->vlock ? (d->field_line >= 0 && d->field_line < 19 ? 2 : 1) : 0;
         }
-        if (d->state != ST_TRACK && d->n - d->rf_n0 > (int64_t)(1.2 * 263 * d->line_len)) {   // not locked: a field on, afresh
+        // not locked: at the hole the radio takes it at (ardsp_set_rxfilter_at), else a field on; acquisition afresh
+        const int64_t h = d->rf_hole_at;
+        if (d->state != ST_TRACK && ((h >= 0 && d->n >= h) || d->n - d->rf_n0 > (int64_t)(1.2 * 263 * d->line_len))) {
+            d->rf_how = h >= 0 && d->n >= h ? "at its sweep hole, not locked" : "a field on, not locked";
             rf_apply(d); d->retune_req = 1;
         }
     }
@@ -4352,5 +4381,6 @@ void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st) {
     st->amp_ch[0] = d->amp_ch[0]; st->amp_ch[1] = d->amp_ch[1];
     st->narrow = d->narrow; st->rf_pending = ardsp_rxfilter_pending(d); st->rf_moves = d->rf_moves;
     st->stage = d->state; st->vlock = d->vlock; st->fade = d->fade; st->fades = d->s_fades;
+    st->syncq = d->state == ST_TRACK ? d->sq : 0; st->edgeq = d->state == ST_TRACK ? d->eq : 0; st->syncq_n = d->sq_n; st->sync32 = d->state == ST_TRACK ? popc32(d->fd_hist) : 0;
     if (d->fade) st->locked = st->solid = 0;                                // (coasting through a fade: no lock to report)
 }
