@@ -5,6 +5,7 @@
 #   make test            the menu library's own test (renders every screen, checks the key logic)
 #   make colourtest      the colour decoder against synthetic colour bars
 #   make rxbench         the weak-signal benchmark (replays with noise, 20 .. 0 dB C/N): prints its table
+#   make dmaperf         the DMA stream's stage 1 cost per pass (build/dmaperf here, build/dmaperf-a64 for the box)
 #   make snowtest        no lock on the box's real snow (recordings with the VTX off; skipped without the corpus)
 #   make BOARD=name      another board file from app/boards/
 CROSS   ?= aarch64-linux-gnu-
@@ -83,6 +84,16 @@ build/rxbench: tools/rxbench.c engine/ardsp.c engine/frame_dma.inc engine/ardsp.
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Iengine -o $@ tools/rxbench.c engine/ardsp.c engine/aa_latdbg.c -lm
 
+# the DMA stream's stage 1 cost (tools/dmaperf.c): build/dmaperf for this machine, build/dmaperf-a64 for the box (static;
+# both with the per-pass timers). Run: dmaperf REC.bin [repeat] [max_frames] on AADR recordings
+dmaperf: build/dmaperf build/dmaperf-a64
+build/dmaperf: tools/dmaperf.c engine/ardsp.c engine/frame_dma.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+	@mkdir -p build
+	$(HOSTCC) -O3 -ffast-math -Wall -Iengine -DARDSP_DMA_PROF -o $@ tools/dmaperf.c engine/ardsp.c engine/aa_latdbg.c -lm
+build/dmaperf-a64: tools/dmaperf.c engine/ardsp.c engine/frame_dma.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -Iengine -DARDSP_DMA_PROF -static -o $@ tools/dmaperf.c engine/ardsp.c engine/aa_latdbg.c -lm
+
 # no lock on snow: raw recordings of the box with no transmitter on (VTX off), CPU path wide / narrow ALWAYS / AUTO and
 # DMA path narrow / wide, through build/rxfile; the locked share of the stream per kind must stay at or under 2 %
 # (engine/tests/snowlock.py; options in SNOWTEST, e.g. SNOWTEST="-v --env ARDSP_LOWSYNC=0"). The corpus (~5 GB) is not
@@ -94,4 +105,4 @@ snowtest: build/rxfile
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest rxlogtest rxbench snowtest clean
+.PHONY: all splice tools test apptest colourtest rxlogtest rxbench snowtest dmaperf clean

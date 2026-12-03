@@ -509,7 +509,9 @@ static void syn_dma(int narrow, FILE *o) {
     const double t0 = (double)rd[0].t + 0.5, t1 = (double)rd[nrd - 1].t;
     const int K = 4032; static uint8_t buf[46 + 2 * 4096];
     double w = 0; uint32_t seq = 0; int64_t j = 0;
-    FILE *truth = getenv("RXB_TRUTH") ? fopen(getenv("RXB_TRUTH"), "wb") : NULL; int64_t tr_last = (int64_t)floor(t0 * 7.0 / 125.0) - 1;   // (RXB_TRUTH: each read's true k, for ARDSP_DMATRUTH)
+    // (RXB_TRUTH: each read's true k, for ARDSP_DMATRUTH: wide, the native samples since the read before; narrow, the holds)
+    const double tq = narrow ? 1.0 / 35.85 : 7.0 / 125.0;
+    FILE *truth = getenv("RXB_TRUTH") ? fopen(getenv("RXB_TRUTH"), "wb") : NULL; int64_t tr_last = (int64_t)floor(t0 * tq) - 1;
     while (t0 + (double)j * Tm < t1) {
         uint8_t *p = buf; memcpy(p, "AAD1", 4);
         double tl = 0;
@@ -518,7 +520,7 @@ static void syn_dma(int narrow, FILE *o) {
             w = w * (1.0 - 1.0 / 2000.0) + sw * grand();
             const double t = t0 + (double)j * Tm + w; tl = t;
             float a, b; nat_at(t, narrow, &a, &b);
-            if (truth) { const int64_t nn = (int64_t)floor(t * 7.0 / 125.0); const uint8_t kq_ = (uint8_t)(nn - tr_last < 0 ? 0 : nn - tr_last > 9 ? 9 : nn - tr_last); fputc(kq_, truth); tr_last = nn; }
+            if (truth) { const int64_t nn = (int64_t)floor(t * tq); const uint8_t kq_ = (uint8_t)(nn - tr_last < 0 ? 0 : nn - tr_last > 9 ? 9 : nn - tr_last); fputc(kq_, truth); tr_last = nn; }
             uint16_t y = in_hole(t) ? 0 : q8(a, b);
             if (!y && !in_hole(t)) y = 1;
             p[46 + 2 * i] = (uint8_t)y; p[47 + 2 * i] = (uint8_t)(y >> 8);

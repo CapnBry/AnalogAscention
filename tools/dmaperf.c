@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention.
+// dmaperf: CPU cost of the DMA stream's stage 1 (engine/frame_dma.inc) on a recording of AADR records (aadmarec, the
+// receiver's "rec" hook, rxbench syn ... dma). Single thread, frame by frame as the engine's reader and one worker
+// would: the plan, the work, the tracker (ardsp_push_block), each timed; with -DARDSP_DMA_PROF also the work's own
+// passes. Prints microseconds per frame (a frame is 4032 reads = 250 us of signal) and a checksum of the grid samples,
+// so that two builds (NEON / -DARDSP_SCALAR, before / after) can be compared bit for bit.
+//   dmaperf REC.bin [repeat] [max_frames]
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "ardsp.h"
+
+#ifdef ARDSP_DMA_PROF
+extern double ardsp_dma_prof[32]; extern const char *ardsp_dma_prof_name[32];
+#endif
+static double now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e6 + t.tv_nsec / 1e3; }
+static uint64_t fields;
+static void on_field(void *u, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t no) {
+    (void)u; (void)luma; (void)lines; (void)pal; (void)line_us; (void)parity; (void)no; fields++;
+}
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: dmaperf REC.bin [repeat] [max_frames]\n"); return 2; }
+    const int rep = argc > 2 ? atoi(argv[2]) : 1, maxf = argc > 3 ? atoi(argv[3]) : 1 << 30;
+    FILE *in = fopen(argv[1], "rb"); if (!in) { perror(argv[1]); return 1; }
+    fseek(in, 0, SEEK_END); const long sz = ftell(in); fseek(in, 0, SEEK_SET);
+    uint8_t *all = malloc((size_t)sz); if (!all || fread(all, 1, (size_t)sz, in) != (size_t)sz) { fprintf(stderr, "read failed\n"); return 1; }
+    fclose(in);
+    ardsp_dscratch_t *sc = ardsp_dma_scratch_new();
+    static uint16_t buf[4096 + 72]; static float tt[4096 + 72]; static ardsp_smp_t out[16384], empty[4096];
+    double t_plan = 0, t_work = 0, t_trk = 0, sig_us = 0; uint64_t nfr = 0, reads = 0, kept = 0, grid = 0, wide = 0;
+    uint32_t ck = 2166136261u;
+    for (int r = 0; r < rep; r++) {
+        ardsp_t *d = ardsp_new(8.4e6, on_field, NULL, NULL);
+        static ardsp_tbd_t tbd; memset(&tbd, 0, sizeof tbd);
+        int nf = 0;
+        for (long off = 0; off + 16 <= sz && nf < maxf; ) {
+            uint32_t h[2]; memcpy(h, all + off, 8);
+            if (h[0] != 0x52444141u || off + 16 + (long)h[1] > sz) break;
+            const uint8_t *p = all + off + 16; const int len = (int)h[1]; off += 16 + len;
+            ardsp_dmahdr_t dh; const uint16_t *s;
+            if (!ardsp_dma_parse(p, len, &dh, &s)) continue;
+            ardsp_dplan_t pl;
+            const double a = now_us();
+            const int m = ardsp_dma_plan(d, &tbd, &dh, s, &pl, buf, tt, 4096 + 72);
+            const double b = now_us();
+            int mw = 0;
+            if (getenv("DMAPERF_NOCHROMA")) pl.chroma = 0;                 // (experiments: parts of the work off)
+            if (getenv("DMAPERF_VS")) pl.vsmooth = atoi(getenv("DMAPERF_VS"));
+            if (m > 0) mw = ardsp_dma_work(sc, &pl, buf, tt, out);
+            const double c = now_us();
+            for (int left = pl.fill; left > 0; ) { const int k = left > 4096 ? 4096 : left; ardsp_push_block(d, empty, k); left -= k; }
+            if (m > 0) ardsp_push_block(d, out, mw);
+            const double e = now_us();
+            t_plan += b - a; t_work += c - b; t_trk += e - c;
+            nfr++; nf++; reads += dh.k; kept += pl.n > pl.npre ? (uint64_t)(pl.n - pl.npre) : 0; grid += (uint64_t)mw; wide += pl.wide;
+            sig_us += dh.k * (double)pl.T / 400.0;
+            if (r == 0) for (int i = 0; i < mw; i++) {             // (FNV-1a over the bits of every output sample)
+                const uint8_t *q = (const uint8_t *)&out[i];
+                for (size_t j = 0; j < sizeof out[i]; j++) ck = (ck ^ q[j]) * 16777619u;
+            }
+        }
+        ardsp_free(d);
+    }
+    if (!nfr) { fprintf(stderr, "no AADR frames\n"); return 1; }
+    const double fu = sig_us / (double)nfr;
+    printf("frames %llu (%s %llu), %.1f us of signal a frame, reads %.0f kept %.0f grid %.0f a frame, fields %llu\n",
+           (unsigned long long)nfr, wide * 2 > nfr ? "wide" : "narrow", (unsigned long long)(wide * 2 > nfr ? wide : nfr - wide), fu,
+           (double)reads / nfr, (double)kept / nfr, (double)grid / nfr, (unsigned long long)fields);
+    printf("us a frame: plan %.1f  work %.1f  tracker %.1f  (cores at real time: plan %.3f work %.3f tracker %.3f)\n",
+           t_plan / nfr, t_work / nfr, t_trk / nfr, t_plan / nfr / fu, t_work / nfr / fu, t_trk / nfr / fu);
+#ifdef ARDSP_DMA_PROF
+    double tot = 0; for (int k = 0; k < 32; k++) tot += ardsp_dma_prof[k];
+    for (int k = 0; k < 32; k++) if (ardsp_dma_prof_name[k])
+        printf("  %-16s %7.1f us a frame (%4.1f %%)\n", ardsp_dma_prof_name[k], ardsp_dma_prof[k] / nfr, tot > 0 ? 100.0 * ardsp_dma_prof[k] / tot : 0);
+#endif
+    printf("checksum %08x\n", ck);
+    return 0;
+}
