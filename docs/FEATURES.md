@@ -118,38 +118,33 @@ Chain A is the box's right antenna port, chain B the left one (the side of the p
 
 ### Reception
 
-<!-- PENDING (narrowfast): the defaults of Narrow filter, Robust levels, Click repair and Low-signal sync, and the
-     RECEPTION TESTS rows. Update this section and the "Pending" note below together after the merge. -->
-
-These rows sit under the heading RECEPTION TESTS in the menu. Rows marked † are about to change; see the note below
-the table.
+The RECEPTION rows (settings version 6; a version 5 file keeps its values, and OFF in Narrow filter, Weak signal
+assist and Fade hold becomes the new default once):
 
 | Row | Choices | Default | Key | What it does |
 |---|---|---|---|---|
 | Diversity *new* | FRAME, LAST-LINE PROBE, PER LINE | PER LINE | `diversity` | How Antenna AUTO picks: FRAME once per frame, LAST-LINE PROBE decides later, PER LINE in every line. |
-| Weak signal assist *new* | OFF, AUTO | OFF | `weak_assist` | AUTO smooths noise and sparkles on a weak signal (stronger noise filter over time, softer luma filter); a strong picture is unchanged. |
-| Narrow filter *new* † | OFF, AUTO, ALWAYS | OFF | `narrow_filter` | AUTO narrows the receive filter only while the picture is lost, and goes back to wide as soon as it can; ALWAYS keeps it narrow. |
-| Narrow colour *new* | OFF, ON | ON | `narrow_colour` | ON keeps pale colour with the narrow filter while the colour burst is good; OFF gives black and white. |
-| Robust levels *new* † | OFF, AUTO | OFF | `robust_levels` | AUTO keeps black and sync levels steady through noise on a weak signal; a strong picture is unchanged. |
-| Click repair *new* † | OFF, AUTO | OFF | `click_repair` | AUTO removes white and black sparkles on a weak signal; may touch thin OSD strokes. A strong picture is unchanged. |
-| Low-signal sync *new* † | NARROW ONLY, ALWAYS | NARROW ONLY | `low_signal_sync` | ALWAYS finds the picture on a weaker signal with the wide filter too; NARROW ONLY uses it with the narrow filter only. |
-| Sample path *new* † | STANDARD, DMA (TEST) | STANDARD | `sample_path` | Experimental. DMA reads the radio another way (another radio image). The receiver restarts, about 30 s. Use it only together with Narrow filter ALWAYS. |
-| Fade hold *new* | OFF, 0.25 s, 0.5 s, 1 s | OFF | `fade_hold_ms` | Keeps the last picture through a short fade instead of noise or static. |
+| Weak signal assist *new* | OFF, AUTO | AUTO | `weak_assist` | AUTO smooths noise and sparkles on a weak signal (stronger noise filter over time, softer luma filter); a strong picture is unchanged. |
+| Narrow filter *new* | OFF, AUTO, ALWAYS | AUTO | `narrow_filter` | AUTO narrows the receive filter while the wide one fails and goes back for colour at once; ALWAYS keeps it narrow. |
+| Fade hold *new* | OFF, 0.25 s, 0.5 s, 1 s | 1 s | `fade_hold_ms` | Keeps the last picture through a short fade instead of noise or static. |
+| Sample path *new* | STANDARD, DMA (EXPERIMENTAL) | STANDARD | `sample_path` | Experimental. DMA reads the radio another way (another radio image). The receiver restarts, about 30 s. With DMA the receive filter is always narrow, whatever Narrow filter says. |
 
-**Pending.** † The next build changes these rows: Narrow filter AUTO by default; Robust levels, Click repair
-and Low-signal sync on by default (each acts only below its signal threshold); the RECEPTION TESTS rows go;
-Sample path stays, marked experimental. This page will be updated with that build.
+The weak-signal decoder (robust levels, click repair, low-signal sync) and colour with the narrow filter are always
+on; they were menu rows under RECEPTION TESTS until settings version 6 (the keys `narrow_colour`, `robust_levels`,
+`click_repair` and `low_signal_sync` in an older file are ignored).
 
 What the reception rows do, in more detail:
 
 - **Narrow filter.** The radio's channel filter is cut to about half its width (from about ±8.7 MHz; the radio
   has only these two steps). That lets about 3 dB less noise through at the edge of range, at the cost of a softer picture with
-  pale or no colour, and with some transmitters dark patches on bright OSD lettering. AUTO goes narrow 0.2 s
-  after the wide picture is lost (or at once when the level falls fast, as when a hand covers the antennas), and
-  back to wide as soon as the level is 2 dB above where wide failed. The switch takes about 50 ms and loses no
-  line (measured on the box). During a short fade that the receiver coasts through (below), AUTO keeps the wide
-  filter. The channel search always measures with the wide filter.
-- **Robust levels, Click repair, Low-signal sync.** The three parts of the weak-signal decoder. Each acts only
+  pale colour, and with some transmitters dark patches on bright OSD lettering. AUTO looks every 10 ms and goes
+  narrow when the wide filter fails: 40 ms without a steady picture, the sync edges mostly lost, the lock lost, or a
+  fade the receiver coasts through while a carrier is still there (each for 20 ms), or at once when the level falls
+  fast. It goes back to wide 30 ms after the level is 2 dB above where wide failed. A fade with nothing received (a
+  hand over the antennas) keeps the wide filter, so the picture comes back in colour. The radio takes the change
+  10 - 25 ms after the decision (measured on the box); the picture settles in about 50 - 200 ms. The channel search
+  always measures with the wide filter.
+- **Weak-signal decoder** (robust levels, click repair, low-signal sync; always on). Each part acts only
   below its signal threshold (about 16 dB, 15 dB and 11 dB of C/N), so a strong picture is the same bit for bit.
   In an offline benchmark (the owner's recordings with added noise) the three together gave +0.4 to +6.1 dB of
   picture quality (luma PSNR) at 10 to 4 dB of C/N, and held the lock down to 4 dB instead of 6.

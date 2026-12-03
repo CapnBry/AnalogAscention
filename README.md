@@ -88,13 +88,13 @@ full list of menu settings with their defaults is in **[docs/FEATURES.md](docs/F
   combined). Measured on the box (2026-12-03, NTSC, a shadow moved over the antennas by hand): fields locked
   **88.6 %** with diversity per line, 73.7 % per frame, 20.5 % on one antenna. Up to and including 0.1.0-beta3 the
   analog mode received on one antenna only.
-- **Narrow filter** (**next**): at the edge of range the radio's filter can be cut to about half its width, about
-  3 dB less noise. A softer picture with pale or no colour, but one that holds where the wide filter gives snow.
-  AUTO switches only while the picture is lost and goes back as soon as it can; the switch takes about 50 ms and
-  loses no line (measured on the box). Measured at the range edge (VTX in pit mode, C/N 7 to 9 dB, still scene, HDMI
+- **Narrow filter** (**next**, AUTO by default): at the edge of range the radio's filter can be cut to about half
+  its width, about 3 dB less noise. A softer picture with pale colour, but one that holds where the wide filter gives
+  snow. AUTO goes narrow within about 50 ms of the wide picture failing and back to wide for colour as soon as the
+  level allows; the radio takes the change 10 - 25 ms after the decision (measured on the box). Measured at the range edge (VTX in pit mode, C/N 7 to 9 dB, still scene, HDMI
   capture): temporal noise 12.2 narrow against 28 to 56 wide, 0 lock losses in 58 s against 29 and more.
-- **Weak-signal decoder** (**next**): robust levels, click repair and low-signal sync, each active only below its
-  signal threshold, so a strong picture is unchanged. In an offline benchmark (real recordings with added noise):
+- **Weak-signal decoder** (**next**, always on): robust levels, click repair and low-signal sync, each active only
+  below its signal threshold, so a strong picture is unchanged. In an offline benchmark (real recordings with added noise):
   +0.4 to +6.1 dB picture quality (luma PSNR) at 10 to 4 dB C/N, lock held down to 4 dB instead of 6.
 - **Fast sync and fade flywheel** (**next**): through a short drop-out (a hand over the antennas, the quad turning)
   the receiver keeps line, field and colour timing running instead of locking onto the noise. On the box, after

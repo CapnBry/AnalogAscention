@@ -1062,8 +1062,8 @@ static void rx_fast(const ardsp_stats_t *st) {
     const double cn_rip = st->cn_db > 0 ? st->cn_db - (rx_narrow ? 2.5 : 0.0) : 99, cl = rx_cn(st), cn = cl < cn_rip ? cl : cn_rip;
     cnf += 0.35 * (cn - cnf);                                         // (~25 ms)
     const double ago = hist[hi]; hist[hi] = cnf; hi = (hi + 1) % 25;   // (0.25 s ago)
-    const int mode = narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
-    if (narrow_toggle_s > 0) {                                        // (test switch AA_NARROW_TOGGLE)
+    const int mode = dma_narrow_only() ? 2 : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
+    if (narrow_toggle_s > 0 && !dma_narrow_only()) {                  // (test switch AA_NARROW_TOGGLE)
         if (now - t_sw >= narrow_toggle_s) { fprintf(stderr, "aa: AUTO: toggle to %s (t %.3f)\n", rx_narrow ? "wide" : "narrow", now); rx_set_narrow(!rx_narrow); t_sw = now_s(); t_ask = t_sw; ask_to = rx_narrow; }
         return;
     }

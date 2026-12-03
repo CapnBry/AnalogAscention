@@ -46,8 +46,9 @@ description.
     building). Same quad, power and antennas each time. Record each flight (REC before take-off).
 11. [ ] Note where the picture starts to break up and where it is lost, and how that compares with your usual
     receiver if you know it.
-12. [ ] At the edge of range: SIGNAL > Narrow filter AUTO (if it is not already the default in your build). Did
-    the picture hold further? Did you see the switch?
+12. [ ] At the edge of range, with SIGNAL > Narrow filter AUTO (the default): did the picture hold further than with
+    OFF? Did you see the switches (a short disturbance, then a softer, paler picture; colour back when the signal
+    recovers)? Did it switch back and forth often in one place?
 
 Do not switch between HD and analog in flight.
 
