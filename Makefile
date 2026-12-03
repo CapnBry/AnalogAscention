@@ -5,6 +5,7 @@
 #   make test            the menu library's own test (renders every screen, checks the key logic)
 #   make colourtest      the colour decoder against synthetic colour bars
 #   make rxbench         the weak-signal benchmark (replays with noise, 20 .. 0 dB C/N): prints its table
+#   make snowtest        no lock on the box's real snow (recordings with the VTX off; skipped without the corpus)
 #   make BOARD=name      another board file from app/boards/
 CROSS   ?= aarch64-linux-gnu-
 CC      := $(CROSS)gcc
@@ -82,7 +83,15 @@ build/rxbench: tools/rxbench.c engine/ardsp.c engine/frame_dma.inc engine/ardsp.
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Iengine -o $@ tools/rxbench.c engine/ardsp.c engine/aa_latdbg.c -lm
 
+# no lock on snow: raw recordings of the box with no transmitter on (VTX off), CPU path wide / narrow ALWAYS / AUTO and
+# DMA path narrow / wide, through build/rxfile; the locked share of the stream per kind must stay at or under 2 %
+# (engine/tests/snowlock.py; options in SNOWTEST, e.g. SNOWTEST="-v --env ARDSP_LOWSYNC=0"). The corpus (~5 GB) is not
+# in the repository: AA_SNOW_CORPUS=DIR, by default /mnt/h/AscentAnalog-scratch/snowlock/corpus; without it the test is
+# skipped (and says so)
+snowtest: build/rxfile
+	python3 -I engine/tests/snowlock.py $(SNOWTEST)
+
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest rxlogtest rxbench clean
+.PHONY: all splice tools test apptest colourtest rxlogtest rxbench snowtest clean

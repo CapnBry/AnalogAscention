@@ -92,7 +92,9 @@ with the engines held restarts the step).
   without the DMA stream (it accepts the request but sends no 'AAD1' frame within 0.5 s) the engine runs the CPU
   path.
 - Without a lock the tracker shows the demodulator's output on a free-running raster (snow), as an analog receiver
-  does. A lock needs a sync pulse in the folded line and measurable sync edges; colour needs a coherent burst.
+  does. A lock needs a sync pulse in the folded line and measurable sync edges; colour needs a coherent burst. The
+  sync-pulse test counts only folded bins with samples of their own, away from the capture's line pause (on snow the
+  samples next to a pause are not noise-like; `make snowtest` checks real snow from the box).
 
 ## Application (`app/`)
 

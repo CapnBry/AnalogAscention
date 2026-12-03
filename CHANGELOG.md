@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- Fix: LOCK on snow (no transmitter) with the low-C/N sync acquisition (sessions/2026-12-04/snowlock/NOTES.md). On the
+  box with the VTX off, the receiver showed LOCK in 74 % of the status seconds wide, 55 % narrow ALWAYS and 56 % AUTO
+  (32 % in the first measurement): the no-signal screen came and went, and a "PAL" lock could change the display mode.
+  Cause: the acquisition's folded line has an empty stretch where the line-synchronous capture pauses (the same place
+  in every line once the radio has been given a line timing); it was filled in from the bins either side, and on snow
+  the samples just before and after a pause stand up to +5 MHz off the mean, so the fill became a 2.7 us "sync pulse"
+  2 - 3 MHz high that passed the "is there a sync pulse" test. Each false lock sent its line timing to the radio, which
+  keeps the pauses on that lattice: a loop. The low-C/N sync acquisition did not accept the snow itself, it kept each
+  false lock on the pause lattice long enough (with ARDSP_LOWSYNC=0 the pauses drifted through the fold and the box
+  showed 1.3 %). Now the test counts only bins with samples of their own, at least 3 bins from a pause (ardsp.c
+  acquire(); ARDSP_ACQREAL=0: as before; ARDSP_ACQDUMP: every attempt's folded line). On the box, 10 min each on
+  snow: LOCK in 0 of 661 s wide, 0 of 661 narrow ALWAYS, 0 of 663 AUTO (not one acquisition); CPU unchanged. Offline
+  on 66 snow recordings (5.3 GB: 300 s CPU wide / narrow ALWAYS / AUTO from the box, 24 s DMA narrow / wide): locked
+  45.7 / 56.5 / 56.3 % of the time before, 0.0 % after, in every kind. Still open: DMA-N (expert option) shows LOCK
+  in 19 % of the seconds live while its decoder is overloaded; not reproduced offline (0 %), a different mechanism
+  (the DMA stream has no line pauses). Weak signal unchanged: make rxbench,
+  wide and narrow, every one of 372 runs identical to before except two narrow cold starts at 3 dB (one better, one
+  worse); lock held to 4 dB and cold acquisition from 4 dB as in the weak-signal entry below. Byte-identical at strong
+  signal (13 recordings). ARDSP_LOWSYNC stays on.
+  - make snowtest (engine/tests/snowlock.py): the snow recordings through build/rxfile, at most 2 % locked per kind;
+    the corpus is too large for the repository (AA_SNOW_CORPUS, default H:\AscentAnalog-scratch\snowlock\corpus as
+    /mnt/h/...): skipped without it. rxfile with RX_LOCKLOG prints a lock summary (locked time, status seconds).
+
 - Sample path DMA (expert option, off by default; sessions/2026-12-04/dmaengine/NOTES.md). `aa_config_t.sample_path` /
   `AA_SAMPLE_PATH=cpu|dma`: with the radio image's DMA-stream variant (`firmware/open8030-analog-dmastream.patch`,
   loaded by the ctl as `analogascention-dmastream.img` from AA_FWDIR when the setting asks for it; not packaged yet)
@@ -22,6 +45,7 @@
   - Found on the box (noise only, VTX off; not from this change): with the low-C/N sync acquisition on for the wide
     filter (ARDSP_LOWSYNC, default since the weak-signal change) the CPU path shows LOCK on the snow in 32 % of the
     seconds (147 of 460); with ARDSP_LOWSYNC=0 in 1.3 % (2 of 149). rxbench's synthetic noise does not show it.
+    (Fixed: see "Fix: LOCK on snow" above.)
   - Engine threads are named (`aa-reader`, `aa-worker1..3`, `aa-track`, ...) for per-thread CPU figures.
 
 - Weak signal: three demodulator changes, on by default and only below their C/N thresholds (byte-identical above them

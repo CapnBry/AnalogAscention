@@ -91,6 +91,9 @@ int main(int argc, char **argv) {
     const int locklog = getenv("RX_LOCKLOG") != NULL;
     const int timing = getenv("RX_TIMING") != NULL; double t_push = 0;   // RX_TIMING: the tracking stage's time per stream second
     int fno = 0, pl_ = -1, ps_ = -1; uint64_t tcyc = 0; uint32_t lastend = 0;
+    // (RX_LOCKLOG also sums up at the end: stream time locked, and the receiver's status line - LOCK or ---- once a
+    // second - as the share of whole stream seconds that end locked; the snow test, engine/tests/snowlock.py, reads it)
+    uint64_t tlock = 0; int secs = 0, secs_lock = 0;
     clock_t c0 = clock(); uint64_t total = 0;
     while (fread(h, 4, 4, in) == 4) {
         uint32_t kn[9], n; int nk, ki[9];
@@ -117,8 +120,9 @@ int main(int argc, char **argv) {
             struct timespec ta, tb_; if (timing) clock_gettime(CLOCK_MONOTONIC, &ta);
             ardsp_push_block(d, sm, m3); total += 15 * nl;
             if (timing) { clock_gettime(CLOCK_MONOTONIC, &tb_); t_push += (tb_.tv_sec - ta.tv_sec) * 1e9 + (tb_.tv_nsec - ta.tv_nsec); }
-            if (fno) tcyc += (uint32_t)(h[3] - lastend);
+            if (fno) { const uint32_t dc = (uint32_t)(h[3] - lastend); tcyc += dc; if (pl_ == 1) tlock += dc; }
             lastend = h[3];
+            if (locklog && tcyc >= (uint64_t)(secs + 1) * 400000000u) { secs++; secs_lock += pl_ == 1; }
             const double tl = tcyc / (63.556e-6 * 400e6);
             if (fno == mark) printf("mark frame %d t %.1f lines\n", fno, tl);
             if (locklog) {
@@ -143,8 +147,9 @@ int main(int argc, char **argv) {
             struct timespec ta, tb_; if (timing) clock_gettime(CLOCK_MONOTONIC, &ta);
             ardsp_push_block(d, dm, m3); total += dh.k;
             if (timing) { clock_gettime(CLOCK_MONOTONIC, &tb_); t_push += (tb_.tv_sec - ta.tv_sec) * 1e9 + (tb_.tv_nsec - ta.tv_nsec); }
-            if (fno) tcyc += (uint32_t)(dh.mcycle - lastend);
+            if (fno) { const uint32_t dc = (uint32_t)(dh.mcycle - lastend); tcyc += dc; if (pl_ == 1) tlock += dc; }
             lastend = dh.mcycle;
+            if (locklog && tcyc >= (uint64_t)(secs + 1) * 400000000u) { secs++; secs_lock += pl_ == 1; }
             if (locklog) {
                 const double tl = tcyc / (63.556e-6 * 400e6);
                 ardsp_stats_t s_; ardsp_stats(d, &s_);
@@ -170,6 +175,8 @@ int main(int argc, char **argv) {
         ardsp_push_block(d, sm, m); total += n;
     }
     double cpu = (double)(clock() - c0) / CLOCKS_PER_SEC;
+    if (locklog) printf("locksum: %.3f s of stream, locked %.3f s (%.1f %%), status seconds %d, LOCK in %d\n",
+                        tcyc / 400e6, tlock / 400e6, tcyc ? 100.0 * (double)tlock / (double)tcyc : 0.0, secs, secs_lock);
     if (timing && tcyc) printf("timing: tracking stage (ardsp_push_block) %.1f ms per second of stream (%.3f s of stream)\n", t_push / 1e6 / (tcyc / 400e6), tcyc / 400e6);
     ardsp_stats_t st; ardsp_stats(d, &st);
     printf("lines %llu (hsync %llu = %.0f%%, coasted %llu), broad %llu, fields %llu (last %d lines), %s line %.3f us, hlost %llu vresync %llu\n",

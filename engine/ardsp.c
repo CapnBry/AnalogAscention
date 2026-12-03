@@ -3700,16 +3700,39 @@ static void acquire(ardsp_t *d) {
     // this is not video: no lock (the screen shows the free-running snow meanwhile), look again, and after a
     // few tries let the level window be chosen afresh.
     {
-        double all = 0, tip = 0;
-        for (int i = 0; i < Li; i++) all += P[i];
-        for (int j = 0; j < ws; j++) tip += P[((si + j) % Li + Li) % Li];
-        all /= Li; tip /= ws;
+        // Only bins with samples of their own count here, and not those within ACQ_EDGE bins of a pause (the
+        // line-synchronous capture's pause, empty in every folded line). The pause is filled in above for the window
+        // search and the template, from the bins either side; but on noise the samples just before and after a pause
+        // are not noise-like: they stand up to +5 MHz off the mean, the same way in every line, for a fold or two
+        // (the box's snow, VTX off, 2026-12-04: sessions/2026-12-04/snowlock). Filled in between two such bins, the
+        // 2.7 us pause became a "sync pulse" 2 - 3 MHz high that passed this test; the lock then told the radio its line
+        // timing, which keeps the pauses on that lattice for good, and so on: LOCK on snow in 55 - 74 % of the seconds.
+        // (The low-C/N sync acquisition held each false lock long enough, at the fold's line period, to keep the lattice
+        // in place; with it off the pauses drifted through the fold and the box showed 1.3 %.) On a picture the pause
+        // starts 2.2 us after the sync edge, so the tip's first 1.8 us and the porches still count. Without a pause in
+        // the fold (no line-synchronous capture, or none yet) every bin counts: the test is the same as before.
+        // ARDSP_ACQREAL=0: as before (every bin, the pause's too).
+        static int acqreal = -1; if (acqreal < 0) acqreal = getenv("ARDSP_ACQREAL") ? atoi(getenv("ARDSP_ACQREAL")) != 0 : 1;
+        enum { ACQ_EDGE = 3 };
+        static uint8_t real[1200];
+        for (int i = 0; i < Li; i++) real[i] = 1;
+        if (acqreal) for (int i = 0; i < Li; i++) if (!cnt[bs][i]) for (int k = -ACQ_EDGE; k <= ACQ_EDGE; k++) real[((i + k) % Li + Li) % Li] = 0;
+        double all = 0, tip = 0; int na = 0, nt = 0;
+        for (int i = 0; i < Li; i++) if (real[i]) { all += P[i]; na++; }
+        for (int j = 0; j < ws; j++) { const int i = ((si + j) % Li + Li) % Li; if (real[i]) { tip += P[i]; nt++; } }
+        all /= na ? na : 1; tip /= nt ? nt : 1;
         // (the whole blanking interval must stand out too, 9.5 us wide: a short artefact that repeats at the line
         // rate - the capture's own pauses do - is not a sync pulse)
-        double blank = 0; for (int j = 0; j < w; j++) blank += P[(bi + j) % Li];
-        blank /= w;
-        static int acqmin_set; static double acqmin; if (!acqmin_set) { acqmin = getenv("ARDSP_ACQMIN") ? atof(getenv("ARDSP_ACQMIN")) : 1.5; acqmin_set = 1; }   // (read once: an attempt every 3.7 ms on noise)
-        if (tip - all < acqmin || blank - all < 0.8) {   // (1.0 / 0.6 still let the leak of a transmitter 180 MHz away lock now and then: a picture far below the FM threshold)
+        double blank = 0; int nk = 0; for (int j = 0; j < w; j++) { const int i = (bi + j) % Li; if (real[i]) { blank += P[i]; nk++; } }
+        blank /= nk ? nk : 1;
+        static int acqmin_set, acqdump; static double acqmin; if (!acqmin_set) { acqmin = getenv("ARDSP_ACQMIN") ? atof(getenv("ARDSP_ACQMIN")) : 1.5; acqdump = getenv("ARDSP_ACQDUMP") != NULL; acqmin_set = 1; }   // (read once: an attempt every 3.7 ms on noise)
+        const int nopulse = tip - all < acqmin || blank - all < 0.8 || nt * 4 < ws || nk * 4 < w;
+        if (acqdump) {                                               // ARDSP_ACQDUMP: every attempt's folded line (MHz; * = no sample of its own)
+            fprintf(stderr, "acq fold: pass %d pal %d tip %d blank %d tip-mean %.2f blank-mean %.2f bins %d/%d %d/%d at %lld:", !nopulse, bs, si, bi, tip - all, blank - all, nt, ws, nk, w, (long long)a);
+            for (int i = 0; i < Li; i++) fprintf(stderr, " %.2f%s", P[i], cnt[bs][i] ? "" : "*");
+            fprintf(stderr, "\n");
+        }
+        if (nopulse) {   // (1.0 / 0.6 still let the leak of a transmitter 180 MHz away lock now and then: a picture far below the FM threshold)
             if (d->dbg && d->acq_fail == 0) fprintf(stderr, "dbg: no sync pulse in the folded line (%.2f MHz above the mean): not video\n", tip - all);
             if (++d->acq_fail >= 8) { d->acq_fail = 0; d->state = ST_BOOT; d->bc = d->bs = 0; d->bn = 0; d->boot_try++; }
             else d->acq_from = d->n;
