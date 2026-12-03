@@ -66,7 +66,12 @@ static const ui_row_t rows_signal[] = {
     { ROW_HEADER, 0,                "RECEPTION TESTS", NULL },
     { ROW_SET,    UI_SET_DIVERSITY, "Diversity",      "Test: how AUTO picks. FRAME as before, LAST-LINE PROBE decides later, PER LINE every line." },
     { ROW_SET,    UI_SET_WEAK_ASSIST, "Weak signal assist", "Test: AUTO smooths noise and sparkles on a weak signal; a strong picture is unchanged." },
-    { ROW_SET,    UI_SET_NARROW,    "Narrow filter",  "Test: AUTO halves the receive filter on a weak signal (more range, less colour); ALWAYS keeps it narrow." },
+    { ROW_SET,    UI_SET_NARROW,    "Narrow filter",  "Test: AUTO narrows the receive filter only while the picture is lost, back at once when it can; ALWAYS keeps it." },
+    { ROW_SET,    UI_SET_NARROW_COLOUR, "Narrow colour", "Test: ON keeps pale colour with the narrow filter while the colour burst is good; OFF black and white." },
+    { ROW_SET,    UI_SET_ROBUST_LEVELS, "Robust levels", "Test: AUTO keeps black and sync levels steady through noise on a weak signal; a strong picture is unchanged." },
+    { ROW_SET,    UI_SET_CLICK_REPAIR, "Click repair",   "Test: AUTO removes white and black sparkles on a weak signal; may touch thin OSD strokes. Strong: unchanged." },
+    { ROW_SET,    UI_SET_LOW_SYNC,  "Low-signal sync", "Test: ALWAYS finds the picture on a weaker signal with the wide filter too; NARROW ONLY as before." },
+    { ROW_SET,    UI_SET_SAMPLE_PATH, "Sample path",  "Test: DMA reads the radio another way (other radio image); the receiver restarts, about 30 s." },
     { ROW_SET,    UI_SET_FADE_HOLD, "Fade hold",      "Test: keeps the last picture through a short fade instead of noise or static." },
 };
 
