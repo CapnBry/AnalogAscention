@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- Menu settings for the reception tests (SIGNAL, after Narrow filter; sessions/2026-12-04/settings/NOTES.md). Their
+  defaults are the receiver as it was before the weak-signal work: wide filter, colour, the older decoder. Each one
+  takes effect at once, except Sample path (a restart of the receiver, ~4 s after the last change).
+  - Narrow colour ON (default) / OFF (narrow_colour): colour with the narrow filter, with its own colour killer on
+    the burst. The filter passes one of the two chroma sidebands over most levels, so the colour comes out at half
+    saturation and turned by ~38 deg; now turned back (ARDSP_NHUE = -38) and at 0.7 of the gain. Scored against the
+    wide filter on s_narrow_1 (chroma rms error, black-and-white = 13.2): 12.5 / 14.8 / 18.4 clean / 10 / 7 dB of C/N
+    (was 17.4 clean): as good as no colour on a clean signal, noisier when weak.
+  - Robust levels OFF (default) / AUTO (robust_levels), Click repair OFF (default) / AUTO (click_repair), Low-signal
+    sync NARROW ONLY (default) / ALWAYS (low_signal_sync): the three weak-signal demodulator changes below, one by
+    one; OFF = as before them (click repair with the weak-signal assist's older rule).
+  - Sample path STANDARD (default) / DMA (TEST) (sample_path): DMA needs the radio image 121c035b in the receiver's
+    firmware directory; the receiver restarts itself (analogascention-ctl restart) to change it.
+  - Narrow filter AUTO, rewritten for colour first and fast switching: narrow when the wide filter has had no picture
+    for 0.2 s (1 s if it had none in the last 5 s) while the level is below 15 dB, or when the level falls by 6 dB
+    within 0.25 s to below 9 dB (a hand over the antenna), or below 4 dB for 0.1 s; wide again as soon as the level
+    is 2 dB over the level the wide filter failed at (at least 9 dB; that memory fades by 0.2 dB/s) for 0.1 s; 0.2 s
+    between changes. The filter itself goes over in 50 ms (next sweep hole), without a lost line: AUTO used to need
+    0.3 s to go narrow and 3 s or more to come back. AA_NARROW_AUTO=1: the earlier rule; AA_NARROW_LOSS_MS, _MARGIN,
+    _DROP: the thresholds. The log says when a filter was taken over and why AUTO switched.
+  - Narrow filter: no colour on and next to bright OSD lettering (cells reaching 180 of 255, or a step of over 50
+    within 4 pixels: ARDSP_NOSDC / _EDGE), where the filter's edge made magenta and green letters.
+  - Sample path DMA: the picture flag (NO SIGNAL panel, AUTO) follows the line loop's tracking instead of its
+    steadiness on the sync edge; the owner's test showed NO SIGNAL over a locked picture. A log line says when the
+    loop tracks without the picture flag, and why.
+  - rxfile / rxbench: RX_WEAKDEC=rlev,cr,lowsync and RX_NCOLOUR=0/1 set these as the menu does. Debug hook commands
+    ncolour, rlev, cr, lowsync, afc WIDE NARROW (10 kHz). analogascention-ctl restart; it reads sample_path from
+    /etc/analogascention.conf when no test setting names one.
+  - CPU path byte-identical to before on the eight recordings (rxfile luma, chroma and stats), with and without the
+    menu's defaults.
 - DMA-N (sample path DMA, narrow code; still the expert option, off by default) runs in real time on the box, and its
   picture no longer stops at ~31 dB (sessions/2026-12-04/dmaopt/NOTES.md).
   - Timing from the hold count: kept sample j is at tc + j Th on the radio's 35.85-cycle hold clock instead of at its
