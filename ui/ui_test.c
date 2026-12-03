@@ -272,7 +272,7 @@ static void sc_menu_channel_band_edit(ui_t *ui) { open_menu(ui); key(ui, UI_KEY_
 static void menu_goto(ui_t *ui, int tab, int kind, int id);
 static void sc_menu_signal(ui_t *ui)
 {
-    open_menu(ui); menu_goto(ui, 2, ROW_ACTION, ACT_DETAILS); key(ui, UI_KEY_OK);   /* (no longer the last row: RECEPTION TESTS follow) */
+    open_menu(ui); menu_goto(ui, 2, ROW_ACTION, ACT_DETAILS); key(ui, UI_KEY_OK);   /* (no longer the last row: RECEPTION follows) */
     adv(ui, 3000);
 }
 static void sc_menu_dvr(ui_t *ui) { open_menu(ui); for (int i = 0; i < 3; i++) key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_DOWN); tick(ui); }
@@ -876,7 +876,7 @@ static void test_behaviour(const char *dir)
         char buf[4096] = { 0 };
         size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
         if (f) fclose(f);
-        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 5\n") && strstr(buf, "field_display: 2\n") && strstr(buf, "slot2_used: 1\n") &&
+        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 6\n") && strstr(buf, "field_display: 2\n") && strstr(buf, "slot2_used: 1\n") &&
               strstr(buf, "slot2_brightness_levels: 5\n") && !strstr(buf, "slot3_used") && !strstr(buf, "slot1_used") &&
               strstr(buf, "frequency_mhz: 5658\n"), "file content");
     }
@@ -1456,7 +1456,7 @@ static void test_followups(void)
     CHECK(ui_screen(ui) == UI_SCREEN_MENU && ui->sel[0] == 0, "reopened menu is back on Band, not Auto search");
     ui_free(ui);
 
-    /* RECEPTION TESTS: Diversity only with a radio image that can switch per line (st.can_diversity); keys, defaults,
+    /* RECEPTION: Diversity only with a radio image that can switch per line (st.can_diversity); keys, defaults,
        Fade hold's values in ms, Narrow filter between Weak signal assist and Fade hold, Reception log in the DVR tab
        before Recording mark */
     {
@@ -1474,33 +1474,34 @@ static void test_followups(void)
         CHECK(weak_at >= 0 && narrow_at > weak_at && hold_at > narrow_at, "Narrow filter row between Weak signal assist and Fade hold");
         for (int i = 0; i + 1 < ui_tabs[3].nrows; i++)
             log_before_mark |= ui_tabs[3].rows[i].id == UI_SET_RXLOG && ui_tabs[3].rows[i + 1].id == UI_SET_REC_MARK;
-        CHECK(has_div && has_weak && has_hold && log_before_mark, "reception test rows in SIGNAL, Reception log before Recording mark in DVR");
+        CHECK(has_div && has_weak && has_hold && log_before_mark, "reception rows in SIGNAL, Reception log before Recording mark in DVR");
         ui = fresh(NULL);
-        CHECK(ui_get(ui, UI_SET_DIVERSITY) == 2 && ui_get(ui, UI_SET_WEAK_ASSIST) == 0 && ui_get(ui, UI_SET_FADE_HOLD) == 0 && ui_get(ui, UI_SET_RXLOG) == 1 &&
-              ui_get(ui, UI_SET_NARROW) == 0, "reception tests default: PER LINE, assist OFF, hold OFF, log WITH DVR, narrow filter OFF");
-        CHECK(!strcmp(ui_setting_key(UI_SET_NARROW), "narrow_filter"), "narrow filter key");
-        /* the weak-signal decoder's parts and the sample path: the receiver of 0.1.0-beta4 by default (wide filter, colour,
-           the decoder without them, the standard sample path), narrow colour ON for when the narrow filter is chosen */
-        CHECK(ui_get(ui, UI_SET_NARROW_COLOUR) == 1 && ui_get(ui, UI_SET_ROBUST_LEVELS) == 0 && ui_get(ui, UI_SET_CLICK_REPAIR) == 0 &&
-              ui_get(ui, UI_SET_LOW_SYNC) == 0 && ui_get(ui, UI_SET_SAMPLE_PATH) == 0, "weak-signal decoder defaults: as 0.1.0-beta4");
-        CHECK(!strcmp(ui_setting_key(UI_SET_NARROW_COLOUR), "narrow_colour") && !strcmp(ui_setting_key(UI_SET_ROBUST_LEVELS), "robust_levels") &&
-              !strcmp(ui_setting_key(UI_SET_CLICK_REPAIR), "click_repair") && !strcmp(ui_setting_key(UI_SET_LOW_SYNC), "low_signal_sync") &&
-              !strcmp(ui_setting_key(UI_SET_SAMPLE_PATH), "sample_path"), "weak-signal decoder and sample path keys");
-        {   /* each of them in SIGNAL > RECEPTION TESTS, after Narrow filter and before Fade hold; kept in the settings file */
-            const int ids[5] = { UI_SET_NARROW_COLOUR, UI_SET_ROBUST_LEVELS, UI_SET_CLICK_REPAIR, UI_SET_LOW_SYNC, UI_SET_SAMPLE_PATH };
-            int ok = 1;
-            for (int k = 0; k < 5; k++) {
-                int at = -1;
-                for (int i = 0; i < ui_tabs[2].nrows; i++) if (ui_tabs[2].rows[i].kind == ROW_SET && ui_tabs[2].rows[i].id == ids[k]) at = i;
-                ok &= at > narrow_at && at < hold_at;
-            }
-            CHECK(ok, "weak-signal decoder rows between Narrow filter and Fade hold");
+        /* settings version 6: the owner's flown settings are the defaults (narrow AUTO, assist AUTO, hold 1 s) */
+        CHECK(ui_get(ui, UI_SET_DIVERSITY) == 2 && ui_get(ui, UI_SET_WEAK_ASSIST) == 1 && ui_get(ui, UI_SET_FADE_HOLD) == 1000 && ui_get(ui, UI_SET_RXLOG) == 1 &&
+              ui_get(ui, UI_SET_NARROW) == 1 && ui_get(ui, UI_SET_SAMPLE_PATH) == 0, "reception defaults: PER LINE, assist AUTO, hold 1 s, log WITH DVR, narrow AUTO, sample path STANDARD");
+        CHECK(!strcmp(ui_setting_key(UI_SET_NARROW), "narrow_filter") && !strcmp(ui_setting_key(UI_SET_SAMPLE_PATH), "sample_path"), "narrow filter and sample path keys");
+        {   /* Sample path: the last row, after Fade hold, marked experimental; kept in the settings file */
+            int at = -1;
+            for (int i = 0; i < ui_tabs[2].nrows; i++) if (ui_tabs[2].rows[i].kind == ROW_SET && ui_tabs[2].rows[i].id == UI_SET_SAMPLE_PATH) at = i;
+            CHECK(at == ui_tabs[2].nrows - 1 && at > hold_at && strstr(ui_tabs[2].rows[at].help, "Experimental"), "Sample path the last row, marked experimental");
             int v[UI_SET_COUNT]; set_defaults(v);
-            v[UI_SET_NARROW_COLOUR] = 0; v[UI_SET_ROBUST_LEVELS] = 1; v[UI_SET_CLICK_REPAIR] = 1; v[UI_SET_LOW_SYNC] = 1; v[UI_SET_SAMPLE_PATH] = 1;
+            v[UI_SET_SAMPLE_PATH] = 1; v[UI_SET_NARROW] = 2; v[UI_SET_WEAK_ASSIST] = 0; v[UI_SET_FADE_HOLD] = 0;
             const char *tp = "build/ui_test_ws.conf";
             int back[UI_SET_COUNT]; set_defaults(back);
-            CHECK(set_save(tp, v, NULL) == 0 && set_load(tp, back, NULL) == 0 && back[UI_SET_NARROW_COLOUR] == 0 && back[UI_SET_ROBUST_LEVELS] == 1 &&
-                  back[UI_SET_CLICK_REPAIR] == 1 && back[UI_SET_LOW_SYNC] == 1 && back[UI_SET_SAMPLE_PATH] == 1, "weak-signal decoder settings saved and read back");
+            CHECK(set_save(tp, v, NULL) == 0 && set_load(tp, back, NULL) == 0 && back[UI_SET_SAMPLE_PATH] == 1 && back[UI_SET_NARROW] == 2 &&
+                  back[UI_SET_WEAK_ASSIST] == 0 && back[UI_SET_FADE_HOLD] == 0, "version 6: OFF choices saved and read back as they are");
+            /* version 5 wrote OFF (its default) for narrow, assist and hold into every file: those move to the new defaults;
+               other choices and the sample path are kept; the four decoder keys of version 5 are ignored */
+            FILE *f = fopen(tp, "w");
+            if (f) { fputs("# AnalogAscention settings\nsettings_version: 5\nnarrow_filter: 0\nweak_assist: 0\nfade_hold_ms: 0\nsample_path: 1\n"
+                           "narrow_colour: 0\nrobust_levels: 0\nclick_repair: 0\nlow_signal_sync: 0\n", f); fclose(f); }
+            set_defaults(back);
+            CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_NARROW] == 1 && back[UI_SET_WEAK_ASSIST] == 1 && back[UI_SET_FADE_HOLD] == 1000 &&
+                  back[UI_SET_SAMPLE_PATH] == 1, "version 5 file: OFF moves to AUTO / AUTO / 1 s, sample path kept");
+            f = fopen(tp, "w");
+            if (f) { fputs("# AnalogAscention settings\nsettings_version: 5\nnarrow_filter: 2\nfade_hold_ms: 500\n", f); fclose(f); }
+            set_defaults(back);
+            CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_NARROW] == 2 && back[UI_SET_FADE_HOLD] == 500, "version 5 file: ALWAYS and 0.5 s kept");
             remove(tp);
         }
         CHECK(!strcmp(ui_setting_key(UI_SET_DIVERSITY), "diversity") && !strcmp(ui_setting_key(UI_SET_WEAK_ASSIST), "weak_assist") &&
@@ -1519,8 +1520,8 @@ static void test_followups(void)
     key(ui, UI_KEY_RIGHT); key(ui, UI_KEY_RIGHT);
     CHECK(ui->tab == 2 && ui_tabs[2].rows[ui->sel[2]].id == UI_SET_GAIN, "Antenna hidden: the SIGNAL tab opens on Gain");
     key(ui, UI_KEY_UP);
-    CHECK(ui_tabs[2].rows[ui->sel[2]].id == UI_SET_FADE_HOLD && ui_tabs[2].rows[ui->sel[2]].kind == ROW_SET,
-          "UP from Gain wraps past the hidden Antenna row (to the last row, RECEPTION TESTS > Fade hold)");
+    CHECK(ui_tabs[2].rows[ui->sel[2]].id == UI_SET_SAMPLE_PATH && ui_tabs[2].rows[ui->sel[2]].kind == ROW_SET,
+          "UP from Gain wraps past the hidden Antenna row (to the last row, RECEPTION > Sample path)");
     st.can_force_antenna = 1;
     tick(ui);
     key(ui, UI_KEY_DOWN);

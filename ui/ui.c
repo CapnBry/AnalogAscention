@@ -63,16 +63,12 @@ static const ui_row_t rows_signal[] = {
     { ROW_RATE,   UI_SET_OUT_MILLIHZ, "Refresh rate", "Frames per second sent to the screen; AUTO follows the camera. Undone after 10 s unless you press OK." },
     { ROW_SET,    UI_SET_VSYNC_LOCK, "Refresh Sync",  "Keeps the screen in step with the camera for a steady, lower delay. Turn it off if the screen flickers." },
     { ROW_ACTION, ACT_DETAILS,      "Signal details", "Shows the signal level, the lock, how much each antenna is used, and the drops." },
-    { ROW_HEADER, 0,                "RECEPTION TESTS", NULL },
-    { ROW_SET,    UI_SET_DIVERSITY, "Diversity",      "Test: how AUTO picks. FRAME as before, LAST-LINE PROBE decides later, PER LINE every line." },
-    { ROW_SET,    UI_SET_WEAK_ASSIST, "Weak signal assist", "Test: AUTO smooths noise and sparkles on a weak signal; a strong picture is unchanged." },
-    { ROW_SET,    UI_SET_NARROW,    "Narrow filter",  "Test: AUTO narrows the receive filter only while the picture is lost, back at once when it can; ALWAYS keeps it." },
-    { ROW_SET,    UI_SET_NARROW_COLOUR, "Narrow colour", "Test: ON keeps pale colour with the narrow filter while the colour burst is good; OFF black and white." },
-    { ROW_SET,    UI_SET_ROBUST_LEVELS, "Robust levels", "Test: AUTO keeps black and sync levels steady through noise on a weak signal; a strong picture is unchanged." },
-    { ROW_SET,    UI_SET_CLICK_REPAIR, "Click repair",   "Test: AUTO removes white and black sparkles on a weak signal; may touch thin OSD strokes. Strong: unchanged." },
-    { ROW_SET,    UI_SET_LOW_SYNC,  "Low-signal sync", "Test: ALWAYS finds the picture on a weaker signal with the wide filter too; NARROW ONLY as before." },
-    { ROW_SET,    UI_SET_SAMPLE_PATH, "Sample path",  "Test: DMA reads the radio another way (other radio image); the receiver restarts, about 30 s." },
-    { ROW_SET,    UI_SET_FADE_HOLD, "Fade hold",      "Test: keeps the last picture through a short fade instead of noise or static." },
+    { ROW_HEADER, 0,                "RECEPTION",      NULL },
+    { ROW_SET,    UI_SET_DIVERSITY, "Diversity",      "How AUTO picks the antenna. FRAME as before, LAST-LINE PROBE decides later, PER LINE every line." },
+    { ROW_SET,    UI_SET_WEAK_ASSIST, "Weak signal assist", "AUTO smooths noise and sparkles on a weak signal; a strong picture is unchanged." },
+    { ROW_SET,    UI_SET_NARROW,    "Narrow filter",  "AUTO narrows the receive filter while the wide one fails and goes back for colour at once; ALWAYS keeps it." },
+    { ROW_SET,    UI_SET_FADE_HOLD, "Fade hold",      "Keeps the last picture through a short fade instead of noise or static." },
+    { ROW_SET,    UI_SET_SAMPLE_PATH, "Sample path",  "Experimental: DMA reads the radio another way (other radio image); the receiver restarts, about 30 s." },
 };
 
 static const ui_row_t rows_dvr[] = {

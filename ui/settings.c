@@ -34,8 +34,7 @@ static const ui_choice_t c_offauto[]   = { { 0, "OFF" }, { 1, "AUTO" } };
 static const ui_choice_t c_hold[]      = { { 0, "OFF" }, { 250, "0.25 s" }, { 500, "0.5 s" }, { 1000, "1 s" } };
 static const ui_choice_t c_rxlog[]     = { { 0, "OFF" }, { 1, "WITH DVR" }, { 2, "ALWAYS" } };
 static const ui_choice_t c_narrow[]    = { { 0, "OFF" }, { 1, "AUTO" }, { 2, "ALWAYS" } };
-static const ui_choice_t c_lowsync[]   = { { 0, "NARROW ONLY" }, { 1, "ALWAYS" } };
-static const ui_choice_t c_spath[]     = { { 0, "STANDARD" }, { 1, "DMA (TEST)" } };
+static const ui_choice_t c_spath[]     = { { 0, "STANDARD" }, { 1, "DMA (EXPERIMENTAL)" } };
 
 #define CH(arr) arr, (int)(sizeof arr / sizeof arr[0])
 #define NUM(min, max) min, max, NULL, 0
@@ -85,17 +84,11 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_HIGHLIGHTS]      = { "highlights",      "Highlights",      1, 0, 0, CH(c_hilite),   1, 0, NULL, 0, 1 },
     [UI_SET_PIC_SLOT]        = { "picture_slot",    "Preset slot",     1, 0, 0, CH(c_slot),     1, 0, NULL, 0, 0 },
     [UI_SET_DIVERSITY]       = { "diversity",       "Diversity",       2, 0, 0, CH(c_divers),   1, 0, NULL, 0, 0 },
-    [UI_SET_WEAK_ASSIST]     = { "weak_assist",     "Weak signal assist", 0, 0, 0, CH(c_offauto), 1, 0, NULL, 0, 0 },
-    [UI_SET_FADE_HOLD]       = { "fade_hold_ms",    "Fade hold",       0, 0, 0, CH(c_hold),     1, 0, NULL, 0, 0 },
+    /* (Weak signal assist, Fade hold, Narrow filter: the owner's flown settings are the defaults since settings version 6) */
+    [UI_SET_WEAK_ASSIST]     = { "weak_assist",     "Weak signal assist", 1, 0, 0, CH(c_offauto), 1, 0, NULL, 0, 0 },
+    [UI_SET_FADE_HOLD]       = { "fade_hold_ms",    "Fade hold",       1000, 0, 0, CH(c_hold),  1, 0, NULL, 0, 0 },
     [UI_SET_RXLOG]           = { "reception_log",   "Reception log",   1, 0, 0, CH(c_rxlog),    1, 0, NULL, 0, 0 },
-    /* (new in 0.1.0-beta5; a file without the key gets the default: no new settings version needed) */
-    [UI_SET_NARROW]          = { "narrow_filter",   "Narrow filter",   0, 0, 0, CH(c_narrow),   1, 0, NULL, 0, 0 },
-    /* (new in 0.1.0-beta5 too: the weak-signal decoder's parts and the sample path; OFF / STANDARD is the receiver of
-       0.1.0-beta4, the picture the owner found the more usable on 2026-12-04) */
-    [UI_SET_NARROW_COLOUR]   = { "narrow_colour",   "Narrow colour",   1, 0, 0, CH(c_offon),    1, 0, NULL, 0, 0 },
-    [UI_SET_ROBUST_LEVELS]   = { "robust_levels",   "Robust levels",   0, 0, 0, CH(c_offauto),  1, 0, NULL, 0, 0 },
-    [UI_SET_CLICK_REPAIR]    = { "click_repair",    "Click repair",    0, 0, 0, CH(c_offauto),  1, 0, NULL, 0, 0 },
-    [UI_SET_LOW_SYNC]        = { "low_signal_sync", "Low-signal sync", 0, 0, 0, CH(c_lowsync),  1, 0, NULL, 0, 0 },
+    [UI_SET_NARROW]          = { "narrow_filter",   "Narrow filter",   1, 0, 0, CH(c_narrow),   1, 0, NULL, 0, 0 },
     [UI_SET_SAMPLE_PATH]     = { "sample_path",     "Sample path",     0, 0, 0, CH(c_spath),    1, 0, NULL, 0, 0 },
     [UI_SET_WHITE_LEVEL]     = { "white_level_ire", "White level",     100,  NUM(50, 150),         0, 0, " IRE", 0, 1, STEP(1), BIG(10) },
     [UI_SET_COLOUR_TEMP]     = { "colour_temp",     "Colour temp",     0,    NUM(-50, 50),         0, 0, NULL, 1, 1, STEP(1), BIG(10) },
@@ -203,6 +196,9 @@ static const int gamma_v3[11] = { 70, 75, 80, 85, 95, 100, 105, 115, 125, 130, 1
  *   converted, table above) and "black_level" (-1 was AUTO; 0 and 75 stay), in the slots too.
  * - version 4 (0.1.0-beta4): "field_display" 0 / 1 was the only choice there was (STEADY OSD the default, written to
  *   every file): left out, the Field display starts at STEADY (2), the new default.
+ * - version 5 (0.1.0-beta5): "narrow_filter", "weak_assist" and "fade_hold_ms" at 0 (OFF, the default then, written to
+ *   every file) move to the new defaults (AUTO, AUTO, 1 s: the settings the owner flew with, 2026-12-04); another choice
+ *   is kept. "narrow_colour", "robust_levels", "click_repair" and "low_signal_sync" are no settings any more (always on).
  * Preset slots: "slotN_<key>" (N = 1..3) for each picture setting a slot holds, "slotN_used: 1". */
 static int conv_v3(int id, long v)
 {
@@ -245,6 +241,7 @@ int set_load(const char *path, int *val, ui_slots_t *sl)
         for (int i = 0; i < UI_SET_COUNT; i++) {
             if (ui_setdesc[i].key && strcmp(ui_setdesc[i].key, k) == 0) {
                 if (ver < 5 && i == UI_SET_FIELD_DISPLAY) break;
+                if (ver < 6 && v == 0 && (i == UI_SET_NARROW || i == UI_SET_WEAK_ASSIST || i == UI_SET_FADE_HOLD)) break;
                 if (ver < 4) v = conv_v3(i, v);
                 if (set_valid(i, (int)v)) dst[i] = (int)v;
                 if (slot < 0) for (int m = 0; m < 4; m++) if (i == id4[m]) have_new[m] = 1;
@@ -280,7 +277,7 @@ int set_save(const char *path, const int *val, const ui_slots_t *sl)
         free(tmp);
         return -1;
     }
-    fprintf(f, "# AnalogAscention settings\nsettings_version: 5\n");
+    fprintf(f, "# AnalogAscention settings\nsettings_version: 6\n");
     for (int i = 0; i < UI_SET_COUNT; i++)
         if (ui_setdesc[i].key) fprintf(f, "%s: %d\n", ui_setdesc[i].key, val[i]);
     for (int n = 0; sl && n < UI_SLOTS; n++) {

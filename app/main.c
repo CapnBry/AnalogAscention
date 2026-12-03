@@ -955,10 +955,6 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_WEAK_ASSIST: aa_set_weak_assist(v); break;
         case UI_SET_FADE_HOLD:  aa_set_fade_hold(v); break;
         case UI_SET_NARROW:     aa_set_narrow(v); break;
-        case UI_SET_NARROW_COLOUR: aa_set_narrow_colour(v); break;
-        case UI_SET_ROBUST_LEVELS: aa_set_weak_decoder(v, -1, -1); break;
-        case UI_SET_CLICK_REPAIR:  aa_set_weak_decoder(-1, v, -1); break;
-        case UI_SET_LOW_SYNC:      aa_set_weak_decoder(-1, -1, v); break;
         case UI_SET_SAMPLE_PATH:   sp_menu = v; sp_due = now_ms() + 4000; break;   // (a restart, see sample_path_poll)
         case UI_SET_RXLOG:      rxlog_mode = v; break;                         // (rxlog_poll starts and stops it)
         default: break;                               // start-up is the mode switch's; DVR quality is read at REC; the rest is the UI's own

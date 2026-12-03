@@ -85,16 +85,15 @@ enum ui_setting_id {
     UI_SET_LEVEL_FIX,       /* the colour's level table (the receiver's LO notch): 0 off, 1 on  0 */
     UI_SET_FIELD_DISPLAY,   /* 2 steady (woven, the newest field alone where it moves), 0 steady OSD (both fields on the same rows), 1 steady picture (bob)  2 */
     UI_SET_DIVERSITY,       /* how AUTO antenna picks: 0 per frame (6 lines), 1 per frame with the late probe, 2 per line  2 */
-    UI_SET_WEAK_ASSIST,     /* 0 off, 1 auto (acts below ~15 dB video SNR)                    0 */
-    UI_SET_FADE_HOLD,       /* last picture through a fade or a lost lock: 0 off, else ms (250, 500, 1000)  0 */
+    UI_SET_WEAK_ASSIST,     /* 0 off, 1 auto (acts below ~15 dB video SNR)                    1 */
+    UI_SET_FADE_HOLD,       /* last picture through a fade or a lost lock: 0 off, else ms (250, 500, 1000)  1000 */
     UI_SET_RXLOG,           /* reception log: 0 off, 1 with each recording, 2 always          1 */
-    UI_SET_NARROW,          /* narrow receive filter: 0 off, 1 auto (only while the wide filter loses the picture), 2 always  0 */
-    UI_SET_NARROW_COLOUR,   /* colour with the narrow filter: 0 off (black and white), 1 on (pale; killed by a weak burst)  1 */
-    UI_SET_ROBUST_LEVELS,   /* weak-signal decoder, levels from the samples near the known ones: 0 off, 1 auto (below ~16 dB C/N)  0 */
-    UI_SET_CLICK_REPAIR,    /* weak-signal decoder, click repair: 0 off (the older rule with Weak signal assist), 1 auto (median rule, weak only)  0 */
-    UI_SET_LOW_SYNC,        /* low-C/N sync acquisition: 0 with the narrow filter only, 1 with both filters  0 */
-    UI_SET_SAMPLE_PATH,     /* how the radio's samples are read: 0 standard (CPU), 1 DMA (test; the other radio image, the receiver
-                               restarts: the application does that, see main.c)  0 */
+    UI_SET_NARROW,          /* narrow receive filter: 0 off, 1 auto (only while the wide filter fails), 2 always  1 */
+    /* (Narrow colour, Robust levels, Click repair and Low-signal sync were settings in 0.1.0-beta5; since settings version
+       6 they are always on, each acting only below its C/N threshold; ARDSP_NCOLOUR / ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC
+       for tests) */
+    UI_SET_SAMPLE_PATH,     /* how the radio's samples are read: 0 standard (CPU), 1 DMA (experimental; the other radio image, the
+                               receiver restarts: the application does that, see main.c)  0 */
     UI_SET_COUNT
 };
 
