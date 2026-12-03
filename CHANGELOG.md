@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Narrow filter AUTO, faster (sessions/2026-12-04/narrowfast/NOTES.md).
+  - Decided every 10 ms on the gain thread (was 50 ms), and the gain's 150 ms pause after a change no longer stops it:
+    that pause made 11 of the owner's 66 takeovers 205 - 235 ms. Box: request -> filter taken 10 - 21 ms (was 50 - 61,
+    up to 235).
+  - Wide -> narrow when the wide filter fails: no picture flag for 40 ms (was 0.2 s), the lock lost, fewer than 30 %
+    of the last ~64 lines with their sync edge in place (new ardsp_stats_t.edgeq), or a fade coasted with a carrier
+    there, each for 20 ms; 1 s when there was no picture in the last 5 s. Offline (four recordings x 3 seeds, C/N 3 -
+    14 dB): no 40 ms gap in the picture flag at 9 dB and above. The level used is the lower of the amplitude C/N and
+    the envelope's C/N. Narrow -> wide unchanged in rule (2 dB above where wide failed, falling 0.2 dB/s), held 30 ms.
+    The log counts switches in the last minute and times each one ("AUTO: narrow picture N ms after the decision").
+  - The tracker takes a filter change at the radio's next sweep hole when it is seen (hole-exact), and pulls the line
+    loop in on the template at every filter change (ARDSP_RFPULL, 2; 0 = before): box, narrow <-> wide every 1.5 s at
+    a good signal: lock losses 23 -> 3, fade restarts 344 -> 10, disturbed HDMI frames 148 -> 92 per 20 s.
+  - Test switches: AA_NARROW_Q / _Q_MS / _FADE_FLOOR / _STRONG, AA_NARROW_TOGGLE=S (narrow <-> wide every S s).
+- Settings version 6: the owner's flown reception settings are the defaults (Narrow filter AUTO, Weak signal assist
+  AUTO, Fade hold 1 s; narrow colour, robust levels, click repair and low-signal sync always on, ARDSP_* overrides
+  for tests). The RECEPTION TESTS rows Narrow colour, Robust levels, Click repair and Low-signal sync are gone; the
+  section is RECEPTION; Sample path stays, last, "DMA (EXPERIMENTAL)". A version 5 file keeps its values; OFF in
+  Narrow filter, Weak signal assist and Fade hold becomes the new default once.
+- Click repair: a variant gated on weak samples (ARDSP_CR=4) and the across-line repair (ARDSP_CI=1) measured against
+  the current rule (rxbench, NTSC/PAL and the narrow recordings, 4 - 12 dB, 2 seeds): no gain (within 0.1 dB, worse in
+  narrow), not adopted. rxbench prints white / black clicks per field (runs of |error| >= 64).
+- rxfile RX_QLOG (per frame: sync vote and edge quality, picture flag, fade, C/N), RX_SWITCH=FRAME:N:MHZ:1 (at the
+  next sweep hole).
+
 - Faster sync: the picture after a fade, a VTX switched on, a retune and a cold start comes back much sooner
   (sessions/2026-12-04/fastsync/NOTES.md). Offline times: make acqbench (tools/acqbench.py, the owner's four wide
   recordings, medians, ms from the moment the signal is there to the first right field), old -> new.
