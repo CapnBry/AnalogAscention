@@ -891,6 +891,34 @@ static void ops_tune(void *u, int khz) { (void)u; aa_tune(khz); fprintf(stderr, 
 // (drmout.c sets them at start: they outlive the program). The standard decode is the only mode; ARDSP_PICMODE=2
 // (environment) gives version 0.1.0's look, for comparing old recordings.
 static aa_picture_t pic = {0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
+// SIGNAL > RECEPTION TESTS > Sample path: the DMA path needs the radio image's DMA-stream variant, which the mode switch
+// (analogascention-ctl) loads at its start from this setting (the settings file's sample_path); so a change restarts
+// the receiver: 4 s after the last step (the row is stepped live), the settings written first, then "ctl restart"
+// (AA_CTL: the ctl that started this run, else the board's), which stops and starts again without going back to HD.
+// sp_run: the path this run was started for (the setting, or AA_SAMPLE_PATH over it).
+static volatile int sp_menu = -1; static volatile unsigned sp_due; static int sp_run;
+static void sample_path_poll(void) {
+    if (sp_menu < 0 || !sp_due || (int)(now_ms() - sp_due) < 0) return;
+    sp_due = 0;
+    if (sp_menu == sp_run) return;
+    if (getenv("AA_SAMPLE_PATH")) { fprintf(stderr, "app: sample path %s asked, but AA_SAMPLE_PATH is set for this run: no restart\n", sp_menu ? "DMA" : "standard"); return; }
+    const char *ctl = getenv("AA_CTL") ? getenv("AA_CTL") : aa_board.restart;
+    if (!ctl) { fprintf(stderr, "app: sample path %s asked: this board has no restart command (taken at the next start)\n", sp_menu ? "DMA" : "standard"); return; }
+    if (g_ui) ui_save_now(g_ui);
+    dvr_rec_stop();
+    fprintf(stderr, "app: sample path %s asked: restarting the receiver (%s restart)\n", sp_menu ? "DMA" : "standard", ctl);
+    char cmd[320]; snprintf(cmd, sizeof cmd, "setsid %s restart < /dev/null > /dev/null 2>&1 &", ctl);
+    if (system(cmd)) {}
+    sp_run = sp_menu;                                   // (once: the restart ends this run)
+}
+// the settings file's sample_path (read before the engine starts; the menu itself loads the file later)
+static int conf_sample_path(const char *path) {
+    FILE *f = path ? fopen(path, "r") : NULL; char ln[128]; int v = 0;
+    if (!f) return 0;
+    while (fgets(ln, sizeof ln, f)) if (!strncmp(ln, "sample_path:", 12)) v = atoi(ln + 12) == 1;
+    fclose(f);
+    return v;
+}
 static void ops_setting(void *u, int id, int v) {
     (void)u;
     if (!pic.mode && getenv("ARDSP_PICMODE")) pic.mode = atoi(getenv("ARDSP_PICMODE"));
@@ -927,6 +955,11 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_WEAK_ASSIST: aa_set_weak_assist(v); break;
         case UI_SET_FADE_HOLD:  aa_set_fade_hold(v); break;
         case UI_SET_NARROW:     aa_set_narrow(v); break;
+        case UI_SET_NARROW_COLOUR: aa_set_narrow_colour(v); break;
+        case UI_SET_ROBUST_LEVELS: aa_set_weak_decoder(v, -1, -1); break;
+        case UI_SET_CLICK_REPAIR:  aa_set_weak_decoder(-1, v, -1); break;
+        case UI_SET_LOW_SYNC:      aa_set_weak_decoder(-1, -1, v); break;
+        case UI_SET_SAMPLE_PATH:   sp_menu = v; sp_due = now_ms() + 4000; break;   // (a restart, see sample_path_poll)
         case UI_SET_RXLOG:      rxlog_mode = v; break;                         // (rxlog_poll starts and stops it)
         default: break;                               // start-up is the mode switch's; DVR quality is read at REC; the rest is the UI's own
     }
@@ -1128,6 +1161,11 @@ static void cmd_if_asked(void) {
     else if (sscanf(ln, "weak %d", &a) == 1) { aa_set_weak_assist(a); fprintf(stderr, "app: weak signal assist %d\n", a); }
     else if (sscanf(ln, "hold %d", &a) == 1) { aa_set_fade_hold(a); fprintf(stderr, "app: fade hold %d ms\n", a); }
     else if (sscanf(ln, "narrow %d", &a) == 1) { aa_set_narrow(a); fprintf(stderr, "app: narrow filter %d\n", a); }
+    else if (sscanf(ln, "afc %d %d", &a, &b) == 2) { aa_set_afc_target(a / 100.0, b / 100.0); fprintf(stderr, "app: AFC targets wide %d narrow %d (10 kHz)\n", a, b); }
+    else if (sscanf(ln, "ncolour %d", &a) == 1) { aa_set_narrow_colour(a); fprintf(stderr, "app: narrow colour %d\n", a); }
+    else if (sscanf(ln, "rlev %d", &a) == 1) { aa_set_weak_decoder(a, -1, -1); fprintf(stderr, "app: robust levels %d\n", a); }
+    else if (sscanf(ln, "cr %d", &a) == 1) { aa_set_weak_decoder(-1, a, -1); fprintf(stderr, "app: click repair %d\n", a); }
+    else if (sscanf(ln, "lowsync %d", &a) == 1) { aa_set_weak_decoder(-1, -1, a); fprintf(stderr, "app: low-signal sync %d\n", a); }
     else if (sscanf(ln, "rxlog %d", &a) == 1) { rxlog_mode = a; fprintf(stderr, "app: reception log mode %d\n", a); }
     // (picture test: "fields N" the Field display for the run, 0 STEADY OSD, 1 STEADY PICTURE, 2 STEADY, -1 the menu's
     // again; the menu not told. The hook file "bob" still wins: STEADY PICTURE while it is there)
@@ -1220,7 +1258,8 @@ static void *uithread(void *arg) {
             if (nkeys || ++sub >= 4) {
                 sub = 0;
                 ui_state_t s; ui_fill(&s);
-                const int dirty = ui_tick(g_ui, &s, t);    // (may call out_apply: a mode change, done by the display thread)
+                const int dirty = ui_tick(g_ui, &s, t);
+                sample_path_poll();    // (may call out_apply: a mode change, done by the display thread)
                 ui_list_read = 0;
                 if ((dirty || uistress == 1) && shadow && seen_osd == osd_gen) {
                     // Drawn in ordinary memory and copied over: the display buffer is mapped uncached, and blending
@@ -1412,6 +1451,8 @@ int main(int argc, char **argv) {
     cfg.poll = app_poll;
     const aa_sink_t sink = {on_field, on_line, NULL};
     if (getenv("AA_BWCODE")) { cfg.bwcode = atoi(getenv("AA_BWCODE")); fprintf(stderr, "app: radio bandwidth code %d (AA_BWCODE)\n", cfg.bwcode); }
+    cfg.sample_path = sp_run = conf_sample_path(conf_path);           // (the ctl loaded the radio image for it)
+    if (getenv("AA_SAMPLE_PATH")) sp_run = !strcmp(getenv("AA_SAMPLE_PATH"), "dma");
     if (aa_start(&cfg, &sink)) { fprintf(stderr, "app: the engine did not start\n"); return 1; }
     engine_up = 1;
     pthread_t ft, ut, kt, vt, wt;

@@ -108,6 +108,7 @@ const aa_board_t aa_board = {
     .dvr_path = "/media/dvr",
     .temp_path = "/sys/class/thermal/thermal_zone0/temp",
     .back_to_hd = "/usr/sbin/analogascention-ctl stop",
+    .restart = "/usr/sbin/analogascention-ctl",
     .radio_image = "analogascention.img",
     .frame_length = &vop2_frame_length,
     .display = &vrx_display,
