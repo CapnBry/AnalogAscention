@@ -91,6 +91,14 @@ int  aa_can_diversity_scheme(void);
  * instead of noise / snow. Both cost no delay. */
 void aa_set_weak_assist(int mode);
 void aa_set_fade_hold(int ms);
+/* The weak-signal decoder's parts (each acts only below its C/N threshold; -1 leaves one as it is): rlev robust tracker
+   levels 0 off / 1 on; cr click repair 0 the older rule (with the weak-signal assist only) / 1 the median rule; lowsync
+   low-C/N sync acquisition 0 with the narrow filter only / 1 with both. The engine starts with 0, 0, 0 (the decoder of
+   0.1.0-beta4; ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC win). Colour with the narrow filter: 0 off, 1 on (the default). */
+void aa_set_weak_decoder(int rlev, int cr, int lowsync);
+void aa_set_narrow_colour(int on);
+/* (test) where the LO AFC holds the sync tip, MHz above the LO, wide / narrow (0: as it is; AA_AFC_WIDE / _NARROW) */
+void aa_set_afc_target(double wide_mhz, double narrow_mhz);
 /* Reception log: one CSV line per field (lock, C/N, sync, both antennas' levels, losses, options) into `path`, written
  * by a thread in the idle class (tools/rxlog_stats.py reads it). `note` goes into its header. 0 = started. */
 int  aa_rxlog_start(const char *path, const char *note);

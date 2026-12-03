@@ -638,6 +638,10 @@ static dec_t decode(void) {
     hl_r = fopen(hl_path, "r"); if (!hl_r) { perror(hl_path); exit(1); }
     if (getenv("RX_STD")) ardsp_set_standard(gd, atoi(getenv("RX_STD")));
     if (getenv("RX_WEAK")) ardsp_set_weak_assist(gd, atoi(getenv("RX_WEAK")));
+    // RX_WEAKDEC=rlev,cr,lowsync (0 / 1 each): the weak-signal decoder's parts as the receiver's menu sets them
+    // (ardsp_set_weak_decoder; 0,0,0 = the menu's default); RX_NCOLOUR=0/1: the narrow filter's colour (ardsp_set_narrow_colour)
+    if (getenv("RX_WEAKDEC")) { int a_ = -1, b_ = -1, c_ = -1; sscanf(getenv("RX_WEAKDEC"), "%d,%d,%d", &a_, &b_, &c_); ardsp_set_weak_decoder(gd, a_, b_, c_); }
+    if (getenv("RX_NCOLOUR")) ardsp_set_narrow_colour(gd, atoi(getenv("RX_NCOLOUR")));
     static ardsp_smp_t sm[16384]; ardsp_tb3_t tb; memset(&tb, 0, sizeof tb);
     uint64_t tcyc = 0; uint32_t last = 0; int prev = 0, ever = 0; double t_loss = 0, cn_sum = 0; long weak_n = 0;
     static ardsp_tbd_t tbd;

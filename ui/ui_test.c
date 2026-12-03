@@ -1479,6 +1479,30 @@ static void test_followups(void)
         CHECK(ui_get(ui, UI_SET_DIVERSITY) == 2 && ui_get(ui, UI_SET_WEAK_ASSIST) == 0 && ui_get(ui, UI_SET_FADE_HOLD) == 0 && ui_get(ui, UI_SET_RXLOG) == 1 &&
               ui_get(ui, UI_SET_NARROW) == 0, "reception tests default: PER LINE, assist OFF, hold OFF, log WITH DVR, narrow filter OFF");
         CHECK(!strcmp(ui_setting_key(UI_SET_NARROW), "narrow_filter"), "narrow filter key");
+        /* the weak-signal decoder's parts and the sample path: the receiver of 0.1.0-beta4 by default (wide filter, colour,
+           the decoder without them, the standard sample path), narrow colour ON for when the narrow filter is chosen */
+        CHECK(ui_get(ui, UI_SET_NARROW_COLOUR) == 1 && ui_get(ui, UI_SET_ROBUST_LEVELS) == 0 && ui_get(ui, UI_SET_CLICK_REPAIR) == 0 &&
+              ui_get(ui, UI_SET_LOW_SYNC) == 0 && ui_get(ui, UI_SET_SAMPLE_PATH) == 0, "weak-signal decoder defaults: as 0.1.0-beta4");
+        CHECK(!strcmp(ui_setting_key(UI_SET_NARROW_COLOUR), "narrow_colour") && !strcmp(ui_setting_key(UI_SET_ROBUST_LEVELS), "robust_levels") &&
+              !strcmp(ui_setting_key(UI_SET_CLICK_REPAIR), "click_repair") && !strcmp(ui_setting_key(UI_SET_LOW_SYNC), "low_signal_sync") &&
+              !strcmp(ui_setting_key(UI_SET_SAMPLE_PATH), "sample_path"), "weak-signal decoder and sample path keys");
+        {   /* each of them in SIGNAL > RECEPTION TESTS, after Narrow filter and before Fade hold; kept in the settings file */
+            const int ids[5] = { UI_SET_NARROW_COLOUR, UI_SET_ROBUST_LEVELS, UI_SET_CLICK_REPAIR, UI_SET_LOW_SYNC, UI_SET_SAMPLE_PATH };
+            int ok = 1;
+            for (int k = 0; k < 5; k++) {
+                int at = -1;
+                for (int i = 0; i < ui_tabs[2].nrows; i++) if (ui_tabs[2].rows[i].kind == ROW_SET && ui_tabs[2].rows[i].id == ids[k]) at = i;
+                ok &= at > narrow_at && at < hold_at;
+            }
+            CHECK(ok, "weak-signal decoder rows between Narrow filter and Fade hold");
+            int v[UI_SET_COUNT]; set_defaults(v);
+            v[UI_SET_NARROW_COLOUR] = 0; v[UI_SET_ROBUST_LEVELS] = 1; v[UI_SET_CLICK_REPAIR] = 1; v[UI_SET_LOW_SYNC] = 1; v[UI_SET_SAMPLE_PATH] = 1;
+            const char *tp = "build/ui_test_ws.conf";
+            int back[UI_SET_COUNT]; set_defaults(back);
+            CHECK(set_save(tp, v, NULL) == 0 && set_load(tp, back, NULL) == 0 && back[UI_SET_NARROW_COLOUR] == 0 && back[UI_SET_ROBUST_LEVELS] == 1 &&
+                  back[UI_SET_CLICK_REPAIR] == 1 && back[UI_SET_LOW_SYNC] == 1 && back[UI_SET_SAMPLE_PATH] == 1, "weak-signal decoder settings saved and read back");
+            remove(tp);
+        }
         CHECK(!strcmp(ui_setting_key(UI_SET_DIVERSITY), "diversity") && !strcmp(ui_setting_key(UI_SET_WEAK_ASSIST), "weak_assist") &&
               !strcmp(ui_setting_key(UI_SET_FADE_HOLD), "fade_hold_ms") && !strcmp(ui_setting_key(UI_SET_RXLOG), "reception_log"), "reception test keys");
         const ui_row_t dv = { ROW_SET, UI_SET_DIVERSITY, "Diversity", NULL };

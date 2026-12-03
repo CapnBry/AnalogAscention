@@ -3,6 +3,8 @@
 # analogascention-ctl: switch a box running fpvOS between its normal HD mode and the analog receiver.
 #   analogascention-ctl start     stop the HD program, load the analog radio image (RAM only), run the receiver
 #   analogascention-ctl stop      stop the receiver, reload the normal radio firmware, start the HD program again
+#   analogascention-ctl restart   stop the receiver and start it again, radio image included, without HD in between
+#                                 (the receiver's menu runs it when SIGNAL > Sample path asks for the other image)
 #   analogascention-ctl status
 #   analogascention-ctl config [OUT]   make the radio config (see below) and check it; into OUT if given
 # Nothing is written to the radio's or the box's flash: a reboot always ends in normal fpvOS, unless the receiver's
@@ -15,6 +17,8 @@ IMG=${AA_IMG:-analogascention.img}
 # DMA-stream variant, IMG_DMA (firmware/open8030-analog-dmastream.patch); it is used when it is there (and AA_IMG is
 # not given). Without it the receiver runs the CPU path on the image above.
 IMG_DMA=${AA_IMG_DMA:-analogascention-dmastream.img}
+# The receiver's settings file (its menu's SIGNAL > Sample path is "sample_path: 1" there for DMA)
+CONF=${AA_CONF:-/etc/analogascention.conf}
 # The radio config is not shipped (its content is the radio vendor's, see docs/THIRD_PARTY.md): it is made at each
 # start from the box's own HD config, CFG_SRC, with its channel list replaced by the one frequency the analog
 # receiver starts on (it retunes by itself afterwards), and put where the kernel's firmware loader finds it.
@@ -147,7 +151,8 @@ load_testenv() {
 }
 
 # The radio image for the sample path asked for (see IMG_DMA): the environment's AA_SAMPLE_PATH, else the last one in
-# the test-settings files. Read before the radio comes up (load_testenv runs later, at each start of the receiver).
+# the test-settings files, else the menu's setting (CONF). Read before the radio comes up (load_testenv runs later, at
+# each start of the receiver).
 pick_image() {
     [ -z "$AA_IMG" ] || return 0
     sp=$AA_SAMPLE_PATH
@@ -157,6 +162,9 @@ pick_image() {
             v=$(tr -d '\r' < "$f" | sed -n 's/^AA_SAMPLE_PATH=\([a-z]*\)$/\1/p' | tail -n 1)
             [ -z "$v" ] || sp=$v
         done
+    fi
+    if [ -z "$sp" ] && [ -f "$CONF" ] && [ "$(sed -n 's/^sample_path: *\([0-9]*\)$/\1/p' "$CONF" | tail -n 1)" = 1 ]; then
+        sp=dma; echo "sample path DMA: from the menu's setting ($CONF)" >> "$LOG"
     fi
     [ "$sp" = dma ] || return 0
     if [ -f "$FWDIR/$IMG_DMA" ]; then IMG=$IMG_DMA; echo "sample path DMA: radio image $IMG" >> "$LOG"
@@ -171,7 +179,8 @@ supervise() {
     while [ -f "$STATE/want" ]; do
         t0=$(cut -d. -f1 /proc/uptime)
         load_testenv
-        "$BIN" $AA_ARGS >> "$LOG" 2>&1 &
+        # (the receiver runs this script again for "restart": the same one, with the same variables)
+        AA_CTL=$SELF "$BIN" $AA_ARGS >> "$LOG" 2>&1 &
         echo $! > "$STATE/pid"
         wait $!
         [ -f "$STATE/want" ] || break
@@ -189,7 +198,7 @@ supervise() {
 }
 
 # Undo what start did: the receiver, the CPU and interrupt settings, the firmware path; then the normal radio
-# firmware and the HD program, as at boot.
+# firmware and the HD program, as at boot ("restore nohd": all of it but the HD program, for restart).
 restore() {
     rm -f "$STATE/want"
     # The supervisor first, or it starts the receiver again.
@@ -216,7 +225,17 @@ restore() {
     # image as its parameter and the chip would come back with it: the receiver has been waited for above.
     # 8>&-: what is started here must not hold our lock.
     [ -x "$INITD/S60ar8030" ] && "$INITD/S60ar8030" restart < /dev/null > /dev/null 2>&1 8>&-
+    [ "$1" = nohd ] && return 0
     [ -x "$INITD/S70kestrel" ] && "$INITD/S70kestrel" start < /dev/null > /dev/null 2>&1 8>&-
+}
+
+# Stop and start again, radio image included (the receiver's menu asks for this when the sample path changes): the
+# radio goes back to its normal firmware in between, exactly as for a stop, but the HD program is not started; a
+# start that fails goes back to HD as usual.
+restart() {
+    [ -z "$SCHED_NOTE" ] || say "restart $SCHED_NOTE" >> "$LOG" 2> /dev/null
+    if [ -f "$STATE/active" ] || supervisor > /dev/null || [ -n "$(receivers)" ]; then restore nohd; fi
+    start
 }
 
 start() {
@@ -324,7 +343,7 @@ stop() {
 }
 
 case "$1" in
-    start|stop)
+    start|stop|restart)
         mkdir -p "$STATE"
         # start is run by the HD program it stops (fpvOS's menu), stop by the receiver it stops (its menu's
         # "Back to HD"): the work is done in a session of its own, with no terminal and none of the caller's
@@ -372,5 +391,5 @@ case "$1" in
         else say "not running"; exit 1
         fi
         ;;
-    *) echo "usage: $0 {start|stop|status|config [OUT]}"; exit 1 ;;
+    *) echo "usage: $0 {start|stop|restart|status|config [OUT]}"; exit 1 ;;
 esac

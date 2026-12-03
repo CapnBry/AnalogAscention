@@ -165,6 +165,14 @@ void ardsp_set_colour(ardsp_t *d, int on);
 // running level) or a lost lock keeps the last picture on screen instead of noise / snow.
 void ardsp_set_weak_assist(ardsp_t *d, int mode);
 void ardsp_set_fade_hold(ardsp_t *d, int ms);
+// The weak-signal decoder's parts (each acts only below its C/N threshold; -1 = the built-in default, which is on; an
+// ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC variable wins): rlev robust tracker levels 0 off / 1 on; cr click repair 0 the
+// older rule, with the weak-signal assist only / 1 the median rule; lowsync low-C/N sync acquisition 0 with the narrow
+// filter only / 1 with both filters. 0, 0, 0 is the decoder of before 2026-12-04 (the receiver's menu default).
+void ardsp_set_weak_decoder(ardsp_t *d, int rlev, int cr, int lowsync);
+// Colour with the narrow receive filter: 0 black and white (the built-in default), 1 colour (pale, hue-corrected,
+// killed by the burst's coherence as with the wide filter). ARDSP_NCOLOUR wins.
+void ardsp_set_narrow_colour(ardsp_t *d, int on);
 // The picture: how luma and colour are made from the composite signal (docs/COLOUR.md). STANDARD (the only mode the
 // menu has) decodes by the standard: black from the back porch plus the setup, white = 100 IRE (NTSC) / 700 mV (PAL)
 // from the sync height, colour against the line's own burst (phase locked to it, amplitude from it: ACC), the BT.601

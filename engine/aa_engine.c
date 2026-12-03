@@ -614,6 +614,9 @@ static void *agc(void *arg) {
 // image ignores those bits anyway). A change goes out within 0.2 s and leaves the stream running: no restart, no
 // reply.
 static volatile int lsync_sent, ant_want, div_want, weak_want, hold_want;
+// the weak-signal decoder's parts and the narrow filter's colour (menu SIGNAL > RECEPTION TESTS; ardsp_set_weak_decoder,
+// ardsp_set_narrow_colour): the engine starts with the menu's defaults, the decoder of 0.1.0-beta4 (all off) and colour
+static volatile int ws_rlev, ws_cr, ws_lowsync, ncol_want = 1;
 // AA_LSYNC_LATB=N (diversity option, 0 = off, the default): the lattice sent while every stream line is a 48-cycle one
 // (hold B, and PER LINE diversity), instead of AA_LSYNC_LAT. The radio's B and per-line loops take 727 + 733 cycles for
 // two lines (730 a line) against chain A's 697; on a 697 lattice their pauses started ~1.5 us late and ended over the
@@ -788,15 +791,33 @@ static volatile int cur_khz = 5740000; static int lo_off_khz = -3000;
 // Filter code and synthesizer word go out in one no-reply POKE, right after a sweep hole, and the radio takes both at
 // its next one (the vertical blanking); the demodulator moves its levels by the 2 MHz at that moment instead of
 // learning them afresh (ardsp_set_rxfilter): no lost line. Its picture profile changes at the same moment.
-// narrow_want (menu SIGNAL > RECEPTION TESTS > Narrow filter, aa_set_narrow): 0 off, 1 AUTO, 2 ALWAYS. AUTO: narrow
-// while the level says C/N (in 20 MHz) < narrow_dn_db for 0.3 s, wide again above narrow_up_db for 1 s, 2 s between
-// changes. The level: each chain's amplitude against that chain's own noise at the gain in use (rx_cn); the noise
-// reference (amplitude at hint 85, 1.05 dB per count) is measured by the receiver itself whenever there is no carrier
+// narrow_want (menu SIGNAL > RECEPTION TESTS > Narrow filter, aa_set_narrow): 0 off, 1 AUTO, 2 ALWAYS.
+// AUTO prefers the wide filter (colour, clean lettering) and goes narrow only while the wide one has lost the picture
+// (owner, 2026-12-04: "the old way had colour most of the time"; a hand over the antenna: "it takes a couple of seconds
+// to switch back ... all the switching should be as fast as possible"). One tick = 50 ms (the gain thread):
+//  - wide -> narrow: no picture for narrow_loss_s (0.2 s) while the level is below narrow_up_db + 6 dB (a lost picture on
+//    a strong signal is not the filter's business), or the level below narrow_dn_db (4 dB) for 2 ticks (a deep fade:
+//    the wide filter cannot hold it), or the level falling by narrow_drop_db (6 dB) within 0.25 s to below narrow_up_db
+//    (9 dB: a hand over the antenna; narrow before the wide picture is gone). The level the wide filter failed at is
+//    remembered (fail_cn);
+//  - narrow -> wide: the level above narrow_up_db (9 dB) and above fail_cn + narrow_margin_db (2 dB) for 2 ticks; fail_cn
+//    is forgotten at 0.2 dB a second (the wide filter is tried again when the level has not got worse, every ~10 s at
+//    the edge of range at most);
+//  - 0.2 s between changes (the gain control settles). The level reacts in one or two ticks (cn_fast).
+// The switch itself costs no lock: filter and LO in one no-reply write after a sweep hole, taken by the radio at its
+// next step restart (vertical blanking), the demodulator's levels moved at the line where the samples show it
+// ("taken over after N ms" in the log). AA_NARROW_AUTO=1: the earlier rule (level only: narrow below 9 dB for 0.3 s,
+// wide above 13 dB for 1 s, 2 s between changes). AA_NARROW_DN / _UP / _LOSS_MS / _MARGIN / _DROP (0: off): the thresholds.
+// The level: each chain's amplitude against that chain's own noise at the gain in use (rx_cn); the noise reference
+// (amplitude at hint 85, 1.05 dB per count) is measured by the receiver itself whenever there is no carrier
 // (rx_nref_tick), starting from the VRX Pro's (chain A 29, chain B 33).
 static volatile int narrow_want;                     // the menu's choice (kept across runs, as the other reception options)
 static int narrow_env = -1;                          // AA_NARROW (test switch; the prototype's numbers: 1 always, 2 adaptive)
 static int rx_narrow, narrow_code = 3, narrow_lo_khz = -1000, wide_code = 4;
-static double narrow_dn_db = 9.0, narrow_up_db = 13.0, narrow_cn = 99;
+static double narrow_dn_db = 4.0, narrow_up_db = 9.0, narrow_cn = 99;
+static double narrow_loss_s = 0.2, narrow_margin_db = 2.0, narrow_drop_db = 6.0; static int narrow_auto_old;   // (AUTO: see above)
+static double sw_t0; static int sw_to;
+static double fail_cn = -99;                           // (AUTO: the level the wide filter last lost the picture at; reset by a tune)                  // (a switch asked at sw_t0, to sw_to: logged when the demodulator takes it)
 static double nref[2] = {29.0, 33.0}; static int nref_n[2];   // noise amplitude at hint 85, per chain; calibration ticks
 static int narrow_switches, afc_moves, g1_kicks;
 // LO AFC (deep dive B3): the demodulator's frequency axis is the LO's (vt = LO - f) and the receiver has a notch at the
@@ -843,6 +864,7 @@ static void rx_set_narrow(int on) {
     if (!sweep_ok || on == rx_narrow) return;
     // (the AFC offset is kept: it is the transmitter's offset, the same in both filters)
     rx_move(on, afc_khz);
+    sw_t0 = now_s(); sw_to = on;
     fprintf(stderr, "aa: receive filter %s (level says C/N %.1f dB in 20 MHz)\n", on ? "NARROW (code 3)" : "wide (code 4)", narrow_cn);
 }
 // C/N (dB, in the wide filter's 20 MHz) from the level: chain c's amplitude against its noise at hint h
@@ -921,10 +943,18 @@ static void g1_check(const char *why) {
     g1_kicks++;
     fprintf(stderr, "aa: measurement step stalled (%s; gain word 0x%02x, hint %d wants 0x%02x): restarted -> %d\n", why, got, cur_gain, want, r);
 }
+// The picture flag (aa_get_status's locked, the NO SIGNAL panel, AUTO, "picture locked / lost"): the line loop
+// steady on the sync edge (solid) with the levels found. Sample path DMA: the line loop tracking (the status line's
+// LOCK) with the levels found. There a lost USB frame or a chain switch is a gap of 4032 / 816 samples, and the
+// line loop's fall-back to the template that a gap can bring clears solid for 450 lines: at 30 lost frames a second
+// (the owner's DMA test, 2026-12-03) the UI showed NO SIGNAL over a locked picture (cause not yet confirmed on a
+// recording: the "line loop tracking without the picture flag" log line says which half was missing).
+static int picture_flag(const ardsp_stats_t *st) { return (sample_dma ? st->locked : st->solid) && st->lev_ok; }
+
 static void rx_tick(const ardsp_stats_t *st) {
     static double t_pic, t_nopic; static int dn_n, up_n, hold_n, afc_n, afc_hold;
     const double now = now_s();
-    const int pic = st->solid && st->lev_ok;
+    const int pic = picture_flag(st);
     if (pic) t_pic = now; else if (t_pic >= t_nopic && !pic) t_nopic = now;
     if (cur_gain < 0) return;
     const double cn = rx_cn(st);
@@ -940,12 +970,45 @@ static void rx_tick(const ardsp_stats_t *st) {
         if (c != hole_seen_n) { hole_seen_n = c; hole_seen_t = now; }
         else if (c > 0 && now - hole_seen_t > 1.0 && pic && narrow_cn > 20 && now > g1_quiet) { g1_check("no sweep hole for a second"); hole_seen_t = now; }
     }
+    static double cn_fast = 99, cn_hist[5]; static int cn_hi, lost_told;
+    cn_fast += 0.6 * (cn - cn_fast);
+    const double cn_ago = cn_hist[cn_hi]; cn_hist[cn_hi] = cn_fast; cn_hi = (cn_hi + 1) % 5;   // (cn_ago: 0.25 s ago)
+    if (sw_t0 > 0 && !ardsp_rxfilter_pending(dsp)) {
+        fprintf(stderr, "aa: receive filter %s taken over after %.0f ms (%s)\n", sw_to ? "NARROW" : "wide", 1000.0 * (now - sw_t0), pic ? "picture" : "no picture");
+        sw_t0 = 0;
+    }
     if (scanning() || ardsp_rxfilter_pending(dsp)) return;           // (one change at a time; the search tunes wide)
     // narrow filter
     const int mode = narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
     if (mode == 0 && rx_narrow) { rx_set_narrow(0); hold_n = 20; return; }
     if (mode == 2 && !rx_narrow) { rx_set_narrow(1); hold_n = 20; return; }
-    if (mode == 1) {
+    if (mode == 1 && !narrow_auto_old) {
+        if (fail_cn > -99) fail_cn -= 0.2 * 0.05;
+        if (hold_n > 0) { hold_n--; dn_n = up_n = 0; }                  // (after a change: the gain control settles first)
+        else if (!rx_narrow) {
+            // (a picture lost: narrow_loss_s after a picture of the last 5 s; 1 s when there was none, so that a
+            // slow first acquisition on a moderate signal does not count as the wide filter's failure)
+            const double lost_s = pic ? 0.0 : now - t_nopic;
+            const int lost_long = lost_s >= (now - t_pic < 5.0 ? narrow_loss_s : 1.0), lost = lost_long && cn_fast < narrow_up_db + 6.0;
+            const int drop = narrow_drop_db > 0 && pic && cn_ago < 90 && cn_ago - cn_fast >= narrow_drop_db && cn_fast < narrow_up_db;
+            dn_n = cn_fast < narrow_dn_db ? dn_n + 1 : 0;
+            if (lost_long && !lost && !lost_told) { fprintf(stderr, "aa: AUTO: wide lost the picture at a level of %.1f dB: kept (strong)\n", cn_fast); lost_told = 1; }
+            if (pic) lost_told = 0;
+            if (lost || drop || dn_n >= 2) {
+                fail_cn = cn_fast > fail_cn ? cn_fast : fail_cn;
+                fprintf(stderr, "aa: AUTO: wide %s (level %.1f dB, %.1f 0.25 s before; no picture for %.2f s): narrow\n",
+                        lost ? "lost the picture" : drop ? "level falling fast" : "in a deep fade", cn_fast, cn_ago, lost_s);
+                rx_set_narrow(1); hold_n = 4; dn_n = up_n = 0; return;
+            }
+        } else {
+            const double need = narrow_up_db > fail_cn + narrow_margin_db ? narrow_up_db : fail_cn + narrow_margin_db;
+            up_n = cn_fast > need ? up_n + 1 : 0;
+            if (up_n >= 2) {
+                fprintf(stderr, "aa: AUTO: level %.1f dB over %.1f: wide\n", cn_fast, need);
+                rx_set_narrow(0); hold_n = 4; dn_n = up_n = 0; return;
+            }
+        }
+    } else if (mode == 1) {                                          // (AA_NARROW_AUTO=1: the rule before 2026-12-04)
         if (hold_n > 0) { hold_n--; dn_n = up_n = 0; }                  // (after a change: the gain control settles first)
         else {
             dn_n = !rx_narrow && narrow_cn < narrow_dn_db ? dn_n + 1 : 0;
@@ -974,6 +1037,7 @@ static void rx_tick(const ardsp_stats_t *st) {
 static int rx_tune(int khz) {
     if (khz < 4900000 || khz > 6100000 || !dsp) return -1;            // (!dsp: not running, no radio to tell)
     afc_khz = 0;                                                      // (another transmitter, maybe: its own offset)
+    fail_cn = -99;                                                    // (AUTO: nothing known about this one yet)
     cur_khz = khz;
     const int r = rx_tune_code(khz);
     ardsp_retune(dsp);                                       // levels, line lock and vertical lock start afresh
@@ -1145,7 +1209,11 @@ static void *tracker(void *arg) {
         if (now - tk >= 1.0) {                    // the picture lock, checked once a second; its changes always go out
             tk = now;
             ardsp_stats_t st; ardsp_stats(dsp, &st);
-            const int pic = st.solid && st.lev_ok;  // (what aa_get_status() calls locked)
+            const int pic = picture_flag(&st);  // (what aa_get_status() calls locked)
+            static double t_why;
+            if (!pic && st.locked && now - t_why >= 10.0) {   // (why the picture flag is off over a tracked line loop)
+                t_why = now; fprintf(stderr, "aa: line loop tracking without the picture flag: %s%s\n", st.solid ? "" : "not steady on the sync edge ", st.lev_ok ? "" : "levels not found");
+            }
             if (pic != was_pic) {
                 if (pic) fprintf(stderr, "aa: picture locked at %.1fs, %s, C/N %.0f dB, %d MHz\n", now - t0, st.pal ? "PAL" : "NTSC", st.cn_db, cur_khz / 1000);
                 else fprintf(stderr, "aa: picture lost at %.1fs, %d MHz\n", now - t0, cur_khz / 1000);
@@ -1306,19 +1374,26 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_NARROW_LO")) narrow_lo_khz = atoi(getenv("AA_NARROW_LO"));
     if (getenv("AA_NARROW_DN")) narrow_dn_db = atof(getenv("AA_NARROW_DN"));
     if (getenv("AA_NARROW_UP")) narrow_up_db = atof(getenv("AA_NARROW_UP"));
+    narrow_auto_old = getenv("AA_NARROW_AUTO") && atoi(getenv("AA_NARROW_AUTO")) == 1;
+    if (narrow_auto_old) { if (!getenv("AA_NARROW_DN")) narrow_dn_db = 9.0; if (!getenv("AA_NARROW_UP")) narrow_up_db = 13.0; }
+    if (getenv("AA_NARROW_LOSS_MS")) narrow_loss_s = atof(getenv("AA_NARROW_LOSS_MS")) / 1000.0;
+    if (getenv("AA_NARROW_MARGIN")) narrow_margin_db = atof(getenv("AA_NARROW_MARGIN"));
+    if (getenv("AA_NARROW_DROP")) narrow_drop_db = atof(getenv("AA_NARROW_DROP"));
+    sw_t0 = 0;
     if (getenv("AA_NARROW_NREF")) nref[0] = nref[1] = atof(getenv("AA_NARROW_NREF"));
     nref_cal = !getenv("AA_NREF_CAL") || atoi(getenv("AA_NREF_CAL")) != 0;
     afc_on = !getenv("AA_AFC") || atoi(getenv("AA_AFC")) != 0;
     if (getenv("AA_AFC_WIDE")) afc_wide = atof(getenv("AA_AFC_WIDE"));
     if (getenv("AA_AFC_NARROW")) afc_narrow = atof(getenv("AA_AFC_NARROW"));
     g1_on = !getenv("AA_G1GUARD") || atoi(getenv("AA_G1GUARD")) != 0;
-    if (narrow_env >= 0 || narrow_want) fprintf(stderr, "aa: narrow filter %s (code %d, LO %d kHz from the channel, AUTO below %.1f / above %.1f dB)\n",
+    if (narrow_env >= 0 || narrow_want) fprintf(stderr, "aa: narrow filter %s (code %d, LO %d kHz from the channel, AUTO%s: narrow below %.1f dB%s, wide above %.1f dB)\n",
         narrow_env >= 0 ? (narrow_env == 1 ? "ALWAYS (AA_NARROW)" : narrow_env == 2 ? "AUTO (AA_NARROW)" : "off (AA_NARROW)") : narrow_want == 2 ? "ALWAYS" : "AUTO",
-        narrow_code, narrow_lo_khz, narrow_dn_db, narrow_up_db);
+        narrow_code, narrow_lo_khz, narrow_auto_old ? " (the earlier rule)" : "", narrow_dn_db, narrow_auto_old ? "" : " or with the picture lost", narrow_up_db);
     dsp = ardsp_new(FS_OUT, aa_eng_field, (ardsp_line_cb)sink.line, sink.user);
     if (!dsp) return start_failed();
     if (weak_want) ardsp_set_weak_assist(dsp, 1);                    // (reception options set before the start: kept)
     if (hold_want) ardsp_set_fade_hold(dsp, hold_want);
+    ardsp_set_weak_decoder(dsp, ws_rlev, ws_cr, ws_lowsync); ardsp_set_narrow_colour(dsp, ncol_want);
     if (getenv("AA_DIVERSITY")) div_want = atoi(getenv("AA_DIVERSITY"));   // (test switch: 0 / 1 / 2, as aa_set_diversity)
     if (sample_dma) {
         int r = stream(1);
@@ -1395,6 +1470,15 @@ void aa_set_diversity(int scheme) { div_want = scheme >= 0 && scheme <= 2 ? sche
 int  aa_can_diversity_scheme(void) { return fw_level >= 2 && have_lsync_th; }
 void aa_set_weak_assist(int mode) { weak_want = mode != 0; if (dsp) ardsp_set_weak_assist(dsp, weak_want); rxl_options_changed(); }
 void aa_set_fade_hold(int ms) { hold_want = ms; if (dsp) ardsp_set_fade_hold(dsp, ms); rxl_options_changed(); }
+void aa_set_weak_decoder(int rlev, int cr, int lowsync) {
+    if (rlev >= 0) ws_rlev = rlev != 0;
+    if (cr >= 0) ws_cr = cr != 0;
+    if (lowsync >= 0) ws_lowsync = lowsync != 0;
+    if (dsp) ardsp_set_weak_decoder(dsp, ws_rlev, ws_cr, ws_lowsync);
+    rxl_options_changed();
+}
+void aa_set_afc_target(double wide_mhz, double narrow_mhz) { if (wide_mhz > 0) afc_wide = wide_mhz; if (narrow_mhz > 0) afc_narrow = narrow_mhz; }
+void aa_set_narrow_colour(int on) { ncol_want = on != 0; if (dsp) ardsp_set_narrow_colour(dsp, ncol_want); rxl_options_changed(); }
 int  aa_can_force_antenna(void) { return fw_level >= 1 && have_lsync_th; }
 const uint8_t *aa_field_chroma(void) { return dsp ? ardsp_field_chroma(dsp) : NULL; }
 void aa_pin(int core) { pin(core); }
@@ -1422,9 +1506,10 @@ static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, doubl
 static char rxlog_note[256];
 static void rxlog_opts(char *b, size_t n) {
     const int nm = narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
-    snprintf(b, n, "diversity %s, antenna %s, weak signal assist %s, fade hold %d ms, narrow filter %s, bandwidth code %d, radio image level %d, tuned %d kHz, LO %+d kHz, gain %s%s%s",
+    snprintf(b, n, "diversity %s, antenna %s, weak signal assist %s, fade hold %d ms, narrow filter %s, narrow colour %s, robust levels %s, click repair %s, low-signal sync %s, sample path %s, bandwidth code %d, radio image level %d, tuned %d kHz, LO %+d kHz, gain %s%s%s",
              div_want == 2 ? "PER LINE" : div_want == 1 ? "LAST-LINE PROBE" : "FRAME", ant_want == 1 ? "A" : ant_want == 2 ? "B" : "AUTO",
-             weak_want ? "AUTO" : "OFF", hold_want, nm == 2 ? "ALWAYS" : nm == 1 ? "AUTO" : "OFF", cfg.bwcode, fw_level, cur_khz, lo_off_khz,
+             weak_want ? "AUTO" : "OFF", hold_want, nm == 2 ? "ALWAYS" : nm == 1 ? "AUTO" : "OFF", ncol_want ? "ON" : "OFF", ws_rlev ? "AUTO" : "OFF",
+             ws_cr ? "AUTO" : "OFF", ws_lowsync ? "ALWAYS" : "NARROW ONLY", sample_dma ? "DMA" : "STANDARD", cfg.bwcode, fw_level, cur_khz, lo_off_khz,
              fixed_gain < 0 ? "auto" : "fixed", rxlog_note[0] ? ", " : "", rxlog_note);
 }
 int  aa_rxlog_start(const char *path, const char *note) { snprintf(rxlog_note, sizeof rxlog_note, "%s", note ? note : ""); return rxl_start(path, NULL, AA_VER_, rxlog_opts); }
@@ -1435,7 +1520,7 @@ void aa_rxlog_display(uint64_t dropped, uint64_t repeated) { rxlog_disp_drop = d
 void aa_get_status(aa_status_t *o) {
     ardsp_stats_t st; dsp_stats(&st);
     memset(o, 0, sizeof *o);
-    o->locked = st.solid && st.lev_ok; o->pal = st.pal; o->antenna = last_ant; o->cn_db = st.cn_db;
+    o->locked = picture_flag(&st); o->pal = st.pal; o->antenna = last_ant; o->cn_db = st.cn_db;
     o->amplitude = st.amp; o->clip_pct = st.clip_pct; o->gain = cur_gain;
     o->frames = r_frames; o->frames_lost = r_lost; o->blocks_dropped = r_dropped; o->lock_losses = st.hlost; o->fields = st.fields;
     o->narrow = rx_narrow; o->afc_khz = afc_khz; o->sample_path = sample_dma;

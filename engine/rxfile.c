@@ -77,6 +77,10 @@ int main(int argc, char **argv) {
     // locked with sync edges measured and levels found, the receiver's "picture" flag) with the frame number and the
     // stream time in lines of 63.556 us since the first frame; RX_MARK = frame number whose time is printed too.
     if (getenv("RX_STD")) ardsp_set_standard(d, atoi(getenv("RX_STD")));
+    // RX_WEAKDEC=rlev,cr,lowsync (0 / 1 each): the weak-signal decoder's parts as the receiver's menu sets them
+    // (ardsp_set_weak_decoder; 0,0,0 = the menu's default); RX_NCOLOUR=0/1: the narrow filter's colour (ardsp_set_narrow_colour)
+    if (getenv("RX_WEAKDEC")) { int a_ = -1, b_ = -1, c_ = -1; sscanf(getenv("RX_WEAKDEC"), "%d,%d,%d", &a_, &b_, &c_); ardsp_set_weak_decoder(d, a_, b_, c_); }
+    if (getenv("RX_NCOLOUR")) ardsp_set_narrow_colour(d, atoi(getenv("RX_NCOLOUR")));
 #ifndef RX_NO_PIC                                  // (built against an ardsp.c without the picture settings: -DRX_NO_PIC)
     // RX_PIC=mode[,setup,brightness,contrast,saturation,hue,gamma,highlights]: the picture settings (ardsp_set_picture; mode 0 standard,
     // 2 legacy; setup -1 = by the standard, else tenths of IRE; contrast and saturation in %; defaults 0,-1,0,100,100,0,0,1)

@@ -88,7 +88,13 @@ enum ui_setting_id {
     UI_SET_WEAK_ASSIST,     /* 0 off, 1 auto (acts below ~15 dB video SNR)                    0 */
     UI_SET_FADE_HOLD,       /* last picture through a fade or a lost lock: 0 off, else ms (250, 500, 1000)  0 */
     UI_SET_RXLOG,           /* reception log: 0 off, 1 with each recording, 2 always          1 */
-    UI_SET_NARROW,          /* narrow receive filter: 0 off, 1 auto (weak signal only), 2 always  0 */
+    UI_SET_NARROW,          /* narrow receive filter: 0 off, 1 auto (only while the wide filter loses the picture), 2 always  0 */
+    UI_SET_NARROW_COLOUR,   /* colour with the narrow filter: 0 off (black and white), 1 on (pale; killed by a weak burst)  1 */
+    UI_SET_ROBUST_LEVELS,   /* weak-signal decoder, levels from the samples near the known ones: 0 off, 1 auto (below ~16 dB C/N)  0 */
+    UI_SET_CLICK_REPAIR,    /* weak-signal decoder, click repair: 0 off (the older rule with Weak signal assist), 1 auto (median rule, weak only)  0 */
+    UI_SET_LOW_SYNC,        /* low-C/N sync acquisition: 0 with the narrow filter only, 1 with both filters  0 */
+    UI_SET_SAMPLE_PATH,     /* how the radio's samples are read: 0 standard (CPU), 1 DMA (test; the other radio image, the receiver
+                               restarts: the application does that, see main.c)  0 */
     UI_SET_COUNT
 };
 

@@ -89,9 +89,13 @@ struct ardsp {
     // row, rf_old: on the old one since field line 19, rf_lines: lines since, rf_pass / rf_need: passages of field line
     // 19, rf_n0: sample at the request when not tracking); narrow: the profile in force (the plan reads it)
     volatile int rf_gen, rf_narrow_req, rf_done, rf_seq; volatile double rf_dmhz; volatile int narrow;
-    int nprof, ncol; float ncore, nsat, ncoh;                     // (the narrow filter's chroma profile: see ardsp_new)
+    int nprof, ncol, nosdc, nosde; float ncore, nsat, ncoh, nhue;               // (the narrow filter's chroma profile: see ardsp_new)
     int rf_seen, rf_cnt, rf_old, rf_lines, rf_pass, rf_need; int64_t rf_n0; uint64_t rf_moves;
     volatile float amp_ch[2];                    // mean amplitude per receive chain (plan, every other stream line)
+    // the weak-signal decoder's parts as the receiver's menu sets them (ardsp_set_weak_decoder; -1 = the built-in
+    // default or the ARDSP_ variable): ws_cr click repair (0 the older rule, only with the assist; 3 the median rule),
+    // ws_lowsync (0 narrow filter only, 1 both filters)
+    volatile int ws_cr, ws_lowsync;
 };
 
 static inline int64_t prof_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
@@ -344,7 +348,7 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
     // the chroma of a cell is the mean of this line and the line before (half a line's turn back), at the picture's
     // middle (the turn from the burst to there): the reference is turned the same way
     const double L = d->line_len / us, tb = 0.5 * (d->bw0 + d->bw1);
-    const double phu = d->bl_ph + d->bl_om * ((pic_mid_us - tb) / L - 0.5) - d->hue_user;
+    const double phu = d->bl_ph + d->bl_om * ((pic_mid_us - tb) / L - 0.5) - d->hue_user - (d->narrow && d->nprof ? d->nhue : 0.0);
     *kr = (float)(cos(phu) / d->bl_A); *ki = (float)(sin(phu) / d->bl_A);
     *dk = (float)(d->bl_om * 0.25 * pic_w_us / L);                    // (the turn over a quarter of the picture's width)
     return 1;
@@ -454,11 +458,18 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     // below that. So the narrow filter's picture is black and white by default (ARDSP_NCOLOUR=1: colour, with
     // ARDSP_NCORE coring, ARDSP_NSAT saturation, ARDSP_NCOH the colour killer's burst coherence - the averaged burst
     // phasor's length against the averaged length, squared). ARDSP_NPROFILE=0: none of the narrow profile (the
-    // prototype's picture).
+    // prototype's picture). The receiver's menu (SIGNAL > Narrow colour, ardsp_set_narrow_colour) can ask for the
+    // colour: the turn taken out (ARDSP_NHUE, -38 deg: then -3 .. +4 deg left on s_narrow_1, clean / 10 / 7 dB) and the
+    // saturation at 0.7 (ARDSP_NSAT; gain 0.32 - 0.36 of the wide picture's, field-to-field noise 8.6 / 13.5 / 18.6,
+    // error 13.3 / 16.5 / 20.9 against black and white's 13.2 / 13.3 / 13.3: pale, noisy, but the right colours;
+    // settings/NOTES.md 2026-12-04). Killed, as with the wide filter, only by the burst (ARDSP_NCOH).
     d->nprof = !getenv("ARDSP_NPROFILE") || atoi(getenv("ARDSP_NPROFILE")) != 0;
     d->ncore = getenv("ARDSP_NCORE") ? (float)atof(getenv("ARDSP_NCORE")) : 6.0f;
-    d->nsat = getenv("ARDSP_NSAT") ? (float)atof(getenv("ARDSP_NSAT")) : 1.0f;
+    d->nsat = getenv("ARDSP_NSAT") ? (float)atof(getenv("ARDSP_NSAT")) : 0.7f;
     d->ncoh = getenv("ARDSP_NCOH") ? (float)atof(getenv("ARDSP_NCOH")) : 0.25f;
+    d->nosdc = getenv("ARDSP_NOSDC") ? atoi(getenv("ARDSP_NOSDC")) : 180;
+    d->nosde = getenv("ARDSP_NOSDC_EDGE") ? atoi(getenv("ARDSP_NOSDC_EDGE")) : 50;
+    d->nhue = (float)((getenv("ARDSP_NHUE") ? atof(getenv("ARDSP_NHUE")) : -38.0) * M_PI / 180.0);
     d->ncol = getenv("ARDSP_NCOLOUR") && atoi(getenv("ARDSP_NCOLOUR")) != 0;
     d->hue_legacy = getenv("ARDSP_HUE") ? atof(getenv("ARDSP_HUE")) : d->sweep ? -8.5 : -6.5;
     d->burst_us = getenv("ARDSP_BURST") ? atof(getenv("ARDSP_BURST")) : 5.3;
@@ -488,6 +499,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     // demodulator's output depends a little on the window it ran with. A stale boot is anywhere in +-4.35 MHz.)
     d->bootchk_mhz = getenv("ARDSP_BOOTCHK_MHZ") ? atof(getenv("ARDSP_BOOTCHK_MHZ")) : 1.5;
     d->narrow = getenv("ARDSP_NARROW") && atoi(getenv("ARDSP_NARROW")) > 0;   // (replays of a narrow-filter recording: its profile from the start)
+    d->ws_cr = d->ws_lowsync = -1;                                  // (ardsp_set_weak_decoder: none asked)
     return d;
 }
 void ardsp_free(ardsp_t *d) { free(d); }
@@ -1002,12 +1014,13 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
         const int wk = d->weak_assist, weak = v3_rx_weak(d);
         d->lowsnr_now = weak;                                      // (the tracker's part, the stronger noise filter, follows it)
         pl->cr = v3_cr >= 0 ? v3_cr : 3;                          // (click repair: on while weak, assist or not)
+        if (v3_cr < 0 && d->ws_cr == 0) pl->cr = wk;               // (the menu's Click repair OFF: the older rule, assist only)
         {   // (the narrow filter's picture: from a lower C/N on. make rxbench --recs ntsc-n1,ntsc-n2, 2026-12-04: CR=3 costs
             // 0.5 dB of PSNR at 12 dB of C/N and 0.2 at 10, gains from 8 down: +4 .. +10 points of lines kept at 6 - 4 dB.
             // ARDSP_NCR_CN: below this estimated C/N, 10.5 dB, the plan's envelope-ripple estimate)
             static float ncr_rip = -1;
             if (ncr_rip < 0) ncr_rip = (float)pow(10.0, -((getenv("ARDSP_NCR_CN") ? atof(getenv("ARDSP_NCR_CN")) : 10.5) + 3.0) / 20.0);
-            if (nar && v3_cr < 0 && !(d->ripple > ncr_rip)) pl->cr = 0;
+            if (nar && v3_cr < 0 && d->ws_cr != 0 && !(d->ripple > ncr_rip)) pl->cr = 0;
         }
         const int l5on = v3_l5low_env ? v3_l5low_on : wk;
         pl->lowcn = (pl->cr || v3_ci || l5on || d->nrauto || wk) && weak; pl->amp2 = d->amp * d->amp;
@@ -3218,6 +3231,21 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
                 const int nu = (s[0] + 8) >> 4, nv = (s[1] + 8) >> 4;
                 pc[x] = pc[x + 2] = (uint8_t)(nu < 0 ? 0 : nu > 255 ? 255 : nu); pc[x + 1] = pc[x + 3] = (uint8_t)(nv < 0 ? 0 : nv > 255 ? 255 : nv);
             }
+            if (d->narrow && d->nprof && d->nosdc > 0) {
+                // Narrow filter's colour: none on and next to bright lettering. The OSD's white strokes (110 - 120 IRE) sit at
+                // the narrow filter's edge, where their black-and-white edges come out as random colour (magenta and green
+                // letters on the box, 2026-12-04). A cell next to (+-1 cell) one that reaches ARDSP_NOSDC (180 of 255), or
+                // that holds a step of more than ARDSP_NOSDC_EDGE (50) levels within its 4 pixels, keeps no colour (scored against the
+                // wide filter on s_narrow_1, chroma error 13.3 / 16.5 / 20.9 -> 12.5 / 14.8 / 18.4 clean / 10 / 7 dB). 0: off.
+                uint8_t hot[ARDSP_COLS / 4];
+                for (int i = 0; i < ARDSP_COLS / 4; i++) {
+                    const uint8_t *q = px + 4 * i; int m = q[0], lo = q[0];
+                    for (int k = 1; k < 4; k++) { if (q[k] > m) m = q[k]; if (q[k] < lo) lo = q[k]; }
+                    hot[i] = m >= d->nosdc || (d->nosde > 0 && m - lo > d->nosde);
+                }
+                for (int i = 0; i < ARDSP_COLS / 4; i++)
+                    if (hot[i] || (i > 0 && hot[i - 1]) || (i + 1 < ARDSP_COLS / 4 && hot[i + 1])) memset(pc + 4 * i, 128, 4);
+            }
         } else memset(pc, 128, ARDSP_COLS);
     } else if (!(row & 1)) memset(d->fieldc[row], 128, ARDSP_COLS);   // Colour OFF: neutral chroma, not the last field's
     if (d->coldbg && row >= 30 && row < 250 && ++d->colrows == 8000) {      // ARDSP_COLDBG: where in the line the data is missing
@@ -3254,7 +3282,9 @@ static int lowsync_on(const ardsp_t *d) {
         rip = (float)pow(10.0, -((getenv("ARDSP_LOWSYNC_CN") ? atof(getenv("ARDSP_LOWSYNC_CN")) : 11.0) + 3.0) / 20.0);
         on = getenv("ARDSP_LOWSYNC") ? atoi(getenv("ARDSP_LOWSYNC")) != 0 : 1;
         if (!getenv("ARDSP_LOWSYNC") && getenv("ARDSP_NPROFILE") && !atoi(getenv("ARDSP_NPROFILE"))) on = 0;   // (the narrow prototype's picture: as it was)
+        if (getenv("ARDSP_LOWSYNC") && on) on = 2;                             // (the variable set: over the menu's choice)
     }
+    if (on == 1 && d->ws_lowsync == 0 && !d->narrow) return 0;              // (the menu: narrow filter only, as before 2026-12-04)
     return on != 0 && d->ripple > rip;
 }
 static void ev_mark(ardsp_t *d, const char *why) { d->ev_n0 = d->n; d->ev_why = why; d->ev_lock = -1; }
@@ -4057,8 +4087,18 @@ void ardsp_set_sharpness(ardsp_t *d, int level) {
 }
 void ardsp_set_noise_reduction(ardsp_t *d, int on) { d->tnr_on = on != 0; }
 void ardsp_set_weak_assist(ardsp_t *d, int mode) { d->weak_assist = mode != 0; }
+// The weak-signal decoder's parts from the menu (each -1: the built-in default; an ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC
+// variable wins over the menu): rlev 0 off / 1 below ARDSP_RLEV_CN dB (ARDSP_RLEV=2); cr 0 the older click rule, with
+// the weak-signal assist only / 1 the median rule (ARDSP_CR=3); lowsync 0 with the narrow filter only / 1 both
+// filters. Each acts only below its C/N threshold: a strong picture is the same either way.
+void ardsp_set_weak_decoder(ardsp_t *d, int rlev, int cr, int lowsync) {
+    if (rlev >= 0 && !getenv("ARDSP_RLEV")) d->rlev = rlev ? 2 : 0;
+    if (!getenv("ARDSP_CR")) d->ws_cr = cr < 0 ? -1 : cr ? 3 : 0;
+    d->ws_lowsync = lowsync < 0 ? -1 : lowsync != 0;
+}
 void ardsp_set_fade_hold(ardsp_t *d, int ms) { d->hold_ms = ms < 0 ? 0 : ms > 5000 ? 5000 : ms; }
 void ardsp_set_colour(ardsp_t *d, int on) { d->colour = on != 0; }
+void ardsp_set_narrow_colour(ardsp_t *d, int on) { if (!getenv("ARDSP_NCOLOUR")) d->ncol = on != 0; }
 void ardsp_set_picture(ardsp_t *d, const ardsp_picture_t *p) {
     d->pic_req = *p;                                                        // (taken over by the tracker at its next line)
     __atomic_add_fetch(&d->pic_gen_req, 1, __ATOMIC_RELEASE);

@@ -40,6 +40,8 @@ typedef struct {
     const char *dvr_path;            /* where recordings go (free space is shown in the menu) */
     const char *temp_path;           /* SoC temperature in millidegrees, or NULL */
     const char *back_to_hd;          /* command that leaves analog mode (run by "Back to HD"), or NULL */
+    const char *restart;             /* the mode switch, run as "<restart> restart" to start the receiver again with the
+                                        radio image a setting asks for (SIGNAL > Sample path), or NULL */
     const char *radio_image;         /* name shown on the menu's INFO rows */
     const aa_frame_length_t *frame_length;   /* display frame length control, or NULL */
     const aa_display_hooks_t *display;       /* display identity / re-detect, or NULL */
