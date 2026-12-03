@@ -45,7 +45,11 @@ struct ardsp {
     volatile int std_req; int std_force;   // standard: 0 automatic, 1 NTSC, 2 PAL (std_req: set by any thread, taken over by the tracker)
     int rc_last;                                 // the read period of the last frame (frame_v3.inc)
     int odd_d;                                   // (ARDSP_ODDLINE) odd lines of 48-cycle frames: their reads end this much earlier
-    double boot_mu, bootchk_mhz; int bootchk, bootchk_done;   // the boot's circular mean; stale-window check (acquire())
+    double boot_mu, bootchk_mhz; int bootchk, bootchk_done; int hl_flags, vprov;
+    int64_t ev_n0; const char *ev_why; double ev_lock; uint64_t ev_f0;   // acquisition timing for the log (ardsp: picture ... after ...)
+    // fade flywheel (track_fade): the carrier gone under a lock; the last good levels and template (snapshot)
+    int fade, fade_on, fd_n, fd_good; uint32_t fd_hist; int64_t fade_n0, fade_max, fd_acq_from; uint64_t s_fades, s_fade_back;
+    struct { double Sc, g, line_len, toff, tedge, tip_avg; float S, B, cref; int TL, TPRE, ok; float T[TMAX]; } fsnap;   // the boot's circular mean; stale-window check (acquire())
     int64_t hole_qt[8]; int hole_qn[8], hole_qk;   // sweep-hole candidates of the frame being planned: start, sampled lines
     int ll_ok; double tmpl_e;                       // line length learnt on the sync edge (since the last lock loss); template error, averaged
     uint64_t s_fallback; const char *lost_why;      // (for the log: fall-backs to the template, reason of the last lock loss)
@@ -399,7 +403,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
             for (int i = 0; i < 256; i++) d->tnr8_s[i] = (int8_t)d->tnr_s[i + 128];
             d->nrauto = getenv("ARDSP_NRAUTO") ? atoi(getenv("ARDSP_NRAUTO")) : 0;
             d->weak_assist = getenv("ARDSP_WEAK") ? atoi(getenv("ARDSP_WEAK")) != 0 : 0;
-            d->hold_ms = getenv("ARDSP_HOLD") ? atoi(getenv("ARDSP_HOLD")) : 0; d->lost_n = -1;
+            d->hold_ms = getenv("ARDSP_HOLD") ? atoi(getenv("ARDSP_HOLD")) : 0; d->lost_n = -1; d->ev_n0 = -2; d->ev_why = "start"; d->ev_lock = -1;
             d->sprk = getenv("ARDSP_SPRK") ? atoi(getenv("ARDSP_SPRK")) : 0;
             // levels at low C/N (rlev_mean): ARDSP_RLEV 0 off, 1 always, 2 below ARDSP_RLEV_CN dB of estimated C/N;
             // ARDSP_RLEV_X: how far from the expected level a sample still counts, in sync heights (40 IRE)
@@ -477,7 +481,9 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->vsmooth = getenv("ARDSP_VSMOOTH") ? atoi(getenv("ARDSP_VSMOOTH")) : 2;   // 2: five-tap luma filter (frame_v3.inc), 1: [1 2 1], 0: none (subcarrier subtracted)
     d->hic = getenv("ARDSP_HIC") ? atof(getenv("ARDSP_HIC")) : 0.31;
     if (getenv("ARDSP_STD")) ardsp_set_standard(d, atoi(getenv("ARDSP_STD")));   // (start-up value for tests; the menu's setting replaces it)
-    d->bootchk = getenv("ARDSP_BOOTCHK") ? atoi(getenv("ARDSP_BOOTCHK")) : 0;
+    d->bootchk = getenv("ARDSP_BOOTCHK") ? atoi(getenv("ARDSP_BOOTCHK")) : 1;   // (on since 2026-12-04: VTX on / back in range after noise, 0.5 s -> 0.14 s)
+    d->fade_on = getenv("ARDSP_FADE") ? atoi(getenv("ARDSP_FADE")) != 0 : 1;
+    d->fade_max = (int64_t)((getenv("ARDSP_FADEMS") ? atof(getenv("ARDSP_FADEMS")) : 5000.0) * 1e-3 * fs);
     // (12 recordings with a picture from the start, boot and attempt on the same signal: -0.80 .. +0.20 MHz apart; the
     // demodulator's output depends a little on the window it ran with. A stale boot is anywhere in +-4.35 MHz.)
     d->bootchk_mhz = getenv("ARDSP_BOOTCHK_MHZ") ? atof(getenv("ARDSP_BOOTCHK_MHZ")) : 1.5;
@@ -2819,9 +2825,23 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         // (Not while the horizontal loop runs on the template or is still settling on the edge: its line start is a few
         // samples off then, the narrow equalising pulses fall out of the test window while the broad ones stay in, and
         // the two anchors read three lines apart - the picture jumped up and down by three lines after every upset.)
-        const int hsteady = d->pll_fast == 0 && d->pll_age > 300;
+        const int hsteady = d->pll_fast == 0 && d->pll_age > 300 && !d->fade;   // (and not on a fade's noise)
         const int ev_first = hsteady && midp && d->mp_quiet >= 100 && d->mp_prevclear;
         const int ev_end = hsteady && clear && d->mp_run >= 2 && d->mp_prevp;          // (straight after a pulse line, nothing missing between)
+        // Provisional anchor (ARDSP_VPROV, default on): right after a lock, before the loop is steady and before three
+        // readings agree (another 40 ms + 2 - 3 fields), the first start of the equalising pulses seen sets the field
+        // line, so that the first field goes out at the end of the field the lock came in, not 80 ms later. It may be
+        // up to 3 lines off (the loop still on the template); the exact anchor puts it right at its first reading (no
+        // vertical lock until then). Only a clear start of the pulses after 100 lines without, never while coasting.
+        {
+            static int vprov = -1; if (vprov < 0) vprov = getenv("ARDSP_VPROV") ? atoi(getenv("ARDSP_VPROV")) : 1;
+            if (vprov && !d->vlock && !d->vprov && !d->fade && !hsteady && midp && d->mp_quiet >= 100 && d->mp_prevclear) {
+                if (d->dbg) fprintf(stderr, "dbg: provisional vertical anchor at field %llu: line %d -> 0" NL, (unsigned long long)d->fields, d->field_line);
+                if (d->field_line > 200) finish_field(d);
+                if (d->fields == 0) d->fields = 1;
+                d->field_line = 0; d->vprov = 1; d->voff = 0; d->vbig = 0;
+            }
+        }
         d->mp_run = midp ? d->mp_run + 1 : 0;
         d->mp_quiet = midp ? 0 : d->mp_quiet < 100000 ? d->mp_quiet + 1 : d->mp_quiet;
         d->mp_prevclear = clear; d->mp_prevp = midp;
@@ -2850,7 +2870,7 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         // The picture-based anchor is only for signals without such pulses: it is a line or two uncertain, and where
         // both were active they kept moving the picture by a line against each other. Silent for 30 s after the last
         // good pulse reading.
-        if (d->mp_age < 480000) fire = 0;
+        if (d->mp_age < 480000 || d->fade) fire = 0;
     }
     if (fire) {
         int off = d->field_line - tgt;                             // this line should be field line `tgt`
@@ -2882,7 +2902,7 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     }
     if (d->lf) fprintf(d->lf, "%llu %d %.3f %.3f %d %d %.3f %.3f %.2f %.3f\n", (unsigned long long)d->s_lines, d->last_found,
                        d->last_corr, d->last_vfrac, vline, d->field_line, d->Sc, d->g, cnt / L, lmean);
-    if (d->hlog) fprintf(d->hlog, "%llu %d %.4f %.4f %.4f %.5f %d %d %d %d %.2f %.2f %.2f %d %d %d" NL, (unsigned long long)d->s_lines, synced, d->ls_exact, synced ? d->last_err : 0.0, d->tedge, d->line_len, d->field_line, d->pll_fast, d->pll_age, d->hd_scan, d->hd_c0, d->hd_h0, d->hd_terr, 0, d->hd_mid, invalid);
+    if (d->hlog) { fprintf(d->hlog, "%llu %d %.4f %.4f %.4f %.5f %d %d %d %d %.2f %.2f %.2f %d %d %d" NL, (unsigned long long)d->s_lines, synced, d->ls_exact, synced ? d->last_err : 0.0, d->tedge, d->line_len, d->field_line, d->pll_fast, d->pll_age, d->hd_scan, d->hd_c0, d->hd_h0, d->hd_terr - d->toff, d->hl_flags, d->hd_mid, invalid); d->hl_flags = 0; }
     // Field lines are counted from the first line with an equalising pulse in its middle. Counted that way the
     // second field (the long one: 263 / 313 lines) has its picture one line further down than the first, because
     // its equalising pulses start in the middle of a line. Its lines are stored one row up, so that a row holds
@@ -2894,6 +2914,7 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         d->rowstale[row] = (uint8_t)(d->rowstale[row] > 36 ? 40 : d->rowstale[row] + 4);
         return;           // row keeps the previous field's line
     }
+    if (d->fade && d->hold_ms > 0 && (double)(d->n - d->fade_n0) < d->hold_ms * 1e-3 * d->fs) return;   // (a fade with the fade hold: the last picture stays)
     if (!synced && cnt < L * 0.8) { d->rowstale[row] = (uint8_t)(d->rowstale[row] > 36 ? 40 : d->rowstale[row] + 4); return; }   // (a line without data: see finish_field)
     // luma from the video window: black = this line's back porch, white = 2.5 x sync height below it
     // The line runs from the tracker's exact (fractional) start to its exact end; a and b are those rounded down.
@@ -3236,19 +3257,51 @@ static int lowsync_on(const ardsp_t *d) {
     }
     return on != 0 && d->ripple > rip;
 }
+static void ev_mark(ardsp_t *d, const char *why) { d->ev_n0 = d->n; d->ev_why = why; d->ev_lock = -1; }
 static void lose_lock(ardsp_t *d, const char *why) {
-    d->s_hlost++; d->lost_n = d->n; d->hold_fields = 0; d->lost_why = why;
+    d->s_hlost++; d->lost_n = d->n; d->hold_fields = 0; d->lost_why = why; ev_mark(d, why);
     if (d->dbg) fprintf(stderr, "dbg: lock lost (%s) at line %llu\n", why, (unsigned long long)d->s_lines);
     d->state = ST_BOOT; d->bc = d->bs = 0; d->bn = 0; d->boot_try++;
     d->lev_init = 0; d->lev_good = d->lev_bad = 0; d->cref = 0; d->ll_ok = 0;
     d->vlock = 0; d->mp_mis = 0;                                 // the line count is broken: take the next vertical anchor at once
+    d->vprov = 0;
     d->wd_lines = d->wd_found = 0;
     d->bootchk_done = 0;
+    d->fade = 0; d->fd_good = 0; d->fd_n = 0; d->fd_hist = 0; d->fsnap.ok = 0;
 }
 
+// One line's sync pulse where the loop says it is (q: the sync's leading edge, grid sample): the tip's start
+// (0.5 .. 1.7 us after the edge, before the capture's line pause) and the back porch (6.6 .. 8.8 us: after the pause,
+// which ends up to ~6.2 us after the edge with the 48.5-cycle reads) at the levels the lock has (not the front porch:
+// a PAL camera's picture may end inside it). 1 = a sync pulse, 0 = not, -1 = too few samples to tell. (The
+// windows keep clear of the pause and the 3 samples either side of it, which on snow are not noise-like.)
+static int line_vote(const ardsp_t *d, int64_t q) {
+    const double us = 1e-6 * d->fs, G = d->g;
+    if (!d->lev_init) return -1;
+    int c1, c2; double tip, bp;
+    if (rlev_on(d)) {                                        // (low C/N: the samples near the levels known, as the tracker's levels)
+        const double x = d->rlev_x * G;
+        tip = rlev_mean(d, q + (int64_t)(0.5 * us), q + (int64_t)(1.7 * us), d->Sc, x, 0, &c1);
+        bp = rlev_mean(d, q + (int64_t)(6.6 * us), q + (int64_t)(8.8 * us), d->Sc - G, x, 0, &c2);
+    } else {
+        tip = wmean(d, q + (int64_t)(0.5 * us), q + (int64_t)(1.7 * us), &c1);
+        bp = wmean(d, q + (int64_t)(6.6 * us), q + (int64_t)(8.8 * us), &c2);
+    }
+    if (c1 < 5 || c2 < 8) {
+        // Too few samples where the pulse is. A line with hardly any samples at all (nothing received: the receiver's
+        // gain at the bottom, a dropped frame) has no pulse either; otherwise (a few samples taken out at low C/N)
+        // the line does not count.
+        int cl; wmean(d, q, q + (int64_t)d->line_len, &cl);
+        return cl < 0.25 * d->line_len ? 0 : -1;
+    }
+    return fabs(tip - d->Sc) < 0.4 * G && fabs(tip - bp - G) < 0.4 * G;
+}
 static void rf_step(ardsp_t *d);
+static void track_fade(ardsp_t *d);
+static void fade_vote(ardsp_t *d, int v);
 static void track(ardsp_t *d) {
     if (d->rf_seen) rf_step(d);
+    if (d->fade) { track_fade(d); return; }
     double us = 1e-6 * d->fs, W = 0.03 * d->line_len;
     double edge_new = 0; int edge_new_ok = 0, use = 0;
     const int invbi = d->vlock && (d->field_line < 22 || d->field_line > (d->pal ? 306 : 256));
@@ -3418,7 +3471,7 @@ static void track(ardsp_t *d) {
                 if (use && (fast || fabs(e_use) < 1.5)) { double ce = e_use, lim = 0.3 * us; if (ce > lim) ce = lim; if (ce < -lim) ce = -lim; d->line_len += ki * ce; }
             }
         }
-        d->last_err = use ? e_use : 0;
+        d->last_err = use ? e_use : 0; d->hl_flags = use | e_ok << 1 | tok << 2 | lows << 3;
         if (!fast && !invbi) { d->ne_lines++; d->ne_ok += e_ok; }
         if (fast) d->pll_fast--;
         else if (!invbi) {
@@ -3579,6 +3632,8 @@ static void track(ardsp_t *d) {
         d->s_coast++;
         if (++d->misses > 600) { d->le_exact = start; emit_line(d, d->line_start, (int64_t)start, 0); d->line_start = (int64_t)start; d->ls_exact = start; lose_lock(d, "no sync"); return; }
     }
+    const int vote = invbi ? -1 : line_vote(d, (int64_t)floor(start + 0.5));
+    d->hl_flags |= vote < 0 ? 32 : vote << 4;
     d->le_exact = start;
     emit_line(d, d->line_start, (int64_t)start, found);
     d->edge_cur = edge_new; d->edge_cur_ok = edge_new_ok;             // belongs to the line that starts now
@@ -3608,6 +3663,85 @@ static void track(ardsp_t *d) {
     }
     d->next_sync = start + d->line_len;
     d->track_at = (int64_t)(d->next_sync + 0.03 * d->line_len) + (d->TL - d->TPRE) + 4;
+    if (vote >= 0) fade_vote(d, vote);
+    // the log's line per acquisition: from the loss / retune / start to lock, first field, and a steady picture (loop
+    // on the sync edge and vertical lock), in stream time
+    if (d->ev_n0 >= 0 && d->ev_lock >= 0 && d->vlock && d->pll_fast == 0 && d->pll_age > 300) {
+        fprintf(stderr, "ardsp: picture %.0f ms after the %s (lock %.0f ms, %llu fields before the steady one)" NL,
+                (double)(d->n - d->ev_n0) / d->fs * 1e3, d->ev_why ? d->ev_why : "?", d->ev_lock, (unsigned long long)(d->fields - d->ev_f0));
+        d->ev_n0 = -1;
+    }
+}
+
+// Fade flywheel. A hand over the antenna, a turn of the quad, a fade of a second or two: the carrier is gone and the
+// stream is noise at the same level (the gain control holds it). Before, the tracker kept "finding" sync pulses in the
+// noise for up to half a second, its levels and template followed the noise, and when the carrier came back the lock
+// was lost and acquired from cold: 0.3 - 0.5 s more without a picture. But the camera's line and field timing run on
+// through the fade (its crystal), so here the tracker does what an analog set's flywheel does: it notices within ~32
+// lines that the sync pulses are gone where the lock says they are (line_vote: tip and back porch at the lock's
+// levels; on noise ~5 % of the lines pass, on a picture down to 5 dB of C/N 40 % or more), puts the levels and the
+// template back to those of the last good stretch, and coasts: lines and fields go on at the camera's rate (the
+// screen shows the noise on that raster, the snow; with the fade hold set, the last picture), nothing is learned from
+// the noise, and no lock-loss counter runs. It comes back on the first line where the pulses are there again (16 of
+// the last 32 lines at the predicted place), with the vertical and colour lock it had: the picture is back within a
+// millisecond or two of the carrier. Meanwhile the acquisition's own test runs on the stream (a fold every 57
+// lines, the same test as from cold): a picture at another place in the line (another transmitter, or the same one
+// switched off and on) is taken at once. After ARDSP_FADEMS (default 5000) ms the lock is given up. The receiver
+// reports no lock while it coasts (NO SIGNAL as usual). ARDSP_FADE=0: off (as before).
+static int popc32(uint32_t x) { int n = 0; while (x) { x &= x - 1; n++; } return n; }
+static void fade_snap(ardsp_t *d, int save) {
+    if (save) {
+        d->fsnap.Sc = d->Sc; d->fsnap.g = d->g; d->fsnap.line_len = d->line_len; d->fsnap.toff = d->toff; d->fsnap.tedge = d->tedge;
+        d->fsnap.tip_avg = d->tip_avg; d->fsnap.S = d->S; d->fsnap.B = d->B; d->fsnap.cref = d->cref; d->fsnap.TL = d->TL; d->fsnap.TPRE = d->TPRE;
+        memcpy(d->fsnap.T, d->T, sizeof(float) * (size_t)d->TL); d->fsnap.ok = 1;
+    } else if (d->fsnap.ok && d->fsnap.TL == d->TL && d->fsnap.TPRE == d->TPRE) {
+        d->Sc = d->fsnap.Sc; d->g = d->fsnap.g; d->line_len = d->fsnap.line_len; d->toff = d->fsnap.toff; d->tedge = d->fsnap.tedge;
+        d->tip_avg = d->fsnap.tip_avg; d->S = d->fsnap.S; d->B = d->fsnap.B; d->cref = d->fsnap.cref;
+        memcpy(d->T, d->fsnap.T, sizeof(float) * (size_t)d->TL);
+    }
+}
+// (tracking, every line with a vote): the last 32 lines' votes; a good stretch is kept, a dead one starts the fade
+static void fade_vote(ardsp_t *d, int v) {
+    d->fd_hist = d->fd_hist << 1 | (uint32_t)(v != 0);
+    if (d->fd_n < 32) d->fd_n++;
+    if (d->fd_n < 32 || !d->fade_on) return;
+    const int pc = popc32(d->fd_hist);
+    if (pc >= 24) {                                                  // a good stretch: what to go back to
+        if (!(d->s_lines & 31)) fade_snap(d, 1);
+        d->fd_good = 1;
+    } else if (pc <= 6 && d->fd_good && d->lev_good >= 30) {
+        d->fade = 1; d->fade_n0 = d->n; d->fd_acq_from = d->n; d->s_fades++;
+        fade_snap(d, 0);
+        if (d->dbg) fprintf(stderr, "dbg: fade: no sync pulses at line %llu, coasting" NL, (unsigned long long)d->s_lines);
+    }
+}
+static void acquire(ardsp_t *d);
+static void fade_back(ardsp_t *d, const char *how) {
+    d->fade = 0; d->s_fade_back++;
+    d->misses = 0; d->lev_bad = 0; d->ne_lines = d->ne_ok = d->ne_bad = 0; d->wd_lines = d->wd_found = 0;
+    d->pll_noedge = 0; d->pll_big = 0; d->steady = 0; d->tmpl_e = 0; d->fd_hist = ~0u; d->fd_n = 32;
+    fprintf(stderr, "ardsp: fade of %.0f ms bridged (%s; lock, fields and colour kept)" NL, (double)(d->n - d->fade_n0) / d->fs * 1e3, how);
+}
+static void track_fade(ardsp_t *d) {
+    const double start = d->next_sync;                               // the flywheel: the line where the lock says
+    const int invbi = d->vlock && (d->field_line < 22 || d->field_line > (d->pal ? 306 : 256));
+    const int v = invbi ? -1 : line_vote(d, (int64_t)floor(start + 0.5));
+    d->s_coast++;
+    d->hl_flags = 64 | (v < 0 ? 32 : v << 4);
+    d->le_exact = start;
+    emit_line(d, d->line_start, (int64_t)start, 0);
+    d->line_start = (int64_t)start; d->ls_exact = start;
+    d->pub_ls = start; d->pub_fl = d->field_line; d->pub_tg = d->lexp_toggle;
+    d->next_sync = start + d->line_len;
+    d->track_at = (int64_t)(d->next_sync + 0.03 * d->line_len) + (d->TL - d->TPRE) + 4;
+    if (v >= 0) d->fd_hist = d->fd_hist << 1 | (uint32_t)v;
+    if (popc32(d->fd_hist) >= 16) { fade_back(d, "pulses back in place"); return; }
+    if (d->n - d->fade_n0 > d->fade_max) { d->fade = 0; lose_lock(d, "fade too long"); return; }
+    // the acquisition's test on the last 57 lines (in place: only a pass changes anything)
+    if (d->n - d->fd_acq_from >= (int64_t)((NFOLD + 1) * 64.1e-6 * d->fs)) {
+        d->acq_from = d->fd_acq_from; d->fd_acq_from = d->n;
+        acquire(d);                                                  // (in a fade: see there)
+    }
 }
 
 // Fold NFOLD lines at the NTSC and PAL periods, take the stronger; the blanking interval (~9.5 us, the
@@ -3754,6 +3888,7 @@ static void acquire(ardsp_t *d) {
             for (int i = 0; i < Li; i++) fprintf(stderr, " %.2f%s", P[i], cnt[bs][i] ? "" : "*");
             fprintf(stderr, "\n");
         }
+        if (nopulse && d->fade) return;                             // (a fade's test: nothing found, coast on)
         if (nopulse) {   // (1.0 / 0.6 still let the leak of a transmitter 180 MHz away lock now and then: a picture far below the FM threshold)
             if (d->dbg && d->acq_fail == 0) fprintf(stderr, "dbg: no sync pulse in the folded line (%.2f MHz above the mean): not video\n", tip - all);
             if (++d->acq_fail >= 8) { d->acq_fail = 0; d->state = ST_BOOT; d->bc = d->bs = 0; d->bn = 0; d->boot_try++; }
@@ -3761,6 +3896,18 @@ static void acquire(ardsp_t *d) {
             return;
         }
         d->acq_fail = 0;
+    }
+    if (d->fade) {
+        // A pulse in a fade: where the flywheel says (the same transmitter back: the fade ends, nothing else changes) or
+        // somewhere else (another one, or the same one restarted: acquired as from cold). (The fold's best 4.7 us window
+        // starts up to ~1 us after the tracked sync edge, and its line is the nominal one: 2 us either way is "here".)
+        double dp = fmod(d->next_sync - (double)a, L) - (double)si; dp -= L * floor(dp / L + 0.5);
+        if (bs == d->pal && fabs(dp) <= 2.0 * us) {
+            fade_back(d, "acquisition test");
+            return;
+        }
+        fprintf(stderr, "ardsp: fade: a sync pulse %.1f samples from the flywheel's (%s): acquired afresh" NL, dp, bs ? "PAL" : "NTSC");
+        d->fade = 0; lose_lock(d, "another signal");
     }
     // Stale level window (ARDSP_BOOTCHK=1, off by default: not yet tried with a live signal). The window centre comes
     // from the boot statistics; when they were taken before this signal was there (noise before it, or the old
@@ -3802,6 +3949,7 @@ static void acquire(ardsp_t *d) {
     double first = a + si, kk = floor((d->n - first) / L) - 1;
     d->line_start = (int64_t)(first + kk * L); d->ls_exact = first + kk * L;
     d->next_sync = first + (kk + 1) * L;
+    if (d->ev_n0 >= 0 && d->ev_lock < 0) { d->ev_lock = (double)(d->n - d->ev_n0) / d->fs * 1e3; d->ev_f0 = d->fields; }
     d->state = ST_TRACK; d->misses = 0; d->lev_bad = 0; d->pll_fast = 300; d->pll_big = 0; d->pll_age = 0; d->toff = 0; d->tmpl_e = 0;
     d->ne_lines = d->ne_ok = d->ne_bad = 0;
     d->track_at = (int64_t)(d->next_sync + 0.03 * d->line_len) + (d->TL - d->TPRE) + 4;
@@ -3879,6 +4027,7 @@ static void rf_apply(ardsp_t *d) {
     const double dl = d->rf_dmhz;
     __atomic_add_fetch(&d->rf_seq, 1, __ATOMIC_SEQ_CST);                 // (odd: the plan waits for the pair to be whole)
     d->Sc += dl; d->S += (float)dl; d->B += (float)dl; d->Bv += (float)dl; d->tip_avg += dl;
+    d->fsnap.Sc += dl; d->fsnap.S += (float)dl; d->fsnap.B += (float)dl; d->fsnap.tip_avg += dl;   // (the fade's levels too)
     d->Ct += (int32_t)lrint(dl / d->unit_mhz); d->Cv += (int32_t)lrint(dl / d->unit_mhz);
     d->narrow = d->rf_narrow_req;
     __atomic_store_n(&d->rf_done, gen, __ATOMIC_RELEASE);                // (inside the odd stretch: the plan sees both or neither)
@@ -4081,6 +4230,7 @@ static void retune_now(ardsp_t *d) {
     d->retune_req = 0;
     if (d->state != ST_BOOT) { lose_lock(d, "retune"); d->s_hlost--; }
     else { d->bc = d->bs = 0; d->bn = 0; d->bootchk_done = 0; }   // (a boot under way: its statistics so far are the old channel's)
+    ev_mark(d, "retune");
     d->lost_n = -1;                                                     // (no fade hold of the old channel's picture)
     d->boot_try = 0; d->bur_amp = 0; d->bur_re = d->bur_im = 0; d->bv_init = 0; d->tip_n = 0;
     d->bl_on = 0; d->benv_n = 0; memset(d->benv, 0, sizeof d->benv); d->bw0 = 5.75f; d->bw1 = 7.1f;   // (maybe another camera)
@@ -4090,6 +4240,7 @@ void ardsp_consume(ardsp_t *d, int64_t start, int n) {
     int64_t t0 = d->prof ? prof_ns() : 0;
     if (n <= 0) return;
     d->n = start;                                                           // blocks follow each other without gaps
+    if (d->ev_n0 == -2) d->ev_n0 = start;                                   // (the start's clock: the first samples)
     new_block(d, start); d->pb_end = start;                                 // (a later single sample starts its own block)
     if (__atomic_load_n(&d->rf_gen, __ATOMIC_ACQUIRE) != d->rf_done) {     // a receive filter / LO change (ardsp_set_rxfilter)
         if (!d->rf_seen) {
@@ -4160,4 +4311,6 @@ void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st) {
     st->weak_active = d->weak_active; st->held_frames = d->held_frames;
     st->amp_ch[0] = d->amp_ch[0]; st->amp_ch[1] = d->amp_ch[1];
     st->narrow = d->narrow; st->rf_pending = ardsp_rxfilter_pending(d); st->rf_moves = d->rf_moves;
+    st->stage = d->state; st->vlock = d->vlock; st->fade = d->fade; st->fades = d->s_fades;
+    if (d->fade) st->locked = st->solid = 0;                                // (coasting through a fade: no lock to report)
 }

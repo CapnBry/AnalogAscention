@@ -561,8 +561,18 @@ static void *agc(void *arg) {
             // 22 .. 100 (or clipping) for 100 ms, straight to ~55 (1.05 dB per count), then 150 ms to see the result.
             // (A narrower band, 30 .. 90, made it hunt: 280 changes in 3 minutes with the two receive chains a few dB
             // apart and somebody moving. FM does not care about the level as long as it neither clips nor vanishes.)
+            // Fade (the tracker coasting on its lock: a hand over the antenna, a turn of the quad): the level is the
+            // receiver's noise and says nothing about the transmitter, which comes back at about the level it left.
+            // Followed all the way up (+14 a step, to 97), the gain can be 30 - 40 counts too high when the carrier
+            // comes back, clipped for the 2 - 3 steps (0.4 - 0.6 s) it takes to come down (worked out from the loop,
+            // not yet seen on the box: the fades tested there hold the gain). In a fade the gain goes at most 6
+            // counts above the one the lock had. Heavy clipping (over 10 %: the carrier back on a raised gain) is
+            // acted on at the first reading, not the second.
+            static int fade_gain = -1;
+            if (st.fade) { if (fade_gain < 0) fade_gain = agc_hint; } else fade_gain = -1;   // (after the fade: free again)
             hi_n = (st.clip_pct > 1 || st.amp > 100) ? hi_n + 1 : 0;
             lo_n = (st.amp < 22) ? lo_n + 1 : 0;
+            if (st.clip_pct > 10) hi_n = 2;
             if (hi_n < 2 && lo_n < 2) continue;
             double amp = st.amp > 1 ? st.amp : 1;
             int step = (int)lrint(20 * log10(55.0 / amp) / 1.05);
@@ -571,6 +581,7 @@ static void *agc(void *arg) {
             if (step < -16) step = -16;
             // (hint 97 and above all give the same gain word, 0: the loop would only wind up there; deep dive A1)
             int nh = agc_hint + step; if (nh < 0) nh = 0; if (nh > 97) nh = 97;
+            if (fade_gain >= 0 && nh > fade_gain + 6) nh = fade_gain + 6 > agc_hint ? fade_gain + 6 : agc_hint;
             if (nh != cur_gain) { set_gain(nh, 0); agc_hint = nh; rx_gain_set(nh, st.amp); }
             hi_n = lo_n = 0;
             usleep(150000);

@@ -117,6 +117,8 @@ typedef struct {
     double amp_ch[2];                         // mean I/Q amplitude per receive chain (A, B), each over its own stream lines
     int narrow, rf_pending;                   // the narrow-filter picture profile is in use; a filter / LO change is pending
     uint64_t rf_moves;                        // filter / LO changes taken over so far (ardsp_set_rxfilter)
+    int stage, vlock;                         // acquisition stage (0 boot statistics, 1 settle, 2 acquisition, 3 tracking); vertical lock
+    int fade; uint64_t fades;                 // coasting through a fade on the lock's timing (locked is 0 meanwhile); fades so far
 } ardsp_stats_t;
 void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st);
 // Sweep mode: number of receiver-off holes seen so far (one per restart of the radio's measurement step); for the
