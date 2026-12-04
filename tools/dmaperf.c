@@ -6,6 +6,8 @@
 // passes. Prints microseconds per frame (a frame is 4032 reads = 250 us of signal) and a checksum of the grid samples,
 // so that two builds (NEON / -DARDSP_SCALAR, before / after) can be compared bit for bit.
 //   dmaperf REC.bin [repeat] [max_frames]      (env DMAPERF_FS: grid rate, 8.4e6; ARDSP_DMAW=1: wide on the timeline, dma_wide.inc)
+// DMAPERF_RING=1: as the engine, the work writes straight into the tracker's ring and the tracker only consumes (no
+// copy into the ring, ardsp_push_block's, in the tracker's time); the checksum is the same.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,17 +55,28 @@ int main(int argc, char **argv) {
             int mw = 0;
             if (getenv("DMAPERF_NOCHROMA")) pl.chroma = 0;                 // (experiments: parts of the work off)
             if (getenv("DMAPERF_VS")) pl.vsmooth = atoi(getenv("DMAPERF_VS"));
-            if (m > 0) mw = ardsp_dma_work(sc, &pl, buf, tt, out);
+            static int ring = -1; if (ring < 0) ring = getenv("DMAPERF_RING") && atoi(getenv("DMAPERF_RING"));
+            const ardsp_smp_t *wo = out; int64_t st = 0;
+            if (ring) {                                                    // (the engine: fill blocks, then the frame's block, in ring order)
+                for (int left = pl.fill; left > 0; ) {
+                    const int k = left > 4096 ? 4096 : left; const int64_t f0 = ardsp_ring_reserve(d, k);
+                    ardsp_ring_fill_empty(d, f0, k); ardsp_ring_commit(d, f0, k); ardsp_consume(d, f0, k); left -= k;
+                }
+                if (m > 0) { st = ardsp_ring_reserve(d, m); ardsp_smp_t *ro = ardsp_ring_ptr(d, st); mw = ardsp_dma_work(sc, &pl, buf, tt, ro); ardsp_ring_commit(d, st, m); wo = ro; }
+            } else if (m > 0) mw = ardsp_dma_work(sc, &pl, buf, tt, out);
             const double c = now_us();
-            for (int left = pl.fill; left > 0; ) { const int k = left > 4096 ? 4096 : left; ardsp_push_block(d, empty, k); left -= k; }
-            if (m > 0) ardsp_push_block(d, out, mw);
+            if (ring) { if (m > 0) ardsp_consume(d, st, m); }
+            else {
+                for (int left = pl.fill; left > 0; ) { const int k = left > 4096 ? 4096 : left; ardsp_push_block(d, empty, k); left -= k; }
+                if (m > 0) ardsp_push_block(d, out, mw);
+            }
             const double e = now_us();
             t_plan += b - a; t_work += c - b; t_trk += e - c;
             nfr++; nf++; reads += dh.k; kept += pl.n > pl.npre ? (uint64_t)(pl.n - pl.npre) : 0; grid += (uint64_t)mw; wide += pl.wide;
             sig_us += dh.k * (double)pl.T / 400.0;
             if (r == 0) for (int i = 0; i < mw; i++) {             // (FNV-1a over the bits of every output sample)
-                const uint8_t *q = (const uint8_t *)&out[i];
-                for (size_t j = 0; j < sizeof out[i]; j++) ck = (ck ^ q[j]) * 16777619u;
+                const uint8_t *q = (const uint8_t *)&wo[i];
+                for (size_t j = 0; j < sizeof wo[i]; j++) ck = (ck ^ q[j]) * 16777619u;
             }
         }
         ardsp_free(d);
