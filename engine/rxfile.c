@@ -201,6 +201,7 @@ int main(int argc, char **argv) {
            (unsigned long long)st.coasted, (unsigned long long)st.broad, (unsigned long long)st.fields, st.last_field_lines,
            st.pal ? "PAL" : "NTSC", st.line_us, (unsigned long long)st.hlost, (unsigned long long)st.vresync);
     printf("burst amplitude %.3f MHz\n", st.burst_mhz);
+    if (getenv("RX_FADES")) printf("fades %llu, coasting %d, held frames %llu\n", (unsigned long long)st.fades, st.fade, (unsigned long long)st.held_frames);   // (RX_FADES: the fade flywheel's and the fade hold's counts)
     if (getenv("RX_SWITCH")) printf("rxfilter: narrow %d, level moves %llu, pending %d\n", st.narrow, (unsigned long long)st.rf_moves, st.rf_pending);
 #ifndef RX_NO_PIC
     if (getenv("RX_COLINFO")) {          // (a line of its own, only on request: the regression scripts compare the lines above)

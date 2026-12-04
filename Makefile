@@ -7,6 +7,7 @@
 #   make rxbench         the weak-signal benchmark (replays with noise, 20 .. 0 dB C/N): prints its table
 #   make dmaperf         the DMA stream's stage 1 cost per pass (build/dmaperf here, build/dmaperf-a64 for the box)
 #   make snowtest        no lock on the box's real snow (recordings with the VTX off; skipped without the corpus)
+#   make whooptest       a tester's whoops (no clamp, sync pre-shoot): lock, no fades, vertical, picture flag (skipped without them)
 #   make acqbench        time to picture after each kind of event (cold start, retune, fade, VTX on, channel away and back)
 #   make acqtest         the same against its regression limits (strong signal)
 #   make BOARD=name      another board file from app/boards/
@@ -112,7 +113,14 @@ build/dmaperf-a64: tools/dmaperf.c engine/ardsp.c engine/frame_dma.inc engine/ar
 snowtest: build/rxfile
 	python3 -I engine/tests/snowlock.py $(SNOWTEST)
 
+# a tester's whoops (transmitters without a clamp and with a pre-shoot before the sync edge, beta4 field report
+# 2026-12-04): lock held, no fades, the vertical interval found, the picture flag within 200 ms (engine/tests/whoops.py).
+# The two captures (16 MB each) are not in the repository: AA_TESTER_DIR=DIR, by default /mnt/h/AscentAnalog-scratch/tester1;
+# without them the test is skipped (and says so)
+whooptest: build/rxfile
+	python3 -I engine/tests/whoops.py $(WHOOPTEST)
+
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest rxlogtest rxbench acqbench acqtest snowtest dmaperf clean
+.PHONY: all splice tools test apptest colourtest rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean

@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+- Fix: transmitters without a clamp, and with a pre-shoot before the sync edge, locked slowly, rolled and froze (a
+  tester's whoops on 0.1.0-beta4: "long to lock, loses the lock when I shake or invert the whoop, the C03 and the Air
+  camera whoop do not lock at all"; sessions/2026-12-04/testerfix/NOTES.md). Their two diagnostic captures (C/N 25 and
+  33 dB) replayed with the receiver's settings: beta4 saw 43 "fades" a second on a strong signal (each one held the
+  picture; 3 lock losses a second), never found the vertical interval (the picture rolled; beta3 too), and its line
+  loop fell back to the template ~50 times a second, so the picture flag (LOCK, AUTO's input) was almost never on.
+  Not a low deviation (the sync is 0.86 of the owner's).
+  - Line DC offset (ARDSP_LDC=0: off). Without a clamp the whole line moves with the picture's brightness, by up to
+    0.9 of the sync height within a few dozen lines. Each line's offset is now followed (tip against the lock's level,
+    from lines whose tip and back porch have the sync's height), and the tests that want the tip at the lock's level
+    (the loop's edge test, the fade flywheel's vote, the vertical interval, the mid-line pulses) take it into account.
+  - Pre-shoot (ARDSP_PRESHOOT=0, ARDSP_PRESKIP=0: off). A dip of up to 7 MHz in the samples just before the sync edge
+    read as the edge 6 - 14 samples late. Above ~14 dB of C/N a line with such a dip before its edge (a sample 0.3
+    sync heights below the porch) is neither measured nor counted against the loop (its edge does come later on that
+    radio path); on a line whose DC offset is at work, a tip overshoot of over half a height is held at the tip.
+  - A fade starts only while the signal is gone or weak: the last frame's C/N estimate, or the running one, below 16 dB,
+    or nothing received (ARDSP_FADECN=dB; 0: on any signal, as before). Missing pulses on a strong signal are the
+    tracker's own trouble and are left to the line loop, as before the fade flywheel; a hand over the antenna or a turn
+    of the quad still starts one.
+  - Offline, the tester's captures (beta4 -> now): hsync 98 / 76 % -> 98 / 91 %, lock losses 0 / 3 -> 0 / 0, fades 0 /
+    43 -> 0 / 0, vertical interval found 145 / 0 -> 145 / 100 lines, fall-backs to the template 52 / 31 -> 0 / 2 a
+    second, colour burst 0.50 / 0.04 -> 0.50 / 0.33 MHz, picture flag first on never / 260 ms -> 72 / 100 ms (on 0 / 2 % -> 93 / 68 % of the time). The owner's
+    recordings unchanged or better (dmacorpus std / stdf / cpuw / cpun: same hsync within 0.01 %, a false fade and lock
+    loss fewer on f_std_1); acqtest, snowtest (0 % on snow) as before.
+  - make whooptest (engine/tests/whoops.py): the two captures against those limits; skipped without them
+    (AA_TESTER_DIR, by default H:\AscentAnalog-scratch\tester1). rxfile RX_FADES=1: the fade and fade-hold counts.
+
 ## 0.1.0-beta4 (2026-12-04, pre-release)
 
 The reception release: both antennas used (diversity per line), the narrow filter with AUTO, the weak-signal decoder,
