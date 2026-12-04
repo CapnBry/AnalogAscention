@@ -22,7 +22,7 @@ int main(int argc, char **argv) {
         if (!isrec || p > len || memcmp(a, "AAD1", 4)) continue;
         if (skip > 0) { skip--; continue; }
         dtl_in_t in; memset(&in, 0, sizeof in);
-        memcpy(&in.k, a + 8, 4); memcpy(&in.first, a + 12, 4); in.level = a[27]; in.chain = a[25]; in.flags = a[26];
+        memcpy(&in.k, a + 8, 4); memcpy(&in.first, a + 12, 4); in.level = a[27]; in.chain = a[25]; in.flags = a[26]; in.mode = a[24]; in.guard = in.level >= 3 ? a[66] | a[67] << 8 : 0;
         const int hl = in.level >= 3 ? 78 : in.level == 2 ? 54 : 46;
         if (in.k > 4096) continue;
         memcpy(al, a + hl, 2 * (size_t)in.k); in.s = al;
@@ -35,9 +35,9 @@ int main(int argc, char **argv) {
     { const int n = dtl4_flush(t, &o); if (out) for (int i = 0; i < n; i++) { const long long d = have ? o.nat[i] - lastnat : 0; const unsigned char c = (unsigned char)(d > 255 ? 255 : d); fwrite(&c, 1, 1, out); lastnat = o.nat[i]; have = 1; } }
     if (out) fclose(out);
     dtl4_stats_t s; dtl4_get_stats(t, &s);
-    printf("frames %llu reads %llu resets %llu; long spacings %llu: 34: %llu 38: %llu 42: %llu 50: %llu 36: %llu 32: %llu, after 28 reads %llu\n",
+    printf("frames %llu reads %llu resets %llu; long spacings %llu: 34: %llu 38: %llu 42: %llu 50: %llu 48: %llu, after 28 reads %llu\n",
            (unsigned long long)s.frames, (unsigned long long)s.reads, (unsigned long long)s.resets, (unsigned long long)s.groups, (unsigned long long)s.size[0],
-           (unsigned long long)s.size[1], (unsigned long long)s.size[2], (unsigned long long)s.size[3], (unsigned long long)s.size[4], (unsigned long long)s.size[5], (unsigned long long)s.g28);
+           (unsigned long long)s.size[1], (unsigned long long)s.size[2], (unsigned long long)s.size[3], (unsigned long long)s.size[4], (unsigned long long)s.g28);
     printf("block changes: 96: %llu, 104-114: %llu, other: %llu; forced indices %llu; sigma %.4f turns\n", (unsigned long long)s.gap96, (unsigned long long)s.gap104,
            (unsigned long long)s.gap_other, (unsigned long long)s.back, s.sigma);
     printf("gaps:"); for (int i = 0; i < 40; i++) if (s.gaph[i]) printf(" %d: %llu", 92 + 2 * i, (unsigned long long)s.gaph[i]); printf("; lattice shifts %llu\n", (unsigned long long)s.shifts);

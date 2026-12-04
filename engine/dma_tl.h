@@ -23,6 +23,7 @@ typedef struct {                       // one AAD1 frame's fields the layer uses
     const uint16_t *s;                 // the items (I low byte, Q high byte)
     int level, chain, flags;           // header byte 27 (2: stamp present), chain, flags (4: error frame, 8: restart)
     uint32_t st_idx, st_e90;           // format level 2: first item after the stamped boundary, BB+0xe90 there
+    int mode, guard;                   // wide layer (dma_tl4): header byte 24 (STREAM mode) and, level 3, the u16 at byte 66
 } dtl_in_t;
 
 typedef struct {

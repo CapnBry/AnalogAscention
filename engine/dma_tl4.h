@@ -25,7 +25,7 @@
 typedef struct {
     uint64_t frames, reads, resets;    // resets: cold starts (first frame, lost frames, restarts)
     uint64_t groups, g28;              // long spacings seen; those after a group of 28
-    uint64_t size[6];                  // long spacing 34, 38, 42, 50, 36, 32 cycles
+    uint64_t size[6];                  // long spacing 34, 38, 42, 50, 48 cycles (and one spare)
     uint64_t gap96, gap104, gap_other; // block changes of 96, 104 .. 114, other
     uint64_t gaph[40];                 // block changes by size: 92 + 2 i cycles
     uint64_t shifts;                   // block changes where the path left its 2-cycle lattice
@@ -46,7 +46,7 @@ int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl_out_t *o);  // one frame in; re
 // The same in two stages, for two threads: the evidence of a frame (its own state: frames in order), then the search.
 typedef struct dtl4_ev dtl4_ev_t;
 typedef struct {
-    uint32_t first, k; int flags, level, chain;             // as the frame's (k = 0: nothing to push)
+    uint32_t first, k; int flags, level, chain, mode, guard; // as the frame's (k = 0: nothing to push)
     double sig;                                             // the rotation noise after this frame (1/65536 turn)
     uint16_t x[4096]; int16_t a[4096], th[4096]; uint16_t gi[4096]; int8_t dc[4096];
 } dtl4_evf_t;
