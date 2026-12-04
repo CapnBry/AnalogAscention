@@ -62,13 +62,15 @@ typedef struct dtl4_ev dtl4_ev_t;
 typedef struct {
     uint32_t first, k; int flags, level, chain, mode, guard; // as the frame's (k = 0: nothing to push)
     double sig;                                             // the rotation noise after this frame (1/65536 turn)
-    uint16_t x[4096]; int16_t ang[4096];                    // the reads; rotation against the read before (as dtl4_out_t)
+    const uint16_t *x;                                      // the reads: the caller's (dtl_in_t.s), kept until dtl4_push_ev has returned
+    int has_ang; int16_t ang[4096];                         // rotation against the read before (as dtl4_out_t); not made after dtl4_ev_angles(e, 0)
     int8_t dc[4096], dc3[4096];                             // cost of 2 and of 3 native samples less that of 1
 } dtl4_evf_t;
 dtl4_ev_t *dtl4_ev_new(void);
 void dtl4_ev_free(dtl4_ev_t *e);
 void dtl4_ev_reset(dtl4_ev_t *e);
 void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f);
+void dtl4_ev_angles(dtl4_ev_t *e, int on);                  // the rotations made (1, the default) or not (0: for a dtl4_angles(t, 0) search)
 int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *f, dtl4_out_t *o);
 int dtl4_flush(dtl4_t *t, dtl4_out_t *o);                    // the reads held back, out
 void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s);

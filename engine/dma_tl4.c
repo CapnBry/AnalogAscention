@@ -275,7 +275,7 @@ static void ev_costs(const int16_t *restrict a, const int16_t *restrict th, cons
         const int32_t m = (d1 < d2 ? d1 : d2) >> 7; dm[i] = (uint8_t)(m > 63 ? 63 : m);
     }
 }
-struct dtl4_ev { double dci, dcq, amp, sig; int warm; uint16_t xp; int mode; };   // running DC, mean amplitude, rotation noise (1/65536 turn), the read before
+struct dtl4_ev { double dci, dcq, amp, sig; int warm; uint16_t xp; int mode, noang; };   // running DC, mean amplitude, rotation noise (1/65536 turn), the read before
 static void evidence(dtl4_ev_t *e, const uint16_t *s, int n, dtl4_evf_t *f) {
     static _Thread_local float fr[EVN + 8], fi[EVN + 8], am[EVN + 8];
     static _Thread_local int16_t an[EVN + 16], th[EVN + 16]; static _Thread_local uint8_t dm[EVN + 8];
@@ -307,7 +307,7 @@ static void evidence(dtl4_ev_t *e, const uint16_t *s, int n, dtl4_evf_t *f) {
     }
     const double sa = (double)sa_ / n;
     if (!e->warm) e->amp = sa; else e->amp += 0.25 * (sa - e->amp);
-    memcpy(f->x, s, 2 * (size_t)n); memcpy(f->ang, an + 3, 2 * (size_t)n);
+    f->x = s; f->has_ang = !e->noang; if (!e->noang) memcpy(f->ang, an + 3, 2 * (size_t)n);
     // the noise for the next frame: 1.4826 x the median of the distance to the nearer of k = 1, 2 (every 4th read)
     const uint32_t nhh = (uint32_t)((n + 3) / 4);
     uint32_t acc = 0; int bb = 0; for (; bb < 63; bb++) { acc += hist[bb]; if (acc * 2 >= nhh) break; }
@@ -519,7 +519,7 @@ static void evidence2(dtl4_ev_t *e, const uint16_t *s, int n, dtl4_evf_t *f, int
     }
     const double sa = (double)q.asum / n;
     if (!e->warm) e->amp = sa; else e->amp += 0.25 * (sa - e->amp);
-    memcpy(f->x, s, 2 * (size_t)n); memcpy(f->ang, an + 3, 2 * (size_t)n);
+    f->x = s; f->has_ang = !e->noang; if (!e->noang) memcpy(f->ang, an + 3, 2 * (size_t)n);
     // the noise for the next frame: 1.4826 x the median of the distance to the nearer of k = 1, 2 (every 4th read)
     const uint32_t nhh = (uint32_t)((n + 3) / 4);
     uint32_t acc = 0; int bb = 0; for (; bb < 63; bb++) { acc += hist[bb]; if (acc * 2 >= nhh) break; }
@@ -533,6 +533,7 @@ static int ev_mode(void) {                         // (for comparisons: the old 
     v = getenv("DTL4_EVF32"); return v && atoi(v) ? 3 : 0;
 }
 dtl4_ev_t *dtl4_ev_new(void) { dtl4_ev_t *e = calloc(1, sizeof(dtl4_ev_t)); if (e) e->mode = ev_mode(); return e; }
+void dtl4_ev_angles(dtl4_ev_t *e, int on) { e->noang = !on; }
 void dtl4_ev_free(dtl4_ev_t *e) { free(e); }
 void dtl4_ev_reset(dtl4_ev_t *e) { const int m = e->mode; memset(e, 0, sizeof *e); e->mode = m; }
 void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f) {
@@ -550,9 +551,9 @@ void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f) {
 static void xcopy(const dtl4_t *t, uint16_t *dst, int16_t *dang, int64_t j, int cnt) {
     if (j < t->xg0) {
         const int c1 = (int)(t->xg0 - j) < cnt ? (int)(t->xg0 - j) : cnt; const int64_t i = j - (t->xg0 - HB);
-        memcpy(dst, t->xt + i, 2 * (size_t)c1); if (t->angles) memcpy(dang, t->at + i, 2 * (size_t)c1); dst += c1; dang += c1; j += c1; cnt -= c1;
+        memcpy(dst, t->xt + i, 2 * (size_t)c1); if (t->angles && t->af) memcpy(dang, t->at + i, 2 * (size_t)c1); dst += c1; dang += c1; j += c1; cnt -= c1;
     }
-    if (cnt > 0) { memcpy(dst, t->xf + (j - t->xg0), 2 * (size_t)cnt); if (t->angles) memcpy(dang, t->af + (j - t->xg0), 2 * (size_t)cnt); }
+    if (cnt > 0) { memcpy(dst, t->xf + (j - t->xg0), 2 * (size_t)cnt); if (t->angles && t->af) memcpy(dang, t->af + (j - t->xg0), 2 * (size_t)cnt); }
 }
 // the reads up to jend (not included) out, along the best hypothesis' past
 static int emit(dtl4_t *t, int64_t jend, dtl4_out_t *o) {
@@ -646,7 +647,7 @@ int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *in, dtl4_out_t *o) {
         const int64_t nb0 = t->g0 - HB; const int sh = (int)(nb0 - t->b0);
         memmove(t->dcb, t->dcb + sh, HB); memmove(t->dc3b, t->dc3b + sh, HB);
         memcpy(t->dcb + HB, in->dc, (size_t)n); memcpy(t->dc3b + HB, in->dc3, (size_t)n);
-        t->b0 = nb0; t->xf = in->x; t->af = in->ang;
+        t->b0 = nb0; t->xf = in->x; t->af = in->has_ang ? in->ang : NULL;
         t->sig = in->sig;
     }
     const int64_t g0 = t->g0, gend = g0 + n; hyp_t *H = t->h2; int nh = 0, nv = 0;
@@ -788,9 +789,10 @@ int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *in, dtl4_out_t *o) {
     const double c2 = t->timing ? cpu_ns() : 0;
     const int m = emit(t, gend - LAG, o);
     {   // the last HB reads for the next frame's output
-        if (n >= HB) { memcpy(t->xt, in->x + n - HB, 2 * HB); memcpy(t->at, in->ang + n - HB, 2 * HB); }
+        const int ha = in->has_ang;
+        if (n >= HB) { memcpy(t->xt, in->x + n - HB, 2 * HB); if (ha) memcpy(t->at, in->ang + n - HB, 2 * HB); }
         else { memmove(t->xt, t->xt + n, 2 * (size_t)(HB - n)); memcpy(t->xt + HB - n, in->x, 2 * (size_t)n);
-               memmove(t->at, t->at + n, 2 * (size_t)(HB - n)); memcpy(t->at + HB - n, in->ang, 2 * (size_t)n); }
+               if (ha) { memmove(t->at, t->at + n, 2 * (size_t)(HB - n)); memcpy(t->at + HB - n, in->ang, 2 * (size_t)n); } }
         t->xg0 = gend; t->xf = NULL; t->af = NULL;
     }
     if (t->timing) { const double c3 = cpu_ns(); t->st.ns_beam += c2 - c1; t->st.ns_out += c3 - c2; }

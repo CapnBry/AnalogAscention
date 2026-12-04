@@ -326,9 +326,11 @@ static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, const 
     work_queued();
 }
 // The plan thread's queue: frames (header, samples, evidence) from the reader, one writer and one reader.
+// (PQN slots made; pqn of them used, AA_DMA_PQN=1 .. 8: a slot is about 16 KB moved a frame (reads, evidence), and
+// fewer slots in turn may stay in the shared cache from one use to the next)
 #define PQN 8
 typedef struct { ardsp_dmahdr_t h; int64_t t_rd; int fresh, has_ev; ardsp_dmaev_t *ev; uint16_t s[4096]; } pframe_t;
-static pframe_t *pq; static uint64_t pq_head, pq_tail; static uint32_t pq_word; static int plan_thread;
+static pframe_t *pq; static uint64_t pq_head, pq_tail; static uint32_t pq_word; static int plan_thread, pqn = PQN;
 static void *planner(void *arg) {
     (void)arg;
     // Core 1 with the first worker, real-time priority 5: under the reader (10) and the tracker (9), over the workers
@@ -344,7 +346,7 @@ static void *planner(void *arg) {
         if (t == __atomic_load_n(&pq_head, __ATOMIC_SEQ_CST)) {
             struct timespec ts = {0, 2000000}; futex_op(&pq_word, FUTEX_WAIT_PRIVATE, w, &ts); continue;
         }
-        const pframe_t *f = &pq[t % PQN];
+        const pframe_t *f = &pq[t % (uint64_t)pqn];
         dma_plan_queue(&f->h, f->s, f->has_ev ? f->ev : NULL, f->t_rd, f->fresh);
         __atomic_store_n(&pq_tail, t + 1, __ATOMIC_RELEASE);
     }
@@ -375,8 +377,8 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
     if (fw_level != h.level) fw_level = h.level;
     if (!plan_thread || h.k > 4096) { dma_plan_queue(&h, smp, NULL, t_rd, fresh); return; }
     const uint64_t ph = pq_head;
-    if (ph - __atomic_load_n(&pq_tail, __ATOMIC_ACQUIRE) >= PQN) { r_dropped++; return; }   // (the plan thread is behind)
-    pframe_t *f = &pq[ph % PQN];
+    if (ph - __atomic_load_n(&pq_tail, __ATOMIC_ACQUIRE) >= (uint64_t)pqn) { r_dropped++; return; }   // (the plan thread is behind)
+    pframe_t *f = &pq[ph % (uint64_t)pqn];
     f->h = h; f->t_rd = t_rd; f->fresh = fresh; memcpy(f->s, smp, sizeof(uint16_t) * (size_t)h.k);
     f->has_ev = ardsp_dma_evidence(&f->h, f->s, f->ev) > 0;
     __atomic_store_n(&pq_head, ph + 1, __ATOMIC_SEQ_CST);
@@ -1542,6 +1544,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (plan_thread) {
         if (!pq) { pq = calloc(PQN, sizeof *pq); for (int i = 0; pq && i < PQN; i++) if (!(pq[i].ev = ardsp_dmaev_new())) { free(pq); pq = NULL; } }
         pq_head = pq_tail = 0;
+        { const char *e = getenv("AA_DMA_PQN"); const int v = e ? atoi(e) : PQN; pqn = v < 1 ? 1 : v > PQN ? PQN : v; }
         if (!pq || start_thread(&th_plan, &have_plan, planner, NULL)) return start_failed();
     }
     if (start_thread(&th_reader, &have_reader, reader, NULL)) return start_failed();

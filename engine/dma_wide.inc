@@ -190,7 +190,7 @@ int ardsp_dma_evidence(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t
     static dtl4_ev_t *ev;
     e->have = 0;
     if (!dmaw_on() || getenv("ARDSP_DMAW_TRUTH") || (h->flags & 4) || h->k < 32 || h->k > 4096) return 0;
-    if (!ev) ev = dtl4_ev_new();
+    if (!ev) { ev = dtl4_ev_new(); if (ev) dtl4_ev_angles(ev, 0); }   // (the wide stage's search has dtl4_angles(t, 0): no rotations)
     if (!ev) return 0;
     const dtl_in_t in = dmaw_in(h, s);
     dtl4_evidence(ev, &in, &e->f); e->have = 1;
