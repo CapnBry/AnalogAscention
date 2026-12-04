@@ -40,7 +40,7 @@ struct ardsp {
     double Sc, g; int lev_init, lev_good, lev_bad; float S, B, Bv; int bv_init;
     // vertical
     int field_line, field_parity, pal; uint64_t fields;
-    int vbi_run, vbi_fire; int64_t vbi_last; int vlock, vgood, lexp_toggle, vmiss, vmiss_off; float voff, voff2[2]; int vcnt, vswap_wait; int vbig, vbig_off, tdump, noedge; double edge_nom, tip_avg; int tip_n; double ldc, ldc_acc; int ldc_n, ldc_on, hd_pre, pre_skip; volatile int retune_req, nosig_mode; double fr_next; int fr_row; int acq_fail, ne_lines, ne_ok, ne_bad; int prof; int64_t p_track, p_emit, p_push, p_t0; int64_t track_at; int steady, linear; FILE *hlog; double last_err; float ampgate, recgate; int64_t stepdbg; int pixdbg[3]; double r_lo, r_hi, k3_lo, k3_hi; volatile double pub_ls; volatile int pub_fl, pub_tg; double zlead, ztop, yup; int coldbg, colrows; unsigned colbad[72]; volatile double lt_t, lt_per; volatile int lt_fl, lt_n; int holekeep; int edgedir; int csm; int despeck; uint64_t s_despeck; int sweep, bigdbg, hole_run, hole_new; int64_t hole_t0, hole_last; volatile float hole_fl; volatile double hole_pos; volatile int hole_cnt, hole_valid; int wavdbg, nozone; uint8_t knee[384], knee_inv[256]; int16_t tnr[512]; int tnr_on; uint8_t rowstale[ARDSP_MAX_FIELD_LINES]; float clut_c[64], clut_s[64], clut_black, clut_k8; int clut_on;
+    int vbi_run, vbi_fire; int64_t vbi_last; int vlock, vgood, lexp_toggle, vmiss, vmiss_off; float voff, voff2[2]; int vcnt, vswap_wait; int vbig, vbig_off, tdump, noedge; double edge_nom, tip_avg; int tip_n; double ldc, ldc_acc; int ldc_n, ldc_on, hd_pre, pre_skip; volatile int retune_req, nosig_mode; double fr_next; int fr_row; int acq_fail, ne_lines, ne_ok, ne_bad; int prof; int64_t p_track, p_emit, p_push, p_t0; int64_t track_at; int steady, linear; FILE *hlog; double last_err; float ampgate, recgate; int64_t stepdbg; int pixdbg[3]; double r_lo, r_hi, k3_lo, k3_hi; volatile double pub_ls; volatile int pub_fl, pub_tg; double zlead, ztop, yup; int coldbg, colrows; unsigned colbad[72]; volatile double lt_t, lt_per; volatile int lt_fl, lt_n; int holekeep, holemot; int edgedir; int csm; int despeck; uint64_t s_despeck; int sweep, bigdbg, hole_run, hole_new; int64_t hole_t0, hole_last; volatile float hole_fl; volatile double hole_pos; volatile int hole_cnt, hole_valid; int wavdbg, nozone; uint8_t knee[384], knee_inv[256]; int16_t tnr[512]; int tnr_on; uint8_t rowstale[ARDSP_MAX_FIELD_LINES]; float clut_c[64], clut_s[64], clut_black, clut_k8; int clut_on;
     uint32_t wl[5], wl_seen[5]; int wl_hit, wl_hold;   // the source's white extent (frame_v3.inc, ARDSP_OSDWIN): worker counts, the plan's state
     int64_t p_acq, p_fr, p_fcb; int n_acq, n_acqfail, n_boot, n_fr;     // profiler (ARDSP_PROF): the unlocked path
     volatile int pal_out;             // the standard of the lines and fields last handed out (snow: NTSC): what is on screen
@@ -516,6 +516,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->ztop = getenv("ARDSP_ZTOP") ? atof(getenv("ARDSP_ZTOP")) : 2.2; d->yup = getenv("ARDSP_YUP") ? atof(getenv("ARDSP_YUP")) : 0.4;   // head room above the sync tip around the sync pulses: with echoes on the signal the edge overshoots well past the 58 IRE allowed before (one step wrapped: a burst of mis-read edges)
     d->coldbg = getenv("ARDSP_COLDBG") ? atoi(getenv("ARDSP_COLDBG")) : 0;
     d->holekeep = getenv("ARDSP_HOLEKEEP") ? atoi(getenv("ARDSP_HOLEKEEP")) : 20;   // 0: always take the filled-in value
+    d->holemot = getenv("ARDSP_HOLEMOT") ? atoi(getenv("ARDSP_HOLEMOT")) : 6;       // (DMA wide: hole_motion; 0: holekeep's rule)
     d->edgedir = getenv("ARDSP_EDGEDIR") ? atoi(getenv("ARDSP_EDGEDIR")) : 1;
     d->csm = getenv("ARDSP_CSM") ? atoi(getenv("ARDSP_CSM")) : 1;
     d->bkq_on = getenv("ARDSP_BKQ") ? atoi(getenv("ARDSP_BKQ")) : 1; d->bkq_v = 1.0f;
@@ -2566,6 +2567,8 @@ static void finish_field(ardsp_t *d) {
     d->field_line = 0;
 }
 
+// a sample's data flags for the picture: with the tracker's hole_motion (pic, emit_line_body), a picture-only sample (ARDSP_VT_PIC) counts as filled in
+static inline unsigned smp_okp(const ardsp_smp_t *p, const int pic) { return p->ok | (pic && !p->ok && p->vt == ARDSP_VT_PIC ? 3u : 0u); }
 // NEON in the tracker (aarch64; -DARDSP_SCALAR or -DARDSP_TRK_SCALAR: the plain C, as every other machine builds).
 // Same rule as the workers' (docs/LATENCY.md, "NEON in the worker"): every NEON loop does per element the same
 // operations in the same order as the box's build compiles the plain C next to it, so the picture does not change.
@@ -2581,7 +2584,8 @@ static void finish_field(ardsp_t *d) {
 // the differences -128 .. 127, the whole difference outside), the store. Returns the pixels without data ("bad").
 static __attribute__((noinline)) int trk_luma(const ardsp_smp_t *restrict sp, const uint32_t pos0, const uint32_t step,
                                               const float k8, const float b8, const float kf, const uint8_t *restrict knee,
-                                              const int8_t *restrict t8, const int tnr_on, const int holekeep, uint8_t *restrict px) {
+                                              const int8_t *restrict t8, const int tnr_on, const int holekeep, uint8_t *restrict px,
+                                              uint8_t *restrict hko) {   // (hko: hole_motion's; then ARDSP_VT_PIC samples count as filled in: smp_okp)
     float V[ARDSP_COLS + 48] __attribute__((aligned(16))); uint16_t O[ARDSP_COLS + 48] __attribute__((aligned(16)));
     uint16_t Y[ARDSP_COLS] __attribute__((aligned(16))); uint8_t OK[ARDSP_COLS] __attribute__((aligned(16))), HK[ARDSP_COLS] __attribute__((aligned(16)));
     uint8_t NV[ARDSP_COLS] __attribute__((aligned(16)));
@@ -2591,7 +2595,9 @@ static __attribute__((noinline)) int trk_luma(const ardsp_smp_t *restrict sp, co
     for (int s = 0; s < ns; s += 4) {
         const uint32x4x3_t p = vld3q_u32((const uint32_t *)(const void *)(sp + s));
         vst1q_f32(V + s, vcvtq_n_f32_s32(vshrq_n_s32(vreinterpretq_s32_u32(p.val[0]), 16), 10));
-        vst1_u16(O + s, vmovn_u32(p.val[2]));
+        uint16x4_t o4 = vmovn_u32(p.val[2]);
+        if (hko) o4 = vorr_u16(o4, vand_u16(vand_u16(vceqz_u16(o4), vceq_s16(vmovn_s32(vreinterpretq_s32_u32(p.val[0])), vdup_n_s16(ARDSP_VT_PIC))), vdup_n_u16(3)));
+        vst1_u16(O + s, o4);
     }
     // 2.
     {
@@ -2667,6 +2673,7 @@ static __attribute__((noinline)) int trk_luma(const ardsp_smp_t *restrict sp, co
             }
             const uint8x16_t keep = vandq_u8(vandq_u8(vld1q_u8(HK + x), hkon), vcgtq_u8(vabdq_u8(nv, old), hkv));
             vst1q_u8(px + x, vbslq_u8(vbicq_u8(ok, keep), o, old));
+            if (hko) vst1q_u8(hko + x, vandq_u8(ok, vld1q_u8(HK + x)));           // (hole_motion: with data and filled in)
             cnt = vsubq_u8(cnt, ok);                                              // (one per pixel with data: ok is 0xff)
         }
     }
@@ -2720,7 +2727,7 @@ static __attribute__((noinline)) int trk_csm(const int16_t *restrict cu_, const 
 static __attribute__((noinline)) void trk_chroma(const ardsp_smp_t *restrict rb, const int64_t base, uint32_t pos, const uint32_t step2, const int Lr,
                                                 const float ks[4][2], const float gu, const float gv, const float core2, const float ou, const float ov,
                                                 const float *restrict clut_c, const float *restrict clut_s, const uint8_t *restrict px,
-                                                int16_t *restrict cu_, int16_t *restrict cv_) {
+                                                int16_t *restrict cu_, int16_t *restrict cv_, const int pic) {
     enum { NC = ARDSP_COLS / 4 };
     float C[2 * NC] __attribute__((aligned(16))), P[2 * NC] __attribute__((aligned(16))), G[NC] __attribute__((aligned(16))), S[NC] __attribute__((aligned(16)));
     float KR[NC + 4] __attribute__((aligned(16))), KI[NC + 4] __attribute__((aligned(16)));
@@ -2739,7 +2746,8 @@ static __attribute__((noinline)) void trk_chroma(const ardsp_smp_t *restrict rb,
         const int64_t i = base + (pos >> 16);
         const ardsp_smp_t *const p = &rb[R(i)], *const q = &rb[R(i - Lr)];
         C[2 * c] = ardsp_cu(p); C[2 * c + 1] = ardsp_cv(p); P[2 * c] = ardsp_cu(q); P[2 * c + 1] = ardsp_cv(q);
-        F1[c] = p->ok && !(p->ok & 4) ? ~0u : 0; F2[c] = q->ok && !(q->ok & 4) ? ~0u : 0;   // (bit 2: no colour from it)
+        const unsigned op = smp_okp(p, pic), oq = smp_okp(q, pic);
+        F1[c] = op && !(op & 4) ? ~0u : 0; F2[c] = oq && !(oq & 4) ? ~0u : 0;   // (bit 2: no colour from it)
         if (table) { G[c] = clut_c[BQ[c]]; S[c] = clut_s[BQ[c]]; }
     }
     const float32x4_t half = vdupq_n_f32(0.5f), vgu = vdupq_n_f32(gu), ngv = vdupq_n_f32(-gv), vc2 = vdupq_n_f32(core2);
@@ -2856,6 +2864,29 @@ static __attribute__((noinline)) void trk_seg(const ardsp_smp_t *restrict sp, co
 #endif
 
 static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced);
+// DMA wide on the timeline (w4live; ARDSP_HOLEMOT = T, default 6; 0: as the other paths). The radio's block change,
+// once a frame (96 - 112 cycles: 5 - 6 native samples not read), left ~11 pixels on a line without data and ~4 either
+// side filled in (ok bit 1: their luma reaches into the stretch the worker bridges). They kept the field before's (the
+// filled-in ones where they differed from it by more than holekeep): right on a still picture, but on a moving one a
+// dash of the field before's content ~17 pixels wide and one row high, once a frame - in the owner's pan (pan1,
+// 2026-12-05: "when something is moving on the screen the moving pixels have little horizontal lines") the dashes sat
+// on the radio's frame lattice. Now the worker gives those without data a picture of the bridged stretch
+// (ARDSP_VT_PIC: ok 0 for every other reader, the timing included), and per run of filled-in pixels on the line (hk
+// set) the mean change (new less old, after the noise filter) of the up to four pixels on either side decides: one
+// side's T or more, the picture moves there and the run takes the new values; otherwise it keeps the field before's
+// (a still picture: as before, where the field before's was measured best, RESUME 10's "fill-run").
+static void hole_motion(uint8_t *restrict px, const uint8_t *restrict old, const uint8_t *restrict hk, const int T) {
+    for (int x = 0; x < ARDSP_COLS; ) {
+        if (!(x & 7) && x + 8 <= ARDSP_COLS) { uint64_t w; memcpy(&w, hk + x, 8); if (!w) { x += 8; continue; } }
+        if (!hk[x]) { x++; continue; }
+        int x1 = x; while (x1 < ARDSP_COLS && hk[x1]) x1++;
+        int sl = 0, nl = 0, sr = 0, nr = 0;
+        for (int t = x - 1; t >= 0 && t >= x - 4; t--) { sl += abs(px[t] - old[t]); nl++; }
+        for (int t = x1; t < ARDSP_COLS && t < x1 + 4; t++) { sr += abs(px[t] - old[t]); nr++; }
+        if (!((nl && sl >= T * nl) || (nr && sr >= T * nr))) memcpy(px + x, old + x, (size_t)(x1 - x));   // (still)
+        x = x1;
+    }
+}
 static void emit_line(ardsp_t *d, int64_t a, int64_t b, int synced) {
     if (d->prof) { int64_t t0 = prof_ns(); emit_line_body(d, a, b, synced); d->p_emit += prof_ns() - t0; } else emit_line_body(d, a, b, synced);
 }
@@ -3070,9 +3101,11 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     }
     uint8_t *px = d->field[row];
     int bad = 0;
-    uint8_t oldl[ARDSP_COLS];                                     // the field before, for the speck filter below
+    uint8_t oldl[ARDSP_COLS];                                     // the field before, for the speck filter below (and hole_motion)
     const int sprk_ = d->sprk && d->ripple > d->rip_on;
-    if (d->despeck || sprk_) memcpy(oldl, px, ARDSP_COLS);
+    const int hm = d->w4live && d->holemot > 0 && d->holekeep > 0;   // (DMA wide: filled-in pixels by motion, hole_motion)
+    uint8_t hko[ARDSP_COLS] __attribute__((aligned(16)));
+    if (d->despeck || sprk_ || hm) memcpy(oldl, px, ARDSP_COLS);
     {
         const double fl0 = floor(a0);
         const int64_t base = a + (int64_t)fl0;                              // ring index of the first source sample
@@ -3083,7 +3116,8 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         const int strong_ = (d->nrauto || d->weak_assist) && d->lowsnr_now;   // (stronger noise filter while weak: the plan's test, v3_rx_weak())
         const uint8_t *const knee = d->knee; const int16_t *const tnr = strong_ ? d->tnr_s : d->tnr; const int tnr_on = d->tnr_on;
         const int8_t *const tnr8_ = strong_ ? d->tnr8_s : d->tnr8; (void)tnr8_;
-        const int holekeep = d->holekeep;
+        const int holekeep = hm ? 0 : d->holekeep;                   // (hole_motion: every filled-in value first, then by motion)
+        if (hm) memset(hko, 0, ARDSP_COLS);
         if (d->pixdbg[0] > 0 && (int)(d->fields + 1) == d->pixdbg[0] && row == d->pixdbg[1]) {   // ARDSP_PIXDBG=field,row,col
             const int64_t s = base + (int64_t)(((uint64_t)d->pixdbg[2] * step + pos) >> 16);
             fprintf(stderr, "pixdbg: field %d row %d col %d: sample %lld; black %.2f white %.2f; vv around:", d->pixdbg[0], row, d->pixdbg[2], (long long)s, black, black - 255.0f / k8);
@@ -3093,34 +3127,37 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         const int r0 = R(base);
 #ifdef TRK_NEON
         if (r0 + span < RING && !d->coldbg && holekeep >= 0 && step < 61000)   // (the usual case: no wrap inside the line)
-            bad = trk_luma(d->rb + r0, pos, step, k8, b8, kf, knee, tnr8_, tnr_on, holekeep, px);
+            bad = trk_luma(d->rb + r0, pos, step, k8, b8, kf, knee, tnr8_, tnr_on, holekeep, px, hm ? hko : NULL);
         else
 #endif
         if (r0 + span < RING) {                                             // the usual case: no wrap inside the line
             const ardsp_smp_t *sp_ = d->rb + r0;
             for (int x = 0; x < ARDSP_COLS; x++, pos += step) {
-                uint32_t ip = pos >> 16;
-                if (!(sp_[ip].ok & sp_[ip + 1].ok) || ((sp_[ip].ok | sp_[ip + 1].ok) & 4)) { bad++; if (d->coldbg) d->colbad[x / 10]++; continue; }    // pixel keeps the previous field's value (also: bit 2, ARDSP_POSTPAUSE)
+                uint32_t ip = pos >> 16; const unsigned o0 = smp_okp(&sp_[ip], hm), o1 = smp_okp(&sp_[ip + 1], hm);
+                if (!(o0 & o1) || ((o0 | o1) & 4)) { bad++; if (d->coldbg) d->colbad[x / 10]++; continue; }    // pixel keeps the previous field's value (also: bit 2, ARDSP_POSTPAUSE)
                 float v0 = ardsp_vv(&sp_[ip]), v1 = ardsp_vv(&sp_[ip + 1]);
                 int yi = (int)(b8 - v0 * k8 - (v1 - v0) * kf * (float)(pos & 0xffff));
                 const int nv = knee[yi < 0 ? 0 : yi > 383 ? 383 : yi];
                 // (a value filled in across a capture pause counts only where it agrees with the field before:
                 // a thin stroke inside the pause would otherwise be wiped out)
-                if (((sp_[ip].ok | sp_[ip + 1].ok) & 2) && holekeep && (nv - px[x] > holekeep || px[x] - nv > holekeep)) continue;
+                if (((o0 | o1) & 2) && holekeep && (nv - px[x] > holekeep || px[x] - nv > holekeep)) continue;
+                if (hm && ((o0 | o1) & 2)) hko[x] = 0xff;
                 if (tnr_on) px[x] = (uint8_t)(px[x] + tnr[nv - px[x] + 256]); else px[x] = (uint8_t)nv;   // (past +-127 tnr[] is the whole difference)
             }
         } else {
             for (int x = 0; x < ARDSP_COLS; x++, pos += step) {
-                uint32_t ip = pos >> 16; int q0 = R(base + ip), q1 = R(base + ip + 1);
-                if (!(d->rb[q0].ok & d->rb[q1].ok) || ((d->rb[q0].ok | d->rb[q1].ok) & 4)) { bad++; continue; }
+                uint32_t ip = pos >> 16; int q0 = R(base + ip), q1 = R(base + ip + 1); const unsigned o0 = smp_okp(&d->rb[q0], hm), o1 = smp_okp(&d->rb[q1], hm);
+                if (!(o0 & o1) || ((o0 | o1) & 4)) { bad++; continue; }
                 float v0 = ardsp_vv(&d->rb[q0]), v1 = ardsp_vv(&d->rb[q1]);
                 int yi = (int)(b8 - v0 * k8 - (v1 - v0) * kf * (float)(pos & 0xffff));
                 const int nv = knee[yi < 0 ? 0 : yi > 383 ? 383 : yi];
-                if (((d->rb[q0].ok | d->rb[q1].ok) & 2) && holekeep && (nv - px[x] > holekeep || px[x] - nv > holekeep)) continue;
+                if (((o0 | o1) & 2) && holekeep && (nv - px[x] > holekeep || px[x] - nv > holekeep)) continue;
+                if (hm && ((o0 | o1) & 2)) hko[x] = 0xff;
                 if (tnr_on) px[x] = (uint8_t)(px[x] + tnr[nv - px[x] + 256]); else px[x] = (uint8_t)nv;   // (past +-127 tnr[] is the whole difference)
             }
         }
     }
+    if (hm) hole_motion(px, oldl, hko, d->holemot);
     // Specks. A wrong step in the demodulator (fine detail: the step's phase is ambiguous and the wrong turn was
     // taken) is one sample = 1 - 3 pixels of a far-off value, on one line, in one field. A pixel is taken for one
     // only when it disagrees with everything around it at once: it lies outside what its neighbours four pixels to
@@ -3257,16 +3294,17 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
                 float kl[4][2];
                 for (int j = 0; j < 4; j++) { kl[j][0] = kr; kl[j][1] = ki; }
                 trk_chroma(d->rb, base, pos, step2, Lr, (const float (*)[2])(d->legacy ? kl : ks), gu, gv, core2, ou, ov,
-                           clut ? d->clut_c : NULL, clut ? d->clut_s : NULL, px, cu_, cv_);
+                           clut ? d->clut_c : NULL, clut ? d->clut_s : NULL, px, cu_, cv_, hm);
             } else
 #endif
             if (pal_dec) for (int x = 0; x < ARDSP_COLS; x += 4, pos += step2) {      // (PAL: no level table)
                 if (x == xseg) { kr = ks[sgi][0]; ki = ks[sgi][1]; sgi++; xseg += ARDSP_COLS / 4; }
                 const int r = R(base + (pos >> 16)), r2 = R(base + (pos >> 16) - Lr);
                 cu_[x >> 2] = -1000;
-                if (!d->rb[r].ok || (d->rb[r].ok & 4)) continue;
+                const unsigned op = smp_okp(&d->rb[r], hm), oq = smp_okp(&d->rb[r2], hm);
+                if (!op || (op & 4)) continue;
                 float cr = ardsp_cu(&d->rb[r]), ci = ardsp_cv(&d->rb[r]), dr = cr, di = ci;           // (no line before: this line alone)
-                if (d->rb[r2].ok && !(d->rb[r2].ok & 4)) { const float pr = ardsp_cu(&d->rb[r2]), pi_ = ardsp_cv(&d->rb[r2]); dr = 0.5f * (cr - pr); di = 0.5f * (ci - pi_); cr = 0.5f * (cr + pr); ci = 0.5f * (ci + pi_); }
+                if (oq && !(oq & 4)) { const float pr = ardsp_cu(&d->rb[r2]), pi_ = ardsp_cv(&d->rb[r2]); dr = 0.5f * (cr - pr); di = 0.5f * (ci - pi_); cr = 0.5f * (cr + pr); ci = 0.5f * (ci + pi_); }
                 float fu = gu * (cr * kr + ci * ki), fv = gv * (di * kr - dr * ki);
                 if (fu * fu + fv * fv < core2) fu = fv = 0;
                 int u = (int)(ou + fu), v = (int)(ov + fv);
@@ -3277,9 +3315,10 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
                 if (x == xseg) { kr = ks[sgi][0]; ki = ks[sgi][1]; sgi++; xseg += ARDSP_COLS / 4; }
                 int r = R(base + (pos >> 16)), r2 = R(base + (pos >> 16) - Lr);
                 cu_[x >> 2] = -1000;
-                if (!d->rb[r].ok || (d->rb[r].ok & 4)) continue;
+                const unsigned op = smp_okp(&d->rb[r], hm), oq = smp_okp(&d->rb[r2], hm);
+                if (!op || (op & 4)) continue;
                 float cr = ardsp_cu(&d->rb[r]), ci = ardsp_cv(&d->rb[r]);
-                if (d->rb[r2].ok && !(d->rb[r2].ok & 4)) { cr = 0.5f * (cr + ardsp_cu(&d->rb[r2])); ci = 0.5f * (ci + ardsp_cv(&d->rb[r2])); }
+                if (oq && !(oq & 4)) { cr = 0.5f * (cr + ardsp_cu(&d->rb[r2])); ci = 0.5f * (ci + ardsp_cv(&d->rb[r2])); }
                 float fu = gu * (cr * kr + ci * ki), fv = gv * (ci * kr - cr * ki);
                 if (clut) {
                     const int bq = (px[x] + px[x + 1] + px[x + 2] + px[x + 3]) >> 4;
@@ -3294,9 +3333,10 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             else for (int x = 0; x < ARDSP_COLS; x += 4, pos += step2) {          // (LEGACY: 0.1.0's loop as it was)
                 int r = R(base + (pos >> 16)), r2 = R(base + (pos >> 16) - Lr);
                 cu_[x >> 2] = -1000;
-                if (!d->rb[r].ok || (d->rb[r].ok & 4)) continue;
+                const unsigned op = smp_okp(&d->rb[r], hm), oq = smp_okp(&d->rb[r2], hm);
+                if (!op || (op & 4)) continue;
                 float cr = ardsp_cu(&d->rb[r]), ci = ardsp_cv(&d->rb[r]);
-                if (d->rb[r2].ok && !(d->rb[r2].ok & 4)) { cr = 0.5f * (cr + ardsp_cu(&d->rb[r2])); ci = 0.5f * (ci + ardsp_cv(&d->rb[r2])); }
+                if (oq && !(oq & 4)) { cr = 0.5f * (cr + ardsp_cu(&d->rb[r2])); ci = 0.5f * (ci + ardsp_cv(&d->rb[r2])); }
                 float fu = gu * (cr * kr + ci * ki), fv = gv * (ci * kr - cr * ki);
                 if (clut) {
                     const int bq = (px[x] + px[x + 1] + px[x + 2] + px[x + 3]) >> 4;

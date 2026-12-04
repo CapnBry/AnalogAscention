@@ -29,6 +29,8 @@
 #define DMAW_L 12                                   // luma FIR: taps -L+1 .. L around the native sample below the grid point
 #define DMAW_NP 32                                  // its phases (1/32 native sample = 0.56 ns)
 #define DMAW_FILL 40                                // longest stretch of native samples bridged
+#define DMAW_BR 8                                   // ... and given to the picture (the block change's 5 - 6: dmaw_br)
+#define DMAW_NB 256                                 // such stretches listed a frame, at most
 #define DMAW_CB 11                                  // chroma box: 2 DMAW_CB + 1 native samples (1.03 us)
 #define DMAW_CH 256                                 // native samples a chunk of the output pass
 #define DMAW_MG 16                                  // and its margin either side (chroma box, [1 2 1])
@@ -41,8 +43,11 @@
 struct dmaw_scratch {
     int16_t f[DMA_MAXS]; uint8_t k[DMA_MAXS], stv[DMA_MAXS], cz[DMA_MAXS]; int16_t k3[DMA_MAXS], an[DMA_MAXS];
     int16_t g[16 + DMAW_NN + 64] __attribute__((aligned(16))); uint16_t rl[DMAW_NN + 64]; int32_t gs[DMAW_NN / 2], ge[DMAW_NN / 2];
+    int32_t bs[DMAW_NB + 1], be[DMAW_NB + 1];
 };
 static int dmaw_on(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW") && atoi(getenv("ARDSP_DMAW")) != 0; return v; }
+// (ARDSP_DMAW_BR=0: no picture-only grid samples at the block change (dmaw_work), as before)
+static int dmaw_br(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMAW_BR") || atoi(getenv("ARDSP_DMAW_BR")) != 0; return v; }
 static int dmaw_curv(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW_CURV") ? atoi(getenv("ARDSP_DMAW_CURV")) : 0; return v; }
 
 // ---- the luma filter: polyphase taps h[p][j], j = 0 .. 2L-1 for native samples i0 - L + 1 + j, the grid point at
@@ -669,9 +674,13 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
     // ---- 3. the uniform 22.4 MS/s frequency (native sample j: the mean over (j - 1, j]); rl[j]: read samples in a
     // row up to j (0: not read, filled in or nothing); the stretches not read between two read ones listed (gs, ge).
     // A step writes four of each (one 8-byte store each), k of them kept: the next step or the tail writes from a + k.
+    // One step of 4 - DMAW_BR native samples between two read ones whose reads are valid (only its k out of range: the
+    // radio's block change, once a frame, 96 - 112 cycles = 5 - 6 native samples) is listed too (bs, be): the grid samples
+    // that have no data only because their luma reaches into it are given to the picture (ARDSP_VT_PIC, below).
     int16_t *restrict g = sc->g + 16; uint16_t *restrict rl = sc->rl;
+    int nb = 0;
     {
-        const int curv = dmaw_curv(); int a = 1, last = 1, ng = 0, run = 0;   // (a: first native sample of the step; last: end of the samples written)
+        const int curv = dmaw_curv(), br = dmaw_br(); int a = 1, last = 1, ng = 0, run = 0, ni = 0, nvr = 0;   // (a: first native sample of the step; last: end of the samples written)
         g[0] = 0; rl[0] = 0;
         for (int i = 1; i < n; i++) {
             // (four steps at once where all four are valid and follow on: the same stores in the same order, the four
@@ -690,15 +699,16 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
                     __builtin_memcpy(g + a2, &f2, 8); __builtin_memcpy(rl + a2, &q2, 8);
                     __builtin_memcpy(g + a3, &f3, 8); __builtin_memcpy(rl + a3, &q3, 8);
                     run = r3 + k3; if (run > 60000) run = 60000;
-                    a = a3 + k3; last = a; i += 3;
+                    a = a3 + k3; last = a; i += 3; ni = 0;
                     continue;
                 }
             }
             const int k = kk[i];
-            if (__builtin_expect(!stv[i], 0)) { a += k; continue; }
+            if (__builtin_expect(!stv[i], 0)) { a += k; ni++; nvr = v[i] & v[i - 1]; continue; }   // (nvr: its reads valid)
             if (__builtin_expect(last < a, 0)) {                                             // (not read: marked; listed if after a read one)
                 for (int j = last; j < a; j++) { g[j] = 0; rl[j] = 0; }
                 if (last > 1 && a - last <= DMAW_FILL) { sc->gs[ng] = last; sc->ge[ng] = a; ng++; }
+                if (br && ni == 1 && nvr && last > 1 && a - last >= 4 && a - last <= DMAW_BR && nb < DMAW_NB) { sc->bs[nb] = last; sc->be[nb] = a; nb++; }
                 run = 0;
             }
             if (__builtin_expect(curv, 0) && k == 2 && stv[i - 1] && i + 1 < n && stv[i + 1]) {   // (not taken by default: kept out of the loop's straight path)
@@ -709,7 +719,7 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             } else { const uint64_t f4 = (uint64_t)(uint16_t)f[i] * 0x0001000100010001ull; memcpy(g + a, &f4, 8); }
             const uint64_t r4 = (uint64_t)run * 0x0001000100010001ull + 0x0004000300020001ull; memcpy(rl + a, &r4, 8);
             run += k; if (run > 60000) run = 60000;
-            a += k; last = a;
+            a += k; last = a; ni = 0;
         }
         for (int j = last; j < NU + 64; j++) { g[j] = 0; rl[j] = 0; }
         // (short stretches without a valid step: a straight line between the values either side, rl stays 0)
@@ -746,6 +756,8 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
     dmaw_q4 BP[LN / 4 + 12]; float CU[LN / 4 + 8] __attribute__((aligned(16))), CV[LN / 4 + 8] __attribute__((aligned(16)));
     for (int t = 0; t < 8; t++) hr16[t] = ok16[t] = 0;                // (native lo - 1: none; the [1 2 1] at lo reads it)
     unsigned pc = 0; int m = 0; int64_t Xm = X32;
+    const int32_t *const bs = sc->bs, *const be = sc->be; int qb = 0;   // (the block-change stretches, in order; a sentinel)
+    sc->bs[nb] = sc->be[nb] = INT32_MAX;
     // (the ring's units straight from the integers, no float a sample (on the in-order A55 a float conversion chain a
     // sample cost +30 us a frame): vt = 1024 cw + (1024 U / 32) X, vv = 1024 cw + (1024 U / 16384) L in 2^-36 fixed
     // point, rounded half up; chroma: the windows' table in int16 once a chunk (smp_q16n))
@@ -834,7 +846,18 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             if (i0 >= e) break;
             // (data at the point: the box's nine samples read around both natives either side; near a fill: one not
             // read within the luma's reach)
-            if (i0 < DMAW_L + 4 || i0 + DMAW_L + 4 >= NU || rl[i0 + 5] < 10) { *o = none; o->pc = (uint16_t)pc; continue; }
+            if (i0 < DMAW_L + 4 || i0 + DMAW_L + 4 >= NU) { *o = none; o->pc = (uint16_t)pc; continue; }
+            int pic = 0;                                              // (no data, but a picture: ARDSP_VT_PIC)
+            if (rl[i0 + 5] < 10) {
+                // (only a block-change stretch [bs, be) within the luma's reach, natives i0 - L + 1 .. i0 + L, and every
+                // other native there read: the picture from the straight line through it (g) and the chroma windows
+                // around, which leave the stretch out; the tracker's timing does not see it)
+                while (be[qb] <= i0 - DMAW_L + 1) qb++;
+                const int32_t s_ = bs[qb], e_ = be[qb];
+                pic = s_ <= i0 + DMAW_L && (e_ > i0 + DMAW_L || rl[i0 + DMAW_L] >= i0 + DMAW_L - e_ + 1)
+                      && (s_ <= i0 - DMAW_L + 1 || rl[s_ - 1] >= s_ - (i0 - DMAW_L + 1));
+                if (!pic) { *o = none; o->pc = (uint16_t)pc; continue; }
+            }
             const int nearfill = rl[i0 + DMAW_L] < 2 * DMAW_L;
             const int64_t L = dmaw_luma(F->hq[p], g + i0 - DMAW_L + 1);
             const int ti = i0 - lo;
@@ -843,7 +866,8 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             o->vv = (int16_t)(qv < -32768 ? -32768 : qv > 32767 ? 32767 : qv); o->vt = (int16_t)(qt < -32768 ? -32768 : qt > 32767 ? 32767 : qt);
             // (chroma: the window of six blocks (24 natives, 1.07 us) whose centre is nearest the point, within 1.5 natives;
             // each grid sample its own (no longer every other held, ARDSP_DMAW_CH2: the table per window costs less))
-            if (chroma) { const int bs = (ti + (p >= DMAW_NP / 2) - 10) >> 2; o->cu = CUq[bs]; o->cv = CVq[bs]; } else o->cu = o->cv = 0;
+            if (chroma) { const int bw = (ti + (p >= DMAW_NP / 2) - 10) >> 2; o->cu = CUq[bw]; o->cv = CVq[bw]; } else o->cu = o->cv = 0;
+            if (pic) { o->vt = ARDSP_VT_PIC; o->ok = 0; o->pc = (uint16_t)pc; continue; }
             pc++;
             o->pc = (uint16_t)pc; o->ok = (uint16_t)(nearfill ? 3 : 1);
         }

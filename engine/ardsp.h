@@ -51,6 +51,10 @@ typedef struct { int have; uint64_t hi; uint32_t raw_last; double t_next; int mo
 // writer's running count, the block's last sample holds the block's total). Writers quantise with ardsp_qv / ardsp_qc
 // (round to nearest, held at the int16 ends), readers take MHz with ardsp_vt() .. ardsp_cv() (exact).
 typedef struct { int16_t vt, vv, cu, cv; uint16_t ok, pc; } ardsp_smp_t;   // ok: bit 0 data, bit 1 next to a step filled in across a pause, bit 2 from a stream line of uncertain timing (ARDSP_POSTPAUSE: line timing only, not the picture)
+// (ok 0 with vt ARDSP_VT_PIC: no data for the timing, but vv, cu and cv hold the picture bridged across a short stretch
+// not read - DMA wide on the timeline, the radio's block change once a frame -; only the picture may take them, as filled
+// in (the tracker's hole_motion). Every other reader sees ok 0, no data, as before.)
+#define ARDSP_VT_PIC INT16_MIN
 #define ARDSP_KV 1024.0f                                   // vt, vv: units a MHz
 #define ARDSP_KC 2048.0f                                   // cu, cv: units a MHz
 static inline int16_t ardsp_q16(float x) {                 // round to nearest (even), held at the int16 ends (NEON: vcvtnq + vqmovn)
