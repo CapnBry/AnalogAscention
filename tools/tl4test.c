@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention.
+// tl4test: the wide DMA timeline (engine/dma_tl4) over a recording of AADR records with level-3 AAD1 frames.
+//   tl4test REC.bin [OUT.k] [skip] [frames]
+// Prints the layer's statistics and its speed; OUT.k: one byte per read, the native samples from the read before.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "dma_tl4.h"
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "tl4test REC.bin [OUT.k] [skip] [frames]\n"); return 2; }
+    FILE *f = fopen(argv[1], "rb"); if (!f) { perror(argv[1]); return 1; }
+    fseek(f, 0, SEEK_END); const long len = ftell(f); fseek(f, 0, SEEK_SET);
+    unsigned char *buf = malloc((size_t)len); if (fread(buf, 1, (size_t)len, f) != (size_t)len) return 1; fclose(f);
+    FILE *out = argc > 2 && argv[2][0] != '-' ? fopen(argv[2], "wb") : NULL;
+    long skip = argc > 3 ? atol(argv[3]) : 0, maxf = argc > 4 ? atol(argv[4]) : 0, nf = 0;
+    dtl4_t *t = dtl4_new(); static dtl_out_t o; static unsigned short al[4100];
+    struct timespec t0, t1; double sec = 0; long reads = 0; long long lastnat = 0; int have = 0;
+    for (long p = 0; p + 16 <= len; ) {
+        unsigned ln; memcpy(&ln, buf + p + 4, 4); const unsigned char *a = buf + p + 16; const int isrec = !memcmp(buf + p, "AADR", 4); p += 16 + ln;
+        if (!isrec || p > len || memcmp(a, "AAD1", 4)) continue;
+        if (skip > 0) { skip--; continue; }
+        dtl_in_t in; memset(&in, 0, sizeof in);
+        memcpy(&in.k, a + 8, 4); memcpy(&in.first, a + 12, 4); in.level = a[27]; in.chain = a[25]; in.flags = a[26];
+        const int hl = in.level >= 3 ? 78 : in.level == 2 ? 54 : 46;
+        if (in.k > 4096) continue;
+        memcpy(al, a + hl, 2 * (size_t)in.k); in.s = al;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        const int n = dtl4_push(t, &in, &o);
+        clock_gettime(CLOCK_MONOTONIC, &t1); sec += (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9; reads += n;
+        if (out) for (int i = 0; i < n; i++) { const long long d = have ? o.nat[i] - lastnat : 0; const unsigned char c = (unsigned char)(d > 255 ? 255 : d); fwrite(&c, 1, 1, out); lastnat = o.nat[i]; have = 1; }
+        if (maxf && ++nf >= maxf) break;
+    }
+    if (out) fclose(out);
+    dtl4_stats_t s; dtl4_get_stats(t, &s);
+    printf("frames %llu reads %llu resets %llu; long spacings %llu: 34: %llu 38: %llu 42: %llu 50: %llu 36: %llu 32: %llu, after 28 reads %llu\n",
+           (unsigned long long)s.frames, (unsigned long long)s.reads, (unsigned long long)s.resets, (unsigned long long)s.groups, (unsigned long long)s.size[0],
+           (unsigned long long)s.size[1], (unsigned long long)s.size[2], (unsigned long long)s.size[3], (unsigned long long)s.size[4], (unsigned long long)s.size[5], (unsigned long long)s.g28);
+    printf("block changes: 96: %llu, 104-114: %llu, other: %llu; forced indices %llu; sigma %.4f turns\n", (unsigned long long)s.gap96, (unsigned long long)s.gap104,
+           (unsigned long long)s.gap_other, (unsigned long long)s.back, s.sigma);
+    printf("speed: %.2f ns a read (%.1f M reads/s)\n", sec * 1e9 / (double)(reads ? reads : 1), (double)reads / sec / 1e6);
+    return 0;
+}

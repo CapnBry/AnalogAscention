@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention.
+// DMA sample timeline, wide (filter code 4): the native index (22.4 MS/s grid) of every read of the zero-copy
+// stream (radio image "zn", STREAM mode 37, AAD1 format level 3: one frame = one DMA block of 4032 16-bit reads).
+// Measurements and method: sessions/2026-12-04/dma16/NOTES.md. Contract: docs/DECODER_INTERFACE.md.
+//
+// The tap holds each native sample 125/7 radio cycles (22.4 MS/s). The DMA reads it every 24 cycles, 34 cycles
+// after every 30 reads (first after read 31 of a block; rarely 38 / 42 / 50, rarely after 28), and a block change
+// takes 96 cycles or 104 .. 114 (rarely more): all on a 2-cycle lattice. So each read is 1 or 2 native samples after
+// the one before (5 - 6 at a block change), and which it is follows from the read's phase in the native period. The
+// layer tracks that phase with a beam search: the data's evidence is the rotation from read to read, which is k
+// times the local rotation per native sample.
+//
+// Out: the same records as the narrow layer (dma_tl.h): one per read here (every read is a new native sample).
+#ifndef DMA_TL4_H
+#define DMA_TL4_H
+#include <stdint.h>
+#include "dma_tl.h"
+
+#define DTL4_T 125                     // native period in 1/7 radio cycle
+#define DTL4_RATE 22.4e6               // native samples a second
+
+typedef struct {
+    uint64_t frames, reads, resets;    // resets: cold starts (first frame, lost frames, restarts)
+    uint64_t groups, g28;              // long spacings seen; those after a group of 28
+    uint64_t size[6];                  // long spacing 34, 38, 42, 50, 36, 32 cycles
+    uint64_t gap96, gap104, gap_other; // block changes of 96, 104 .. 114, other
+    uint64_t back;                     // reads whose index had to be forced (the best path changed its past)
+    double sigma;                      // the rotation noise now (turns)
+    double cost;                       // mean cost of the path per read, last frame (1 = as the noise predicts)
+    double margin;                     // cost of the best other phase at the last block change over the best (log units)
+} dtl4_stats_t;
+
+typedef struct dtl4 dtl4_t;
+dtl4_t *dtl4_new(void);
+void dtl4_free(dtl4_t *t);
+void dtl4_reset(dtl4_t *t);                                  // forget everything (a retune, a restart)
+int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl_out_t *o);  // one frame in, in->k records out (returns o->n)
+void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s);
+#endif
