@@ -468,7 +468,7 @@ static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_
     static dtl_out_t o;
     if (!tb->tl) { tb->tl = dtl_new(); tb->tl_have = 0; }
     if (!tb->tl) return n0;
-    const dtl_in_t in = {h->first, h->k, s, h->level, h->chain, h->flags, h->st_idx, h->st_e90, h->mode, h->guard};
+    const dtl_in_t in = {h->first, h->k, s, h->level, h->chain, h->flags, h->st_idx, h->st_e90, h->mode, h->guard, h->mcycle, h->items};
     static double tl_ns; static uint64_t tl_rd; struct timespec c0, c1; clock_gettime(CLOCK_MONOTONIC, &c0);
     dtl_push(tb->tl, &in, &o);
     clock_gettime(CLOCK_MONOTONIC, &c1); tl_ns += (double)(c1.tv_sec - c0.tv_sec) * 1e9 + (double)(c1.tv_nsec - c0.tv_nsec); tl_rd += (uint64_t)h->k;

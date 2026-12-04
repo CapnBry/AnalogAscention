@@ -195,7 +195,7 @@ ardsp_dmaev_t *ardsp_dmaev_new(void) { return calloc(1, sizeof(ardsp_dmaev_t)); 
 void ardsp_dmaev_free(ardsp_dmaev_t *e) { free(e); }
 static dtl_in_t dmaw_in(const ardsp_dmahdr_t *h, const uint16_t *s) {
     const dtl_in_t in = {.first = h->first, .k = h->k, .s = s, .level = h->level, .chain = h->chain, .flags = h->flags, .st_idx = h->st_idx,
-                         .st_e90 = h->st_e90, .mode = h->mode, .guard = h->guard};
+                         .st_e90 = h->st_e90, .mode = h->mode, .guard = h->guard, .mcycle = h->mcycle, .items = h->items};
     return in;
 }
 int ardsp_dma_evidence(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *e) {

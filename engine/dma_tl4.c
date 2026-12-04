@@ -37,7 +37,7 @@
 #define EVN 4096
 #define HB DTL4_HB                      // reads of the frames before kept in front of the frame's own (search, output)
 
-typedef struct { int64_t nat; int64_t j0; int32_t cost; int32_t cj; int32_t node; int32_t par; int16_t L; int16_t ev; int16_t sh; int16_t ph; } hyp_t;   // node -2: not made yet (parent par)
+typedef struct { int64_t nat; int64_t j0; int32_t cost; int32_t cj; int32_t node; int32_t par; int16_t ph; uint8_t ev; int8_t L, sh, nb; uint8_t bw, wid; } hyp_t;   // node -2: not made yet (parent par)
 typedef struct { int64_t nat; int64_t j0; int32_t parent; int16_t L; int16_t ev; int16_t sh; int16_t ph; } node_t;   // ev: the spacing before j0 (cycles; 0 cold)
 
 #define NSZ 5
@@ -47,6 +47,28 @@ static const int16_t SZ_PR[6] = {0, 6 * QC, 6 * QC, 13 * QC / 2, 7 * QC, 7 * QC}
 // rare 38 / 42 / 50, and the other of 34 / 48 (a probe that did not come, or one not announced)
 static inline int sz_cy(int z, int u0) { return z == 0 ? u0 : z == 4 ? (u0 == 48 ? 34 : 48) : SZ_CY[z]; }
 static inline int sz_pr(int z) { return z == 4 ? 13 * QC / 2 : SZ_PR[z]; }
+// The radio's CPU also takes bus slots in bursts, once a field (the zi / zg e90 counter recordings, modes 37 / 41 / 43:
+// 11 long spacings of 48 in a row, ~40 - 60 groups later 6 more, every 68 frames; also 3 in a row every ~41 frames).
+// Without a model of them the search took 34 where the picture is flat and put the phase right at the next block
+// change: ~3.6 native samples a field lost (zi43_w4), the picture after the burst 0.2 us early until the frame
+// stamps' steering (dma_wide.inc) caught up, a torn line with a shifted band under it. So, only inside a window the
+// frame stamps open where slots were taken (busy_gate: never elsewhere, so noise cannot make up a burst; everywhere
+// the model was on, live, it took 48s in the noise of a weak signal and lost the count), and only up to the number
+// of 48s the stamps' excess allows there (the window's budget, bw counts them; past it no 48 is tried there):
+// - the search runs at every long spacing (no coasting) and tries every spacing, a 48 at DTL4_BUSYP (3, not 6.5);
+// - a hypothesis counts the 48s (or 50s) it took in a row outside a block's probes (nb): after 1 .. DTL4_BUSY - 1
+//   of them (default 11, the long burst) 48 is the usual spacing and 34 the other one at 48's usual price.
+// zi43_w4 / zg43_c4 / zn_w4, the count step at a burst against the stamps (mean |step|, native samples): 3.64 / 4.28 /
+// 1.45 -> 0.67 / 0.66 / 0.90; with the model everywhere 1.14 on zi43_w4 but 23.5k -> 34.1k 48s at 12 dB.
+// DTL4_BUSY=0: off.
+static inline int busy_u0(const hyp_t *p, int u0, int busy) { return u0 == 34 && p->nb >= 1 && p->nb < busy ? 48 : u0; }
+static inline int8_t busy_nb(const hyp_t *p, int u0g, int sz) { return (int8_t)(u0g == 34 && (sz == 48 || sz == 50) ? (p->nb < 100 ? p->nb + 1 : 100) : 0); }
+// (inside a window wid: the 48s (50s) taken there so far, bw; the window's budget is what its stamps' excess allows)
+static inline int busy_cnt(const hyp_t *p, int wid) { return p->wid == wid ? p->bw : 0; }
+static inline void busy_w(hyp_t *q, const hyp_t *p, int gw, int wid, int u0g, int sz) {
+    if (!gw) { q->wid = p->wid; q->bw = p->bw; return; }
+    const int c = busy_cnt(p, wid) + (u0g == 34 && (sz == 48 || sz == 50)); q->wid = (uint8_t)wid; q->bw = (uint8_t)(c < 255 ? c : 255);
+}
 #define RETRO_LIM (3 * QC)                                     // a 28 group is tried where it costs less than this more
 #define L28_PR (13 * QC / 2)
 #define SHIFT_PR (5 * QC)
@@ -74,7 +96,11 @@ struct dtl4 {
     int64_t f64; uint32_t f32; int have_f64;       // the frames' first read on 64 bits (the radio's 32-bit count wraps every 261.6 s)
     double sig;                                    // the rotation noise (1/65536 turn)
     dtl4_ev_t *ev; dtl4_evf_t *evf;                // the evidence stage of dtl4_push
-    int M, Mb, dbg, thr, widen, timing, fit;
+    int M, Mb, dbg, thr, widen, timing, fit, busy, bthr, bpr;
+    uint32_t st_it, st_mc; int st_have, st_n; double st_e[9];   // the frame stamps before (busy windows: busy_gate)
+    uint32_t bw0[2], bw1[2];                       // reads (32-bit item index) where the radio's CPU took slots: [bw0, bw1)
+    int blate, bmarg, bhard;
+    int bwb[2], bwopen; uint8_t bwi[2], bwn;       // their budgets (48s), ids; the last stamp spacing opened one; ids given
     int angles;                                    // the records' ang written (dtl4_angles)
     dtl4_stats_t st;
 };
@@ -105,11 +131,17 @@ dtl4_t *dtl4_new(void) {
     e = getenv("DTL4_TH"); t->thr = e ? atoi(e) : 10 * QC; e = getenv("DTL4_WIDE"); t->widen = e ? atoi(e) : 0;
     e = getenv("DTL4_DBG"); t->dbg = e ? atoi(e) : 0;
     e = getenv("DTL4_FIT"); t->fit = e ? atoi(e) : 5 * QC;   // the usual spacing fits: cost over the least possible at most this
+    e = getenv("DTL4_BUSY"); t->busy = e ? atoi(e) : 11;
+    e = getenv("DTL4_BUSYT"); t->bthr = e ? atoi(e) : 44;   // cycles over the frames' usual stamp spacing that open a window
+    e = getenv("DTL4_BUSYL"); t->blate = e ? atoi(e) : 30;   // the stamp after a long burst comes this late (cycles)
+    e = getenv("DTL4_BUSYM"); t->bmarg = e ? atoi(e) : 0;    // 48s a window may take over its stamps' count
+    e = getenv("DTL4_BUSYH"); t->bhard = e ? atoi(e) : 1;     // 1: no 48s in a window past its budget
+    e = getenv("DTL4_BUSYP"); t->bpr = e ? atoi(e) : 3 * QC;   // the price of a burst's first 48 inside a window
     t->b0 = -HB; t->angles = 1;
     dtl4_reset(t); return t;
 }
 void dtl4_free(dtl4_t *t) { if (t) { free(t->h); free(t->h2); free(t->pool); free(t->ev); free(t->evf); free(t); } }
-void dtl4_reset(dtl4_t *t) { t->nh = 0; t->have_first = 0; t->prev_guard = 0; dtl4_ev_reset(t->ev); }
+void dtl4_reset(dtl4_t *t) { t->nh = 0; t->have_first = 0; t->prev_guard = 0; t->st_have = 0; t->st_n = 0; t->bwb[0] = t->bwb[1] = 0; t->bwopen = 0; dtl4_ev_reset(t->ev); }
 void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s) { *s = t->st; s->sigma = t->sig / 65536.0; }
 void dtl4_timing(dtl4_t *t, int on) { t->timing = on; }
 void dtl4_angles(dtl4_t *t, int on) { t->angles = on; }
@@ -539,6 +571,7 @@ void dtl4_ev_angles(dtl4_ev_t *e, int on) { e->noang = !on; }
 void dtl4_ev_free(dtl4_ev_t *e) { free(e); }
 void dtl4_ev_reset(dtl4_ev_t *e) { const int m = e->mode; memset(e, 0, sizeof *e); e->mode = m; }
 void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f) {
+    f->mcycle = in->mcycle; f->items = in->items;
     f->first = in->first; f->k = in->k; f->flags = in->flags; f->level = in->level; f->chain = in->chain; f->mode = in->mode; f->guard = in->guard;
     const int n = (int)in->k;
     if (n < 64 || n > EVN || (in->flags & 4)) { f->k = 0; return; }
@@ -585,6 +618,7 @@ static int emit(dtl4_t *t, int64_t jend, dtl4_out_t *o, uint16_t *xo, int xcap) 
         if (nd->ev && nd->j0 >= t->ej && nd->j0 < jend) {
             const int bc_ = nd->L == GFIRST;
             t->st.groups += !bc_;
+            if (t->dbg == 7 && !bc_ && (nd->ev == 48 || nd->ev == 50)) fprintf(stderr, "b48 %lld %d\n", (long long)(t->src0 + nd->j0), nd->ev);
             if (bc_) { const int gi_ = (nd->ev - 92) / 2; if (gi_ >= 0 && gi_ < 40) t->st.gaph[gi_]++; if (nd->sh) t->st.shifts++; }
             if (bc_) { if (nd->ev == 96) t->st.gap96++; else if (nd->ev >= 104 && nd->ev <= 114) t->st.gap104++; else t->st.gap_other++; }
             else { for (int z = 0; z < 4; z++) if (nd->ev == SZ_CY[z]) t->st.size[z]++; if (nd->ev == 48) t->st.size[4]++; }
@@ -650,6 +684,42 @@ extern int ardsp_pmu_read(uint64_t *v); extern double ardsp_dma_pmu[32][5];
 #define SPLIT(k, nm) ((void)0)
 #endif
 void dtl4_out_to(dtl4_t *t, uint16_t *x, int cap) { t->xo = x; t->xcap = cap; }
+// read r (32-bit item index) inside a window where the frame stamps say the radio's CPU took slots
+static inline int busy_in(const dtl4_t *t, uint32_t r) {   // 0: none, else 1 + the window's slot (the later one first)
+    for (int i = 1; i >= 0; i--) if (t->bwb[i] > 0 && (int32_t)(r - t->bw0[i]) >= 0 && (int32_t)(r - t->bw1[i]) < 0) return 1 + i;
+    return 0;
+}
+// The frame stamps (format level 3, modes 37 / 41 / 43): mcycle when the radio wrote `items`, i.e. at read items - 1.
+// Between two stamps the reads take their count x the mean spacing to +-4 cycles (+-10 where the stamped read moves
+// within its group); the radio's CPU taking slots adds 14 (48) - 18 (52 on the counter) cycles a slot (zi43_e90
+// against its own counter: 11 slots 160 cycles, 6 84, 17 248, 3 40), and the stamp after the 11 or the 3 comes ~30
+// cycles late (the spacing after it ~30 short). Every other spacing is within +-2 of the median, or 30 - 40 under it
+// (zi43_w4). So a spacing over the median of the last nine by more than bthr (44; 22 right after a window) opens a
+// window over its reads (and 64 either side) with a budget of (excess -+ 30) / 14.5 48s; nowhere else, whatever the
+// picture or the noise.
+static void busy_gate(dtl4_t *t, const dtl4_evf_t *in) {
+    if (!t->busy || in->level < 3 || !(in->mode == 37 || in->mode == 41 || in->mode == 43) || !in->items) { t->st_have = 0; return; }
+    if (t->st_have) {
+        const uint32_t dR = in->items - t->st_it, dM = in->mcycle - t->st_mc;
+        if (dR > 3000 && dR < 5000) {
+            const double E = (double)dM - 24.3527 * (double)dR;
+            double m[9]; int n = t->st_n < 9 ? t->st_n : 9;
+            memcpy(m, t->st_e, sizeof m);
+            for (int i = 1; i < n; i++) for (int j = i; j > 0 && m[j] < m[j - 1]; j--) { const double x = m[j]; m[j] = m[j - 1]; m[j - 1] = x; }
+            const double x = n >= 5 ? E - m[n / 2] : 0;
+            // (the stamp after a long burst comes ~30 cycles late: the next spacing is that much short, so a short burst
+            // right after one needs less to open its window, and gets that back in its budget)
+            if (n >= 5 && x > (t->bwopen ? t->bthr / 2 : t->bthr)) {
+                t->bw0[0] = t->bw0[1]; t->bw1[0] = t->bw1[1]; t->bwb[0] = t->bwb[1]; t->bwi[0] = t->bwi[1];
+                t->bw0[1] = t->st_it - 1 - 64; t->bw1[1] = in->items - 1 + 64; t->st.bwins++;
+                t->bwb[1] = (int)lrint((x + (t->bwopen ? t->blate : -t->blate)) / 14.5) + t->bmarg; t->bwi[1] = ++t->bwn ? t->bwn : ++t->bwn;
+                t->bwopen = 1;
+            } else t->bwopen = 0;
+            t->st_e[t->st_n % 9] = E; t->st_n++;
+        } else t->st_n = 0;
+    }
+    t->st_it = in->items; t->st_mc = in->mcycle; t->st_have = 1;
+}
 int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
     o->n = 0; o->xp = o->x;
     uint16_t *const xo = t->xo; const int xcap = t->xcap; t->xo = NULL;
@@ -661,6 +731,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
 #endif
     const int n = (int)in->k;
     if (n < 64 || n > EVN || (in->flags & 4)) return 0;
+    busy_gate(t, in);
     // radio image zi (modes 41 / 43): the frame before says whether this block change was guarded (then it is 96
     // cycles) and, in mode 43, that this block's first four long spacings carry a chain-B probe (48 cycles)
     const int guarded = t->prev_guard && (in->mode == 41 || in->mode == 43), probes = guarded && in->mode == 43;
@@ -683,7 +754,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
         t->st.resets++;
         // (time goes on by the reads lost at the mean spacing, so the native index stays near the truth)
         const int64_t base = (t->have ? (t->last_nat + 1) * T : 0) + (int64_t)((double)skipped * 24.353 * 7.0) + 8 * T;
-        for (int s = 0; s < T; s++) { hyp_t *q = &H[nh++]; q->nat = base / T; q->ph = (int16_t)s; q->j0 = g0; q->L = GFIRST; q->cost = 0; q->cj = mask_sum(t, g0, LA, s); q->ev = 0; q->sh = 0; q->node = -2; q->par = -1; }
+        for (int s = 0; s < T; s++) { hyp_t *q = &H[nh++]; q->nat = base / T; q->ph = (int16_t)s; q->j0 = g0; q->L = GFIRST; q->cost = 0; q->cj = mask_sum(t, g0, LA, s); q->ev = 0; q->sh = 0; q->nb = 0; q->bw = 0; q->wid = 0; q->node = -2; q->par = -1; }
     } else {
         int16_t la0[T]; for (int s = 0; s < T; s++) la0[s] = INT16_MIN;   // mask_sum(g0, LA, s), as needed
         int32_t rb = INT32_MAX - 1000000;               // the least cj so far (a candidate above it + thr is left out)
@@ -695,7 +766,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                 hyp_t *q = &H[nh++]; int64_t nn = nl; int pp = pl; ADV(nn, pp, 7 * G); q->nat = nn; q->ph = (int16_t)pp; q->j0 = g0; q->L = GFIRST;
                 q->cost = c + t->gp[G] + (guarded && G != 96 ? 6 * QC : 0);
                 if (la0[pp] == INT16_MIN) la0[pp] = (int16_t)mask_sum(t, g0, LA, pp);
-                q->cj = q->cost + la0[pp]; q->ev = (int16_t)G; q->sh = 0;
+                q->cj = q->cost + la0[pp]; q->ev = (uint8_t)G; q->sh = 0; q->nb = 0; q->bw = p->bw; q->wid = p->wid;
                 q->node = -2; q->par = p->node;
                 if (q->cj > rb + t->thr) { nh--; nv++; } else if (q->cj < rb) rb = q->cj;
             }
@@ -704,7 +775,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                 if (!u) continue;
                 hyp_t *q = &H[nh++]; int64_t nn = nl; int pp = pl; ADV(nn, pp, 7 * 96 + u); q->nat = nn; q->ph = (int16_t)pp; q->j0 = g0; q->L = GFIRST; q->cost = c + SHIFT_PR;
                 if (la0[pp] == INT16_MIN) la0[pp] = (int16_t)mask_sum(t, g0, LA, pp);
-                q->cj = q->cost + la0[pp]; q->ev = 96; q->sh = (int16_t)u;
+                q->cj = q->cost + la0[pp]; q->ev = 96; q->sh = (int8_t)u; q->nb = 0; q->bw = p->bw; q->wid = p->wid;
                 q->node = -2; q->par = p->node;
                 if (q->cj > rb + t->thr) { nh--; nv++; } else if (q->cj < rb) rb = q->cj;
             }
@@ -727,10 +798,15 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
         // every branch is weighed with the reads that follow it (LA of them, or to the frame's end), so a wrong
         // spacing is gone at once and never branches itself
         const int la = gend - 1 - J < LA ? (int)(gend - 1 - J) : LA;
-        const int u0 = probes && J - g0 < 126 ? 48 : 34;   // (the block's first four long spacings carry the probes)
+        const int u0g = probes && J - g0 < 126 ? 48 : 34;  // (the block's first four long spacings carry the probes)
+        const int gw = busy_in(t, in->first + (uint32_t)(J - g0)), wid = gw ? t->bwi[gw - 1] : 0, bud = gw ? t->bwb[gw - 1] : 0;
+        t->st.bwin += gw != 0;
+#define BUSY(p_) (gw && busy_cnt(p_, wid) < bud ? t->busy : 0)
+#define SPENT(p_) (t->bhard && gw && u0g == 34 && busy_cnt(p_, wid) >= bud)
+#define P48(p_) (gw && busy_cnt(p_, wid) < bud ? t->bpr : 13 * QC / 2)   // (the price of 48 where 34 is the usual)
         const int nfloor = neg_sum(t, J, la + 1);        // no path costs less than this over reads J .. J + la
-        if (nh == 1 && !noisy && !all) {                 // one hypothesis left and the usual spacing fits: no search
-            hyp_t *p = &t->h[0]; const int cnt = p->L - 1;
+        if (nh == 1 && !noisy && !all && !(gw && busy_cnt(&t->h[0], wid) < bud)) {          // one hypothesis left and the usual spacing fits: no search
+            hyp_t *p = &t->h[0]; const int cnt = p->L - 1, u0 = busy_u0(p, u0g, BUSY(p));
             int64_t nl = p->nat; int pl = p->ph; ADV(nl, pl, (uint32_t)(S24 * cnt));
             const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)u0; const int phn = (int)(qn % T);
             const int e0 = ev_cost(t, J, (int)(qn / T)), look = mask_sum(t, J, la, phn);
@@ -742,7 +818,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                 const int e2 = ev_cost(t, J - 2, (int)(qr / T)), r1 = p2 >= T - 43 ? ev_cost(t, J - 1, 2) : 0, r2 = p3 >= T - 43 ? ev_cost(t, J, 2) : 0;
                 if (L28_PR + e2 + r1 + r2 - (n1 + n2_ + e0) >= RETRO_LIM) {
                     p->node = new_node(t, p->node, nl + qn / T, phn, J, GL, u0, 0);
-                    p->nat = nl + qn / T; p->ph = (int16_t)phn; p->j0 = J; p->L = GL; p->cost = 0; p->ev = (int16_t)u0; p->sh = 0; t->st.coast++;
+                    p->nat = nl + qn / T; p->ph = (int16_t)phn; p->j0 = J; p->L = GL; p->cost = 0; p->ev = (uint8_t)u0; p->sh = 0; p->nb = busy_nb(p, u0g, u0); busy_w(p, p, gw, wid, u0g, u0); t->st.coast++;
                     continue;
                 }
                 t->st.search[3]++;
@@ -763,9 +839,11 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                 if (e < nx) cj = p->cost + mask_sum(t, p->j0, (int)(e - p->j0), ph);
                 else {
                     int64_t nl = p->nat; int pl = ph; ADV(nl, pl, (uint32_t)(S24 * (p->L - 1))); int bz = INT32_MAX;
+                    const int ux = busy_u0(p, probes && nx - g0 < 126 ? 48 : 34, BUSY(p)), spent = SPENT(p) && ux == 34;
                     for (int z = 0; z < NSZ; z++) {
-                        const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)sz_cy(z, probes && nx - g0 < 126 ? 48 : 34); const int k = (int)(qn / T);
-                        const int cz = sz_pr(z) + ev_cost(t, nx, k) + mask_sum(t, nx, (int)(e - nx), (int)(qn % T));
+                        const int sx = sz_cy(z, ux); if (spent && (sx == 48 || sx == 50)) continue;
+                        const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)sx; const int k = (int)(qn / T);
+                        const int cz = (z == 4 && ux == 34 ? P48(p) : sz_pr(z)) + ev_cost(t, nx, k) + mask_sum(t, nx, (int)(e - nx), (int)(qn % T));
                         if (cz < bz) bz = cz;
                     }
                     cj = p->cost + mask_sum(t, p->j0, p->L - 1, ph) + bz;
@@ -774,22 +852,24 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                 if (cj < rb) rb = cj;
                 hyp_t *q = &H[n2++]; *q = *p; q->cj = cj; continue;
             }
-            const int cnt = p->L - 1; const int c = pc[i];
+            const int cnt = p->L - 1; const int c = pc[i], u0 = busy_u0(p, u0g, BUSY(p)), p48 = P48(p);
             int64_t nl = p->nat; int pl = ph; ADV(nl, pl, (uint32_t)(S24 * cnt));
-            int nz = 1;
+            int nz = 1, rare = 0;
             for (int z = 0; z < nz && n2 + nv + 2 < MAXH; z++) {
+                if (z >= 1 && z <= 3 && !rare) continue;      // (in a window: the other of 34 / 48 only, unless as below)
                 const int sz = sz_cy(z, u0); const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)sz; const int k = (int)(qn / T), phn = (int)(qn % T);
+                if (SPENT(p) && (sz == 48 || sz == 50)) continue;   // (a window's budget spent: no more 48s there)
                 const int e0 = ev_cost(t, J, k), look = mask_sum(t, J, la, phn);
-                const int cc = c + sz_pr(z) + e0;
+                const int cc = c + (z == 4 && u0 == 34 ? p48 : sz_pr(z)) + e0;
                 if (cc + look > rb + t->thr) nv++;
                 else {
                     if (cc + look < rb) rb = cc + look;
                     hyp_t *q = &H[n2++]; q->nat = nl + k; q->ph = (int16_t)phn; q->j0 = J; q->L = GL; q->cost = cc; q->cj = cc + look;
-                    q->ev = (int16_t)sz; q->sh = 0; q->node = -2; q->par = p->node;
+                    q->ev = (uint8_t)sz; q->sh = 0; q->nb = busy_nb(p, u0g, sz); busy_w(q, p, gw, wid, u0g, sz); q->node = -2; q->par = p->node;
                 }
                 // the rare spacings: only from a hypothesis near the best, and only where the usual one does not
                 // already fit the reads after it about as well as anything could (no path costs less than nfloor)
-                if (z == 0 && c <= rare_lim && (noisy || all || e0 + look - nfloor > t->fit)) nz = NSZ;
+                if (z == 0 && c <= rare_lim) { rare = noisy || all || e0 + look - nfloor > t->fit; if (rare || BUSY(p)) nz = NSZ; }
             }
             if (c <= rare_lim && n2 + nv < MAXH) {            // the group was 2 reads shorter: its long spacing came at J - 2
                 // (from read J on the two are the same: only reads J - 2 .. J tell)
@@ -803,11 +883,14 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                     hyp_t *q = &H[n2++]; q->nat = n2a + k2; q->ph = (int16_t)p2; q->j0 = J - 2; q->L = GL;
                     q->cost = c - n1 - n2_ + L28_PR + e2;
                     q->cj = q->cost + mask_sum(t, J - 2, la + 2, p2);
-                    q->ev = (int16_t)u0; q->sh = 28; q->node = -2; q->par = p->node;
+                    q->ev = (uint8_t)u0; q->sh = 28; q->nb = busy_nb(p, u0g, u0); busy_w(q, p, gw, wid, u0g, u0); q->node = -2; q->par = p->node;
                     if (q->cj > rb + t->thr) { n2--; nv++; } else if (q->cj < rb) rb = q->cj;
                 }
             }
         }
+#undef BUSY
+#undef P48
+#undef SPENT
         wide -= GL;
         nh = prune(t, n2, all ? T : wide > 0 ? Mb : M, J, n2 + nv);
     }

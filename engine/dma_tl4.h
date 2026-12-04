@@ -43,6 +43,7 @@ typedef struct {
     double margin;                     // cost of the best other phase at the last block change over the best (log units)
     uint64_t search[4];                // long spacings searched: more than one hypothesis, noise or a start, the usual spacing
                                        // did not fit, a group of 28 was possible (coast + these = groups seen by the search)
+    uint64_t bwins, bwin;              // windows the frame stamps opened for the radio CPU's bursts; long spacings searched in them
 } dtl4_stats_t;
 
 typedef struct {
@@ -64,6 +65,7 @@ int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl4_out_t *o);  // one frame in; r
 typedef struct dtl4_ev dtl4_ev_t;
 typedef struct {
     uint32_t first, k; int flags, level, chain, mode, guard; // as the frame's (k = 0: nothing to push)
+    uint32_t mcycle, items;                                 // the frame's stamp (level 3: mcycle at read items - 1)
     double sig;                                             // the rotation noise after this frame (1/65536 turn)
     const uint16_t *x;                                      // the reads: the caller's (dtl_in_t.s), kept until dtl4_push_ev has returned
     int has_ang; int16_t ang[4096];                         // rotation against the read before (as dtl4_out_t); not made after dtl4_ev_angles(e, 0)

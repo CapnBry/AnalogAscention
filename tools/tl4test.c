@@ -43,6 +43,7 @@ int main(int argc, char **argv) {
         if (skip > 0) { skip--; continue; }
         dtl_in_t in; memset(&in, 0, sizeof in);
         memcpy(&in.k, a + 8, 4); memcpy(&in.first, a + 12, 4); in.level = a[27]; in.chain = a[25]; in.flags = a[26]; in.mode = a[24]; in.guard = in.level >= 3 ? a[66] | a[67] << 8 : 0;
+        memcpy(&in.mcycle, a + 16, 4); memcpy(&in.items, a + 20, 4);
         const int hl = in.level >= 3 ? 78 : in.level == 2 ? 54 : 46;
         if (in.k > 4096) continue;
         memcpy(al, a + hl, 2 * (size_t)in.k); in.s = al;
@@ -65,6 +66,7 @@ int main(int argc, char **argv) {
     if (badsrc || badgap) printf("RECORD ERRORS: reads not consecutive %ld, gap[0] wrong %ld\n", badsrc, badgap);
     printf("speed (CPU time): %.2f ns a read (%.1f M reads/s)\n", sec * 1e9 / (double)(reads ? reads : 1), (double)reads / sec / 1e6);
     printf("per read: evidence %.1f ns, search %.1f ns, output %.1f ns; hypotheses at a frame end %.1f, long spacings without a search %.0f %%\n", s.ns_ev / (double)s.reads, s.ns_beam / (double)s.reads, s.ns_out / (double)s.reads, (double)s.hyps / (double)s.frames, 100.0 * (double)s.coast / (double)(s.groups ? s.groups : 1));
+    printf("busy windows (frame stamps) %llu, long spacings searched in them %llu\n", (unsigned long long)s.bwins, (unsigned long long)s.bwin);
     { const double ns = (double)(s.coast + s.search[0] + s.search[1] + s.search[2] + s.search[3]); printf("long spacings: without a search %.1f %%, searched: several hypotheses %.1f %%, noise / start %.1f %%, usual spacing did not fit %.1f %%, 28 group possible %.1f %%\n",
       100.0 * (double)s.coast / ns, 100.0 * (double)s.search[0] / ns, 100.0 * (double)s.search[1] / ns, 100.0 * (double)s.search[2] / ns, 100.0 * (double)s.search[3] / ns); }
     return 0;
