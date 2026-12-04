@@ -25,7 +25,6 @@
 //      high pass (native value less its 357 ns box) times the subcarrier on the native time axis, summed over 1 us,
 //      with the coherence gate.
 // Output: ardsp_smp_t on the grid, the tracker (stage 2) unchanged.
-typedef uint16_t dma_u4 __attribute__((vector_size(8)));
 #define DMAW_NN 8192                                // native samples a frame (4032 reads + pre tail: ~5800), at most
 #define DMAW_L 12                                   // luma FIR: taps -L+1 .. L around the native sample below the grid point
 #define DMAW_NP 32                                  // its phases (1/32 native sample = 0.56 ns)
@@ -34,13 +33,14 @@ typedef uint16_t dma_u4 __attribute__((vector_size(8)));
 #define DMAW_CH 256                                 // native samples a chunk of the output pass
 #define DMAW_MG 16                                  // and its margin either side (chroma box, [1 2 1])
 #define DMAW_AC 256                                 // records a chunk for the angles (their products stay in L1)
-// (working set, the box's A55 has 32 KB of L1 and pays dearly for the rest: per record the frequency (f, 4 bytes), its
-// native samples and validity (2 bytes); per native sample the frequency (g, 4) and the run of read samples it ends (rl,
-// 2). Everything else is made where it is used: the tracking box and the chroma products in the output pass, in a ring
-// of 32 native samples.)
+// (working set, the box's A55 has 32 KB of L1 and pays dearly for the rest: per record the frequency (f, 2 bytes), its
+// native samples and validity (2 bytes); per native sample the frequency (g, 2) and the run of read samples it ends (rl,
+// 2). Frequencies from the step values on are int16 units about the window's centre (wtop - 11.2 MHz; a unit is
+// 22.4 / 32768 MHz). Everything else is made where it is used: the tracking box and the chroma products in the output
+// pass, per chunk of DMAW_CH native samples. g has 16 zeros in front (the box reaches 4 back from native 0).)
 struct dmaw_scratch {
-    float f[DMA_MAXS]; uint8_t k[DMA_MAXS], stv[DMA_MAXS]; int16_t k3[DMA_MAXS], an[DMA_MAXS];
-    float g[DMAW_NN + 64]; uint16_t rl[DMAW_NN + 64]; int32_t gs[DMAW_NN / 2], ge[DMAW_NN / 2];
+    int16_t f[DMA_MAXS]; uint8_t k[DMA_MAXS], stv[DMA_MAXS]; int16_t k3[DMA_MAXS], an[DMA_MAXS];
+    int16_t g[16 + DMAW_NN + 64] __attribute__((aligned(16))); uint16_t rl[DMAW_NN + 64]; int32_t gs[DMAW_NN / 2], ge[DMAW_NN / 2];
 };
 static int dmaw_on(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW") && atoi(getenv("ARDSP_DMAW")) != 0; return v; }
 static int dmaw_curv(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW_CURV") ? atoi(getenv("ARDSP_DMAW_CURV")) : 0; return v; }
@@ -51,7 +51,8 @@ static int dmaw_curv(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMA
 // x 4.434 / 3.580, except on a weak signal (v3's low-C/N taps: pal = 0 here)), as a continuous impulse response (the inverse transform on 2048 points to 11.2 MHz), a Hann window of
 // +-L native samples, each phase scaled to 1 at DC. The per-native-sample value is the mean frequency over its 44.6 ns,
 // so T is divided by that box's response.
-struct dmaw_fir { float a5, b5, c5; int pal; float h[DMAW_NP][2 * DMAW_L]; };
+// The work uses the taps in Q14 (hq), each phase's sum exactly 16384 (the rounding's rest on its largest tap).
+struct dmaw_fir { float a5, b5, c5; int pal; float h[DMAW_NP][2 * DMAW_L]; int16_t hq[DMAW_NP][2 * DMAW_L] __attribute__((aligned(16))); };
 static void dmaw_design(dmaw_fir_t *F) {
     const double fsr = 400.0 / V3_READ_CYC, sc = F->pal ? 4.43361875 / 3.579545 : 1.0, fnull = 3.579545;
     // (the v3 response is symmetric about fsr / 2 = 4.348; up to 4.0 as the old DMA design, then a taper to 4.9 MHz)
@@ -75,6 +76,9 @@ static void dmaw_design(dmaw_fir_t *F) {
             hh[j] = a * w; s += hh[j];
         }
         for (int j = 0; j < 2 * DMAW_L; j++) F->h[p][j] = (float)(hh[j] / s);
+        int32_t sq = 0; int jm = 0;
+        for (int j = 0; j < 2 * DMAW_L; j++) { F->hq[p][j] = (int16_t)lrint(hh[j] / s * 16384.0); sq += F->hq[p][j]; if (fabs(hh[j]) > fabs(hh[jm])) jm = j; }
+        F->hq[p][jm] = (int16_t)(F->hq[p][jm] + 16384 - sq);
     }
 }
 // (PAL's wide band (to 6.1 MHz) costs luma noise on a weak signal: FM noise grows with f^2; 0.5 dB of PSNR against the
@@ -255,6 +259,123 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
     return n;
 }
 
+// ---- the output pass's passes over the native samples, eight int16 at a time. NEON intrinsics under V3_NEON, gcc's
+// generic vectors otherwise (ARDSP_SCALAR, other machines): the same integer operations, so the same bits.
+typedef int16_t dmaw_s8 __attribute__((vector_size(16)));
+typedef uint16_t dmaw_u8 __attribute__((vector_size(16)));
+typedef uint32_t dmaw_q4 __attribute__((vector_size(16)));      // (a block's running sums: R, I, E, W; mod 2^32)
+#ifndef V3_NEON
+static inline dmaw_s8 dmaw_ld8(const int16_t *p) { dmaw_s8 v; memcpy(&v, p, sizeof v); return v; }
+static inline void dmaw_st8(int16_t *p, dmaw_s8 v) { memcpy(p, &v, sizeof v); }
+static inline dmaw_s8 dmaw_hsub(dmaw_s8 a, dmaw_s8 b) { return (a >> 1) - (b >> 1) - (~a & b & 1); }   // ((a - b) >> 1, as vhsub)
+static inline dmaw_s8 dmaw_hadd(dmaw_s8 a, dmaw_s8 b) { return (a >> 1) + (b >> 1) + (a & b & 1); }    // ((a + b) >> 1, as vhadd)
+static inline dmaw_s8 dmaw_qrdmulh(dmaw_s8 a, dmaw_s8 b) {     // ((a b + 2^14) >> 15, as sqrdmulh away from -32768^2; x86: pmulhrsw)
+    dmaw_s8 r; for (int l = 0; l < 8; l++) r[l] = (int16_t)(((((int32_t)a[l] * b[l]) >> 14) + 1) >> 1);
+    return r;
+}
+typedef int32_t dmaw_i4 __attribute__((vector_size(16)));
+// (pairs of int16 lanes widened and summed, as vpaddl; their squares summed; pairs of two int32x4, as vpaddq)
+static inline dmaw_i4 dmaw_paddl(dmaw_s8 a) { const dmaw_i4 x = (dmaw_i4)a; return (x >> 16) + ((x << 16) >> 16); }
+static inline dmaw_i4 dmaw_psq(dmaw_s8 a) { const dmaw_i4 x = (dmaw_i4)a, o = x >> 16, e = (x << 16) >> 16; return o * o + e * e; }
+static inline dmaw_i4 dmaw_padd(dmaw_i4 a, dmaw_i4 b) { return __builtin_shufflevector(a, b, 0, 2, 4, 6) + __builtin_shufflevector(a, b, 1, 3, 5, 7); }
+#endif
+// tracking value (the 357 ns box: 1/2, 1 x 7, 1/2 natives, on g >> 4: vt = 16 x the box + 8, which is the box of g
+// + 1/2 unit), read mask (nine read in a row up to native + 4), chroma band (g - vt) / 2 where read; natives t = 0 ..
+// nt - 1 of g
+static inline void dmaw_boxpass(const int16_t *g, const uint16_t *rl, int nt, int16_t *vt, int16_t *hr, int16_t *ok) {
+    for (int t = 0; t < nt; t += 8) {
+        const int16_t *G = g + t;
+#ifdef V3_NEON
+        const int16x8_t s7 = vaddq_s16(vaddq_s16(vaddq_s16(vshrq_n_s16(vld1q_s16(G - 3), 4), vshrq_n_s16(vld1q_s16(G - 2), 4)),
+                                                 vaddq_s16(vshrq_n_s16(vld1q_s16(G - 1), 4), vshrq_n_s16(vld1q_s16(G), 4))),
+                                       vaddq_s16(vaddq_s16(vshrq_n_s16(vld1q_s16(G + 1), 4), vshrq_n_s16(vld1q_s16(G + 2), 4)), vshrq_n_s16(vld1q_s16(G + 3), 4)));
+        const int16x8_t v_ = vaddq_s16(vaddq_s16(vaddq_s16(s7, s7), vaddq_s16(vshrq_n_s16(vld1q_s16(G - 4), 4), vshrq_n_s16(vld1q_s16(G + 4), 4))), vdupq_n_s16(8));
+        const int16x8_t k_ = vreinterpretq_s16_u16(vcgeq_u16(vld1q_u16(rl + t + 4), vdupq_n_u16(9)));
+        vst1q_s16(vt + t, v_); vst1q_s16(ok + t, k_); vst1q_s16(hr + t, vandq_s16(vhsubq_s16(vld1q_s16(G), v_), k_));
+#else
+        const dmaw_s8 s7 = (((dmaw_ld8(G - 3) >> 4) + (dmaw_ld8(G - 2) >> 4)) + ((dmaw_ld8(G - 1) >> 4) + (dmaw_ld8(G) >> 4)))
+                         + (((dmaw_ld8(G + 1) >> 4) + (dmaw_ld8(G + 2) >> 4)) + (dmaw_ld8(G + 3) >> 4));
+        const dmaw_s8 v_ = (s7 + s7) + ((dmaw_ld8(G - 4) >> 4) + (dmaw_ld8(G + 4) >> 4)) + 8;
+        dmaw_u8 r_; memcpy(&r_, rl + t + 4, sizeof r_);
+        const dmaw_s8 k_ = (dmaw_s8)(r_ >= 9);
+        dmaw_st8(vt + t, v_); dmaw_st8(ok + t, k_); dmaw_st8(hr + t, dmaw_hsub(dmaw_ld8(G), v_) & k_);
+#endif
+    }
+}
+// chroma: y = [1 2 1] / 4 of the band where three are read; its products with the subcarrier (Q15, amplitude 32000,
+// conjugate: (cos, -sin); turned by eight natives a step) R, I, its energy E = ((y + 2) >> 2)^2, the read count W (as
+// -1 each), summed by blocks of four natives, running sums mod 2^32: BP[b] = blocks 0 .. b - 1
+static inline void dmaw_chromapass(const int16_t *hr, const int16_t *ok, int nl, const int16_t *zr0, const int16_t *zi0, int16_t rr, int16_t ri, dmaw_q4 *BP) {
+    const dmaw_q4 z4 = {0, 0, 0, 0}; BP[0] = z4;
+#ifdef V3_NEON
+    int16x8_t zr = vld1q_s16(zr0), zi = vld1q_s16(zi0); const int16x8_t vr = vdupq_n_s16(rr), vi = vdupq_n_s16(ri);
+    uint32x4_t acc = vdupq_n_u32(0);
+    for (int t = 0; t < nl; t += 8) {
+        const int16x8_t k3 = vandq_s16(vandq_s16(vld1q_s16(ok + t - 1), vld1q_s16(ok + t)), vld1q_s16(ok + t + 1));
+        const int16x8_t y = vandq_s16(vhaddq_s16(vhaddq_s16(vld1q_s16(hr + t - 1), vld1q_s16(hr + t + 1)), vld1q_s16(hr + t)), k3);
+        const int16x8_t R = vqrdmulhq_s16(y, zr), I = vqrdmulhq_s16(y, zi), y2 = vrshrq_n_s16(y, 2);
+        const int32x4_t RI = vpaddq_s32(vpaddlq_s16(R), vpaddlq_s16(I));
+        const int32x4_t EW = vpaddq_s32(vpaddq_s32(vmull_s16(vget_low_s16(y2), vget_low_s16(y2)), vmull_high_s16(y2, y2)), vpaddlq_s16(k3));
+        acc = vaddq_u32(acc, vreinterpretq_u32_s32(vuzp1q_s32(RI, EW))); vst1q_u32((uint32_t *)&BP[(t >> 2) + 1], acc);
+        acc = vaddq_u32(acc, vreinterpretq_u32_s32(vuzp2q_s32(RI, EW))); vst1q_u32((uint32_t *)&BP[(t >> 2) + 2], acc);
+        const int16x8_t nr = vsubq_s16(vqrdmulhq_s16(zr, vr), vqrdmulhq_s16(zi, vi));
+        zi = vaddq_s16(vqrdmulhq_s16(zr, vi), vqrdmulhq_s16(zi, vr)); zr = nr;
+    }
+#else
+    dmaw_s8 zr = dmaw_ld8(zr0), zi = dmaw_ld8(zi0); const dmaw_s8 vr = {rr, rr, rr, rr, rr, rr, rr, rr}, vi = {ri, ri, ri, ri, ri, ri, ri, ri};
+    dmaw_q4 acc = z4;
+    for (int t = 0; t < nl; t += 8) {
+        const dmaw_s8 k3 = dmaw_ld8(ok + t - 1) & dmaw_ld8(ok + t) & dmaw_ld8(ok + t + 1);
+        const dmaw_s8 y = dmaw_hadd(dmaw_hadd(dmaw_ld8(hr + t - 1), dmaw_ld8(hr + t + 1)), dmaw_ld8(hr + t)) & k3;
+        const dmaw_s8 R = dmaw_qrdmulh(y, zr), I = dmaw_qrdmulh(y, zi), y2 = (y >> 2) + ((y >> 1) & 1);
+        const dmaw_i4 RI = dmaw_padd(dmaw_paddl(R), dmaw_paddl(I)), EW = dmaw_padd(dmaw_psq(y2), dmaw_paddl(k3));
+        acc += (dmaw_q4)__builtin_shufflevector(RI, EW, 0, 2, 4, 6); BP[(t >> 2) + 1] = acc;
+        acc += (dmaw_q4)__builtin_shufflevector(RI, EW, 1, 3, 5, 7); BP[(t >> 2) + 2] = acc;
+        const dmaw_s8 nr = dmaw_qrdmulh(zr, vr) - dmaw_qrdmulh(zi, vi);
+        zi = dmaw_qrdmulh(zr, vi) + dmaw_qrdmulh(zi, vr); zr = nr;
+    }
+#endif
+}
+// luma: 24 Q14 taps on 24 int16 natives, the sum in int32 (|sum| < 2^30)
+static inline int32_t dmaw_luma(const int16_t *h, const int16_t *x) {
+#ifdef V3_NEON
+    const int16x8_t h0 = vld1q_s16(h), h1 = vld1q_s16(h + 8), h2 = vld1q_s16(h + 16), x0 = vld1q_s16(x), x1 = vld1q_s16(x + 8), x2 = vld1q_s16(x + 16);
+    int32x4_t a = vmull_s16(vget_low_s16(h0), vget_low_s16(x0)), b = vmull_high_s16(h0, x0);
+    a = vmlal_s16(a, vget_low_s16(h1), vget_low_s16(x1)); b = vmlal_high_s16(b, h1, x1);
+    a = vmlal_s16(a, vget_low_s16(h2), vget_low_s16(x2)); b = vmlal_high_s16(b, h2, x2);
+    return vaddvq_s32(vaddq_s32(a, b));
+#else
+    int32_t s = 0; for (int j = 0; j < 2 * DMAW_L; j++) s += (int32_t)h[j] * x[j];
+    return s;
+#endif
+}
+// chroma per window: the six blocks from block b (24 natives), for b = 0 .. nb - 1, four at a time (transposes from the
+// blocks' rows); the coherence gate clamp((A / B - 0.2) 6.67, 0, 1) as clamp(6.67 A - 1.334 B, 0, B) / B, its 1 / w and
+// the units (kc) in the one division. Floats, gcc's generic vectors for NEON and ARDSP_SCALAR alike (the same code, the
+// same bits). BP must hold nb + 9 entries.
+typedef float dmaw_f4 __attribute__((vector_size(16)));
+static inline void dmaw_gate(const dmaw_q4 *BP, int nb, float kg, float kc, float *CU, float *CV) {
+    typedef int32_t i4_ __attribute__((vector_size(16)));
+    const dmaw_f4 one = {1, 1, 1, 1};
+    for (int b = 0; b < nb; b += 4) {
+        const dmaw_q4 d0 = BP[b + 6] - BP[b], d1 = BP[b + 7] - BP[b + 1], d2 = BP[b + 8] - BP[b + 2], d3 = BP[b + 9] - BP[b + 3];
+        const dmaw_q4 t0 = __builtin_shufflevector(d0, d1, 0, 4, 1, 5), t1 = __builtin_shufflevector(d0, d1, 2, 6, 3, 7);
+        const dmaw_q4 t2 = __builtin_shufflevector(d2, d3, 0, 4, 1, 5), t3 = __builtin_shufflevector(d2, d3, 2, 6, 3, 7);
+        const dmaw_f4 fr = __builtin_convertvector((i4_)__builtin_shufflevector(t0, t2, 0, 1, 4, 5), dmaw_f4);
+        const dmaw_f4 fi = __builtin_convertvector((i4_)__builtin_shufflevector(t0, t2, 2, 3, 6, 7), dmaw_f4);
+        const dmaw_f4 fe = __builtin_convertvector(__builtin_shufflevector(t1, t3, 0, 1, 4, 5), dmaw_f4);
+        const dmaw_f4 fw = -__builtin_convertvector((i4_)__builtin_shufflevector(t1, t3, 2, 3, 6, 7), dmaw_f4);
+        const dmaw_f4 A = fr * fr + fi * fi, B = kg * fw * fe, den = B * fw;
+        dmaw_f4 num = 6.67f * A - 1.334f * B;
+        num = (dmaw_f4)((i4_)num & (num > 0.0f));
+        const i4_ mb = num > B; num = (dmaw_f4)(((i4_)B & mb) | ((i4_)num & ~mb));
+        const i4_ ok = (fw >= 12.0f) & (den > 0.0f);                 // (twelve of the 24 read at least)
+        const dmaw_f4 s_ = (dmaw_f4)((i4_)(num * kc / (dmaw_f4)(((i4_)den & ok) | ((i4_)one & ~ok))) & ok);
+        const dmaw_f4 cu = fr * s_, cv = fi * s_;
+        memcpy(CU + b, &cu, sizeof cu); memcpy(CV + b, &cv, sizeof cv);
+    }
+}
+
 // ---- work
 static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const uint16_t *buf, const float *tt, ardsp_smp_t *restrict out) {
     static const ardsp_smp_t none = {0, 0, 0, 0, 0, 0, 0};
@@ -270,7 +391,7 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
     // 1/4 LSB, the IQ correction in Q15 (kept: without it the synthetic PAL 10 dB saturation 0.74 against 0.84), the
     // products in int32, their angle as dtl4's ang_s (atan2 from (|X| - |Y|) / (|X| + |Y|)); flat passes over chunks
     // of DMAW_AC that the compiler vectorises, the same arithmetic NEON and ARDSP_SCALAR.
-    float *restrict f = sc->f, *restrict a2 = sc0->a2; uint8_t *restrict kk = sc->k; int16_t *restrict an = sc->an;
+    float *restrict a2 = sc0->a2; uint8_t *restrict kk = sc->k; int16_t *restrict an = sc->an;
     int NU;
     {
         const int32_t dI4 = (int32_t)lrintf(4.0f * pl->dI), dQ4 = (int32_t)lrintf(4.0f * pl->dQ), QA = (int32_t)lrintf(pl->qa * 32768.0f), QB = (int32_t)lrintf(pl->qb * 32768.0f);
@@ -304,19 +425,22 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
         const float rate = 400.0f / pl->T;
         dma_valid(sc0, n, pl->a2rec, (int)lrintf(0.69f * rate), (int)lrintf(1.84f * rate), (int)lrintf(0.92f * rate));
     }
-    // ---- 2. step frequencies on their own alias inside the window: P frac(th - (wtop / P - 1)) + wtop - P with
-    // P = 22.4 / k MHz, the fraction in 1/65536 turn (the timeline's unit of angle): no floor, the wrap of 16 bits
-    uint8_t *restrict stv = sc->stv; const uint8_t *restrict v = sc0->v;
-    const float wtop = pl->wtop;
+    // ---- 2. step values on their own alias inside the window [wtop - P, wtop) (P = 22.4 / k MHz), in int16 units
+    // about the window's centre cw = wtop - 11.2 MHz (U = 22.4 / 32768 MHz, 684 Hz): with u = an - (wtop / P - 1) in
+    // 1/65536 turn (the wrap of 16 bits: no floor), k = 1: (u - 32768) / 2, k = 2: u / 4, k = 3: u / 6 + 5461.33 (as
+    // (u 21846) >> 17 + 5461). (Half the angle's resolution, so that a click repair has a whole window of room either
+    // side: with 22.4 / 65536 the k = 1 window filled int16, and the repairs held at its ends cost 2 % more luma noise
+    // at 4 - 6 dB C/N.)
+    int16_t *restrict f = sc->f; uint8_t *restrict stv = sc->stv; const uint8_t *restrict v = sc0->v;
+    const float wtop = pl->wtop, cw = wtop - 11.2f, U = 22.4f / 32768.0f;
     stv[0] = 0; int n3 = 0;
     {
-        float Pk[4], Bk[4]; int32_t Wk[4];
-        for (int k = 0; k < 4; k++) { const float P = k ? 22.4f / (float)k : 1.0f; Pk[k] = P * (1.0f / 65536); Bk[k] = wtop - P; Wk[k] = (int32_t)lrintf((wtop / P - 1.0f) * 65536.0f); }
-        const float P1 = Pk[1], P2 = Pk[2], P3 = Pk[3], B1 = Bk[1], B2 = Bk[2], B3 = Bk[3]; const int32_t W1 = Wk[1], W2 = Wk[2], W3 = Wk[3];
+        int32_t Wk[4] = {0, 0, 0, 0};
+        for (int k = 1; k < 4; k++) { const float P = 22.4f / (float)k; Wk[k] = (int32_t)lrintf((wtop / P - 1.0f) * 65536.0f); }
+        const int32_t W1 = Wk[1], W2 = Wk[2], W3 = Wk[3];
         for (int i = 1; i < n; i++) {                                  // (selects, no table: vectorised)
-            const int32_t k = kk[i], Wi = k == 1 ? W1 : k == 2 ? W2 : W3;
-            const float P = k == 1 ? P1 : k == 2 ? P2 : P3, Bi = k == 1 ? B1 : k == 2 ? B2 : B3;
-            f[i] = P * (float)(uint16_t)(an[i] - Wi) + Bi;
+            const int32_t k = kk[i]; const uint32_t u = (uint16_t)(an[i] - (k == 1 ? W1 : k == 2 ? W2 : W3));
+            f[i] = (int16_t)(k == 1 ? ((int32_t)u - 32768) >> 1 : k == 2 ? (int32_t)(u >> 2) : (int32_t)((u * 21846u) >> 17) + 5461);
             stv[i] = (uint8_t)(v[i] & v[i - 1] & ((uint32_t)(k - 1) < 3u));
         }
         // (the valid steps of three, for the click pass: eight at a time, a word looked into only where a byte may be one)
@@ -329,27 +453,29 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
         for (; i < n; i++) { sc->k3[n3] = (int16_t)i; n3 += stv[i] & (kk[i] == 3); }
     }
     DPROF(3, "w4 freq");
-    // ---- click repair (v3's median rule, ARDSP_CR=3) at low C/N; the k = 3 steps always
+    // ---- click repair (v3's median rule, ARDSP_CR=3) at low C/N; the k = 3 steps always. In the units above (the alias
+    // P = 32768 / k units); a value moved out of int16 (never, in practice) is held at its end.
     {
         const int all = pl->lowcn && pl->cr >= 3; const float big = v3_cr_big, near = v3_cr_near;
         for (int qi = 0; qi < (all ? n - 1 : n3); qi++) {           // (all steps at low C/N, else the list of threes)
             const int q = all ? qi + 1 : sc->k3[qi];
             if (!stv[q]) continue;
             float vb[4]; int nv = 0;
-            for (int d = -2; d <= 2; d++) { const int j = q + d; if (d && j >= 1 && j < n && stv[j]) vb[nv++] = f[j]; }
+            for (int d = -2; d <= 2; d++) { const int j = q + d; if (d && j >= 1 && j < n && stv[j]) vb[nv++] = (float)f[j]; }
             if (nv < 2) { if (kk[q] == 3) stv[q] = 0; continue; }
             for (int a_ = 1; a_ < nv; a_++) { const float t = vb[a_]; int b_ = a_ - 1; while (b_ >= 0 && vb[b_] > t) { vb[b_ + 1] = vb[b_]; b_--; } vb[b_ + 1] = t; }
             const float pr = nv & 1 ? vb[nv >> 1] : 0.5f * (vb[(nv >> 1) - 1] + vb[nv >> 1]);
-            const float P = 22.4f / (float)kk[q], x = f[q], dv_ = x - pr;
+            const float P = 32768.0f / (float)kk[q], x = (float)f[q], dv_ = x - pr;
             if (kk[q] != 3 && fabsf(dv_) <= big * P) continue;
             const float alt = x - P * floorf(dv_ / P + 0.5f);
-            if (kk[q] == 3 || fabsf(alt - pr) < near * P) f[q] = alt;
+            if (kk[q] == 3 || fabsf(alt - pr) < near * P) { const int32_t a_ = (int32_t)lrintf(alt); f[q] = (int16_t)(a_ < -32768 ? -32768 : a_ > 32767 ? 32767 : a_); }
         }
     }
     DPROF(4, "w4 click");
     // ---- 3. the uniform 22.4 MS/s frequency (native sample j: the mean over (j - 1, j]); rl[j]: read samples in a
-    // row up to j (0: not read, filled in or nothing); the stretches not read between two read ones listed (gs, ge)
-    float *restrict g = sc->g; uint16_t *restrict rl = sc->rl;
+    // row up to j (0: not read, filled in or nothing); the stretches not read between two read ones listed (gs, ge).
+    // A step writes four of each (one 8-byte store each), k of them kept: the next step or the tail writes from a + k.
+    int16_t *restrict g = sc->g + 16; uint16_t *restrict rl = sc->rl;
     {
         const int curv = dmaw_curv(); int a = 1, last = 1, ng = 0, run = 0;   // (a: first native sample of the step; last: end of the samples written)
         g[0] = 0; rl[0] = 0;
@@ -363,18 +489,19 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             }
             if (k == 2 && curv && stv[i - 1] && i + 1 < n && stv[i + 1]) {
                 // (the frequency as a straight line through the steps around: slope from the neighbours' centres)
-                const float sl = (f[i + 1] - f[i - 1]) / (0.5f * (float)(kk[i] + kk[i + 1]) + 0.5f * (float)(kk[i - 1] + kk[i]));
-                g[a] = f[i] - 0.5f * sl; g[a + 1] = f[i] + 0.5f * sl;
-            } else { g[a] = f[i]; g[a + 1] = f[i]; g[a + 2] = f[i]; }   // (three always, k of them kept: the next step or the tail writes from a + k)
-            rl[a] = (uint16_t)(run + 1); rl[a + 1] = (uint16_t)(run + 2); rl[a + 2] = (uint16_t)(run + 3);
+                const float sl = (float)(f[i + 1] - f[i - 1]) / (0.5f * (float)(kk[i] + kk[i + 1]) + 0.5f * (float)(kk[i - 1] + kk[i]));
+                const int32_t g0 = (int32_t)lrintf((float)f[i] - 0.5f * sl), g1 = (int32_t)lrintf((float)f[i] + 0.5f * sl);
+                g[a] = (int16_t)(g0 < -32768 ? -32768 : g0 > 32767 ? 32767 : g0); g[a + 1] = (int16_t)(g1 < -32768 ? -32768 : g1 > 32767 ? 32767 : g1);
+            } else { const uint64_t f4 = (uint64_t)(uint16_t)f[i] * 0x0001000100010001ull; memcpy(g + a, &f4, 8); }
+            const uint64_t r4 = (uint64_t)run * 0x0001000100010001ull + 0x0004000300020001ull; memcpy(rl + a, &r4, 8);
             run += k; if (run > 60000) run = 60000;
             a += k; last = a;
         }
         for (int j = last; j < NU + 64; j++) { g[j] = 0; rl[j] = 0; }
         // (short stretches without a valid step: a straight line between the values either side, rl stays 0)
         for (int q = 0; q < ng; q++) {
-            const int j = sc->gs[q], e = sc->ge[q]; const float ga = g[j - 1], gb = g[e], st = (gb - ga) / (float)(e - j + 1);
-            for (int t = j; t < e; t++) g[t] = ga + st * (float)(t - j + 1);
+            const int j = sc->gs[q], e = sc->ge[q]; const int32_t ga = g[j - 1], d = g[e] - ga, L = e - j + 1;
+            for (int t = j; t < e; t++) g[t] = (int16_t)(ga + d * (t - j + 1) / L);
         }
     }
     DPROF(5, "w4 native");
@@ -382,88 +509,61 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
     // samples), in chunks of DMAW_CH native samples (their working arrays on the stack, in L1). Per chunk, natives
     // [b - DMAW_MG, e + DMAW_MG): the tracking value (357 ns box: 0.5, 1 x 7, 0.5 native samples; valid where all nine
     // are read), the chroma band ([1 2 1] / 4 on native less its box), its products with the subcarrier and their
-    // running sums (four natives at a time; the four sums of a native in one vector). Then each grid sample in [b, e):
-    // luma (polyphase FIR), the tracking value, chroma (the products summed over 2 DMAW_CB + 1 natives, the coherence
-    // gate).
+    // running sums by blocks of four natives (dmaw_boxpass, dmaw_chromapass). Then each grid sample in [b, e): luma
+    // (polyphase FIR, Q14), the tracking value (lerp in 1/32 unit), chroma (the products summed over six blocks, the
+    // coherence gate).
     // (chroma: FM noise grows with f^2, and up to 11.2 MHz it filled the coherence gate's energy, which then closed on
     // the burst first under noise (colour 1.2 - 1.3 x too strong at 8 - 12 dB after the burst's gain control): hence the
-    // [1 2 1]. Compensated: the native box's sinc and the [1 2 1]'s cos^2 at the subcarrier.)
+    // [1 2 1]. Compensated: the native box's sinc and the [1 2 1]'s cos^2 at the subcarrier, as one factor on cu / cv
+    // with the units.)
     const dmaw_fir_t *F = (const dmaw_fir_t *)pl->w4fir;
     const int Mo = M - pl->m_pre, chroma = pl->chroma;
     const int64_t R32 = llrint((double)pl->fstep / Tn * 4294967296.0), X32 = llrint(((double)pl->tr0 - (double)tt[0]) / Tn * 4294967296.0);
     const double fsc = pl->fsc, kf = fsc * (double)Tn / 400.0;         // (subcarrier turns a native sample)
     const double ph0 = fmod(((double)pl->t0 + (double)tt[0]) * (fsc / 400.0), 1.0);   // (at native sample 0: buf[0]'s time)
     const float gcomp = (float)(1.0 / (sin(M_PI * kf) / (M_PI * kf)) / (cos(M_PI * kf) * cos(M_PI * kf)));
-    const dma_v4 q4 = dma_bc4(0.25f), h4 = dma_bc4(0.5f), rr = dma_bc4((float)cos(8 * M_PI * kf)), ri = dma_bc4((float)sin(8 * M_PI * kf));
-    enum { CH = DMAW_CH, MG = DMAW_MG, LN = DMAW_CH + 2 * DMAW_MG + 8 };
-    float vt[LN], hr[LN + 8], okb[LN + 8]; dma_v4 BR[LN / 4 + 2], BI[LN / 4 + 2], BE[LN / 4 + 2], BW[LN / 4 + 2];
-    double ps = 0; unsigned pc = 0; int m = 0, mc = -2; float cu_ = 0, cv_ = 0;
-    static int hold = -1; if (hold < 0) hold = getenv("ARDSP_DMAW_CH2") ? atoi(getenv("ARDSP_DMAW_CH2")) : 1;
-#define DMAW_POS(m_, i0_, p_) { const int64_t X_ = X32 + (int64_t)(m_) * R32; i0_ = (int)(X_ >> 32); p_ = (int)((((uint64_t)X_ & 0xffffffffu) + (1u << 26)) >> 27); if (p_ == DMAW_NP) { p_ = 0; i0_++; } }
+    // (units: luma a Q14 sum of g; the tracking value 32 vt + p (vt' - vt), less the half unit; chroma: y in 2 U, R and
+    // I in y x 32000 / 32768, E in y^2 / 16, so the gate's ratio (R^2 + I^2) / (W E) takes 16 (32000 / 32768)^2)
+    const float kvv = U / 16384.0f, kvt = U / 32.0f, aq = 32000.0f / 32768.0f, KG = 16.0f * aq * aq, Kc = 2.0f * U * gcomp / aq;
+    double cl[8], sl[8]; for (int l = 0; l < 8; l++) { cl[l] = cos(2 * M_PI * kf * l); sl[l] = sin(2 * M_PI * kf * l); }
+    const int16_t rr = (int16_t)lrint(32767.0 * cos(16 * M_PI * kf)), ri = (int16_t)lrint(-32767.0 * sin(16 * M_PI * kf));
+    enum { CH = DMAW_CH, MG = DMAW_MG, LN = DMAW_CH + 2 * DMAW_MG + 16 };
+    int16_t vt16[LN] __attribute__((aligned(16))), hr16[LN + 16] __attribute__((aligned(16))), ok16[LN + 16] __attribute__((aligned(16)));
+    dmaw_q4 BP[LN / 4 + 12]; float CU[LN / 4 + 8] __attribute__((aligned(16))), CV[LN / 4 + 8] __attribute__((aligned(16)));
+    for (int t = 0; t < 8; t++) hr16[t] = ok16[t] = 0;                // (native lo - 1: none; the [1 2 1] at lo reads it)
+    double ps = 0; unsigned pc = 0; int m = 0; int64_t Xm = X32;
     for (int b = DMAW_L + 4; b < NU && m < Mo; b += CH) {
         const int e = b + CH < NU ? b + CH : NU, lo = b - MG;
-        { int i0, p; DMAW_POS(m, i0, p); (void)p; if (i0 >= e) continue; }   // (no grid sample in this chunk: next)
-        // (local index t: native lo + t; hr and okb (read: 1, else 0) four further, room for the [1 2 1]'s t - 1.
-        // Four natives at a time; the first chunk from native 4 on (the box reaches 4 back).)
-        const int nl = (e + MG - lo + 3) & ~3, ts = lo >= 4 ? 0 : 4;
-        for (int t = 0; t < ts + 4; t++) { vt[t] = 0; hr[t] = 0; okb[t] = 0; }
-        {
-            const dma_v4 c8 = dma_bc4(0.125f), gc = dma_bc4(gcomp);
-            for (int t = ts; t < nl + 4; t += 4) {
-                const float *G = g + lo + t;
-                const dma_v4 s7 = ((dma_ld4(G - 3) + dma_ld4(G - 2)) + (dma_ld4(G - 1) + dma_ld4(G))) + ((dma_ld4(G + 1) + dma_ld4(G + 2)) + dma_ld4(G + 3));
-                const dma_v4 v_ = (s7 + h4 * (dma_ld4(G - 4) + dma_ld4(G + 4))) * c8;
-                // (read: nine in a row up to native + 4, the tracking box around it all read)
-                dma_u4 r4; memcpy(&r4, rl + lo + t + 4, sizeof r4);
-                const dma_v4 ok = __builtin_convertvector(__builtin_convertvector(r4, dma_v4i) >= 9, dma_v4) * dma_bc4(-1.0f);
-                dma_st4(vt + t, v_); dma_st4(okb + t + 4, ok); dma_st4(hr + t + 4, (dma_ld4(G) - v_) * gc * ok);
-            }
-        }
+        if ((int)((Xm + (1 << 26)) >> 32) >= e) continue;             // (no grid sample in this chunk: next)
+        // (local index t: native lo + t; hr16 and ok16 eight further, room for the [1 2 1]'s t - 1)
+        const int nl = (e + MG - lo + 7) & ~7;
+        dmaw_boxpass(g + lo, rl + lo, nl + 8, vt16, hr16 + 8, ok16 + 8);
         if (chroma) {
-            dma_v4 zr, zi;
-            for (int l = 0; l < 4; l++) { const double w = 2 * M_PI * (ph0 + kf * (double)(lo + l)); zr[l] = (float)cos(w); zi[l] = (float)sin(w); }
-            BR[0] = BI[0] = BE[0] = BW[0] = dma_bc4(0.0f);
-            for (int t = 0; t < nl; t += 4) {
-                const dma_v4 ok = dma_ld4(okb + t + 3) * dma_ld4(okb + t + 4) * dma_ld4(okb + t + 5);   // ([1 2 1] on three read ones)
-                const dma_v4 y = (q4 * (dma_ld4(hr + t + 3) + dma_ld4(hr + t + 5)) + h4 * dma_ld4(hr + t + 4)) * ok;
-                // (running sums by blocks of four natives, lane by lane: the box is quantised to blocks)
-                const int bb = t >> 2;
-                BR[bb + 1] = BR[bb] + y * zr; BI[bb + 1] = BI[bb] - y * zi; BE[bb + 1] = BE[bb] + y * y; BW[bb + 1] = BW[bb] + ok;
-                const dma_v4 t_ = zr * rr - zi * ri; zi = zr * ri + zi * rr; zr = t_;
-            }
+            int16_t zr[8], zi[8];
+            const double w0 = 2 * M_PI * fmod(ph0 + kf * (double)lo, 1.0), cb = cos(w0), sb = sin(w0);
+            for (int l = 0; l < 8; l++) { zr[l] = (int16_t)lrint(32000.0 * (cb * cl[l] - sb * sl[l])); zi[l] = (int16_t)lrint(-32000.0 * (sb * cl[l] + cb * sl[l])); }
+            dmaw_chromapass(hr16 + 8, ok16 + 8, nl, zr, zi, rr, ri, BP);
+            for (int q = nl / 4 + 1; q < nl / 4 + 10; q++) BP[q] = BP[nl / 4];   // (the windows past the end: read, not used)
+            dmaw_gate(BP, nl / 4 - 5, KG, Kc, CU, CV);
         }
-        for (; m < Mo; m++) {
+        for (; m < Mo; m++, Xm += R32) {
             ardsp_smp_t *o = &out[pl->m_pre + m];
-            int i0, p; DMAW_POS(m, i0, p);
+            const int64_t Xr = Xm + (1 << 26); const int i0 = (int)(Xr >> 32), p = (int)((Xr >> 27) & (DMAW_NP - 1));
             if (i0 >= e) break;
             // (data at the point: the box's nine samples read around both natives either side; near a fill: one not
             // read within the luma's reach)
             if (i0 < DMAW_L + 4 || i0 + DMAW_L + 4 >= NU || rl[i0 + 5] < 10) { *o = none; o->ps = (float)ps; o->pc = (uint16_t)pc; continue; }
             const int nearfill = rl[i0 + DMAW_L] < 2 * DMAW_L;
-            // (luma: 24 taps as six 4-float vectors; gcc's generic vectors, the same code NEON and ARDSP_SCALAR)
-            const float *h = F->h[p], *gg = g + i0 - DMAW_L + 1;
-            dma_v4 acc = dma_ld4(h) * dma_ld4(gg);
-            for (int j = 4; j < 2 * DMAW_L; j += 4) acc += dma_ld4(h + j) * dma_ld4(gg + j);
-            o->vv = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+            o->vv = cw + kvv * (float)dmaw_luma(F->hq[p], g + i0 - DMAW_L + 1);
             const int ti = i0 - lo;
-            o->vt = vt[ti] + (float)p * (1.0f / DMAW_NP) * (vt[ti + 1] - vt[ti]);
-            if (chroma && hold && (m & 1) && m == mc + 1) { o->cu = cu_; o->cv = cv_; }   // (every other grid sample's chroma held: the 1 us box makes it smooth; ARDSP_DMAW_CH2=0 computes each: quality the same, colour noise +-0.2, hue +-0.2 deg)
-            else if (chroma) {
-                // (the box: the six blocks (24 natives, 1.07 us) whose centre is nearest the point, within 1.5 natives)
-                const int bs = (ti + (p >= DMAW_NP / 2) - 10) >> 2;
-                const dma_v4 dr = BR[bs + 6] - BR[bs], di = BI[bs + 6] - BI[bs], de = BE[bs + 6] - BE[bs], dw = BW[bs + 6] - BW[bs];
-                const float sr_ = (dr[0] + dr[1]) + (dr[2] + dr[3]), si_ = (di[0] + di[1]) + (di[2] + di[3]), en = (de[0] + de[1]) + (de[2] + de[3]), w = (dw[0] + dw[1]) + (dw[2] + dw[3]);
-                const int enough = w >= 12; const float D = w * en + 1e-9f, r1 = 1.0f / (D * (enough ? w : 1.0f));
-                float gate = ((sr_ * sr_ + si_ * si_) * (w * r1) - 0.2f) * 6.67f;
-                gate = gate < 0 ? 0 : gate > 1 ? 1 : gate;
-                const float s_ = enough ? gate * (D * r1) : 0;
-                o->cu = cu_ = sr_ * s_; o->cv = cv_ = si_ * s_; mc = m;
-            } else o->cu = o->cv = 0;
+            o->vt = cw + kvt * (float)(32 * vt16[ti] - 16 + p * (vt16[ti + 1] - vt16[ti]));
+            // (chroma: the window of six blocks (24 natives, 1.07 us) whose centre is nearest the point, within 1.5 natives;
+            // each grid sample its own (no longer every other held, ARDSP_DMAW_CH2: the table per window costs less))
+            if (chroma) { const int bs = (ti + (p >= DMAW_NP / 2) - 10) >> 2; o->cu = CU[bs]; o->cv = CV[bs]; } else o->cu = o->cv = 0;
             ps += o->vt; pc++;
             o->ps = (float)ps; o->pc = (uint16_t)pc; o->ok = (uint16_t)(nearfill ? 3 : 1);
         }
     }
-#undef DMAW_POS
     for (; m < Mo; m++) { ardsp_smp_t *o = &out[pl->m_pre + m]; *o = none; o->ps = (float)ps; o->pc = (uint16_t)pc; }
     DPROF(9, "w4 output");
     return M;
