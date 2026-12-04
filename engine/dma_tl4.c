@@ -841,12 +841,15 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
 #define SPENT(p_) (t->bhard && gw && u0g == 34 && busy_cnt(p_, wid) >= bud)
 #define P48(p_) (gw && busy_cnt(p_, wid) < bud ? t->bpr : 13 * QC / 2)   // (the price of 48 where 34 is the usual)
         const int nfloor = neg_sum(t, J, la + 1);        // no path costs less than this over reads J .. J + la
-        if (nh == 1 && !noisy && !all && !(gw && busy_cnt(&t->h[0], wid) < bud)) {          // one hypothesis left and the usual spacing fits: no search
+        // one hypothesis left and the usual spacing fits: no search. In a quiet stamp spacing (qz) also in noise and
+        // whether it fits or not: the search would try the usual spacing and the 28-read group only (nothing else is
+        // tried there), and with one hypothesis that is this, cost for cost (the costs are relative), so the same result
+        if (nh == 1 && (!noisy || qz) && !all && !(gw && busy_cnt(&t->h[0], wid) < bud)) {
             hyp_t *p = &t->h[0]; const int cnt = p->L - 1, u0 = busy_u0(p, u0g, BUSY(p));
             int64_t nl = p->nat; int pl = p->ph; ADV(nl, pl, (uint32_t)(S24 * cnt));
             const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)u0; const int phn = (int)(qn % T);
-            const int e0 = ev_cost(t, J, (int)(qn / T)), look = mask_sum(t, J, la, phn);
-            if (e0 + look - nfloor <= t->fit) {
+            const int e0 = ev_cost(t, J, (int)(qn / T));
+            if (qz || e0 + mask_sum(t, J, la, phn) - nfloor <= t->fit) {
                 int64_t n2a = p->nat; int pa = p->ph; ADV(n2a, pa, (uint32_t)(S24 * (cnt - 2)));
                 const uint32_t qr = (uint32_t)pa + 7u * (uint32_t)u0;
                 const int pb = pa + 43 >= T ? pa + 43 - T : pa + 43, p2 = (int)(qr % T), p3 = p2 + 43 >= T ? p2 + 43 - T : p2 + 43;
