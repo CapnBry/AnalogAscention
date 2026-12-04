@@ -569,6 +569,26 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
         const int curv = dmaw_curv(); int a = 1, last = 1, ng = 0, run = 0;   // (a: first native sample of the step; last: end of the samples written)
         g[0] = 0; rl[0] = 0;
         for (int i = 1; i < n; i++) {
+            // (four steps at once where all four are valid and follow on: the same stores in the same order, the four
+            // positions and run counts from one load of the k's, so the in-order core need not wait a step on the last)
+            if (!curv && last == a && i + 4 <= n) {
+                uint32_t s4; __builtin_memcpy(&s4, stv + i, 4);
+                if (!((s4 - 0x01010101u) & ~s4 & 0x80808080u)) {        // (no zero byte)
+                    const int k0 = kk[i], k1 = kk[i + 1], k2 = kk[i + 2], k3 = kk[i + 3];
+                    const int a1 = a + k0, a2 = a1 + k1, a3 = a2 + k2;
+                    int r1 = run + k0; r1 = r1 > 60000 ? 60000 : r1; int r2 = r1 + k1; r2 = r2 > 60000 ? 60000 : r2; int r3 = r2 + k2; r3 = r3 > 60000 ? 60000 : r3;
+                    const uint64_t one = 0x0001000100010001ull, ramp = 0x0004000300020001ull;
+                    const uint64_t f0 = (uint64_t)(uint16_t)f[i] * one, f1 = (uint64_t)(uint16_t)f[i + 1] * one, f2 = (uint64_t)(uint16_t)f[i + 2] * one, f3 = (uint64_t)(uint16_t)f[i + 3] * one;
+                    const uint64_t q0 = (uint64_t)run * one + ramp, q1 = (uint64_t)r1 * one + ramp, q2 = (uint64_t)r2 * one + ramp, q3 = (uint64_t)r3 * one + ramp;
+                    __builtin_memcpy(g + a, &f0, 8); __builtin_memcpy(rl + a, &q0, 8);
+                    __builtin_memcpy(g + a1, &f1, 8); __builtin_memcpy(rl + a1, &q1, 8);
+                    __builtin_memcpy(g + a2, &f2, 8); __builtin_memcpy(rl + a2, &q2, 8);
+                    __builtin_memcpy(g + a3, &f3, 8); __builtin_memcpy(rl + a3, &q3, 8);
+                    run = r3 + k3; if (run > 60000) run = 60000;
+                    a = a3 + k3; last = a; i += 3;
+                    continue;
+                }
+            }
             const int k = kk[i];
             if (__builtin_expect(!stv[i], 0)) { a += k; continue; }
             if (__builtin_expect(last < a, 0)) {                                             // (not read: marked; listed if after a read one)
@@ -666,7 +686,9 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             if (m + 4 <= Mo && kq32) {
                 const int64_t Y0 = Xm + (1 << 26), Y1 = Y0 + R32, Y2 = Y1 + R32, Y3 = Y2 + R32;
                 const int j0 = (int)(Y0 >> 32), j1 = (int)(Y1 >> 32), j2 = (int)(Y2 >> 32), j3 = (int)(Y3 >> 32);
-                if (j3 < e && j0 >= DMAW_L + 4 && j3 + DMAW_L + 4 < NU && rl[j0 + 5] >= 10 && rl[j1 + 5] >= 10 && rl[j2 + 5] >= 10 && rl[j3 + 5] >= 10) {
+                // (rl counts up by one a native within a read stretch and is 0 outside: all four >= 10 is the last one >= 10 plus
+                // the span, as no stretch can restart and reach 10 within the four)
+                if (j3 < e && j0 >= DMAW_L + 4 && j3 + DMAW_L + 4 < NU && rl[j3 + 5] >= 10 + j3 - j0) {
                     const int p0 = (int)((Y0 >> 27) & (DMAW_NP - 1)), p1 = (int)((Y1 >> 27) & (DMAW_NP - 1)), p2 = (int)((Y2 >> 27) & (DMAW_NP - 1)), p3 = (int)((Y3 >> 27) & (DMAW_NP - 1));
                     const int32x4_t s0 = dmaw_luma4(F->hq[p0], g + j0 - DMAW_L + 1), s1 = dmaw_luma4(F->hq[p1], g + j1 - DMAW_L + 1);
                     const int32x4_t s2 = dmaw_luma4(F->hq[p2], g + j2 - DMAW_L + 1), s3 = dmaw_luma4(F->hq[p3], g + j3 - DMAW_L + 1);
