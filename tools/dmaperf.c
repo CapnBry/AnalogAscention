@@ -5,7 +5,7 @@
 // would: the plan, the work, the tracker (ardsp_push_block), each timed; with -DARDSP_DMA_PROF also the work's own
 // passes. Prints microseconds per frame (a frame is 4032 reads = 250 us of signal) and a checksum of the grid samples,
 // so that two builds (NEON / -DARDSP_SCALAR, before / after) can be compared bit for bit.
-//   dmaperf REC.bin [repeat] [max_frames]
+//   dmaperf REC.bin [repeat] [max_frames]      (env DMAPERF_FS: grid rate, 8.4e6; ARDSP_DMAW=1: wide on the timeline, dma_wide.inc)
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
     double t_plan = 0, t_work = 0, t_trk = 0, sig_us = 0; uint64_t nfr = 0, reads = 0, kept = 0, grid = 0, wide = 0;
     uint32_t ck = 2166136261u;
     for (int r = 0; r < rep; r++) {
-        ardsp_t *d = ardsp_new(8.4e6, on_field, NULL, NULL);
+        ardsp_t *d = ardsp_new(getenv("DMAPERF_FS") ? atof(getenv("DMAPERF_FS")) : 8.4e6, on_field, NULL, NULL);   // (DMAPERF_FS: the grid rate; DMA wide on the timeline: 11.2e6)
         static ardsp_tbd_t tbd; memset(&tbd, 0, sizeof tbd);
         int nf = 0;
         for (long off = 0; off + 16 <= sz && nf < maxf; ) {

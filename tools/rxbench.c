@@ -392,6 +392,75 @@ static double trk_at(double t, int back) {
     if (back > 3) return t <= trk_tc[0] ? trk_tf[0] : trk_tf[trk_n - 1];
     return NAN;
 }
+// RXB_PAT=ntsc|pal: instead of the recording's picture, a test pattern made here (the recording still gives the CPU
+// path's read times): a composite signal by the standard (NTSC 525 / 59.94, setup 7.5 IRE; PAL 625 / 50), sync and
+// the vertical interval's pulses, burst, and on the active lines from the top: 75 % colour bars, a multiburst (packets
+// of 0.5, 1, 2, 3, 4.2, 5 MHz, +-20 IRE around 50), eight black / white bars with sharp edges (rise 100 ns), a flat grey.
+// FM: sync tip at RXB_PAT_TIP MHz (0.65, the standard wide LO), 1.9 MHz per 40 IRE (RXB_PAT_DEV), lower frequency
+// for white (vt = LO - f, as the demodulator has it). The receiver's off times are left out.
+static int pat_mode;                                              // 0 off, 1 NTSC, 2 PAL
+static double pat_tip = 0.65, pat_dev = 1.9;
+static inline double pat_edge(double x, double rise) {           // 0 .. 1 over a raised cosine of width rise, centred on 0
+    if (x <= -0.5 * rise) return 0;
+    if (x >= 0.5 * rise) return 1;
+    return 0.5 - 0.5 * cos(M_PI * (x / rise + 0.5));
+}
+static inline double pat_box(double x, double a, double b, double rise) { return pat_edge(x - a, rise) - pat_edge(x - b, rise); }
+static double pat_at(double tc) {                                  // tc: radio cycles (400 MHz)
+    const int pal = pat_mode == 2;
+    const double us = tc / 400.0, H = pal ? 64.0 : 1e3 / 15.734264, fsc = pal ? 4.43361875 : 3.579545454;
+    const int NH = pal ? 1250 : 1050;
+    const double tau = fmod(us, NH * H / 2), hh = H / 2;
+    const int hl = (int)(tau / hh); const double x = tau - hl * hh;   // half-line, time into it
+    double lev;                                                       // in units: sync tip -40, blanking 0, NTSC white 100 (PAL 700 mV = 93.3)
+    const double rs = 0.14;                                           // (sync edges: 140 ns)
+    int eq, br;
+    if (!pal) { eq = (hl < 6) || (hl >= 12 && hl < 18) || (hl >= 525 && hl < 531) || (hl >= 537 && hl < 543); br = (hl >= 6 && hl < 12) || (hl >= 531 && hl < 537); }
+    else { eq = (hl >= 1245) || (hl >= 5 && hl < 10) || (hl >= 620 && hl < 625) || (hl >= 630 && hl < 635); br = (hl < 5) || (hl >= 625 && hl < 630); }
+    const double sw = pal ? 4.7 : 4.7, ew = pal ? 2.35 : 2.3, bw = hh - (pal ? 4.7 : 4.7);
+    if (eq) return pat_tip - (1 - pat_box(x, 0.5, 0.5 + ew, rs)) * pat_dev;
+    if (br) return pat_tip - (1 - pat_box(x, 0.5, 0.5 + bw, rs)) * pat_dev;
+    // a line (starts at an even half-line) or its second half
+    const double lt = (hl & 1) ? x + hh : x;                          // time from the line's start (its sync leading edge at 0.5 us)
+    const int line = (hl - (hl & 1)) / 2;                             // line of the frame, 0-based
+    const double ts = lt - 0.5;                                       // from the sync's leading edge
+    lev = -40.0 * pat_box(ts, 0, sw, rs);
+    // burst
+    const double b0 = pal ? 5.6 : 5.3, bn = pal ? 10 : 9, bl = bn / fsc;
+    const double env = pat_box(ts, b0, b0 + bl, 0.3);
+    const double wt = 2 * M_PI * fsc * us;
+    const int vsw = pal ? ((line & 1) ? -1 : 1) : 1;                  // (PAL: V switch)
+    double ch = 0;
+    if (env > 0) ch += env * 20.0 * (pal ? -sin(wt) * cos(M_PI / 4) + vsw * cos(wt) * sin(M_PI / 4) : -sin(wt));
+    // active lines
+    const int fl = pal ? (line < 312 ? line : line - 312) : (line < 262 ? line : line - 262);   // (line in its field, roughly)
+    const int a0 = pal ? 23 : 21, a1 = pal ? 309 : 261;
+    const double x0 = pal ? 10.5 : 10.9, x1 = pal ? 62.5 : 62.0;
+    if (fl >= a0 && fl < a1) {
+        const double y = (double)(fl - a0) / (a1 - a0), aw = pat_box(ts, x0, x1, 0.2);
+        const double setup = pal ? 0 : 7.5, wh = pal ? 93.33 : 100.0, k_ = wh - setup;
+        double Y = 0, U = 0, V = 0, l = 0;
+        if (y < 0.33) {                                               // colour bars
+            static const double bars[7][3] = {{.75, .75, .75}, {.75, .75, 0}, {0, .75, .75}, {0, .75, 0}, {.75, 0, .75}, {.75, 0, 0}, {0, 0, .75}};
+            const double bwd = (x1 - x0) / 7; int k = (int)((ts - x0) / bwd); k = k < 0 ? 0 : k > 6 ? 6 : k;
+            double R = 0, G = 0, B = 0;
+            for (int q = 0; q < 7; q++) { const double w = pat_box(ts, x0 + q * bwd, x0 + (q + 1) * bwd, 0.15); R += w * bars[q][0]; G += w * bars[q][1]; B += w * bars[q][2]; }
+            (void)k;
+            Y = 0.299 * R + 0.587 * G + 0.114 * B; U = 0.492111 * (B - Y); V = 0.877283 * (R - Y);
+            l = setup + k_ * Y; ch += k_ * (U * sin(wt) + vsw * V * cos(wt)) * aw;
+        } else if (y < 0.55) {                                        // multiburst
+            static const double mf[6] = {0.5, 1.0, 2.0, 3.0, 4.2, 5.0};
+            const double pw = (x1 - x0 - 2.0) / 6; l = 50;
+            for (int q = 0; q < 6; q++) { const double a = x0 + 1.0 + q * pw + 0.4, b = a + pw - 0.8; const double e = pat_box(ts, a, b, 0.3); if (e > 0) l += e * 20.0 * sin(2 * M_PI * mf[q] * (ts - a)); }
+        } else if (y < 0.8) {                                         // black / white bars, sharp edges
+            const double bwd = (x1 - x0) / 8; l = 15;
+            for (int q = 1; q < 8; q += 2) l += 70.0 * pat_box(ts, x0 + q * bwd, x0 + (q + 1) * bwd, 0.1);
+        } else l = 50;
+        lev += aw * l;
+    }
+    lev += ch;
+    return pat_tip - (lev + 40.0) * pat_dev / 40.0;
+}
 static int cmpf(const void *x, const void *y) { const float a = *(const float *)x, b = *(const float *)y; return a < b ? -1 : a > b; }
 static double nat_gain;                                            // gain loop: to the recording's power
 static inline void nat_at(double t, int narrow, float *I, float *Q) {   // the tap's value at radio time t (cycles)
@@ -420,6 +489,7 @@ static void syn_native(double cn, int narrow, double dev) {
     }
     // the receiver's off times: runs of off reads (|z| < 8), from the read before to the read after
     nholes = 0; int hcap = 0;
+    if (getenv("RXB_PAT")) { pat_mode = !strcmp(getenv("RXB_PAT"), "pal") ? 2 : 1; if (getenv("RXB_PAT_TIP")) pat_tip = atof(getenv("RXB_PAT_TIP")); if (getenv("RXB_PAT_DEV")) pat_dev = atof(getenv("RXB_PAT_DEV")); }
     for (size_t i = 0; i < nrd; i++) {
         const int I = iq_i(rd[i].x), Q = iq_q(rd[i].x);
         if (I * I + Q * Q >= 64) continue;
@@ -428,6 +498,7 @@ static void syn_native(double cn, int narrow, double dev) {
         holes[nholes][0] = i ? rd[i - 1].t + 1 : rd[i].t; holes[nholes][1] = j + 1 < nrd ? rd[j + 1].t - 1 : rd[j].t; nholes++;
         i = j;
     }
+    if (pat_mode) nholes = 0;                                       // (the test pattern: no receiver off times)
     // native stream
     const int L = 20; double h[41]; lp_design(narrow ? 5.1 : 8.7, h, L);
     double hw[41], e2 = 0; lp_design(8.7, hw, L); for (int k = 0; k < 41; k++) e2 += hw[k] * hw[k];
@@ -467,7 +538,7 @@ static void syn_native(double cn, int narrow, double dev) {
     double ph = 0;
     for (size_t n = 0; n < nat_len; n++) {
         const double t = (double)(nat_n0 + (int64_t)n) * 125.0 / 7.0;
-        double f = trk_at(t, 3); if (isnan(f)) f = trk_at(t, 4);
+        double f = pat_mode ? pat_at(t) : trk_at(t, 3); if (isnan(f)) f = trk_at(t, 4);
         ph += 2 * M_PI * f / FS; if (ph > M_PI) ph -= 2 * M_PI; else if (ph < -M_PI) ph += 2 * M_PI;
         ri[n] = (float)(A * cos(ph) + sig * M_SQRT1_2 * grand()); rq[n] = (float)(A * sin(ph) + sig * M_SQRT1_2 * grand());
     }
@@ -536,6 +607,68 @@ static void syn_dma(int narrow, FILE *o) {
         fwrite("AADR", 1, 4, o); fwrite(&len, 4, 1, o); fwrite(&ns, 8, 1, o); fwrite(p, 1, len, o);
     }
     if (truth) fclose(truth);
+}
+// dma4: the radio's DMA at filter code 4 (22.4 MS/s native, +-8.85 MHz) as the radio lab measured it
+// (sessions/2026-12-04/dmaradio/FINDINGS.md, dma16 notes): blocks of RXB_DMA4_B (4094) reads; inside a block every 24
+// cycles, after reads 15, 30, 45, ... a longer spacing of 32 or 36 (alternately; 44 at RXB_DMA4_P44, 0.1, of them);
+// each read with a small bus wander (bounded random walk, RXB_DMA4_WALK cycles a read, 0.3); between two blocks the
+// reload gap (last read to first read) RXB_DMA4_GAP cycles (215) sd 33, with a tail of bus stalls (5 %: 300-500).
+// Each read holds the native sample of its time: floor(7 t / 125). AAD1 frames of 4032 reads (mode 29, code 4).
+// RXB_DMA4_ZN=1: the zero-copy image's schedule instead (coordinator, 2026-12-04): one block = one frame = 4032 reads,
+// 24 cycles a read, 34 after every 30 reads (first after read 32 of a block; 4 % 38, 1 % 42, 0.5 % 50), the block
+// change 96 cycles (55 %) or 104 - 114 (43 %) or up to 160 (2 %): holes of 5 - 6 native samples, rarely 7 - 9.
+// RXB_TRUTH=FILE: per read one byte, the native samples since the read before (0 for the first read; 255 at most):
+// the oracle timeline (frame_dma.inc ARDSP_DMAW_TRUTH).
+static void syn_dma4(FILE *o) {
+    const int B = getenv("RXB_DMA4_B") ? atoi(getenv("RXB_DMA4_B")) : 4094;
+    const double p44 = getenv("RXB_DMA4_P44") ? atof(getenv("RXB_DMA4_P44")) : 0.1, sw = getenv("RXB_DMA4_WALK") ? atof(getenv("RXB_DMA4_WALK")) : 0.3,
+                 gm = getenv("RXB_DMA4_GAP") ? atof(getenv("RXB_DMA4_GAP")) : 215.0;
+    const double t0 = (double)rd[0].t + 0.5, t1 = (double)rd[nrd - 1].t;
+    const int K = 4032; static uint8_t buf[46 + 2 * 4096];
+    double tb = t0, w = 0; uint32_t seq = 0; int64_t j = 0; int bi = 0, nh = 0;   // (bi: read in the block; nh: hiccups so far)
+    const int zn = getenv("RXB_DMA4_ZN") && atoi(getenv("RXB_DMA4_ZN"));
+    // (the read schedule from its own random sequence (RXB_DMA4_SEED, 1), not the noise's: the noisy stream and its clean
+    // reference are read at the same times, so that the score measures the noise and not two schedules)
+    const uint64_t rng_keep = rng_s; rng_s = 0x2545F4914F6CDD1Dull ^ (uint64_t)(getenv("RXB_DMA4_SEED") ? atol(getenv("RXB_DMA4_SEED")) : 1) * 0xD1B54A32D192ED03ull;
+    FILE *truth = getenv("RXB_TRUTH") ? fopen(getenv("RXB_TRUTH"), "wb") : NULL; int64_t tr_last = -1;
+    double t = t0;
+    while (t < t1) {
+        uint8_t *p = buf; memcpy(p, "AAD1", 4);
+        double tl = 0;
+        for (int i = 0; i < K; i++, j++) {
+            if (j > 0) {
+                if (zn) {
+                    if (bi == K) { const double u = urand(); tb = t + (u < 0.55 ? 96 : u < 0.98 ? 104 + 10 * urand() : 115 + 45 * urand()); bi = 0; w = 0; }
+                    else if (bi >= 32 && (bi - 32) % 30 == 0) { const double u = urand(); tb += u < 0.005 ? 50 : u < 0.015 ? 42 : u < 0.055 ? 38 : 34; }
+                    else tb += 24;
+                } else if (bi == B) {                                      // (a reload)
+                    double g = urand() < 0.05 ? 300 + 200 * urand() : gm + 33 * grand(); if (g < 150) g = 150;
+                    tb = t + g; bi = 0; nh = 0; w = 0;
+                } else if (bi >= 16 && (bi - 16) % 15 == 0) { tb += urand() < p44 ? 44 : (nh & 1) ? 36 : 32; nh++; }
+                else tb += 24;
+            }
+            w = w * (1.0 - 1.0 / 200.0) + sw * grand();
+            t = tb + w; tl = t; bi++;
+            float a, b; nat_at(t, 0, &a, &b);
+            const int64_t nn = (int64_t)floor(t * 7.0 / 125.0);
+            if (truth) { const int64_t k = tr_last < 0 ? 0 : nn - tr_last; fputc((int)(k > 255 ? 255 : k < 0 ? 0 : k), truth); }
+            tr_last = nn;
+            uint16_t y = in_hole(t) ? 0 : q8(a, b);
+            if (!y && !in_hole(t)) y = 1;
+            p[46 + 2 * i] = (uint8_t)y; p[47 + 2 * i] = (uint8_t)(y >> 8);
+        }
+        const uint32_t first = (uint32_t)(j - K), extra = (uint32_t)(urand() * 400), items = (uint32_t)j + extra;
+        const uint32_t mc = (uint32_t)(int64_t)(tl + extra * 24.7 + urand() * 64);
+        const uint32_t hv[5] = {seq++, (uint32_t)K, first, mc, items};
+        memcpy(p + 4, hv, 20);
+        p[24] = 29; p[25] = 0; p[26] = 0; p[27] = 0;
+        const uint32_t z4[3] = {0, 0, 4u << 8}; memcpy(p + 28, z4, 12);
+        memset(p + 40, 0, 6);
+        const uint32_t len = 46 + 2 * K; const uint64_t ns = (uint64_t)(tl / 0.4);
+        fwrite("AADR", 1, 4, o); fwrite(&len, 4, 1, o); fwrite(&ns, 8, 1, o); fwrite(p, 1, len, o);
+    }
+    if (truth) fclose(truth);
+    rng_s = rng_keep;
 }
 // DMA recordings (AADR records of AAD1 frames) for decode
 typedef struct { uint8_t *p; uint32_t len; } dfr_t;
@@ -620,7 +753,7 @@ static void on_field(void *u, const uint8_t *luma, int lines, int pal, double li
     }
 }
 // the engine's per-line log (ARDSP_HLOG), read back after every frame
-static FILE *hl_r; static char hl_path[256];
+static FILE *hl_r; static char hl_path[256]; static float *li_er; static size_t cli_er;   // (li_er: each line's sync edge error, grid samples)
 static void hlog_read(int solid) {
     char b[512];
     fflush(NULL);
@@ -628,6 +761,8 @@ static void hlog_read(int solid) {
         unsigned long long sl; int syn, fln; double ls, er, te, ll;
         if (sscanf(b, "%llu %d %lf %lf %lf %lf %d", &sl, &syn, &ls, &er, &te, &ll, &fln) != 7) continue;
         if (nli == cli) { cli = cli ? 2 * cli : 65536; li = realloc(li, cli * sizeof *li); }
+        if (nli == cli_er) { cli_er = cli_er ? 2 * cli_er : 65536; li_er = realloc(li_er, cli_er * sizeof *li_er); }
+        li_er[nli] = (float)er;
         lin_t *l = &li[nli++]; l->ls = ls; l->frm = cur_frm; l->fl = (int16_t)(fln < -30000 ? -30000 : fln > 30000 ? 30000 : fln); l->synced = (uint8_t)syn; l->solid = (uint8_t)solid;
     }
     clearerr(hl_r);
@@ -639,7 +774,7 @@ static dec_t decode(void) {
     setenv("ARDSP_BOOTCHK", "1", 0); setenv("ARDSP_BOOTCHK_MHZ", "0.5", 0);
     snprintf(hl_path, sizeof hl_path, "%s/rxbench.%d.hlog", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
     setenv("ARDSP_HLOG", hl_path, 1);
-    gd = ardsp_new(8.4e6, on_field, NULL, NULL);
+    gd = ardsp_new(getenv("RXB_FS") ? atof(getenv("RXB_FS")) : 8.4e6, on_field, NULL, NULL);   // (RXB_FS: the grid rate, for the DMA wide stage; 8.4e6 as the engine)
     hl_r = fopen(hl_path, "r"); if (!hl_r) { perror(hl_path); exit(1); }
     if (getenv("RX_STD")) ardsp_set_standard(gd, atoi(getenv("RX_STD")));
     if (getenv("RX_WEAK")) ardsp_set_weak_assist(gd, atoi(getenv("RX_WEAK")));
@@ -967,7 +1102,7 @@ static int event_main(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: rxbench ref REC.bin OUT.ref [dev] | run|cold REC.bin REF.ref cn seed [dev] | runf NOISY.bin REF.ref [cn seed] | syn REC.bin OUT.bin cpu|dma w|n cn seed [onset_ms] [dev] | dev REC.bin OUT.bin dev | noise REC.bin OUT.bin cn seed | shift REC.bin OUT.bin frame mhz\n");
+        fprintf(stderr, "usage: rxbench ref REC.bin OUT.ref [dev] | run|cold REC.bin REF.ref cn seed [dev] | runf NOISY.bin REF.ref [cn seed] | syn REC.bin OUT.bin cpu|dma|dma4 w|n cn seed [onset_ms] [dev] | dev REC.bin OUT.bin dev | noise REC.bin OUT.bin cn seed | shift REC.bin OUT.bin frame mhz\n");
         return 2;
     }
     const char *mode = argv[1];
@@ -976,7 +1111,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "syn")) {
         // syn REC.bin OUT.bin cpu|dma w|n cn seed [onset_ms] [dev]: the recording's picture through a sample path (above)
         if (argc < 8 || ndfr) { fprintf(stderr, "rxbench syn: REC.bin (AAR3) OUT.bin cpu|dma w|n cn seed [onset_ms] [dev]\n"); return 2; }
-        const int dma = !strcmp(argv[4], "dma"), nar = argv[5][0] == 'n';
+        const int dma = !strcmp(argv[4], "dma") || !strcmp(argv[4], "dma4"), dma4 = !strcmp(argv[4], "dma4"), nar = argv[5][0] == 'n' && !dma4;
         const double cn = atof(argv[6]), on_ms = argc > 8 ? atof(argv[8]) : 0, dev = argc > 9 ? atof(argv[9]) : 1.0;
         rng_s = 0x9E3779B97F4A7C15ull ^ (uint64_t)atol(argv[7]) * 0xD1B54A32D192ED03ull; for (int i = 0; i < 10; i++) urand();
         if (on_ms > 0 && cn < 900) {                               // (noise only from on_ms into the stream: two native streams, spliced)
@@ -992,7 +1127,7 @@ int main(int argc, char **argv) {
             free(ci); free(cq);
         } else syn_native(cn, nar, dev);
         FILE *o = fopen(argv[3], "wb"); if (!o) { perror(argv[3]); return 1; }
-        if (dma) syn_dma(nar, o); else syn_cpu(nar, o);
+        if (dma4) syn_dma4(o); else if (dma) syn_dma(nar, o); else syn_cpu(nar, o);
         fclose(o); return 0;
     }
     if (!strcmp(mode, "shift")) {
@@ -1076,12 +1211,30 @@ int main(int argc, char **argv) {
         for (size_t q = lo; q < nli && li[q].ls <= rl[k].ls + 2.0; q++)
             if (li[q].fl == rl[k].fl) { kept++; sync += li[q].synced && rl[k].synced; break; }
     }
+    // sync edges: each picture line's measured edge against the line loop (ARDSP_HLOG), in ns: sd and a robust sd
+    // (1.4826 x the median absolute value), synced lines of the solid stretch from the onset; and the line starts
+    // against the reference's (the picture's horizontal jitter): sd in ns
+    double esd = 0, emad = 0, lsd = 0; long nes = 0, nls = 0;
+    {
+        const double ns_ = 1e9 / (getenv("RXB_FS") ? atof(getenv("RXB_FS")) : 8.4e6);
+        float *ab = malloc((nli + 1) * sizeof *ab); double s2 = 0;
+        for (size_t k = 0; k < nli; k++) if (li[k].synced && li[k].solid && li[k].frm >= onset && li[k].fl >= 20) { s2 += (double)li_er[k] * li_er[k]; ab[nes++] = fabsf(li_er[k]); }
+        if (nes) { qsort(ab, (size_t)nes, sizeof *ab, cmpf); esd = sqrt(s2 / nes) * ns_; emad = 1.4826 * ab[nes / 2] * ns_; }
+        free(ab);
+        double sd = 0, sm = 0; size_t q = 0;
+        for (size_t k = 0; k < nrl; k++) {
+            if (!rl[k].solid || rl[k].fl < 20 || rl[k].fl > 330 || rl[k].frm < onset) continue;
+            while (q < nli && li[q].ls < rl[k].ls - 2.0) q++;
+            for (size_t u = q; u < nli && li[u].ls <= rl[k].ls + 2.0; u++) if (li[u].fl == rl[k].fl) { const double e = li[u].ls - rl[k].ls; sm += e; sd += e * e; nls++; break; }
+        }
+        if (nls) { sm /= nls; lsd = sqrt(sd / nls - sm * sm > 0 ? sd / nls - sm * sm : 0) * ns_; }
+    }
     long ref_solid = 0; for (int k = 0; k < nrf; k++) ref_solid += rf[k].solid != 0 && (int)rf[k].frm >= onset;
     const double mse = n_px ? se_y / n_px : 0;
-    printf("mode=%s cn=%.1f seed=%ld dev=%.3f onset_ms=%.1f kept=%.4f sync=%.4f fields=%.4f losses=%d relocks=%d relock_ms=%.1f relock_max=%.1f censored=%d first_ms=%.1f psnr=%.3f mse=%.3f cmp=%ld glyphs=%ld glyph_bad=%ld nbox=%d cn_est=%.2f weak=%.1f hlost=%ld t=%.3f big=%.5f big_mse=%.4f clicks_w=%.3f clicks_b=%.3f\n",
+    printf("mode=%s cn=%.1f seed=%ld dev=%.3f onset_ms=%.1f kept=%.4f sync=%.4f fields=%.4f losses=%d relocks=%d relock_ms=%.1f relock_max=%.1f censored=%d first_ms=%.1f psnr=%.3f mse=%.3f cmp=%ld glyphs=%ld glyph_bad=%ld nbox=%d cn_est=%.2f weak=%.1f hlost=%ld t=%.3f big=%.5f big_mse=%.4f clicks_w=%.3f clicks_b=%.3f esd=%.1f emad=%.1f lsd=%.1f\n",
            cold ? "cold" : file ? "file" : "warm", cn, seed, dev, r.onset_ms, nref ? (double)kept / nref : 0, nref_s ? (double)sync / nref_s : 0, ref_solid ? (double)r.solid_fields / ref_solid : 0,
            r.lossn, r.relock_n, r.relock_n ? r.relock_sum / r.relock_n : 0, r.relock_max, r.censored, r.first_ms,
            !ncmp ? -1.0 : mse > 0 ? 10 * log10(255.0 * 255 / mse) : 99, mse, ncmp, glyph_n, glyph_bad, nbx, r.cn_est, r.weak_pct, r.hlost, r.t_s, n_px ? n_big / n_px : 0, se_y > 0 ? se_big / se_y : 0,
-           ncmp ? (double)n_click[0] / ncmp : 0, ncmp ? (double)n_click[1] / ncmp : 0);
+           ncmp ? (double)n_click[0] / ncmp : 0, ncmp ? (double)n_click[1] / ncmp : 0, esd, emad, lsd);
     return 0;
 }
