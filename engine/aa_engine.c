@@ -281,35 +281,19 @@ static void *dmadiv(void *arg) {
 }
 // The DMA stream's frame ('AAD1', sample path DMA): as an AAS3 frame below, with ardsp's DMA stage 1. The "rec" hook
 // writes aadmarec's records ('AADR', length, receive time, the frame: rxfile replays them).
-static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *last_seq, int *have) {
+// The plan of one frame and its block on the workers' queue: the reader thread, or (DMA wide on the timeline, modes
+// 37 / 41 / 43: the timeline's search is too much for the reader's core) the plan thread, which the reader hands the
+// frame and its evidence (ardsp_dma_evidence) in order.
+static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, const ardsp_dmaev_t *ev, int64_t t_rd, int fresh) {
     static ardsp_tbd_t tbd; static uint64_t lat_hi; static uint32_t lat_last;
-    if (!*have) { memset(&tbd, 0, sizeof tbd); lat_hi = 0; lat_last = 0; }
-    ardsp_dmahdr_t h; const uint16_t *smp;
-    if (!ardsp_dma_parse(p, (int)len, &h, &smp)) return;
-    r_frames++; r_bytes += len;
-    if (*have && h.seq != *last_seq + 1) r_lost += h.seq - *last_seq - 1;
-    *last_seq = h.seq; *have = 1;
-    d_flagged += (h.flags & 1) != 0; d_badw = h.bad; d_errs += (h.flags & 4) != 0; d_lost_radio = h.lost;
-    d_reads += h.k; last_ant = h.chain & 1;
-    r_lines += h.k / 15; r_linesb += (h.chain & 1) ? h.k / 15 : 0;   // (lines: for the chain B share, 15 reads a "line")
-    if (h.flags & 8) { d_switch++; dv_sw_land = (int64_t)(dv_mc_hi | h.mcycle) - (int64_t)(4032.0 * 24.77); dv_sw_new = 1; }
-    {   // (for the diversity thread: this frame's level, |I| + |Q| of every 16th sample, and the radio clock against
-        // the host's: the earliest arrival of a frame stamp, a lower envelope that rises by 1 us a frame)
-        int a = 0, c = 0;
-        for (uint32_t i = 8; i < h.k; i += 16) { const uint16_t x = smp[i]; if (x) { a += abs((int8_t)(x & 0xff)) + abs((int8_t)(x >> 8)); c++; } }
-        dmadiv_frame(h.chain & 1, c ? (float)a / (float)c : 0, h.mcycle, t_rd ? t_rd : aa_lat_ns());
-    }
-    if (rec_f) {
-        const uint32_t rh[2] = {0x52444141u, (uint32_t)len}; const uint64_t ns = (uint64_t)(now_s() * 1e9);
-        fwrite(rh, 4, 2, rec_f); fwrite(&ns, 8, 1, rec_f); fwrite(p, 1, len, rec_f);
-        if (--rec_left <= 0) { FILE *t_ = rec_f; rec_f = NULL; fclose(t_); rename(AA_HOOK "rec.tmp", AA_HOOK "rec.bin"); }
-    }
-    if (fw_level != h.level) fw_level = h.level;
+    if (fresh) { memset(&tbd, 0, sizeof tbd); lat_hi = 0; lat_last = 0; }
+    const ardsp_dmahdr_t h = *hp;
     uint64_t hs = head_seq;
     if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= QN - 1) { r_dropped++; return; }
     block_t *b = &q[hs % QN];
     ardsp_dplan_t pl;
-    const int bn = ardsp_dma_plan(dsp, &tbd, &h, smp, &pl, b->dbuf, b->dtt, 4096 + 72);
+    const int bn = ev ? ardsp_dma_plan_ev(dsp, &tbd, &h, smp, ev, &pl, b->dbuf, b->dtt, 4096 + 72)
+                      : ardsp_dma_plan(dsp, &tbd, &h, smp, &pl, b->dbuf, b->dtt, 4096 + 72);
     d_kept += pl.n > pl.npre ? (uint64_t)(pl.n - pl.npre) : 0; d_narrowf += !pl.wide;
     for (int left = pl.fill; left > 0 && running; ) {               // empty blocks for a hole in the stream
         if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= QN - 1) { usleep(200); continue; }
@@ -340,6 +324,59 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
     __atomic_store_n(&b->state, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&head_seq, hs + 1, __ATOMIC_RELEASE);
     work_queued();
+}
+// The plan thread's queue: frames (header, samples, evidence) from the reader, one writer and one reader.
+#define PQN 8
+typedef struct { ardsp_dmahdr_t h; int64_t t_rd; int fresh, has_ev; ardsp_dmaev_t *ev; uint16_t s[4096]; } pframe_t;
+static pframe_t *pq; static uint64_t pq_head, pq_tail; static uint32_t pq_word; static int plan_thread;
+static void *planner(void *arg) {
+    (void)arg;
+    { const char *e = getenv("AA_DMA_PLANCORE"); if (e && atoi(e) >= 0) pin(atoi(e)); }   // (not pinned unless asked: it takes most of a core)
+    if (!getenv("ANALOGRX_NORT")) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -20);
+    while (running) {
+        const uint32_t w = __atomic_load_n(&pq_word, __ATOMIC_SEQ_CST);
+        const uint64_t t = pq_tail;
+        if (t == __atomic_load_n(&pq_head, __ATOMIC_SEQ_CST)) {
+            struct timespec ts = {0, 2000000}; futex_op(&pq_word, FUTEX_WAIT_PRIVATE, w, &ts); continue;
+        }
+        const pframe_t *f = &pq[t % PQN];
+        dma_plan_queue(&f->h, f->s, f->has_ev ? f->ev : NULL, f->t_rd, f->fresh);
+        __atomic_store_n(&pq_tail, t + 1, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *last_seq, int *have) {
+    const int fresh = !*have;
+    ardsp_dmahdr_t h; const uint16_t *smp;
+    if (!ardsp_dma_parse(p, (int)len, &h, &smp)) return;
+    r_frames++; r_bytes += len;
+    if (*have && h.seq != *last_seq + 1) r_lost += h.seq - *last_seq - 1;
+    *last_seq = h.seq; *have = 1;
+    d_flagged += (h.flags & 1) != 0; d_badw = h.bad; d_errs += (h.flags & 4) != 0; d_lost_radio = h.lost;
+    d_reads += h.k; last_ant = h.chain & 1;
+    r_lines += h.k / 15; r_linesb += (h.chain & 1) ? h.k / 15 : 0;   // (lines: for the chain B share, 15 reads a "line")
+    if (h.flags & 8) { d_switch++; dv_sw_land = (int64_t)(dv_mc_hi | h.mcycle) - (int64_t)(4032.0 * 24.77); dv_sw_new = 1; }
+    {   // (for the diversity thread: this frame's level, |I| + |Q| of every 16th sample, and the radio clock against
+        // the host's: the earliest arrival of a frame stamp, a lower envelope that rises by 1 us a frame)
+        int a = 0, c = 0;
+        for (uint32_t i = 8; i < h.k; i += 16) { const uint16_t x = smp[i]; if (x) { a += abs((int8_t)(x & 0xff)) + abs((int8_t)(x >> 8)); c++; } }
+        dmadiv_frame(h.chain & 1, c ? (float)a / (float)c : 0, h.mcycle, t_rd ? t_rd : aa_lat_ns());
+    }
+    if (rec_f) {
+        const uint32_t rh[2] = {0x52444141u, (uint32_t)len}; const uint64_t ns = (uint64_t)(now_s() * 1e9);
+        fwrite(rh, 4, 2, rec_f); fwrite(&ns, 8, 1, rec_f); fwrite(p, 1, len, rec_f);
+        if (--rec_left <= 0) { FILE *t_ = rec_f; rec_f = NULL; fclose(t_); rename(AA_HOOK "rec.tmp", AA_HOOK "rec.bin"); }
+    }
+    if (fw_level != h.level) fw_level = h.level;
+    if (!plan_thread || h.k > 4096) { dma_plan_queue(&h, smp, NULL, t_rd, fresh); return; }
+    const uint64_t ph = pq_head;
+    if (ph - __atomic_load_n(&pq_tail, __ATOMIC_ACQUIRE) >= PQN) { r_dropped++; return; }   // (the plan thread is behind)
+    pframe_t *f = &pq[ph % PQN];
+    f->h = h; f->t_rd = t_rd; f->fresh = fresh; memcpy(f->s, smp, sizeof(uint16_t) * (size_t)h.k);
+    f->has_ev = ardsp_dma_evidence(&f->h, f->s, f->ev) > 0;
+    __atomic_store_n(&pq_head, ph + 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&pq_word, 1, __ATOMIC_SEQ_CST);
+    futex_op(&pq_word, FUTEX_WAKE_PRIVATE, 1, NULL);
 }
 static void *reader(void *arg) {
     (void)arg; pin(3); rt_prio(10);
@@ -1254,9 +1291,9 @@ static void *scanthread(void *arg) {
 // The tracking thread: takes the demodulated blocks in order and runs the line / field tracker over them (which
 // calls the application's line and field callbacks). Core 0 to itself, real-time priority 9, uses ~75 % of it.
 static bb_host_t *g_host;
-static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, th_track, th_dmadiv;
+static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, th_track, th_dmadiv, th_plan;
 // which of them run (each joined once, by aa_stop), and how far aa_start got with the radio
-static int have_reader, have_worker[4], have_agc, have_sweep_th, have_lsync_th, have_scan, have_track, have_dmadiv;
+static int have_reader, have_worker[4], have_agc, have_sweep_th, have_lsync_th, have_scan, have_track, have_dmadiv, have_plan;
 static int connected, streaming, set_env_sweep, set_env_debug;
 static void *tracker(void *arg) {
     (void)arg; pin(0); rt_prio(9);
@@ -1368,7 +1405,7 @@ static int start_thread(pthread_t *t, int *have, void *(*fn)(void *), void *arg)
     else {                                              // (named, for top -H and /proc/PID/task/*/comm)
         char nm[32];
         snprintf(nm, sizeof nm, "%s", fn == reader ? "aa-reader" : fn == agc ? "aa-agc" : fn == sweepctl ? "aa-sweep" :
-                 fn == lsyncctl ? "aa-lsync" : fn == dmadiv ? "aa-dmadiv" : fn == scanthread ? "aa-scan" : fn == tracker ? "aa-track" : "aa-thread");
+                 fn == lsyncctl ? "aa-lsync" : fn == dmadiv ? "aa-dmadiv" : fn == planner ? "aa-plan" : fn == scanthread ? "aa-scan" : fn == tracker ? "aa-track" : "aa-thread");
         if (fn == worker) snprintf(nm, sizeof nm, "aa-worker%d", 1 + (int)(intptr_t)arg);
         nm[15] = 0; pthread_setname_np(*t, nm);
     }
@@ -1493,6 +1530,13 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         if (stream(1)) { fprintf(stderr, "aa: stream start failed\n"); return start_failed(); }
         streaming = 1;
     }
+    // (the plan in its own thread: the timeline modes, or AA_DMA_PLANTHREAD=1 / 0)
+    plan_thread = sample_dma && (getenv("AA_DMA_PLANTHREAD") ? atoi(getenv("AA_DMA_PLANTHREAD")) != 0 : dma_mode != 29);
+    if (plan_thread) {
+        if (!pq) { pq = calloc(PQN, sizeof *pq); for (int i = 0; pq && i < PQN; i++) if (!(pq[i].ev = ardsp_dmaev_new())) { free(pq); pq = NULL; } }
+        pq_head = pq_tail = 0;
+        if (!pq || start_thread(&th_plan, &have_plan, planner, NULL)) return start_failed();
+    }
     if (start_thread(&th_reader, &have_reader, reader, NULL)) return start_failed();
     for (int i = 0; i < n_workers; i++) if (start_thread(&th_worker[i], &have_worker[i], worker, (void *)(intptr_t)i)) return start_failed();
     if (start_thread(&th_agc, &have_agc, agc, NULL)) return start_failed();
@@ -1510,7 +1554,7 @@ void aa_stop(void) {
     join(th_track, &have_track);
     if (streaming) { stream(0); streaming = 0; }
     join(th_reader, &have_reader); for (int i = 0; i < 4; i++) join(th_worker[i], &have_worker[i]);
-    join(th_agc, &have_agc); join(th_scan, &have_scan); join(th_sweep, &have_sweep_th); join(th_lsync, &have_lsync_th); join(th_dmadiv, &have_dmadiv);
+    join(th_agc, &have_agc); join(th_scan, &have_scan); join(th_sweep, &have_sweep_th); join(th_lsync, &have_lsync_th); join(th_dmadiv, &have_dmadiv); join(th_plan, &have_plan);
     // (no engine thread from here on)
     if (rec_f) { fclose(rec_f); rec_f = NULL; }                 // a raw recording cut short stays as AA_HOOK "rec.tmp"
     pthread_mutex_lock(&diag_m);                                // a diagnostic capture still running is cancelled
