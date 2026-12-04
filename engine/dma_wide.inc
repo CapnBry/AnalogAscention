@@ -611,18 +611,35 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
     // out of int16 (never, in practice) is held at its end.
     {
         const int all = pl->lowcn && pl->cr >= 3; const float big = v3_cr_big, near = v3_cr_near;
+        // (at low C/N every step: first, from the values as they came, whether each step with four valid neighbours is
+        // near their median (the usual case: no sort, a pass the compiler vectorises); then in order, the full rule
+        // only where that may not hold: the step is far, a z step, not all four neighbours valid, or one of the two
+        // before was just changed. The same result as the full rule at every step: live at 14 dB that took ~300 us a
+        // frame on the A55, the workers fell behind, and the dropped frames' restarts kept them behind)
+        static _Thread_local uint8_t nf[DMAW_NN + 64];
+        if (all) {
+            for (int q = 3; q + 2 < n; q++) {
+                const float a = f[q - 2], b = f[q - 1], c = f[q + 1], d = f[q + 2];
+                const float lo1 = a < b ? a : b, hi1 = a < b ? b : a, lo2 = c < d ? c : d, hi2 = c < d ? d : c;
+                const float mn = lo1 < lo2 ? lo1 : lo2, mx = hi1 > hi2 ? hi1 : hi2, pr = 0.5f * (a + b + c + d - mn - mx);
+                const float P = 32768.0f / (float)kk[q];
+                nf[q] = (uint8_t)(stv[q - 2] & stv[q - 1] & stv[q + 1] & stv[q + 2] & (sc->cz[q] == 0) & (fabsf((float)f[q] - pr) <= big * P));
+            }
+        }
+        int lastc = -8;
         for (int qi = 0; qi < (all ? n - 1 : n3); qi++) {           // (all steps at low C/N, else the list of threes)
             const int q = all ? qi + 1 : sc->k3[qi];
             if (!stv[q]) continue;
+            if (all && q >= 3 && q + 2 < n && q - lastc > 2 && nf[q]) continue;
             float vb[4]; int nv = 0;
             for (int d = -2; d <= 2; d++) { const int j = q + d; if (d && j >= 1 && j < n && stv[j]) vb[nv++] = (float)f[j]; }
-            if (nv < 2) { if (kk[q] == 3) stv[q] = 0; continue; }
+            if (nv < 2) { if (kk[q] == 3) { stv[q] = 0; lastc = q; } continue; }
             for (int a_ = 1; a_ < nv; a_++) { const float t = vb[a_]; int b_ = a_ - 1; while (b_ >= 0 && vb[b_] > t) { vb[b_ + 1] = vb[b_]; b_--; } vb[b_ + 1] = t; }
             const float pr = nv & 1 ? vb[nv >> 1] : 0.5f * (vb[(nv >> 1) - 1] + vb[nv >> 1]);
             const float P = 32768.0f / (float)kk[q], x = (float)f[q], dv_ = x - pr; const int fz = sc->cz[q];
             if (!fz && fabsf(dv_) <= big * P) continue;
             const float alt = x - P * floorf(dv_ / P + 0.5f);
-            if (fz || fabsf(alt - pr) < near * P) { const int32_t a_ = (int32_t)lrintf(alt); f[q] = (int16_t)(a_ < -32768 ? -32768 : a_ > 32767 ? 32767 : a_); }
+            if (fz || fabsf(alt - pr) < near * P) { const int32_t a_ = (int32_t)lrintf(alt); f[q] = (int16_t)(a_ < -32768 ? -32768 : a_ > 32767 ? 32767 : a_); lastc = q; }
         }
     }
     DPROF(4, "w4 click");
