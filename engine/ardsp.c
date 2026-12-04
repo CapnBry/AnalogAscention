@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+static int ardsp_bigcap(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_BIGDBG") ? atoi(getenv("ARDSP_BIGDBG")) : 400; return v; }   // (the "big edge error" debug lines: at most this many)
 #if defined(__aarch64__) && !defined(ARDSP_SCALAR) && !defined(ARDSP_TRK_SCALAR)
 #include <arm_neon.h>
 #endif
@@ -3607,7 +3608,7 @@ static void track(ardsp_t *d) {
             if (!e_ok) { if (!tok && !d->hd_pre && ++d->pll_noedge > (lows ? 360 : 120)) { d->s_fallback++; d->pll_fast = 150; d->pll_noedge = 0; d->pll_age = 0; if (fabs(d->toff) > 3.0) d->toff = 0; if (d->dbg) fprintf(stderr, "dbg: line %llu: no sync edge, back to the template" NL, (unsigned long long)d->s_lines); } }
             else {
                 if (d->pll_noedge > 0) d->pll_noedge--;
-                if (d->dbg && fabs(e_use) > 2.5 && d->pll_big == 0 && d->bigdbg < 400) { d->bigdbg++; fprintf(stderr, "dbg: big edge error %+.1f starts at line %llu, field line %d, c0 %.2f h0 %+.2f scan %d" NL, e_use, (unsigned long long)d->s_lines, d->field_line, d->hd_c0, d->hd_h0, d->hd_scan); }
+                if (d->dbg && fabs(e_use) > 2.5 && d->pll_big == 0 && d->bigdbg < ardsp_bigcap()) { d->bigdbg++; fprintf(stderr, "dbg: big edge error %+.1f starts at line %llu, field line %d, c0 %.2f h0 %+.2f scan %d" NL, e_use, (unsigned long long)d->s_lines, d->field_line, d->hd_c0, d->hd_h0, d->hd_scan); }
                 if (fabs(e_use) > 2.5) { if (!tok && ++d->pll_big > (lows ? 60 : 20)) { d->s_fallback++; d->pll_fast = 150; d->pll_big = 0; d->pll_age = 0; if (fabs(d->toff) > 3.0) d->toff = 0; if (d->dbg) fprintf(stderr, "dbg: line %llu: edge error %.1f, back to the template (template offset %.1f)" NL, (unsigned long long)d->s_lines, e_use, d->toff); } }
                 else if (d->pll_big > 0) d->pll_big--;
             }
