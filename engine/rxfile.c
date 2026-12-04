@@ -160,6 +160,18 @@ int main(int argc, char **argv) {
                 if (dp > 0) { rs = rs * 1664525u + 1013904223u; if ((int)((rs >> 8) % 100u) < dp) continue; }
             }
             if (fno == retune_at) ardsp_retune(d);
+            if (getenv("RX_SWITCH")) {                 // (as the v3 records: ardsp_set_rxfilter at those frames)
+                for (const char *q = getenv("RX_SWITCH"); q && *q; ) {
+                    int f_ = 0, n_ = 0, h_ = 0; double m_ = 0;
+                    if (sscanf(q, "%d:%d:%lf:%d", &f_, &n_, &m_, &h_) >= 3 && f_ == fno) {
+                        float hf_; int hv_, hp_; double hpos_; const int hn_ = h_ ? ardsp_hole(d, &hf_, &hv_, &hp_, &hpos_) + 1 : 0;
+                        ardsp_set_rxfilter_at(d, n_, m_, hn_); printf("rxfilter narrow %d shift %+.3f MHz asked at frame %d (hole %d)\n", n_, m_, fno, hn_);
+                    }
+                    q = strchr(q, ','); if (q) q++;
+                }
+            }
+            if (getenv("RX_QLOG")) { static int qn_; if (!(qn_++ % 4)) { ardsp_stats_t s_; ardsp_stats(d, &s_);
+                printf("q %.4f %.3f %d %d %d %d %.1f %.3f narrow %d locked %d fno %d\n", tcyc / 400e6, s_.syncq, s_.sync32, s_.solid && s_.lev_ok, s_.fade, s_.stage, s_.cn_db, s_.edgeq, s_.narrow, s_.locked, fno); } }
             const int m3 = ardsp_frame_dma(d, &tbd, &dh, ds, dm, 16384);
             struct timespec ta, tb_; if (timing) clock_gettime(CLOCK_MONOTONIC, &ta);
             ardsp_push_block(d, dm, m3); total += dh.k;

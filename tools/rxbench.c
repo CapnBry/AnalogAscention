@@ -476,6 +476,18 @@ static inline void nat_at(double t, int narrow, float *I, float *Q) {   // the t
     *I = nat_i[n] + w * (nat_i[n + 1] - nat_i[n]); *Q = nat_q[n] + w * (nat_q[n + 1] - nat_q[n]);
 }
 static uint16_t q8(float I, float Q) { return mk_iq(nat_gain * I, nat_gain * Q); }
+// (audit: RXB_NARROW_AT="ms,ms,...": dma4 reads the narrow filter's native stream (code 3: held 35.85 cycles, the track
+// 2 MHz up) between the switch times, each snapped to the start of the next receiver-off time (the sweep hole, where the
+// radio takes a filter change); wide outside. The narrow stream is made first and kept here.)
+static float *nn_i, *nn_q; static int64_t nn_n0; static size_t nn_len; static double nn_gain; static int nn_have;
+static double nsw_t[64]; static int nsw_n;
+static inline void nat_at_n(double t, float *I, float *Q) {
+    if (in_hole(t)) { *I = *Q = 0; return; }
+    const double Th = 35.85, tl = floor(t / Th) * Th, x = tl * 7.0 / 125.0 - (double)nn_n0;
+    const int64_t n = (int64_t)floor(x); const float w = (float)(x - (double)n);
+    if (n < 0 || (size_t)n + 1 >= nn_len) { *I = *Q = 0; return; }
+    *I = nn_i[n] + w * (nn_i[n + 1] - nn_i[n]); *Q = nn_q[n] + w * (nn_q[n + 1] - nn_q[n]);
+}
 static void syn_native(double cn, int narrow, double dev) {
     syn_keep = 1; scale_dev(1.0);
     // the track: (time, MHz) at each resolved step's middle
@@ -624,9 +636,9 @@ static void syn_dma4(FILE *o) {
     const double p44 = getenv("RXB_DMA4_P44") ? atof(getenv("RXB_DMA4_P44")) : 0.1, sw = getenv("RXB_DMA4_WALK") ? atof(getenv("RXB_DMA4_WALK")) : 0.3,
                  gm = getenv("RXB_DMA4_GAP") ? atof(getenv("RXB_DMA4_GAP")) : 215.0;
     const double t0 = (double)rd[0].t + 0.5, t1 = (double)rd[nrd - 1].t;
-    const int K = 4032; static uint8_t buf[46 + 2 * 4096];
+    const int K = 4032; static uint8_t buf[78 + 2 * 4096];
     double tb = t0, w = 0; uint32_t seq = 0; int64_t j = 0; int bi = 0, nh = 0;   // (bi: read in the block; nh: hiccups so far)
-    const int zn = getenv("RXB_DMA4_ZN") && atoi(getenv("RXB_DMA4_ZN"));
+    const int zn = getenv("RXB_DMA4_ZN") ? atoi(getenv("RXB_DMA4_ZN")) : 0; const int HL = zn ? 78 : 46;   // (audit: zn = header level 3, mode 37, exact stamps)
     // (the read schedule from its own random sequence (RXB_DMA4_SEED, 1), not the noise's: the noisy stream and its clean
     // reference are read at the same times, so that the score measures the noise and not two schedules)
     const uint64_t rng_keep = rng_s; rng_s = 0x2545F4914F6CDD1Dull ^ (uint64_t)(getenv("RXB_DMA4_SEED") ? atol(getenv("RXB_DMA4_SEED")) : 1) * 0xD1B54A32D192ED03ull;
@@ -637,7 +649,11 @@ static void syn_dma4(FILE *o) {
         double tl = 0;
         for (int i = 0; i < K; i++, j++) {
             if (j > 0) {
-                if (zn) {
+                if (zn == 2) {                                         // (audit: zn as dma16 fitted it on the real tap, on the 2-cycle lattice)
+                    if (bi == K) { const double u = urand(); tb = t + (u < 0.61 ? 96 : u < 0.80 ? 106 : u < 0.92 ? 110 : u < 0.97 ? 112 : u < 0.98 ? 108 : 144); bi = 0; w = 0; }
+                    else if (bi >= 31 && (bi - 31) % 30 == 0) { const double u = urand(); tb += u < 0.002 ? 50 : u < 0.004 ? 42 : u < 0.006 ? 38 : 34; }
+                    else tb += 24;
+                } else if (zn) {
                     if (bi == K) { const double u = urand(); tb = t + (u < 0.55 ? 96 : u < 0.98 ? 104 + 10 * urand() : 115 + 45 * urand()); bi = 0; w = 0; }
                     else if (bi >= 32 && (bi - 32) % 30 == 0) { const double u = urand(); tb += u < 0.005 ? 50 : u < 0.015 ? 42 : u < 0.055 ? 38 : 34; }
                     else tb += 24;
@@ -649,22 +665,25 @@ static void syn_dma4(FILE *o) {
             }
             w = w * (1.0 - 1.0 / 200.0) + sw * grand();
             t = tb + w; tl = t; bi++;
-            float a, b; nat_at(t, 0, &a, &b);
+            float a, b; int nar_ = 0;
+            if (nn_have) { int c_ = 0; while (c_ < nsw_n && nsw_t[c_] <= t) c_++; nar_ = c_ & 1; }
+            if (nar_) { nat_at_n(t, &a, &b); a *= (float)(nn_gain / nat_gain); b *= (float)(nn_gain / nat_gain); } else nat_at(t, 0, &a, &b);
+            if (nn_have) { static int last_ = 0; if (nar_ != last_) { fprintf(stderr, "rxbench syn: %s from frame %u read %d (t %.0f cycles, %.3f s)\n", nar_ ? "NARROW" : "wide", seq, i, t, (t - t0) / 400e6); last_ = nar_; } }
             const int64_t nn = (int64_t)floor(t * 7.0 / 125.0);
             if (truth) { const int64_t k = tr_last < 0 ? 0 : nn - tr_last; fputc((int)(k > 255 ? 255 : k < 0 ? 0 : k), truth); }
             tr_last = nn;
             uint16_t y = in_hole(t) ? 0 : q8(a, b);
             if (!y && !in_hole(t)) y = 1;
-            p[46 + 2 * i] = (uint8_t)y; p[47 + 2 * i] = (uint8_t)(y >> 8);
+            p[HL + 2 * i] = (uint8_t)y; p[HL + 1 + 2 * i] = (uint8_t)(y >> 8);
         }
-        const uint32_t first = (uint32_t)(j - K), extra = (uint32_t)(urand() * 400), items = (uint32_t)j + extra;
-        const uint32_t mc = (uint32_t)(int64_t)(tl + extra * 24.7 + urand() * 64);
+        const uint32_t first = (uint32_t)(j - K), extra = zn ? 0 : (uint32_t)(urand() * 400), items = (uint32_t)j + extra;
+        const uint32_t mc = zn ? (uint32_t)(int64_t)llround(tl) : (uint32_t)(int64_t)(tl + extra * 24.7 + urand() * 64);
         const uint32_t hv[5] = {seq++, (uint32_t)K, first, mc, items};
         memcpy(p + 4, hv, 20);
-        p[24] = 29; p[25] = 0; p[26] = 0; p[27] = 0;
+        p[24] = zn ? 37 : 29; p[25] = 0; p[26] = 0; p[27] = zn ? 3 : 0;
         const uint32_t z4[3] = {0, 0, 4u << 8}; memcpy(p + 28, z4, 12);
-        memset(p + 40, 0, 6);
-        const uint32_t len = 46 + 2 * K; const uint64_t ns = (uint64_t)(tl / 0.4);
+        memset(p + 40, 0, (size_t)HL - 40); if (zn) { p[66] = 0xff; p[67] = 0xff; }
+        const uint32_t len = (uint32_t)HL + 2 * K; const uint64_t ns = (uint64_t)(tl / 0.4);
         fwrite("AADR", 1, 4, o); fwrite(&len, 4, 1, o); fwrite(&ns, 8, 1, o); fwrite(p, 1, len, o);
     }
     if (truth) fclose(truth);
@@ -1125,7 +1144,21 @@ int main(int argc, char **argv) {
                 if ((int64_t)n < cut) { nat_i[n] = ci[n]; nat_q[n] = cq[n]; } else { nat_i[n] *= a; nat_q[n] *= a; }
             }
             free(ci); free(cq);
-        } else syn_native(cn, nar, dev);
+        } else {
+            if (dma4 && getenv("RXB_NARROW_AT")) {
+                syn_native(cn, 1, dev); nn_i = nat_i; nn_q = nat_q; nn_n0 = nat_n0; nn_len = nat_len; nn_gain = nat_gain; nn_have = 1;
+                const int nh_ = nholes; int64_t (*h_)[2] = malloc((size_t)(nh_ ? nh_ : 1) * sizeof *h_); memcpy(h_, holes, (size_t)nh_ * sizeof *h_);
+                for (const char *q = getenv("RXB_NARROW_AT"); q && *q && nsw_n < 64; ) {
+                    const double tr = (double)rd[0].t + atof(q) * 400e3; int k_ = 0;
+                    while (k_ < nh_ && (double)h_[k_][0] < tr) k_++;
+                    nsw_t[nsw_n++] = k_ < nh_ ? (double)h_[k_][0] + 2 : tr;
+                    fprintf(stderr, "rxbench syn: switch %d asked at %.1f ms, at the hole %.3f ms\n", nsw_n, atof(q), (nsw_t[nsw_n - 1] - (double)rd[0].t) / 400e3);
+                    q = strchr(q, ','); if (q) q++;
+                }
+                free(h_);
+            }
+            syn_native(cn, nar, dev);
+        }
         FILE *o = fopen(argv[3], "wb"); if (!o) { perror(argv[3]); return 1; }
         if (dma4) syn_dma4(o); else if (dma) syn_dma(nar, o); else syn_cpu(nar, o);
         fclose(o); return 0;
