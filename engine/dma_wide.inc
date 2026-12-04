@@ -372,6 +372,19 @@ static inline dmaw_i4 dmaw_padd(dmaw_i4 a, dmaw_i4 b) { return __builtin_shuffle
 // tracking value (the 357 ns box: 1/2, 1 x 7, 1/2 natives, on g >> 4: vt = 16 x the box + 8, which is the box of g
 // + 1/2 unit), read mask (nine read in a row up to native + 4), chroma band (g - vt) / 2 where read; natives t = 0 ..
 // nt - 1 of g
+// click repair's full rule at step q (dmaw_work): the median of the up to four valid steps around (two before, already
+// repaired, two after); a step far from it, or a z step (cz), takes the alias nearest it if that is near (z: always)
+static inline void dmaw_click1(int16_t *f, uint8_t *stv, const uint8_t *kk, const uint8_t *cz, int n, int q, float big, float near, int *lastc) {
+    float vb[4]; int nv = 0;
+    for (int d = -2; d <= 2; d++) { const int j = q + d; if (d && j >= 1 && j < n && stv[j]) vb[nv++] = (float)f[j]; }
+    if (nv < 2) { if (kk[q] == 3) { stv[q] = 0; *lastc = q; } return; }
+    for (int a_ = 1; a_ < nv; a_++) { const float t = vb[a_]; int b_ = a_ - 1; while (b_ >= 0 && vb[b_] > t) { vb[b_ + 1] = vb[b_]; b_--; } vb[b_ + 1] = t; }
+    const float pr = nv & 1 ? vb[nv >> 1] : 0.5f * (vb[(nv >> 1) - 1] + vb[nv >> 1]);
+    const float P = 32768.0f / (float)kk[q], x = (float)f[q], dv_ = x - pr; const int fz = cz[q];
+    if (!fz && fabsf(dv_) <= big * P) return;
+    const float alt = x - P * floorf(dv_ / P + 0.5f);
+    if (fz || fabsf(alt - pr) < near * P) { const int32_t a_ = (int32_t)lrintf(alt); f[q] = (int16_t)(a_ < -32768 ? -32768 : a_ > 32767 ? 32767 : a_); *lastc = q; }
+}
 static inline void dmaw_boxpass(const int16_t *g, const uint16_t *rl, int nt, int16_t *vt, int16_t *hr, int16_t *ok) {
     for (int t = 0; t < nt; t += 8) {
         const int16_t *G = g + t;
@@ -616,30 +629,40 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
         // only where that may not hold: the step is far, a z step, not all four neighbours valid, or one of the two
         // before was just changed. The same result as the full rule at every step: live at 14 dB that took ~300 us a
         // frame on the A55, the workers fell behind, and the dropped frames' restarts kept them behind)
-        static _Thread_local uint8_t nf[DMAW_NN + 64];
-        if (all) {
-            for (int q = 3; q + 2 < n; q++) {
-                const float a = f[q - 2], b = f[q - 1], c = f[q + 1], d = f[q + 2];
-                const float lo1 = a < b ? a : b, hi1 = a < b ? b : a, lo2 = c < d ? c : d, hi2 = c < d ? d : c;
-                const float mn = lo1 < lo2 ? lo1 : lo2, mx = hi1 > hi2 ? hi1 : hi2, pr = 0.5f * (a + b + c + d - mn - mx);
-                const float P = 32768.0f / (float)kk[q];
-                nf[q] = (uint8_t)(stv[q - 2] & stv[q - 1] & stv[q + 1] & stv[q + 2] & (sc->cz[q] == 0) & (fabsf((float)f[q] - pr) <= big * P));
-            }
-        }
         int lastc = -8;
-        for (int qi = 0; qi < (all ? n - 1 : n3); qi++) {           // (all steps at low C/N, else the list of threes)
-            const int q = all ? qi + 1 : sc->k3[qi];
-            if (!stv[q]) continue;
-            if (all && q >= 3 && q + 2 < n && q - lastc > 2 && nf[q]) continue;
-            float vb[4]; int nv = 0;
-            for (int d = -2; d <= 2; d++) { const int j = q + d; if (d && j >= 1 && j < n && stv[j]) vb[nv++] = (float)f[j]; }
-            if (nv < 2) { if (kk[q] == 3) { stv[q] = 0; lastc = q; } continue; }
-            for (int a_ = 1; a_ < nv; a_++) { const float t = vb[a_]; int b_ = a_ - 1; while (b_ >= 0 && vb[b_] > t) { vb[b_ + 1] = vb[b_]; b_--; } vb[b_ + 1] = t; }
-            const float pr = nv & 1 ? vb[nv >> 1] : 0.5f * (vb[(nv >> 1) - 1] + vb[nv >> 1]);
-            const float P = 32768.0f / (float)kk[q], x = (float)f[q], dv_ = x - pr; const int fz = sc->cz[q];
-            if (!fz && fabsf(dv_) <= big * P) continue;
-            const float alt = x - P * floorf(dv_ / P + 0.5f);
-            if (fz || fabsf(alt - pr) < near * P) { const int32_t a_ = (int32_t)lrintf(alt); f[q] = (int16_t)(a_ < -32768 ? -32768 : a_ > 32767 ? 32767 : a_); lastc = q; }
+        if (all) {
+            // (whether each step needs the full rule (nd), in integers so that it vectorises: twice the distance to the
+            // median of four, |2 f - (a + b + c + d - min - max)|, is a whole number, and it is within 2 big P exactly
+            // where it is within floor(2 big P); P by k as selects (a k outside 1 .. 3 has stv 0). Then in order only
+            // the steps with nd set, eight bytes looked at a time, and the two after a change)
+            static _Thread_local uint8_t nd[DMAW_NN + 64];
+            int32_t th[4] = {-1, -1, -1, -1};
+            for (int k = 1; k < 4; k++) { const float P = 32768.0f / (float)k, lim = big * P; th[k] = (int32_t)floorf(2.0f * lim); }
+            const int32_t th1 = th[1], th2 = th[2], th3 = th[3]; const uint8_t *restrict czp = sc->cz;
+            for (int q = 1; q < n && q < 3; q++) nd[q] = stv[q];
+            for (int q = 3; q + 2 < n; q++) {
+                const int32_t a = f[q - 2], b = f[q - 1], c = f[q + 1], d = f[q + 2];
+                const int32_t lo1 = a < b ? a : b, hi1 = a < b ? b : a, lo2 = c < d ? c : d, hi2 = c < d ? d : c;
+                const int32_t mn = lo1 < lo2 ? lo1 : lo2, mx = hi1 > hi2 ? hi1 : hi2, e = 2 * (int32_t)f[q] - (a + b + c + d - mn - mx);
+                const int32_t k = kk[q], lim = k == 1 ? th1 : k == 2 ? th2 : th3, ae = e < 0 ? -e : e;
+                const uint8_t near4 = (uint8_t)(stv[q - 2] & stv[q - 1] & stv[q + 1] & stv[q + 2] & (czp[q] == 0) & (ae <= lim));
+                nd[q] = (uint8_t)(stv[q] & (near4 ^ 1));
+            }
+            for (int q = n - 2 > 3 ? n - 2 : 3; q < n; q++) nd[q] = stv[q];
+            memset(nd + n, 0, 8);
+            for (int q = 1; q < n; ) {
+                if (q - lastc > 2) {                                 // (skip to the next step that needs the rule)
+                    uint64_t w; __builtin_memcpy(&w, nd + q, 8);
+                    if (!w) { q += 8; continue; }
+                    q += __builtin_ctzll(w) >> 3;
+                    if (q >= n) break;
+                } else if (!stv[q]) { q++; continue; }
+                dmaw_click1(f, stv, kk, sc->cz, n, q, big, near, &lastc);
+                q++;
+            }
+        } else for (int qi = 0; qi < n3; qi++) {                       // (else the list of threes)
+            const int q = sc->k3[qi];
+            if (stv[q]) dmaw_click1(f, stv, kk, sc->cz, n, q, big, near, &lastc);
         }
     }
     DPROF(4, "w4 click");
