@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
     fclose(in);
     ardsp_dscratch_t *sc = ardsp_dma_scratch_new();
     static uint16_t buf[4096 + 72]; static float tt[4096 + 72]; static ardsp_smp_t out[16384], empty[4096];
-    double t_plan = 0, t_work = 0, t_trk = 0, sig_us = 0; uint64_t nfr = 0, reads = 0, kept = 0, grid = 0, wide = 0;
+    double t_plan = 0, t_work = 0, t_trk = 0, t_ev = 0, sig_us = 0; uint64_t nfr = 0, reads = 0, kept = 0, grid = 0, wide = 0;
     uint32_t ck = 2166136261u;
     for (int r = 0; r < rep; r++) {
         ardsp_t *d = ardsp_new(getenv("DMAPERF_FS") ? atof(getenv("DMAPERF_FS")) : 8.4e6, on_field, NULL, NULL);   // (DMAPERF_FS: the grid rate; DMA wide on the timeline: 11.2e6)
@@ -43,8 +43,12 @@ int main(int argc, char **argv) {
             ardsp_dmahdr_t dh; const uint16_t *s;
             if (!ardsp_dma_parse(p, len, &dh, &s)) continue;
             ardsp_dplan_t pl;
-            const double a = now_us();
-            const int m = ardsp_dma_plan(d, &tbd, &dh, s, &pl, buf, tt, 4096 + 72);
+            // (DMAPERF_EV=1: the plan in two calls, the evidence timed apart: the reader thread's share)
+            static int two = -1; static ardsp_dmaev_t *ev; if (two < 0) { two = getenv("DMAPERF_EV") && atoi(getenv("DMAPERF_EV")); if (two) ev = ardsp_dmaev_new(); }
+            const double a0 = now_us();
+            if (two) ardsp_dma_evidence(&dh, s, ev);
+            const double a = now_us(); t_ev += a - a0;
+            const int m = two ? ardsp_dma_plan_ev(d, &tbd, &dh, s, ev, &pl, buf, tt, 4096 + 72) : ardsp_dma_plan(d, &tbd, &dh, s, &pl, buf, tt, 4096 + 72);
             const double b = now_us();
             int mw = 0;
             if (getenv("DMAPERF_NOCHROMA")) pl.chroma = 0;                 // (experiments: parts of the work off)
@@ -71,6 +75,7 @@ int main(int argc, char **argv) {
            (double)reads / nfr, (double)kept / nfr, (double)grid / nfr, (unsigned long long)fields);
     printf("us a frame: plan %.1f  work %.1f  tracker %.1f  (cores at real time: plan %.3f work %.3f tracker %.3f)\n",
            t_plan / nfr, t_work / nfr, t_trk / nfr, t_plan / nfr / fu, t_work / nfr / fu, t_trk / nfr / fu);
+    if (t_ev > 0) printf("  evidence (two calls, DMAPERF_EV=1): %.1f us a frame (cores %.3f), not in the plan's time\n", t_ev / nfr, t_ev / nfr / fu);
 #ifdef ARDSP_DMA_PROF
     double tot = 0; for (int k = 0; k < 32; k++) tot += ardsp_dma_prof[k];
     for (int k = 0; k < 32; k++) if (ardsp_dma_prof_name[k])
