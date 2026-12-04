@@ -240,6 +240,7 @@ int main(int argc, char **argv) {
             if (h[1] > sizeof fr || fread(fr, 1, h[1], in) != h[1]) break;
             if (rxa_on) rxa_frame(fr, h[1], fno);
             if (!ardsp_dma_parse(fr, (int)h[1], &dh, &ds)) continue;
+            { static ardsp_dmal4_t l4; ardsp_dma_l4(&l4, &dh); }   // (format level 4: the read count, the stamp in reads)
             if (fno == retune_at) ardsp_retune(d);
             if (getenv("RX_SWITCH")) {                 // (as the v3 records: ardsp_set_rxfilter at those frames)
                 for (const char *q = getenv("RX_SWITCH"); q && *q; ) {

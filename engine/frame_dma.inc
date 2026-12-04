@@ -28,6 +28,7 @@
 // The output is v3's: ardsp_smp_t on the 8.4 MS/s grid, so the tracker (stage 2) is the same for both sample paths.
 #include "dma_tl.h"
 #include "dma_tl4.h"
+#define DMA_L4N0 4032u                             // (format level 4: samples a slot, the STREAM request's n)
 #define DMA_PRE 64                                 // samples of the frame before kept in front of each frame (filter support, vote)
 #define DMA_MAXS (4096 + DMA_PRE + 8)
 #define DMA_FL 8                                   // luma filter: 2 DMA_FL + 1 taps on the fine grid
@@ -111,7 +112,40 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
     h->guard = hl == 78 && len >= 78 ? p[66] | p[67] << 8 : 0xffff;
     h->b_level = hl == 78 && len >= 78 ? p[72] | p[73] << 8 : 0; h->a_level = hl == 78 && len >= 78 ? p[74] | p[75] << 8 : 0;
     if (h->k > 8192 || hl + 2 * (int)h->k > len) return 0;
+    h->nu = 0; h->u0n = 0; h->ub[0] = h->ub[1] = 0; h->raw_first = h->first; h->raw_items = h->items; h->raw_mcycle = h->mcycle; h->stamp = 1;
+    if (h->level >= 4 && h->mode == 53) {
+        // (two units a frame: chain A n0 / 2 samples, chain B n0 / 4; B compacted to 16-bit samples (bit 2) by the radio)
+        const int n0 = DMA_L4N0, b0 = h->chain & 1, b1 = (h->chain >> 1) & 1;
+        if ((b0 || b1) && !(h->chain & 4)) return 0;                  // (uncompacted B words: not taken)
+        h->nu = 2; h->ub[0] = (uint8_t)b0; h->ub[1] = (uint8_t)b1; h->u0n = b0 ? n0 / 4 : n0 / 2;
+        if (h->u0n + (b1 ? n0 / 4 : n0 / 2) != (int)h->k) return 0;
+        h->stamp = 0;
+    }
     *smp = (const uint16_t *)(const void *)(p + hl);                 // (little-endian hosts; 2-aligned when p is)
+    return 1;
+}
+int ardsp_dma_l4(ardsp_dmal4_t *st, ardsp_dmahdr_t *h) {
+    if (!h->nu) return 1;
+    const uint32_t n0 = DMA_L4N0, step = h->raw_first - st->last_raw;
+    uint32_t R;
+    if (st->have && step == n0) R = st->R_next;
+    else if (st->have && step % n0 == 0 && step / n0 < 1000000) R = st->R_next + (step / n0 - 1) * n0 + 1;   // (lost slots: about as many reads; a count jump all the same)
+    else R = st->have ? st->R_next + 1000000 : 0x40000000u;
+    h->stamp = 0;
+    const uint32_t mc_raw = h->raw_mcycle, off = h->raw_items - h->raw_first;
+    if (st->have && st->pend && step == n0) {
+        // (the frame before's stamp, in this slot: its units' reads up to the stamped byte)
+        uint32_t o = st->p_off, r = 0;
+        for (int u = 0; u < 2; u++) {
+            const uint32_t ui = n0 / 2, ur = h->ub[u] ? n0 / 4 : n0 / 2;
+            if (o < ui) { r += h->ub[u] ? (o >= 4 ? o / 2 - 1 : 1) : o; break; }   // (B: one read earlier than o / 2, measured on w53r)
+            r += ur; o -= ui;
+        }
+        h->items = R + r; h->mcycle = st->p_mc; h->stamp = 1;
+    } else { h->items = R + h->k + (off > n0 ? off - n0 : 0); h->mcycle = mc_raw; }   // (an estimate: chain A after the frame)
+    st->pend = off >= n0 && off < 2 * n0; st->p_off = off - n0; st->p_mc = mc_raw;
+    st->last_raw = h->raw_first; st->R_next = R + h->k; st->have = 1;
+    h->first = R;
     return 1;
 }
 ardsp_dscratch_t *ardsp_dma_scratch_new(void) { return calloc(1, sizeof(struct ardsp_dscratch)); }
@@ -530,7 +564,7 @@ static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_
     static dtl_out_t o; (void)s0;
     if (!tb->tl) { tb->tl = dtl_new(); tb->tl_have = 0; }
     if (!tb->tl) return n0;
-    const dtl_in_t in = {h->first, h->k, s, h->level, h->chain, h->flags, h->st_idx, h->st_e90, h->mode, h->guard, h->mcycle, h->items};
+    const dtl_in_t in = {h->first, h->k, s, h->level, h->chain, h->flags, h->st_idx, h->st_e90, h->mode, h->guard, h->mcycle, h->items, 0, 0, 0, {0, 0}};
     static double tl_ns; static uint64_t tl_rd; struct timespec c0, c1; clock_gettime(CLOCK_MONOTONIC, &c0);
     dtl_push(tb->tl, &in, &o);
     clock_gettime(CLOCK_MONOTONIC, &c1); tl_ns += (double)(c1.tv_sec - c0.tv_sec) * 1e9 + (double)(c1.tv_nsec - c0.tv_nsec); tl_rd += (uint64_t)h->k;
@@ -1062,7 +1096,8 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     const int64_t s0 = dma_unwrap(&tb->s_hi, &tb->s_last, &tb->s_have, h->first);
     const int64_t mc = dma_unwrap(&tb->mc_hi, &tb->mc_last, &tb->mc_have, h->mcycle);
     const int64_t it = s0 + (int64_t)(uint32_t)(h->items - h->first);      // (items written, on the same 64-bit count)
-    int contig = tb->have && s0 == tb->s_next && !(h->flags & 8) && h->chain == tb->chain;
+    int contig = tb->have && s0 == tb->s_next && !(h->flags & 8) && (h->nu || h->chain == tb->chain);   // (level 4: a chain change is no break)
+    if (h->nu) for (int u = 0; u < h->nu; u++) { const int q = tb->ub_n++ & 7; tb->ub_r[q] = s0 + (u ? h->u0n : 0); tb->ub_c[q] = h->ub[u]; }
     // (the stamps: mcycle is when `items` samples were written; the rate from consecutive stamps, smoothed; the anchor
     // follows each stamp a quarter of the way: the stamps jitter by the packing's delay, the reads themselves wander)
     if (!tb->have || tb->T < 15 || tb->T > 40) {
@@ -1100,7 +1135,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         tb->S = it;
     }
     const double T = tb->T;
-    pl->chain = h->chain & 1; pl->T = (float)T;
+    pl->chain = h->nu ? h->ub[h->nu - 1] : h->chain & 1; pl->T = (float)T; pl->nseg = 0;
     // ---- wide or narrow: the share of repeated values among the receiver-on reads
     int nrep = 0, non = 0, i_ = 1;
 #ifdef V3_NEON
@@ -1219,14 +1254,14 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     float fr_amp = 0, fr_rip = -1;
     {
         int cl = 0, cnt = 0, dn = 0; float am = 0, si = 0, sq = 0, thr = 0.4f * d->amp; const float off = 0.25f * d->amp;
-        const int c = pl->chain;
+        const int c = pl->chain; float su[2][2] = {{0, 0}, {0, 0}}; int du[2] = {0, 0};   // (level 4: the DC per unit, for its chain)
         for (int b = 0; b + 32 <= k; b += 32) {
             int weak = 0;
             for (int j = b + 5; j < b + 32; j += 10) {
                 const uint16_t x = s[j]; const int I = (int8_t)(x & 0xff), Q = (int8_t)(x >> 8), ai = abs(I), aq = abs(Q);
                 const float a = (ai > aq ? ai + 0.4f * aq : aq + 0.4f * ai);
                 cl += (ai >= 126 || aq >= 126); am += a; cnt++; weak += a < off;
-                if (x != s[j - 1] && a > thr) { si += I; sq += Q; dn++; }
+                if (x != s[j - 1] && a > thr) { si += I; sq += Q; dn++; if (h->nu) { const int uu = j >= h->u0n; su[uu][0] += I; su[uu][1] += Q; du[uu]++; } }
             }
             // Sweep hole: as v3's six sampled stream lines (22 us) of no signal; nine (31 us) inside the broad pulses' lines
             const int64_t tb_ = narrow || pl->w4 ? 0 : t0 + (int64_t)tt[pl->npre + b];
@@ -1241,7 +1276,9 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         if (cnt) {
             d->amp += 0.05f * al * (am / cnt - d->amp); d->clip += 0.05f * al * (100.0f * cl / cnt - d->clip);
             d->amp_ch[c] += 0.05f * al * (am / cnt - d->amp_ch[c]);
-            if (dn > 50) { float *o = d->dcx[c]; o[0] += 0.02f * al * (si / dn - o[0]); o[1] += 0.02f * al * (sq / dn - o[1]); }
+            if (h->nu) { for (int u = 0; u < h->nu; u++) if (du[u] > 25) { float *o = d->dcx[h->ub[u]]; const float a_ = 0.02f * al * (float)(u ? (int)h->k - h->u0n : h->u0n) / (float)h->k;
+                o[0] += a_ * (su[u][0] / du[u] - o[0]); o[1] += a_ * (su[u][1] / du[u] - o[1]); } }
+            else if (dn > 50) { float *o = d->dcx[c]; o[0] += 0.02f * al * (si / dn - o[0]); o[1] += 0.02f * al * (sq / dn - o[1]); }
             fr_amp = am / cnt;
         }
     }
@@ -1318,6 +1355,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     pl->g = (float)d->g; pl->vsmooth = d->vsmooth;
     pl->qa = d->iqbal ? d->iq_a : 0; pl->qb = d->iqbal ? d->iq_b : 0;
     pl->dI = d->dc_off ? 0 : d->dcx[pl->chain][0]; pl->dQ = d->dc_off ? 0 : d->dcx[pl->chain][1];
+    for (int q = 0; q < pl->nseg; q++) { pl->seg_dI[q] = d->dc_off ? 0 : d->dcx[pl->seg_c[q]][0]; pl->seg_dQ[q] = d->dc_off ? 0 : d->dcx[pl->seg_c[q]][1]; }
     {   // the window each step's frequency is placed in (MHz, vt = LO - f): its top, from the sync tip with room for the
         // sync edge's overshoot; before the levels, around the window centre the tracker's boot found (Ct)
         const double G = d->g > 0.5 ? d->g : 1.8;

@@ -25,6 +25,7 @@ typedef struct {                       // one AAD1 frame's fields the layer uses
     uint32_t st_idx, st_e90;           // format level 2: first item after the stamped boundary, BB+0xe90 there
     int mode, guard;                   // wide layer (dma_tl4): header byte 24 (STREAM mode) and, level 3, the u16 at byte 66
     uint32_t mcycle, items;            // wide layer: the frame's stamp (mcycle when the radio wrote items; 0: none)
+    int nu, u0n, probes; uint8_t ub[2]; // wide layer, format level 4 (mode 53): units (0: one, chain A), unit 0's reads, chain B each; auto (probes)
 } dtl_in_t;
 
 typedef struct {

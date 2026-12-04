@@ -743,6 +743,83 @@ static void syn_dma4(FILE *o) {
     if (truth) fclose(truth);
     rng_s = rng_keep;
 }
+// dma53: the dual-antenna zero-copy stream (radio image dd2, STREAM mode 53, AAD1 format level 4; sessions/2026-12-04/
+// dualdma NOTES 5-8b) on the radio's own read schedule: RXB_D53_SCHED = a d53sched.py file from a counter-source
+// recording (per frame its chain bits and every read's spacing: the units' 16- and 32-bit read cadences, the short B
+// groups, the unit changes' gaps as the box made them). Two units a frame, A 2016 reads or B 1008; B compacted. Chain A
+// reads the native stream made for the C/N; chain B a second one (its own noise), turned by RXB_D53_PH rad plus
+// RXB_D53_PHHZ Hz (the paths' phase, moving), times RXB_D53_GB, with each chain's DC (RXB_D53_DCA / RXB_D53_DCB "i,q"
+// in LSB; default as measured on dd2: A -0.5,-2.1, B -0.7,-0.45). RXB_D53_BSAME=1: chain B reads chain A's stream
+// (no chain change in the data: the schedule alone; the single-antenna reference is dma4 with RXB_DMA4_ZN=1).
+// The frame stamp as the radio's: in the next slot's unit 0, 22 .. 68 slot items in (bytes / 2), mcycle at that read.
+// RXB_TRUTH as dma4.
+static float *nat_bi, *nat_bq; static double nat_bgain;
+static void syn_dma53(FILE *o) {
+    const char *sp = getenv("RXB_D53_SCHED"); if (!sp) { fprintf(stderr, "rxbench syn dma53: RXB_D53_SCHED\n"); exit(2); }
+    FILE *sf = fopen(sp, "rb"); if (!sf) { perror(sp); exit(1); }
+    size_t cap = 1 << 16, nf = 0, nr = 0, rcap = 1 << 22; uint32_t *fc = malloc(cap * 4), *fk = malloc(cap * 4); uint16_t *sd = malloc(rcap * 2);
+    for (uint32_t hd[2]; fread(hd, 4, 2, sf) == 2; ) {
+        if (nf == cap) { cap *= 2; fc = realloc(fc, cap * 4); fk = realloc(fk, cap * 4); }
+        if (nr + hd[1] > rcap) { while (nr + hd[1] > rcap) rcap *= 2; sd = realloc(sd, rcap * 2); }
+        if (fread(sd + nr, 2, hd[1], sf) != hd[1]) break;
+        fc[nf] = hd[0]; fk[nf] = hd[1]; nf++; nr += hd[1];
+    }
+    fclose(sf);
+    const int same = getenv("RXB_D53_BSAME") && atoi(getenv("RXB_D53_BSAME"));
+    const double sjit = getenv("RXB_D53_SJIT") ? atof(getenv("RXB_D53_SJIT")) : 0;   // (dd2's stamps: +-20 cycles IQR)
+    // RXB_D53_L3=1: a one-chain schedule (a zero-copy level-3 counter recording, e.g. dma16 zn_e90q: one unit of 4032
+    // reads a frame) written as level-3 mode-37 frames: the single-antenna reference on the radio's own schedule
+    const int l3 = getenv("RXB_D53_L3") && atoi(getenv("RXB_D53_L3"));
+    // RXB_D53_ALLA=1: a one-chain schedule (4032 reads a frame) as level-4 frames of two chain-A units (the level-4 path, no B)
+    const int alla = getenv("RXB_D53_ALLA") && atoi(getenv("RXB_D53_ALLA"));
+    const double ph0 = getenv("RXB_D53_PH") ? atof(getenv("RXB_D53_PH")) : 2.0, phhz = getenv("RXB_D53_PHHZ") ? atof(getenv("RXB_D53_PHHZ")) : 20.0;
+    const double gb = getenv("RXB_D53_GB") ? atof(getenv("RXB_D53_GB")) : 1.0;
+    double dca[2] = {-0.5, -2.1}, dcb[2] = {-0.7, -0.45};
+    if (getenv("RXB_D53_DCA")) sscanf(getenv("RXB_D53_DCA"), "%lf,%lf", &dca[0], &dca[1]);
+    if (getenv("RXB_D53_DCB")) sscanf(getenv("RXB_D53_DCB"), "%lf,%lf", &dcb[0], &dcb[1]);
+    const double t0 = (double)rd[0].t + 0.5, t1 = (double)rd[nrd - 1].t;
+    // every read's time (the schedule's spacings, a small bus wander as dma4's)
+    const uint64_t rng_keep = rng_s; rng_s = 0x2545F4914F6CDD1Dull ^ (uint64_t)(getenv("RXB_DMA4_SEED") ? atol(getenv("RXB_DMA4_SEED")) : 1) * 0xD1B54A32D192ED03ull;
+    double *tr = malloc(nr * sizeof *tr); double tb = t0, w = 0;
+    // (no wander: the reads sit on the radio's 2-cycle lattice, as the counter recordings show; RXB_D53_WALK cycles a read for a test)
+    const double swk = getenv("RXB_D53_WALK") ? atof(getenv("RXB_D53_WALK")) : 0;
+    for (size_t i = 0; i < nr; i++) { tb += 0.5 * sd[i]; w = w * (1.0 - 1.0 / 200.0) + swk * grand(); if (sd[i] > 2 * 60) w = 0; tr[i] = tb + w; }
+    FILE *truth = getenv("RXB_TRUTH") ? fopen(getenv("RXB_TRUTH"), "wb") : NULL; int64_t tr_last = -1;
+    static uint8_t buf[78 + 2 * 4096]; uint32_t seq = 0; size_t r0 = 0; uint32_t nsw = 0; int lastb = 0;
+    for (size_t f = 0; f + 1 < nf && tr[r0 + fk[f] - 1] < t1; r0 += fk[f], f++) {
+        const uint32_t cb = alla || l3 ? 0u : fc[f] & 3u, k = fk[f];
+        for (uint32_t i = 0; i < k; i++) {
+            const double t = tr[r0 + i]; const int isb = l3 ? 0 : (cb >> (i < (cb & 1 ? 1008u : 2016u) ? 0 : 1)) & 1;
+            float a, b; uint16_t y;
+            if (!isb || same) { nat_at(t, 0, &a, &b); y = in_hole(t) ? 0 : mk_iq(nat_gain * a + dca[0], nat_gain * b + dca[1]); }
+            else {
+                float *ki = nat_i, *kq = nat_q; nat_i = nat_bi; nat_q = nat_bq; nat_at(t, 0, &a, &b); nat_i = ki; nat_q = kq;
+                const double ph = ph0 + 2 * M_PI * phhz * t / 400e6, c = cos(ph), s = sin(ph), g = gb * nat_bgain;
+                y = in_hole(t) ? 0 : mk_iq(g * (c * a - s * b) + dcb[0], g * (s * a + c * b) + dcb[1]);
+            }
+            if (!y && !in_hole(t)) y = 1;
+            if (i == 0 || (i == (cb & 1 ? 1008u : 2016u))) { nsw += isb != lastb; lastb = isb; }
+            const int64_t nn = (int64_t)floor(t * 7.0 / 125.0);
+            if (truth) { const int64_t kq_ = tr_last < 0 ? 0 : nn - tr_last; fputc((int)(kq_ > 255 ? 255 : kq_ < 0 ? 0 : kq_), truth); }
+            tr_last = nn;
+            buf[78 + 2 * i] = (uint8_t)y; buf[79 + 2 * i] = (uint8_t)(y >> 8);
+        }
+        // the stamp: in slot f + 1, unit 0, o slot items in
+        const uint32_t ob = 22 + (uint32_t)(urand() * 47), nb = alla || l3 ? 0u : fc[f + 1] & 1u, rs = nb ? ob / 2 - 1 : ob;
+        const uint32_t items = (uint32_t)((f + 1) * 4032u + ob), mc = (uint32_t)(int64_t)(tr[r0 + k + rs - 1] + 4 * urand() + sjit * (2 * urand() - 1));
+        const uint32_t hv[5] = {seq++, k, (uint32_t)(f * 4032u), mc, items};
+        memcpy(buf, "AAD1", 4); memcpy(buf + 4, hv, 20);
+        buf[24] = l3 ? 37 : 53; buf[25] = (uint8_t)(l3 ? 0 : cb | (cb ? 4 : 0)); buf[26] = 0; buf[27] = l3 ? 3 : 4;
+        memset(buf + 28, 0, 50);
+        buf[66] = 0x40; buf[67] = 0;                                   // (guarded)
+        buf[76] = (uint8_t)nsw; buf[77] = (uint8_t)(nsw >> 8);
+        const uint32_t len = 78 + 2 * k; const uint64_t ns = (uint64_t)(tr[r0 + k - 1] / 0.4);
+        fwrite("AADR", 1, 4, o); fwrite(&len, 4, 1, o); fwrite(&ns, 8, 1, o); fwrite(buf, 1, len, o);
+    }
+    if (truth) fclose(truth);
+    fprintf(stderr, "rxbench syn dma53: %zu schedule frames, %u chain changes\n", nf, nsw);
+    free(tr); free(fc); free(fk); free(sd); rng_s = rng_keep;
+}
 // DMA recordings (AADR records of AAD1 frames) for decode
 typedef struct { uint8_t *p; uint32_t len; } dfr_t;
 static dfr_t *dfr; static int ndfr;
@@ -864,6 +941,7 @@ static dec_t decode(void) {
         if (ndfr) {                                                // (a DMA recording: the DMA stage 1)
             ardsp_dmahdr_t dh; const uint16_t *ds;
             if (!ardsp_dma_parse(dfr[f].p, (int)dfr[f].len, &dh, &ds)) continue;
+            { static ardsp_dmal4_t l4; ardsp_dma_l4(&l4, &dh); }
             const int m = ardsp_frame_dma(gd, &tbd, &dh, ds, sm, 16384);
             ardsp_push_block(gd, sm, m); stamp = dh.mcycle;
         } else {
@@ -1184,7 +1262,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "syn")) {
         // syn REC.bin OUT.bin cpu|dma w|n cn seed [onset_ms] [dev]: the recording's picture through a sample path (above)
         if (argc < 8 || ndfr) { fprintf(stderr, "rxbench syn: REC.bin (AAR3) OUT.bin cpu|dma w|n cn seed [onset_ms] [dev]\n"); return 2; }
-        const int dma = !strcmp(argv[4], "dma") || !strcmp(argv[4], "dma4"), dma4 = !strcmp(argv[4], "dma4"), nar = argv[5][0] == 'n' && !dma4;
+        const int d53 = !strcmp(argv[4], "dma53"), dma = !strcmp(argv[4], "dma") || !strcmp(argv[4], "dma4") || d53, dma4 = !strcmp(argv[4], "dma4") || d53, nar = argv[5][0] == 'n' && !dma4;
         const double cn = atof(argv[6]), on_ms = argc > 8 ? atof(argv[8]) : 0, dev = argc > 9 ? atof(argv[9]) : 1.0;
         rng_s = 0x9E3779B97F4A7C15ull ^ (uint64_t)atol(argv[7]) * 0xD1B54A32D192ED03ull; for (int i = 0; i < 10; i++) urand();
         if (on_ms > 0 && cn < 900) {                               // (noise only from on_ms into the stream: two native streams, spliced)
@@ -1198,6 +1276,9 @@ int main(int argc, char **argv) {
                 if ((int64_t)n < cut) { nat_i[n] = ci[n]; nat_q[n] = cq[n]; } else { nat_i[n] *= a; nat_q[n] *= a; }
             }
             free(ci); free(cq);
+        } else if (d53) {                                          // (two chains: two native streams, each with its own noise)
+            syn_native(cn, 0, dev); float *ai = nat_i, *aq = nat_q; const double ga = nat_gain;
+            syn_native(cn, 0, dev); nat_bi = nat_i; nat_bq = nat_q; nat_bgain = nat_gain; nat_i = ai; nat_q = aq; nat_gain = ga;
         } else {
             if (dma4 && getenv("RXB_NARROW_AT")) {
                 syn_native(cn, 1, dev); nn_i = nat_i; nn_q = nat_q; nn_n0 = nat_n0; nn_len = nat_len; nn_gain = nat_gain; nn_have = 1;
@@ -1214,7 +1295,7 @@ int main(int argc, char **argv) {
             syn_native(cn, nar, dev);
         }
         FILE *o = fopen(argv[3], "wb"); if (!o) { perror(argv[3]); return 1; }
-        if (dma4) syn_dma4(o); else if (dma) syn_dma(nar, o); else syn_cpu(nar, o);
+        if (d53) syn_dma53(o); else if (dma4) syn_dma4(o); else if (dma) syn_dma(nar, o); else syn_cpu(nar, o);
         fclose(o); return 0;
     }
     if (!strcmp(mode, "shift")) {

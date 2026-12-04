@@ -52,6 +52,7 @@ int main(int argc, char **argv) {
             const uint8_t *p = all + off + 16; const int len = (int)h[1]; off += 16 + len;
             ardsp_dmahdr_t dh; const uint16_t *s;
             if (!ardsp_dma_parse(p, len, &dh, &s)) continue;
+            { static ardsp_dmal4_t l4; ardsp_dma_l4(&l4, &dh); }
             if (dropp > 0) { drs = drs * 1664525u + 1013904223u; if ((int)((drs >> 8) % 1000u) < dropp) { ndrop++; continue; } }
             ardsp_dplan_t pl;
             // (DMAPERF_EV=1: the plan in two calls, the evidence timed apart: the reader thread's share)

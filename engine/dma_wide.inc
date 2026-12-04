@@ -349,7 +349,10 @@ typedef struct { int have; int64_t nat0, nat_last; double t0, Tn, e; } dmaw_tb_t
 // samples or more in two stamps in a row (one late stamp is not enough), the count is put right in whole native samples
 // from the next records on (dt.t0). The sweep step sits in the vertical interval (the engine steers it there), and so
 // do the frame or two before the correction. ARDSP_DMAW_STC=0: off.
-typedef struct { int have, pend, ns, got; double ref, d1, dl; uint32_t R[4]; int64_t mc[4]; int8_t ga[4], gb[4]; uint64_t fix, nat_fix; } dmaw_st_t;
+// (level 4: the stamp's offset from the read's time may differ with the stamped unit's chain (16- / 32-bit reads): a
+//  reference each, ty 0 = A, 1 = B; levels 1-3 ty 2)
+typedef struct { int hv[3], pd[3], ns, got; double rf[3], d1v[3], dl; uint32_t R[4]; int64_t mc[4]; int8_t ga[4], gb[4]; uint8_t ty[4]; uint64_t fix, nat_fix; } dmaw_st_t;
+#define ST_RESET(S_) ((S_).hv[0] = (S_).hv[1] = (S_).hv[2] = 0, (S_).pd[0] = (S_).pd[1] = (S_).pd[2] = 0)
 static int dmaw_stc(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW_STC") ? atoi(getenv("ARDSP_DMAW_STC")) != 0 : 1; return v; }
 // (the two-call form: the evidence made in another thread, in frame order)
 struct ardsp_dmaev { int have; dtl4_evf_t f; };
@@ -357,7 +360,8 @@ ardsp_dmaev_t *ardsp_dmaev_new(void) { return calloc(1, sizeof(ardsp_dmaev_t)); 
 void ardsp_dmaev_free(ardsp_dmaev_t *e) { free(e); }
 static dtl_in_t dmaw_in(const ardsp_dmahdr_t *h, const uint16_t *s) {
     const dtl_in_t in = {.first = h->first, .k = h->k, .s = s, .level = h->level, .chain = h->chain, .flags = h->flags, .st_idx = h->st_idx,
-                         .st_e90 = h->st_e90, .mode = h->mode, .guard = h->guard, .mcycle = h->mcycle, .items = h->items};
+                         .st_e90 = h->st_e90, .mode = h->mode, .guard = h->guard, .mcycle = h->mcycle, .items = h->items,
+                         .nu = h->nu, .u0n = h->u0n, .probes = h->nu && (h->a_level || h->b_level), .ub = {h->ub[0], h->ub[1]}};
     return in;
 }
 int ardsp_dma_evidence(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *e) {
@@ -419,37 +423,53 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
     int32_t rq = 0;
 #define NAT(q_) (o.nat0 + rq)                                              // (of record q only: rq is its)
     const double rd = tb->A - (double)tb->S * T;                       // (read r at about rd + r T)
-    if (dmaw_stc() && h->level >= 3 && (h->mode == 37 || h->mode == 41 || h->mode == 43)) {
+    static int stc4 = -1; if (stc4 < 0) stc4 = getenv("ARDSP_DMAW_STC4") ? atoi(getenv("ARDSP_DMAW_STC4")) != 0 : 0;
+    // (level 4: off by default: dd2's frame stamps jitter by +-20 cycles (IQR) against the reads' own counter, w53r;
+    //  the check wants a few cycles. ARDSP_DMAW_STC4=1 on: the synthetic streams' stamps are exact)
+    if (dmaw_stc() && h->level >= 3 && (h->mode == 37 || h->mode == 41 || h->mode == 43 || (h->nu && stc4))) {
         // ---- the stamps whose read is among these records (above dmaw_st_t): the count against them (the zero-copy
         // images' 16-bit reads, 24 cycles apart in a group)
         int keep = 0; St.got = 0;
+        if (h->nu && h->stamp && St.ns < 4) {
+            // (level 4: ardsp_dma_l4 put the frame before's stamp here, in this frame's unit 0 near its start, as a read
+            // index; its group from the unit's cadence: 32 then 30 a group (A), 16 then 15 (B, where 10 % of groups are
+            // shorter: only the reads within 4 of the stamped one are taken, so a group seldom spans a long spacing)
+            const int q_ = (int)(uint32_t)(h->items - 1 - h->first), gf_ = h->ub[0] ? 16 : 32, gl_ = h->ub[0] ? 15 : 30;
+            if (q_ >= 0 && q_ < h->u0n) {
+                const int g0_ = q_ < gf_ ? 0 : gf_ + gl_ * ((q_ - gf_) / gl_), g1_ = q_ < gf_ ? gf_ - 1 : g0_ + gl_ - 1;
+                const int ga_ = g0_ - q_ < -4 ? -4 : g0_ - q_, gb_ = g1_ - q_ > 4 ? 4 : g1_ - q_;
+                St.R[St.ns] = h->items - 1; St.mc[St.ns] = tb->mc_p; St.ga[St.ns] = (int8_t)ga_; St.gb[St.ns] = (int8_t)gb_; St.ty[St.ns] = h->ub[0]; St.ns++;
+            }
+        }
         for (int j = 0; j < St.ns; j++) {
             const int32_t q = (int32_t)(St.R[j] - (uint32_t)o.src0);
             const int a = q + St.ga[j], b = q + St.gb[j];
             if (b >= o.n) { St.R[keep] = St.R[j]; St.mc[keep] = St.mc[j]; St.ga[keep] = St.ga[j]; St.gb[keep] = St.gb[j]; keep++; continue; }   // (not yet: a later push)
-            if (a < 1 || !W.have || !o.conf[0] || o.nat0 <= W.nat_last || o.nat0 - W.nat_last > 4096 || memchr(o.conf + 1, 0, (size_t)b)) { St.have = 0; St.pend = 0; continue; }
+            if (a < 1 || !W.have || !o.conf[0] || o.nat0 <= W.nat_last || o.nat0 - W.nat_last > 4096 || memchr(o.conf + 1, 0, (size_t)b)) { ST_RESET(St); continue; }
             // (the stamped read's native time from its group's reads, 24 cycles apart: their whole native samples
             // spread over the native period, so their mean is good to a cycle or two where one read's is to +-9)
             int64_t na = o.nat0 + a + dmaw_bsum(o.gap + 1, a); double sx = 0;
             for (int i = a; i <= b; i++) { if (i > a) na += 1 + o.gap[i]; sx += (double)(na - W.nat0) * W.Tn - 24.0 * (double)(i - q); }
             const double r = (double)St.mc[j] - (W.t0 + sx / (double)(b - a + 1));
-            if (!St.have) { St.have = 1; St.ref = r; St.pend = 0; continue; }
-            const double dv = r - St.ref, lim = 0.6 * W.Tn;
-            if (fabs(dv) < lim) { St.pend = 0; St.got = 1; St.dl = dv; }
-            else if (St.pend && fabs(dv - St.d1) < lim) {
-                const int64_t c = (int64_t)llrint(0.5 * (dv + St.d1) / W.Tn);
-                W.t0 += (double)c * W.Tn; St.fix++; St.nat_fix += (uint64_t)(c < 0 ? -c : c); St.pend = 0; St.got = 1; St.dl = dv - (double)c * W.Tn;
-                if (edbg) fprintf(stderr, "dmaw stamps: frame %d count off by %+.1f / %+.1f cycles: %+lld native samples\n", ecnt, St.d1, dv, (long long)c);
-            } else { St.pend = 1; St.d1 = dv; }
+            const int ty = St.ty[j];
+            if (edbg > 1 || (edbg && getenv("ARDSP_DMAW_STDBG"))) fprintf(stderr, "dmaw stamp ty %d r %.1f ref %.1f\n", ty, r, St.hv[ty] ? St.rf[ty] : 0.0);
+            if (!St.hv[ty]) { St.hv[ty] = 1; St.rf[ty] = r; St.pd[ty] = 0; continue; }
+            const double dv = r - St.rf[ty], lim = 0.6 * W.Tn;
+            if (fabs(dv) < lim) { St.pd[ty] = 0; St.got = 1; St.dl = dv; }
+            else if (St.pd[ty] && fabs(dv - St.d1v[ty]) < lim) {
+                const int64_t c = (int64_t)llrint(0.5 * (dv + St.d1v[ty]) / W.Tn);
+                W.t0 += (double)c * W.Tn; St.fix++; St.nat_fix += (uint64_t)(c < 0 ? -c : c); St.pd[ty] = 0; St.got = 1; St.dl = dv - (double)c * W.Tn;
+                if (edbg) fprintf(stderr, "dmaw stamps: frame %d count off by %+.1f / %+.1f cycles: %+lld native samples\n", ecnt, St.d1v[ty], dv, (long long)c);
+            } else { St.pd[ty] = 1; St.d1v[ty] = dv; }
         }
         St.ns = keep;
-        if (St.ns == 4) { memmove(St.R, St.R + 1, 3 * sizeof St.R[0]); memmove(St.mc, St.mc + 1, 3 * sizeof St.mc[0]); memmove(St.ga, St.ga + 1, 3); memmove(St.gb, St.gb + 1, 3); St.ns = 3; }
+        if (St.ns == 4) { memmove(St.R, St.R + 1, 3 * sizeof St.R[0]); memmove(St.mc, St.mc + 1, 3 * sizeof St.mc[0]); memmove(St.ga, St.ga + 1, 3); memmove(St.gb, St.gb + 1, 3); memmove(St.ty, St.ty + 1, 3); St.ns = 3; }
         {   // (this frame's: mcycle when `items` were written, i.e. read items - 1, as a rule 141 reads into the next block;
             // its group there: reads 0 .. 31 of a block, then 30 at a time between the long spacings)
             const uint32_t p_ = h->items - h->first - h->k - 1;
-            if (p_ < 4000) {
+            if (!h->nu && p_ < 4000) {
                 const int g0_ = p_ < 32 ? 0 : 32 + 30 * (int)((p_ - 32) / 30), g1_ = p_ < 32 ? 31 : g0_ + 29;
-                St.R[St.ns] = h->items - 1; St.mc[St.ns] = tb->mc_p; St.ga[St.ns] = (int8_t)(g0_ - (int)p_); St.gb[St.ns] = (int8_t)(g1_ - (int)p_); St.ns++;
+                St.R[St.ns] = h->items - 1; St.mc[St.ns] = tb->mc_p; St.ga[St.ns] = (int8_t)(g0_ - (int)p_); St.gb[St.ns] = (int8_t)(g1_ - (int)p_); St.ty[St.ns] = 2; St.ns++;
             }
         }
     }
@@ -460,7 +480,7 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
         if (!W.have || o.conf[q] == 0 || NAT(q) <= W.nat_last || NAT(q) - W.nat_last > 4096) {
             // (a fresh start, after lost frames or a restart: the mapping from the reads' own time; the grid fills between)
             if (edbg) fprintf(stderr, "dmaw restart: have %d conf %d nat %lld last %lld q %d\n", W.have, o.conf[q], (long long)NAT(q), (long long)W.nat_last, q);
-            W.nat0 = NAT(q); W.t0 = rd + (double)(o.src0 + q) * T - (tb->w4_seed ? tb->w4_seed_off : 0); W.Tn = V3_NATIVE_CYC; W.have = 1; W.e = 0; St.have = 0; St.pend = 0;
+            W.nat0 = NAT(q); W.t0 = rd + (double)(o.src0 + q) * T - (tb->w4_seed ? tb->w4_seed_off : 0); W.Tn = V3_NATIVE_CYC; W.have = 1; W.e = 0; ST_RESET(St);
             tb->w4_seed = 0;
             n = 0; pl->npre = 0;
         }
@@ -492,6 +512,16 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
         }
     }
     pl->Tn = (float)W.Tn;
+    if (h->nu && qs >= 0) {   // (level 4: buf's reads are consecutive from r0; the chain of each, from the units' first reads)
+        const int64_t r0 = o.src0 + qs - pl->npre, r1 = r0 + n; int ns = 0;
+        int best = -1; for (int q = 0; q < 8 && q < tb->ub_n; q++) { const int i = (tb->ub_n - 1 - q) & 7; if (tb->ub_r[i] <= r0) { best = i; break; } }
+        pl->seg_i[0] = 0; pl->seg_c[0] = best >= 0 ? tb->ub_c[best] : 0; ns = 1;
+        for (int q = (tb->ub_n < 8 ? tb->ub_n : 8) - 1; q >= 0 && ns < 6; q--) {
+            const int i = (tb->ub_n - 1 - q) & 7;
+            if (tb->ub_r[i] > r0 && tb->ub_r[i] < r1 && tb->ub_c[i] != pl->seg_c[ns - 1]) { pl->seg_i[ns] = (int16_t)(tb->ub_r[i] - r0); pl->seg_c[ns] = tb->ub_c[i]; ns++; }
+        }
+        pl->nseg = ns;
+    }
     {
         double e = 0; int c = 0; int32_t a = 0;
         for (int q = 0; q < o.n; q += 64) {
@@ -502,13 +532,16 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
             e /= c; W.e = e;
             // (re-base at the last record, so that a new period applies from here on and nothing before moves)
             W.t0 += (double)(W.nat_last - W.nat0) * W.Tn; W.nat0 = W.nat_last;
-            if (fabs(e) > 100000.0) { W.t0 += e; W.Tn = V3_NATIVE_CYC; e = 0; St.have = 0; St.pend = 0; }
+            if (fabs(e) > 100000.0) { W.t0 += e; W.Tn = V3_NATIVE_CYC; e = 0; ST_RESET(St); }
             else {
                 static double g1 = -1; if (g1 < 0) g1 = getenv("ARDSP_DMAW_TG") ? 1.0 / atof(getenv("ARDSP_DMAW_TG")) : 1.0 / 16384;
                 const double span = (double)(o.n - 1 + dmaw_bsum(o.gap + 1, o.n - 1)) + 1.0;   // (the last record's less the first's, + 1)
                 // (steered by the exact stamp where there is one: the frame stamps' read-time model smooths the sweep
                 // steps' longer frames into its period and runs from a right count by ~4 cycles a frame between them)
-                const double es = St.got ? St.dl : e;
+                // (level 4: no steering from the read-count model: its one period a read is wrong by 1.4 % in B units and by
+                //  the long gaps after them, and the native count is exact on its own (the reads' clock is the radio's);
+                //  measured: the oracle's edges 43 ns sd with it, 2.3 without. A unit-aware stamp check is the full fix)
+                const double es = St.got ? St.dl : h->nu ? 0.0 : e;
                 W.t0 += g1 * es; W.Tn += 0.25 * g1 * g1 * es / span;
                 if (W.Tn < 0.999 * V3_NATIVE_CYC) W.Tn = 0.999 * V3_NATIVE_CYC;
                 if (W.Tn > 1.001 * V3_NATIVE_CYC) W.Tn = 1.001 * V3_NATIVE_CYC;
@@ -947,7 +980,7 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
         for (int k = 1; k < 4; k++) { const float P = 22.4f / (float)k; Wk[k] = (int32_t)lrintf((wtop / P - 1.0f) * 65536.0f); }
         float d1 = (pl->w4top1 - wtop) / U; d1 = d1 < 0.0f ? 0.0f : d1 > 16000.0f ? 16000.0f : d1;
         const int32_t O1 = (int32_t)lrintf(d1), W1 = Wk[1] + 2 * O1, W2 = Wk[2], W3 = Wk[3];
-        const int32_t dI4 = (int32_t)lrintf(4.0f * pl->dI), dQ4 = (int32_t)lrintf(4.0f * pl->dQ), QA = (int32_t)lrintf(pl->qa * 32768.0f), QB = (int32_t)lrintf(pl->qb * 32768.0f);
+        int32_t dI4 = (int32_t)lrintf(4.0f * pl->dI), dQ4 = (int32_t)lrintf(4.0f * pl->dQ); int sg = 0; const int32_t QA = (int32_t)lrintf(pl->qa * 32768.0f), QB = (int32_t)lrintf(pl->qb * 32768.0f);
         // (the off-time rule of dma_valid, as there: records low for nlow in a row start an off time, which clears the
         // nback before and lasts until ngood in a row are strong again; sixteen at once where nothing can happen)
         const float rate = 400.0f / pl->T, a2rec = pl->a2rec, a2off = 0.5f * a2rec;
@@ -958,9 +991,14 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
         float a2c[DMAW_AC] __attribute__((aligned(16))); int16_t anc[DMAW_AC] __attribute__((aligned(16)));
         for (int c0 = 0; c0 < n; c0 += DMAW_AC) {
             const int c = c0 + DMAW_AC < n ? DMAW_AC : n - c0; const uint16_t *restrict B = buf + c0;
-            for (int i = 0; i < c; i++) {
-                const int32_t I4 = 4 * (int8_t)(B[i] & 0xff) - dI4, Q4 = 4 * (int8_t)(B[i] >> 8) - dQ4, Qc = Q4 + ((Q4 * QA + I4 * QB + 16384) >> 15);
-                xs[i + 1] = I4; ys[i + 1] = Qc; a2c[i] = (float)(I4 * I4 + Qc * Qc) * (1.0f / 16);
+            for (int i0 = 0; i0 < c; ) {   // (level 4: each chain's DC, pieces between the chain changes)
+                while (sg < pl->nseg && pl->seg_i[sg] <= c0 + i0) { dI4 = (int32_t)lrintf(4.0f * pl->seg_dI[sg]); dQ4 = (int32_t)lrintf(4.0f * pl->seg_dQ[sg]); sg++; }
+                const int i1 = sg < pl->nseg && pl->seg_i[sg] - c0 < c ? pl->seg_i[sg] - c0 : c;
+                for (int i = i0; i < i1; i++) {
+                    const int32_t I4 = 4 * (int8_t)(B[i] & 0xff) - dI4, Q4 = 4 * (int8_t)(B[i] >> 8) - dQ4, Qc = Q4 + ((Q4 * QA + I4 * QB + 16384) >> 15);
+                    xs[i + 1] = I4; ys[i + 1] = Qc; a2c[i] = (float)(I4 * I4 + Qc * Qc) * (1.0f / 16);
+                }
+                i0 = i1;
             }
 #ifdef DMAW_PROF_SPLIT
             DPROF(2, "w4 a samples");
@@ -1017,13 +1055,18 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
         for (; i < n; i++) { sc->k3[n3] = (int16_t)i; n3 += cz[i]; }
     } else {
         {
-            const int32_t dI4 = (int32_t)lrintf(4.0f * pl->dI), dQ4 = (int32_t)lrintf(4.0f * pl->dQ), QA = (int32_t)lrintf(pl->qa * 32768.0f), QB = (int32_t)lrintf(pl->qb * 32768.0f);
+            int32_t dI4 = (int32_t)lrintf(4.0f * pl->dI), dQ4 = (int32_t)lrintf(4.0f * pl->dQ); int sg = 0; const int32_t QA = (int32_t)lrintf(pl->qa * 32768.0f), QB = (int32_t)lrintf(pl->qb * 32768.0f);
             int32_t xs[DMAW_AC + 1], ys[DMAW_AC + 1]; xs[0] = ys[0] = 0;
             for (int c0 = 0; c0 < n; c0 += DMAW_AC) {
                 const int c = c0 + DMAW_AC < n ? DMAW_AC : n - c0; const uint16_t *restrict B = buf + c0;
-                for (int i = 0; i < c; i++) {
-                    const int32_t I4 = 4 * (int8_t)(B[i] & 0xff) - dI4, Q4 = 4 * (int8_t)(B[i] >> 8) - dQ4, Qc = Q4 + ((Q4 * QA + I4 * QB + 16384) >> 15);
-                    xs[i + 1] = I4; ys[i + 1] = Qc; a2[c0 + i] = (float)(I4 * I4 + Qc * Qc) * (1.0f / 16);
+                for (int i0 = 0; i0 < c; ) {   // (level 4: each chain's DC, pieces between the chain changes)
+                    while (sg < pl->nseg && pl->seg_i[sg] <= c0 + i0) { dI4 = (int32_t)lrintf(4.0f * pl->seg_dI[sg]); dQ4 = (int32_t)lrintf(4.0f * pl->seg_dQ[sg]); sg++; }
+                    const int i1 = sg < pl->nseg && pl->seg_i[sg] - c0 < c ? pl->seg_i[sg] - c0 : c;
+                    for (int i = i0; i < i1; i++) {
+                        const int32_t I4 = 4 * (int8_t)(B[i] & 0xff) - dI4, Q4 = 4 * (int8_t)(B[i] >> 8) - dQ4, Qc = Q4 + ((Q4 * QA + I4 * QB + 16384) >> 15);
+                        xs[i + 1] = I4; ys[i + 1] = Qc; a2[c0 + i] = (float)(I4 * I4 + Qc * Qc) * (1.0f / 16);
+                    }
+                    i0 = i1;
                 }
 #ifdef DMAW_PROF_SPLIT
                 DPROF(2, "w4 a samples");

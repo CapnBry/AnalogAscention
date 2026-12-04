@@ -80,9 +80,18 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
 // hold grid). Same output as v3: grid samples for ardsp_consume / ardsp_push_block. plan() in frame order (time base,
 // de-duplication, levels), work() in any worker.
 typedef struct { uint32_t seq, k, first, mcycle, items, lost, busy, r9f8; int mode, chain, flags, level, maxgap, maxfill, bad; uint32_t st_idx, st_e90;
-                 int guard, a_level, b_level; } ardsp_dmahdr_t;   // the AAD1 header's fields (st_: format level 2's block stamp, 0 without; level 3: the u16s at 66 (guarded block change, 0xffff none), 74 / 72 (chain A / B level, mean I^2 + Q^2 of the radio's probes), else 0xffff / 0 / 0)
+                 int guard, a_level, b_level;
+                 int nu, u0n; uint8_t ub[2]; uint32_t raw_first, raw_items, raw_mcycle; int stamp; } ardsp_dmahdr_t;   // the AAD1 header's fields (st_: format level 2's block stamp, 0 without; level 3: the u16s at 66 (guarded block change, 0xffff none), 74 / 72 (chain A / B level, mean I^2 + Q^2 of the radio's probes), else 0xffff / 0 / 0)
 // parse one AAD1 frame (len bytes at p): 1 and the header, *smp = its k samples (I low byte, Q high); 0 if it is not one
 int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t **smp);
+// Format level 4 (STREAM mode 53, radio image dd2: the radio picks the chain per unit, two units a frame): ardsp_dma_parse
+// gives the units (nu 2, unit 0's samples u0n, chain B each ub[]) and the raw counts; ardsp_dma_l4 then makes the frame
+// look like a level-3 one to the rest: first = the stream's read count (the radio's first is the slot number x 4032),
+// items / mcycle = the stamp in reads (the radio's is in slot bytes / 2; it lies in the next slot, so it is converted
+// one frame late, when that slot's units are known; stamp = 1 then, else an estimate). One state per stream, called
+// on every frame in order (also on frames the caller drops).
+typedef struct { int have, pend; uint32_t last_raw, R_next, p_off, p_mc; } ardsp_dmal4_t;
+int ardsp_dma_l4(ardsp_dmal4_t *st, ardsp_dmahdr_t *h);
 typedef struct {                                           // narrow codes' block-aware count (frame_dma.inc, dma_narrow_blk)
     int B, bc_n[4], bc_e[4];                               // the DMA's block (0: not known yet); per candidate, boundary reads and equal ones
     float lr, li, lf;                                      // the last sample out (I, Q) and its frequency (turns a hold)
@@ -102,6 +111,7 @@ typedef struct {
     volatile float c_abs;                                  // wide: native sample of a read at t = floor(7 t / 125 + c_abs); -1 unknown
     double tcn, Th; int hc_have, hc_age, zrun, cn_skip; int64_t pre_i[64];        // narrow: the hold count's time of the next kept sample (cycles), hold period; the pre tail's reads
     ardsp_dblk_t bk; int narrow_blk, blk_sel;                       // narrow: the block-aware count's state (narrow_blk: its count last frame)
+    int64_t ub_r[8]; uint8_t ub_c[8]; int ub_n;                   // (level 4) the last units' first reads and chains (a ring)
     struct dtl *tl; int tl_have; int64_t tl_nat0; double tl_t0;      // narrow: the sample timeline (engine/dma_tl.h): native index nat at tl_t0 + (nat - tl_nat0) 250/7 cycles
     // narrow <-> wide on the wide timeline (frame_dma.inc, "one time axis"): n_off, the narrow axis's offset from the
     // read-time model (cycles); tl_e, the narrow layer's last mean offset; w4_have / w4e_last, the frame before was on
@@ -122,6 +132,7 @@ typedef struct {
     int unif; float tu0;                                   // narrow: the samples are uniform, tt[i] = tu0 + i Tn (the hold count)
     int ngap; int16_t gap_i[48]; uint8_t gap_n[48];        // narrow, timeline: native samples put in (not read) at buf[gap_i] .. + gap_n (ARDSP_DMAGAPMASK)
     int w4; const void *w4fir;                             // wide on the timeline (dma_wide.inc); its luma filter
+    int nseg; int16_t seg_i[6]; uint8_t seg_c[6]; float seg_dI[6], seg_dQ[6];   // (wide, level 4: buf[seg_i[s] ..] read chain with DC seg_dI / dQ (s < nseg; 0: pl->dI / dQ throughout)
     int w4c; float w4tb, w4tf;                             // (wide, timeline: tt compact, the run's first time and native period: dmaw_plan_samples)
     double w4e;                                            // (wide on the timeline: the frame stamps' read time minus the native count's, cycles)
     float w4top1, w4z2;                                    // (wide on the timeline: the one-native steps' window top; two-native steps under w4z2 have two candidates, MHz)

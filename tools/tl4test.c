@@ -46,6 +46,14 @@ int main(int argc, char **argv) {
         memcpy(&in.mcycle, a + 16, 4); memcpy(&in.items, a + 20, 4);
         const int hl = in.level >= 3 ? 78 : in.level == 2 ? 54 : 46;
         if (in.k > 4096) continue;
+        if (in.level >= 4 && in.mode == 53) {          // (format level 4: units; first made the read count, as ardsp_dma_l4)
+            static uint32_t lastraw, Rn; static int hv;
+            const int b0 = in.chain & 1, b1 = (in.chain >> 1) & 1; if ((b0 || b1) && !(in.chain & 4)) continue;
+            in.nu = 2; in.ub[0] = (unsigned char)b0; in.ub[1] = (unsigned char)b1; in.u0n = b0 ? 1008 : 2016;
+            in.probes = a[72] | a[73] | a[74] | a[75];
+            const uint32_t raw = in.first; in.first = hv && raw - lastraw == 4032 ? Rn : Rn + 1000000; Rn = in.first + in.k; lastraw = raw; hv = 1;
+            in.items = 0;
+        }
         memcpy(al, a + hl, 2 * (size_t)in.k); in.s = al;
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
         const int n = dtl4_push(t, &in, &o);
