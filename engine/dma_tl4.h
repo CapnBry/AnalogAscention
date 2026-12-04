@@ -72,5 +72,6 @@ void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f);
 int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *f, dtl4_out_t *o);
 int dtl4_flush(dtl4_t *t, dtl4_out_t *o);                    // the reads held back, out
 void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s);
+void dtl4_angles(dtl4_t *t, int on);                         // the records' ang: written (the default) or not (1 / 0; the engine's wide stage does not use them)
 void dtl4_timing(dtl4_t *t, int on);                         // measure the stages' CPU time into the stats (4 clock reads a frame)
 #endif

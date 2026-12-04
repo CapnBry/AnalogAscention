@@ -200,7 +200,7 @@ static int dmaw_records(const ardsp_dmahdr_t *h, const uint16_t *s, const ardsp_
     static int src = -1; static dtl4_t *t4;
     if (src < 0) src = getenv("ARDSP_DMAW_TRUTH") ? 1 : 0;
     if (src) return dmaw_oracle(h, s, s0, o);
-    if (!t4) t4 = dtl4_new();
+    if (!t4) { t4 = dtl4_new(); if (t4) dtl4_angles(t4, 0); }        // (the stage takes the reads, not their rotations)
     if (!t4) return -1;
     if (ev && ev->have) return dtl4_push_ev(t4, &ev->f, o);
     const dtl_in_t in = dmaw_in(h, s);
@@ -208,14 +208,17 @@ static int dmaw_records(const ardsp_dmahdr_t *h, const uint16_t *s, const ardsp_
 }
 static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, const ardsp_dmaev_t *ev, int64_t s0, int64_t t0, double T,
                              uint16_t *buf, float *tt, int n0, int cap, ardsp_dplan_t *pl) {
-    static dtl4_out_t o; static int32_t rel[DTL_MAXOUT]; static dmaw_tb_t W;
+    static dtl4_out_t o; static int32_t r64[DTL_MAXOUT / 64 + 1]; static dmaw_tb_t W;
     static int edbg = -1, ecnt; if (edbg < 0) edbg = getenv("ARDSP_DMAW_EDBG") != NULL;
     if (dmaw_records(h, s, ev, s0, &o) < 0) return -1;                     // (no timeline: the caller takes the old path)
     pl->nrl = 0; pl->Tn = W.have ? (float)W.Tn : V3_NATIVE_CYC;
     if (o.n == 0) return n0;
-    // (the records' native indices: nat0, then 1 + gap on each; read of record q: src0 + q)
-    { int32_t a = 0; rel[0] = 0; for (int q = 1; q < o.n; q++) { a += 1 + o.gap[q]; rel[q] = a; } }
-#define NAT(q_) (o.nat0 + rel[q_])
+    // (the records' native indices: nat0, then 1 + gap on each; read of record q: src0 + q. As running sums, not an
+    // array of them (memory traffic): rq the record q's below, r64 every 64th record's for the error, rlast the last's)
+    int32_t rlast = 0;
+    { int32_t a = 0; r64[0] = 0; for (int q = 1; q < o.n; q++) { a += 1 + o.gap[q]; if (!(q & 63)) r64[q >> 6] = a; } rlast = a; }
+    int32_t rq = 0;
+#define NAT(q_) (o.nat0 + rq)                                              // (of record q only: rq is its)
     const double rd = tb->A - (double)tb->S * T;                       // (read r at about rd + r T)
     int n = n0;
     // (runs of records without a restart: their times as float steps from the run's first, which is exact in double)
@@ -231,14 +234,20 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
         const int em = q + (cap - n) < o.n ? q + (cap - n) : o.n;
         const uint8_t *z0 = em > q + 1 ? memchr(o.conf + q + 1, 0, (size_t)(em - q - 1)) : NULL; const int e = z0 ? (int)(z0 - o.conf) : em;
         for (int i = q + 1; i < e; i++) if (o.gap[i] > 2 && pl->nrl < 16) { pl->rl_i[pl->nrl] = (int16_t)(n + i - q); pl->rl_conf[pl->nrl] = o.conf[i]; pl->nrl++; }
-        const int32_t ra = rel[q]; const float tb = (float)(W.t0 + (double)(NAT(q) - W.nat0) * W.Tn - (double)t0), Tf = (float)W.Tn;
+        const float tb = (float)(W.t0 + (double)(NAT(q) - W.nat0) * W.Tn - (double)t0), Tf = (float)W.Tn;
         memcpy(buf + n, o.x + q, sizeof(uint16_t) * (size_t)(e - q));
-        for (int i = q; i < e; i++) tt[n + i - q] = tb + (float)(rel[i] - ra) * Tf;
-        n += e - q; W.nat_last = NAT(e - 1); q = e;
+        int32_t r = 0;                                                  // (record i's native index less record q's)
+        for (int c0 = q; c0 < e; c0 += 256) {                           // (in pieces: the running sums, then the times vectorised)
+            const int c1 = e - c0 < 256 ? e : c0 + 256; int32_t rr[256];
+            for (int i = c0; i < c1; i++) { if (i > q) r += 1 + o.gap[i]; rr[i - c0] = r; }
+            for (int i = c0; i < c1; i++) tt[n + i - q] = tb + (float)rr[i - c0] * Tf;
+        }
+        n += e - q; W.nat_last = o.nat0 + rq + r; q = e;
+        if (q < o.n) rq += r + 1 + o.gap[q];
     }
     pl->Tn = (float)W.Tn;
     {
-        double e = 0; int c = 0; for (int q = 0; q < o.n; q += 64) { e += rd + (double)(o.src0 + q) * T - (W.t0 + (double)(NAT(q) - W.nat0) * W.Tn); c++; }
+        double e = 0; int c = 0; for (int q = 0; q < o.n; q += 64) { e += rd + (double)(o.src0 + q) * T - (W.t0 + (double)(o.nat0 + r64[q >> 6] - W.nat0) * W.Tn); c++; }
         if (c) {
             e /= c; W.e = e;
             // (re-base at the last record, so that a new period applies from here on and nothing before moves)
@@ -246,7 +255,7 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
             if (fabs(e) > 100000.0) { W.t0 += e; W.Tn = V3_NATIVE_CYC; e = 0; }
             else {
                 static double g1 = -1; if (g1 < 0) g1 = getenv("ARDSP_DMAW_TG") ? 1.0 / atof(getenv("ARDSP_DMAW_TG")) : 1.0 / 16384;
-                const double span = (double)rel[o.n - 1] + 1.0;
+                const double span = (double)rlast + 1.0;
                 W.t0 += g1 * e; W.Tn += 0.25 * g1 * g1 * e / span;
                 if (W.Tn < 0.999 * V3_NATIVE_CYC) W.Tn = 0.999 * V3_NATIVE_CYC;
                 if (W.Tn > 1.001 * V3_NATIVE_CYC) W.Tn = 1.001 * V3_NATIVE_CYC;

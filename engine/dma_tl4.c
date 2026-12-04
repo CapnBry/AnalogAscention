@@ -73,6 +73,7 @@ struct dtl4 {
     double sig;                                    // the rotation noise (1/65536 turn)
     dtl4_ev_t *ev; dtl4_evf_t *evf;                // the evidence stage of dtl4_push
     int M, Mb, dbg, thr, widen, timing, fit;
+    int angles;                                    // the records' ang written (dtl4_angles)
     dtl4_stats_t st;
 };
 
@@ -102,13 +103,14 @@ dtl4_t *dtl4_new(void) {
     e = getenv("DTL4_TH"); t->thr = e ? atoi(e) : 10 * QC; e = getenv("DTL4_WIDE"); t->widen = e ? atoi(e) : 0;
     e = getenv("DTL4_DBG"); t->dbg = e ? atoi(e) : 0;
     e = getenv("DTL4_FIT"); t->fit = e ? atoi(e) : 5 * QC;   // the usual spacing fits: cost over the least possible at most this
-    t->b0 = -HB;
+    t->b0 = -HB; t->angles = 1;
     dtl4_reset(t); return t;
 }
 void dtl4_free(dtl4_t *t) { if (t) { free(t->h); free(t->h2); free(t->pool); free(t->ev); free(t->evf); free(t); } }
 void dtl4_reset(dtl4_t *t) { t->nh = 0; t->have_first = 0; t->prev_guard = 0; dtl4_ev_reset(t->ev); }
 void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s) { *s = t->st; s->sigma = t->sig / 65536.0; }
 void dtl4_timing(dtl4_t *t, int on) { t->timing = on; }
+void dtl4_angles(dtl4_t *t, int on) { t->angles = on; }
 
 static inline double cpu_ns(void) { struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec; }
 // (nat, ph) + d units of 1/7 cycle (d >= 0)
@@ -548,9 +550,9 @@ void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f) {
 static void xcopy(const dtl4_t *t, uint16_t *dst, int16_t *dang, int64_t j, int cnt) {
     if (j < t->xg0) {
         const int c1 = (int)(t->xg0 - j) < cnt ? (int)(t->xg0 - j) : cnt; const int64_t i = j - (t->xg0 - HB);
-        memcpy(dst, t->xt + i, 2 * (size_t)c1); memcpy(dang, t->at + i, 2 * (size_t)c1); dst += c1; dang += c1; j += c1; cnt -= c1;
+        memcpy(dst, t->xt + i, 2 * (size_t)c1); if (t->angles) memcpy(dang, t->at + i, 2 * (size_t)c1); dst += c1; dang += c1; j += c1; cnt -= c1;
     }
-    if (cnt > 0) { memcpy(dst, t->xf + (j - t->xg0), 2 * (size_t)cnt); memcpy(dang, t->af + (j - t->xg0), 2 * (size_t)cnt); }
+    if (cnt > 0) { memcpy(dst, t->xf + (j - t->xg0), 2 * (size_t)cnt); if (t->angles) memcpy(dang, t->af + (j - t->xg0), 2 * (size_t)cnt); }
 }
 // the reads up to jend (not included) out, along the best hypothesis' past
 static int emit(dtl4_t *t, int64_t jend, dtl4_out_t *o) {
