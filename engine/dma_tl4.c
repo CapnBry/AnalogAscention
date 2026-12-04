@@ -71,6 +71,7 @@ struct dtl4 {
     int coldn;                                     // frames left with every phase kept
     int64_t last_nat; int have;
     uint32_t next_first; int have_first;
+    int64_t f64; uint32_t f32; int have_f64;       // the frames' first read on 64 bits (the radio's 32-bit count wraps every 261.6 s)
     double sig;                                    // the rotation noise (1/65536 turn)
     dtl4_ev_t *ev; dtl4_evf_t *evf;                // the evidence stage of dtl4_push
     int M, Mb, dbg, thr, widen, timing, fit;
@@ -811,7 +812,9 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
         nh = prune(t, n2, all ? T : wide > 0 ? Mb : M, J, n2 + nv);
     }
     if (t->dbg == 5) { fprintf(stderr, "end:"); for (int i = 0; i < nh; i++) fprintf(stderr, " [c %d ph %d nx %d ev %d sh %d]", t->h[i].cost, ph_after(t->h[i].ph, gend - 1 - t->h[i].j0), (int)(t->h[i].j0 + t->h[i].L - gend), t->h[i].ev, t->h[i].sh); fputc(10, stderr); }
-    t->nh = nh; t->g0 = gend; t->src0 = (int64_t)in->first - g0; t->xg0 = g0;
+    if (t->have_f64) t->f64 += (int32_t)(in->first - t->f32); else { t->f64 = in->first; t->have_f64 = 1; }
+    t->f32 = in->first;
+    t->nh = nh; t->g0 = gend; t->src0 = t->f64 - g0; t->xg0 = g0;
     if (cold) t->ej = g0;                                // (the reads held back from before the break are dropped)
     SPLIT(23, "tl4 search");
     const double c2 = t->timing ? cpu_ns() : 0;

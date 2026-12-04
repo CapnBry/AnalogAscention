@@ -236,6 +236,10 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
 #endif
     pl->w4c = 0; pl->Tn = W.have ? (float)W.Tn : V3_NATIVE_CYC;
     if (o.n == 0) return n0;
+    // (the records' first read on the frame's own 64-bit count: the radio's 32-bit item index wraps every 2^32 reads, 261.6 s
+    // at 16.42 MS/s; read on another count the times were 2^32 reads off from there on, every sample out of the grid: the
+    // picture stayed grey for good after 4 minutes 22 live, 2026-12-04)
+    o.src0 = s0 + (int32_t)((uint32_t)o.src0 - (uint32_t)s0);
     // (the records' native indices: nat0, then 1 + gap on each; read of record q: src0 + q. As running sums: rq the
     // record q's below; byte sums of the gaps for a run's span and every 64th record's for the error)
     int32_t rq = 0;
