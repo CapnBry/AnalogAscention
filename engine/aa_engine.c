@@ -363,10 +363,37 @@ static void *planner(void *arg) {
     }
     return NULL;
 }
+// (test only, AA_DMA_NOISE=S: complex Gaussian noise of S LSB rms a component added to every read (a zero read, none,
+// is left alone), saturating, from a table at a random place a frame: a weak signal on a strong one, to time the
+// receiver at a C/N the day does not give (the status line's C/N shows the result). ~2 us a frame on the reader.)
+static int8_t *dma_nz; static uint32_t dma_nz_rng = 1;
+#define DMA_NZN 65536
+static void dma_noise_init(void) {
+    const char *e = getenv("AA_DMA_NOISE"); const double s = e ? atof(e) : 0;
+    if (s <= 0 || !(dma_nz = malloc(DMA_NZN + 2 * 8192 + 16))) return;
+    uint64_t r = 0x9e3779b97f4a7c15ull;
+    for (int i = 0; i < DMA_NZN + 2 * 8192 + 16; i += 2) {           // (Box-Muller from xorshift)
+        double u[2]; for (int k = 0; k < 2; k++) { r ^= r << 13; r ^= r >> 7; r ^= r << 17; u[k] = ((double)(r >> 11) + 0.5) / 9007199254740992.0; }
+        const double m = sqrt(-2.0 * log(u[0])) * s, a = 2 * M_PI * u[1];
+        for (int k = 0; k < 2; k++) { const double v = lrint(m * (k ? sin(a) : cos(a))); dma_nz[i + k] = (int8_t)(v < -127 ? -127 : v > 127 ? 127 : v); }
+    }
+    fprintf(stderr, "aa: test noise AA_DMA_NOISE=%.1f LSB rms added to every DMA read\n", s);
+}
+static void dma_noise_add(uint16_t *s, int k) {
+    dma_nz_rng = dma_nz_rng * 1664525u + 1013904223u;
+    const int8_t *z = dma_nz + ((dma_nz_rng >> 8) % (DMA_NZN / 2)) * 2;
+    for (int i = 0; i < k; i++) {                                   // (selects only: vectorised)
+        const uint16_t w = s[i]; int lo = (int8_t)(w & 0xff) + z[2 * i], hi = (int8_t)(w >> 8) + z[2 * i + 1];
+        lo = lo < -128 ? -128 : lo > 127 ? 127 : lo; hi = hi < -128 ? -128 : hi > 127 ? 127 : hi;
+        const uint16_t o = (uint16_t)((uint8_t)lo | ((uint16_t)(uint8_t)hi << 8));
+        s[i] = w ? o : 0;
+    }
+}
 static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *last_seq, int *have) {
     const int fresh = !*have;
     ardsp_dmahdr_t h; const uint16_t *smp;
     if (!ardsp_dma_parse(p, (int)len, &h, &smp)) return;
+    if (dma_nz && h.k <= 8192) dma_noise_add((uint16_t *)smp, (int)h.k);
     r_frames++; r_bytes += len;
     if (*have && h.seq != *last_seq + 1) r_lost += h.seq - *last_seq - 1;
     *last_seq = h.seq; *have = 1;
@@ -1459,6 +1486,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     dma_chain = ant_want == 2; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;
     n_workers = cfg.workers < 1 ? 1 : cfg.workers > 4 ? 4 : cfg.workers; fixed_gain = cfg.fixed_gain; lo_off_khz = cfg.lo_offset_khz;
     if (getenv("AA_LO_OFF")) lo_off_khz = atoi(getenv("AA_LO_OFF"));   // (test switch: the wide LO against the channel, kHz)
+    if (sample_dma && !dma_nz) dma_noise_init();                       // (test switch AA_DMA_NOISE: see dma_noise_add)
     start_fresh();
     running = 1;
     // The demodulator's debug messages: lock events, line-length and edge statistics. Without a signal they are about
