@@ -1086,6 +1086,8 @@ static void copy_state(ui_t *ui, const ui_state_t *st)
     ui->st.version = ui->version;
     snprintf(ui->display_hint, sizeof ui->display_hint, "%s", st->display_hint ? st->display_hint : "");
     ui->st.display_hint = ui->display_hint;
+    snprintf(ui->antenna_hint, sizeof ui->antenna_hint, "%s", st->antenna_hint ? st->antenna_hint : "");
+    ui->st.antenna_hint = ui->antenna_hint;
     snprintf(ui->diag_msg, sizeof ui->diag_msg, "%s", st->diag_msg ? st->diag_msg : "");
     ui->st.diag_msg = ui->diag_msg;
     if (ui->st.n_found < 0) ui->st.n_found = 0;
@@ -1293,6 +1295,7 @@ void ui_build_view(ui_t *ui)
         }
         v->out_msg = ui->out_msg;
         memcpy(v->display_hint, ui->display_hint, sizeof v->display_hint);
+        memcpy(v->antenna_hint, ui->antenna_hint, sizeof v->antenna_hint);
         v->dvr_free_mb = s->dvr_free_mb;
         v->temp_c = s->temp_c;
         memcpy(v->radio_image, ui->radio_image, sizeof v->radio_image);

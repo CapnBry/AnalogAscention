@@ -448,6 +448,11 @@ static void sc_menu_diag_saved(ui_t *ui)
     st.can_diag = 1; open_menu(ui); menu_goto(ui, 4, ROW_ACTION, ACT_DIAG);
     st.diag = 3; st.diag_msg = "AnalogAscention_diag_20261129_075348.zip"; tick(ui);
 }
+static void sc_menu_dma_antenna(ui_t *ui)        /* sample path DMA: one antenna in the stream, said under the row */
+{
+    st.can_force_antenna = 1; st.antenna_hint = "DMA: AUTO stays on antenna A; B uses the narrow filter";
+    open_menu(ui); menu_goto(ui, 2, ROW_SET, UI_SET_ANTENNA); tick(ui);
+}
 static void sc_display_confirm(ui_t *ui) { sc_menu_res_edit(ui); key(ui, UI_KEY_OK); adv(ui, 3200); }
 static void sc_details_output(ui_t *ui)
 {
@@ -504,6 +509,7 @@ static const struct { const char *name; scene_fn fn; } scenes[] = {
     { "39_signal_details_output", sc_details_output },
     { "40_menu_refresh_sync_help", sc_menu_vsync },
     { "41_menu_system_diag_saved", sc_menu_diag_saved },
+    { "42_menu_signal_dma_antenna", sc_menu_dma_antenna },
 };
 #define NSCENES (int)(sizeof scenes / sizeof scenes[0])
 

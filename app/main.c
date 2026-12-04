@@ -720,12 +720,19 @@ static void record_toggle(int mbit) {
     else if (dvr_rec_start(mbit, field_pal)) fprintf(stderr, "app: recording did not start\n");
 }
 
+// The radio image the mode switch loaded for this run (analogascention-ctl exports AA_RADIO_IMAGE: the DMA-stream
+// image on the sample path DMA), else the board's
+static const char *radio_image_name(void) {
+    const char *e = getenv("AA_RADIO_IMAGE");
+    return e && *e ? e : aa_board.radio_image;
+}
 // ---- diagnostic capture (SYSTEM > Diagnostic capture) ---------------------------------------------------------
 // One .zip in the card's DVR folder that a tester attaches to a bug report:
 //   info.txt     version, box, display, the engine's state before and after the capture (levels, line period,
 //                standard, gain, C/N, line-synchronous parameters), the menu's settings, the tail of the log;
 //   stream.aar3  about 1 s of the radio's sample stream as the radio sent it (the "rec" debug hook's format:
 //                build/rxfile replays it through the demodulator on a PC, e.g. with other settings or a fixed build);
+//                on the sample path DMA stream.aadr instead: the DMA frames as AADR records, 0.65 s (2600 frames);
 //   field.pgm    the last field's luma as this receiver decoded it (rows doubled), to compare with the replay.
 // The stream goes into memory first: the engine's reader thread copies each frame (about 18 MB/s, a memcpy per frame,
 // no file I/O on the stream's path) into a buffer touched beforehand. Then this thread, in the idle class, writes the
@@ -817,7 +824,8 @@ static void *diag_thread(void *arg) {
            tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
         DI("kernel: %s %s %s %s\nuptime: %.0f s\nmemory available: %ld kB\n", un.sysname, un.release, un.version, un.machine, up, avail);
         {   // the radio image the receiver was started with: size and CRC-32 (the release's image is in firmware/)
-            char ip[300]; snprintf(ip, sizeof ip, "%s/%s", getenv("AA_FWDIR") ? getenv("AA_FWDIR") : "/lib/firmware", aa_board.radio_image ? aa_board.radio_image : "analogascention.img");
+            const char *rn = radio_image_name();
+            char ip[300]; snprintf(ip, sizeof ip, "%s/%s", getenv("AA_FWDIR") ? getenv("AA_FWDIR") : "/lib/firmware", rn ? rn : "analogascention.img");
             FILE *f = fopen(ip, "rb"); uint32_t c = 0; size_t tot = 0; uint8_t blk[4096]; size_t k;
             while (f && (k = fread(blk, 1, sizeof blk, f)) > 0) { c = crc32_add(c, blk, k); tot += k; }
             if (f) { fclose(f); DI("radio image: %s, %zu bytes, CRC-32 %08x\n", ip, tot, c); } else DI("radio image: %s not readable\n", ip);
@@ -853,7 +861,8 @@ static void *diag_thread(void *arg) {
         }
         __atomic_store_n(&diag_pic_want, 0, __ATOMIC_RELEASE);
         diag_st = 2;
-        zent_t e[3] = {{"info.txt", (const uint8_t *)info, o, 0, 0}, {"stream.aar3", raw, nraw, 0, 0}, {"field.pgm", pgm, npgm, 0, 0}};
+        aa_status_t ss; aa_get_status(&ss);                // (sample path DMA: the stream's AADR records, rxfile reads both)
+        zent_t e[3] = {{"info.txt", (const uint8_t *)info, o, 0, 0}, {ss.sample_path ? "stream.aadr" : "stream.aar3", raw, nraw, 0, 0}, {"field.pgm", pgm, npgm, 0, 0}};
         FILE *f = fopen(tmp, "wb");
         if (!f) why = "the card could not be written";
         else {
@@ -1059,8 +1068,10 @@ static void ui_fill(ui_state_t *s) {
     s->rec_changed = dvr_generation();
     // A play request that failed: the player screen has been opened and leaves on `playing` going 1 -> 0, so it is
     // shown 1 once (the next fill says 0, as for the end of a file).
-    s->dvr_free_mb = free_mb; s->temp_c = temp; s->radio_image = aa_board.radio_image; s->version = AA_VERSION;
+    s->dvr_free_mb = free_mb; s->temp_c = temp; s->radio_image = radio_image_name(); s->version = AA_VERSION;
     s->can_force_antenna = aa_can_force_antenna(); s->can_diversity = aa_can_diversity_scheme();
+    // (sample path DMA on the 16 MHz stream: one antenna in the stream, said under the Antenna row)
+    s->antenna_hint = !st.auto_is_a ? "" : st.b_narrow ? "DMA: AUTO stays on antenna A; B uses the narrow filter" : "DMA: antenna A only on this radio image";
     rxlog_poll();
     // the display mode
     s->out_modes_gen = out_gen; s->out_w = have_out ? cur_w : 0; s->out_h = have_out ? cur_h : 0; s->out_millihz = have_out ? cur_mhz : 0;

@@ -77,7 +77,7 @@ the first release, v0.1.0-beta1 (a pre-release), on 2026-11-28, with its assets 
 |---|---|---|
 | `analogascention-X.Y.Z.tar.gz` | the Buildroot package (fpvOS) | the source, made by `git archive` of the tag: the same bytes every time, unlike GitHub's own archive links, so its hash can be pinned |
 | `analogascention.img` | the Buildroot package, `install-addon.sh` | the radio image is not in git, and a Buildroot build cannot make it without Open8030's own RISC-V toolchain; rebuilt from the tag in the workflow, it must match `firmware/analogascention.img.sha256` |
-| `analogascention-dmastream.img` | the Buildroot package | the radio image's DMA-stream variant for the experimental SIGNAL > Sample path DMA (since 0.1.0-beta4), made the same way from `firmware/open8030-analog-dmastream.patch`; must match `firmware/analogascention-dmastream.img.sha256` |
+| `analogascention-dmawide.img` | the Buildroot package, the add-on bundle | the radio image's 16 MHz DMA-stream variant for the experimental SIGNAL > Sample path DMA (STREAM mode 43; it replaces `analogascention-dmastream.img`, beta4's, whose modes it has), made the same way from `firmware/open8030-analog-dmawide.patch`; must match `firmware/analogascention-dmawide.img.sha256` |
 | `analogascention-X.Y.Z-fpvos-addon.tar.gz` | users with an fpvOS card | the five files `install-addon.sh` puts on the card, with the receiver built **with** recording and playback: every fpvOS VRX Pro image has `librockchip_mpp.so.1` |
 | `analogascention-X.Y.Z-aarch64-dvr` | the same receiver on its own | for replacing just the binary while testing |
 | `analogascention-X.Y.Z-aarch64-static` | any other aarch64 system, tests | runs without MPP (no recording and playback) and without the system's libraries |
@@ -99,7 +99,7 @@ project, part A of `docs/INSTALL.md`), made by hand on the PC with fpvOS's own b
    with "sha256 matches". If the patch changed on purpose, its new SHA-256 goes into
    `firmware/analogascention.img.sha256` and into the `analogascention.img` line of
    `packaging/buildroot/analogascention/analogascention.hash`. The same for the DMA-stream variant
-   (`firmware/README.md`, "Build it"; `analogascention-dmastream.img`).
+   (`firmware/README.md`, "Build it"; `analogascention-dmawide.img`).
 3. The tests: `make`, `make test`, `bash packaging/fpvos/desktest.sh ash` and `dash`, and the CI run of the
    commit green. What was tested on the box goes into `CHANGELOG.md` and the README's status table.
 4. Commit: `git commit -am "Release X.Y.Z"`.
@@ -128,7 +128,7 @@ makes the tarball with `git archive`, the add-on bundle and `SHA256SUMS`, and cr
 ### 2.5 Publishing the draft
 
 On the release page: the seven assets; `analogascention.img`'s line in `SHA256SUMS` is the SHA-256 in
-`firmware/analogascention.img.sha256` (and `analogascention-dmastream.img`'s the one in its `.sha256`); the add-on bundle holds `analogascention`, `analogascention-ctl`,
+`firmware/analogascention.img.sha256` (and `analogascention-dmawide.img`'s the one in its `.sha256`); the add-on bundle holds `analogascention`, `analogascention-ctl`,
 `S75analogascention`, `install-addon.sh`, `analogascention.img`. Then Publish.
 
 ### 2.6 By hand (the same as the workflow)
@@ -140,13 +140,13 @@ had never run. A version with a label (`0.1.0-beta1`) is a GitHub pre-release (`
 ```sh
 V=$(cat VERSION)
 firmware/build.sh /tmp/o8030-release                       # radio image, checked
-# the DMA-stream variant: firmware/README.md, "Build it" -> analogascention-dmastream.img, checked
+# the 16 MHz DMA-stream variant: firmware/README.md, "Build it" -> analogascention-dmawide.img, checked
 make && cp build/analogascention analogascention-$V-aarch64-static && make clean
 make MPP_INC=/path/to/mpp/inc MPP_LIB=/path/to/mpp/build/mpp && cp build/analogascention analogascention-$V-aarch64-dvr
 git archive --format=tar --prefix=analogascention-$V/ v$V | gzip -n -9 > analogascention-$V.tar.gz
 # the add-on bundle and SHA256SUMS: as in release.yml, step "Source tarball and the fpvOS add-on"
 gh release create v$V --draft --title "AnalogAscention $V" --notes-file notes.md analogascention-$V.tar.gz \
-    firmware/analogascention.img analogascention-dmastream.img analogascention-$V-aarch64-dvr analogascention-$V-aarch64-static \
+    firmware/analogascention.img analogascention-dmawide.img analogascention-$V-aarch64-dvr analogascention-$V-aarch64-static \
     analogascention-$V-fpvos-addon.tar.gz SHA256SUMS
 ```
 

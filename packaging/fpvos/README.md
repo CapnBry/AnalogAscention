@@ -44,8 +44,8 @@ playback (linked against `librockchip_mpp.so.1`); without MPP it is built static
 
 The package downloads three assets of its release (`ANALOGASCENTION_VERSION`, e.g. `v0.1.0-beta4`) of
 https://github.com/abdukir/AnalogAscention: the source (`analogascention-0.1.0-beta4.tar.gz`, made by `git archive`),
-the radio image (`analogascention.img`) and its DMA-stream variant (`analogascention-dmastream.img`, for the
-experimental SIGNAL > Sample path DMA; since 0.1.0-beta4). The radio images are not in git because they are built
+the radio image (`analogascention.img`) and its 16 MHz DMA-stream variant (`analogascention-dmawide.img`, for the
+experimental SIGNAL > Sample path DMA; beta4 had the older `analogascention-dmastream.img`, which it replaces). The radio images are not in git because they are built
 with Open8030's own RISC-V toolchain, see `firmware/README.md`. All three are checked against `analogascention.hash`.
 A later release changes the version line and the hash file only.
 
@@ -59,7 +59,7 @@ echo 'ANALOGASCENTION_OVERRIDE_SRCDIR = /path/to/AnalogAscention' >> local.mk
 ```
 
 The install step stops with a message if the checkout has no `firmware/analogascention.img`. The DMA-stream variant
-is installed only if the checkout has `firmware/analogascention-dmastream.img` (`firmware/README.md`, "Build it").
+is installed only if the checkout has `firmware/analogascention-dmawide.img` (`firmware/README.md`, "Build it").
 
 ### In any other Buildroot system
 
@@ -82,7 +82,7 @@ scripts still assume fpvOS's init scripts.
 | `/usr/sbin/analogascention-ctl` | `packaging/fpvos/analogascention-ctl` |
 | `/etc/init.d/S75analogascention` | `packaging/fpvos/S75analogascention` (with BusyBox or SysV init) |
 | `/lib/firmware/analogascention.img` | the radio image (source tree, or the release asset) |
-| `/lib/firmware/analogascention-dmastream.img` | its DMA-stream variant (the release asset, or the source tree if built there) |
+| `/lib/firmware/analogascention-dmawide.img` | its 16 MHz DMA-stream variant (the release asset, or the source tree if built there; `install-addon.sh` installs it when the bundle has it) |
 
 No radio config: it is made on the box at each start (section 5); its source,
 `/lib/firmware/bb_config_gnd_open8030.json`, comes with fpvOS's `open8030` package.

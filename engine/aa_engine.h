@@ -46,9 +46,11 @@ typedef struct {
     void (*poll)(void *user); /* called every 50 ms from a low-priority housekeeping thread (may be NULL) */
     void *user;
     int sample_path;          /* 0 = CPU reads in stream lines (the default, any analog radio image); 1 = DMA stream
-                                 (16.15 MS/s without pauses: the radio image variant built with
-                                 firmware/open8030-analog-dmastream.patch; without it the CPU path is used). The
-                                 environment's AA_SAMPLE_PATH=cpu|dma overrides it. */
+                                 without pauses: STREAM mode 43, 16.42 MS/s of antenna A, wide on the timeline (radio
+                                 image firmware/open8030-analog-dmawide.patch); on the older variant
+                                 (open8030-analog-dmastream.patch) mode 29, narrow only; on neither the CPU path.
+                                 The environment's AA_SAMPLE_PATH=cpu|dma overrides it, AA_DMA_MODE=29|37|41|43 picks
+                                 the mode (test). */
 } aa_config_t;
 void aa_config_default(aa_config_t *c);
 
@@ -76,9 +78,11 @@ void aa_set_narrow(int mode);
 void aa_set_gain(int gain);               /* -1 = automatic */
 /* Receive chain: 0 = automatic (antenna diversity, the default), 1 = hold antenna A, 2 = hold antenna B. Takes
  * effect within 0.2 s without interrupting the stream, on a radio image that supports it (aa_can_force_antenna();
- * the choice is kept and sent once one does). */
+ * the choice is kept and sent once one does). Sample path DMA on mode 43 (aa_status_t.auto_is_a): AUTO = A (the
+ * stream carries one antenna), B = the stream restarted as mode 29 on chain B with the narrow filter (~0.5 s, the
+ * picture reacquires); A again = mode 43, the Narrow filter setting's filter. */
 void aa_set_antenna(int mode);
-int  aa_can_force_antenna(void);          /* 1 = the loaded radio image can hold one chain (stream mode 27) */
+int  aa_can_force_antenna(void);          /* 1 = the loaded radio image can hold one chain (stream mode 27, or DMA) */
 /* How antenna diversity (aa_set_antenna(0)) decides: 0 = per frame of 6 lines, the radio's probe of both chains in the
  * frame's first line pause choosing the next frame (as before); 1 = per frame, the probe in the frame's last line pause
  * (the decision 1 line old instead of 6); 2 = per line, a probe and a switch in every line's pause (in the horizontal
@@ -143,6 +147,10 @@ typedef struct {
     int narrow;               /* the narrow receive filter is in use */
     int afc_khz;              /* LO correction of the AFC (kHz) */
     int sample_path;          /* the run's sample path: 0 CPU, 1 DMA */
+    int dma_mode;             /* sample path DMA: the radio's stream mode now (43 = the 16 MHz stream, antenna A; 29 = the
+                                 32-bit ring, antenna B on a 43 run), 0 otherwise */
+    int auto_is_a;            /* 1: antenna AUTO stays on A on this path (the 16 MHz DMA stream carries one antenna) */
+    int b_narrow;             /* 1: antenna B (held) is read with the narrow filter on this path */
 } aa_status_t;
 void aa_get_status(aa_status_t *st);
 

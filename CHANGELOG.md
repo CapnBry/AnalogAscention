@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Sample path DMA from the menu is the 16 MHz wide stream** (sessions/2026-12-04/dma16/NOTES.md, RESUME 14).
+  - SIGNAL > Sample path DMA makes `analogascention-ctl` load `analogascention-dmawide.img` (new:
+    `firmware/open8030-analog-dmawide.patch`, image `3a295a1c...`, the development image "zi"; reproducible with
+    `build.sh`). The receiver asks for STREAM mode 43 and decodes the wide filter on the timeline (ARDSP_DMAW on),
+    the Narrow filter setting as on the standard path. Before, the menu loaded the mode-29 image, narrow only; that
+    image (`analogascention-dmastream.img`) is still taken when the new one is missing, and mode 29 then as before.
+    Test switches: AA_DMA_MODE=29 / 37 / 41 / 43 (that mode only), AA_DMA_WIDE=0 (narrow only).
+  - Antenna on mode 43: the stream carries antenna A. Antenna B (held) restarts the stream as mode 29 on chain B
+    with the narrow filter; A or AUTO goes back to mode 43. AUTO stays on A (no per-field switching on this
+    stream). The Antenna row shows on the DMA path, with "DMA: AUTO stays on antenna A; B uses the narrow filter"
+    under it. Diversity stays hidden.
+  - Narrow filter OFF after narrow (ALWAYS / AUTO, or antenna B on DMA) writes the wide filter code again; it stayed
+    at code 3 (both paths).
+  - Diagnostic capture on DMA: the DMA frames as AADR records (`stream.aadr`, 2600 frames = 0.65 s); it was empty.
+  - Status: a second DMA line per status interval (stream mode, antenna, picture MS/s against the 8.40 MS/s grid:
+    ~8.35 = all of it on the 16 MHz stream; chain B's level against A from mode 43's probes). Reception log: the
+    lock column is the picture flag on DMA too; the options line names the stream mode and chain.
+  - The ctl tells the receiver the image it loaded (AA_RADIO_IMAGE: SYSTEM > Radio image, the diagnostic capture),
+    and its choice of image now stays in the receiver's log (it went to the `.prev` log). The release, the Buildroot
+    package and the add-on carry `analogascention-dmawide.img` instead of `analogascention-dmastream.img`.
 - **Sample path DMA, narrow codes: a sample timeline layer** (`engine/dma_tl.[ch]`, contract in
   docs/DECODER_INTERFACE.md, measurements in sessions/2026-12-04/dmadata/NOTES.md).
   - What it does:

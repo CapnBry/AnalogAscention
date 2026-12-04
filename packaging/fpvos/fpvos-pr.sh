@@ -45,9 +45,9 @@ It installs /usr/bin/analogascention, /usr/sbin/analogascention-ctl (the
 switch between HD and analog: stops kestrel-gnd, loads the analog radio
 image into the radio's RAM with bb_only.sh, and back), the start-up script
 S75analogascention (does nothing unless the receiver's Start-up is
-REMEMBER), /lib/firmware/analogascention.img and its DMA-stream variant
-analogascention-dmastream.img (for the receiver's experimental Sample path
-DMA). No radio config: it is made at each start from the box's own
+REMEMBER), /lib/firmware/analogascention.img and its 16 MHz DMA-stream
+variant analogascention-dmawide.img (for the receiver's experimental Sample
+path DMA). No radio config: it is made at each start from the box's own
 open8030.json. Nothing is written to
 NAND or the radio's flash; HD mode is unchanged.
 EOF

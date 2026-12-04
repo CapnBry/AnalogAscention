@@ -164,6 +164,7 @@ typedef struct {                       /* live state from the receiver, passed t
     int out_modes_gen;                 /* counts up whenever the display's mode list changed (hot-plug): the UI re-reads it */
     int out_w, out_h, out_millihz;     /* display mode in use (0 = unknown); shown as the AUTO rows' hint and in Signal details */
     const char *display_hint;          /* one line shown under the Display row, NULL or "" = none */
+    const char *antenna_hint;          /* one line shown under the Antenna row, NULL or "" = none */
     int can_vsync_lock;                /* 1 shows the Refresh Sync row */
     int can_diag;                      /* 1 shows SYSTEM > Diagnostic capture */
     int can_diversity;                 /* 1 shows SIGNAL > Diversity (a radio image that can switch per line) */

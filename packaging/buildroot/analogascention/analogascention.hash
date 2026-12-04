@@ -1,6 +1,6 @@
 # Locally computed
 sha256  33b712bcfa24776fe8aa79ed62e0fceb2a9e0387e3cdf0613ecfd18b0f13fc64  analogascention.img
-sha256  121c035be4b29a95ae727ea091024d87c25e29511ad5f43014fc500daf1ea989  analogascention-dmastream.img
+sha256  3a295a1cd0c14167bad760f1279629dd481102812702d8392435ac5548f84e2b  analogascention-dmawide.img
 # The release's source tarball (an asset of the release, made by git archive of the tag)
 sha256  813ff399687cbddb50c2ee94148441798bcca148b624f0ccbdd095018f7b047d  analogascention-0.1.0-beta4.tar.gz
 # Licence files

@@ -85,7 +85,7 @@ EOF
 cat > $H/bin/analogascention <<'EOF'
 #!/bin/sh
 echo "receiver $$ up" >> $H/calls
-env | grep -E '^(ARDSP_|AA_DIVERSITY|AA_TESTX)' | sort > $H/receiver.env
+env | grep -E '^(ARDSP_|AA_DIVERSITY|AA_TESTX|AA_RADIO_IMAGE)' | sort > $H/receiver.env
 ls -l /proc/$$/fd > $H/receiver.fds 2>&1
 trap 'echo "receiver $$ TERM" >> $H/calls; exit 0' TERM
 case "$(cat $H/receiver_mode 2> /dev/null)" in
@@ -374,6 +374,11 @@ AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
 show $H/out
 ok "install exit 0" '[ $rc = 0 ]'
 ok "four files in place" '[ -x $R/usr/bin/analogascention ] && [ -x $R/usr/sbin/analogascention-ctl ] && [ -x $R/etc/init.d/S75analogascention ] && [ -f $R/lib/firmware/analogascention.img ]'
+ok "no DMA image in the kit: none installed" '[ ! -e $R/lib/firmware/analogascention-dmawide.img ]'
+touch $H/kit/analogascention-dmawide.img
+AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
+ok "with the DMA image in the kit: installed too" '[ $rc = 0 ] && [ -f $R/lib/firmware/analogascention-dmawide.img ]'
+rm -f $H/kit/analogascention-dmawide.img
 ok "the old radio config removed" '[ ! -e $R/lib/firmware/analogascention.json ]'
 ok "it checked the radio config can be made" 'grep -q "radio config OK" $H/out'
 ok "no temporary files" '[ -z "$(find $R -name "*.new")" ]'
@@ -553,6 +558,35 @@ ok "bad values and names left out" '! grep -q -e ARDSP_BAD -e ARDSP_SPACE -e ARD
 ok "what was taken is in the log" 'grep -q "test setting from $H/etc/analogascention.env: ARDSP_WEAK=1" $H/aa.log'
 $CTL stop > /dev/null 2>&1; sleep 0.3
 hd_ok
+
+echo "== $SHELLNAME: 26 Sample path DMA (the menu's setting): the 16 MHz image, else the older one, named to the receiver"
+fresh_box
+mkdir -p $H/etc
+printf 'antenna: 0\nsample_path: 1\n' > $H/etc/aa.conf
+touch $H/fw/analogascention-dmawide.img $H/fw/analogascention-dmastream.img
+AA_CONF=$H/etc/aa.conf $CTL start > $H/out 2>&1; rc=$?
+ok "start exit 0" '[ $rc = 0 ]'
+wait_for receiver_up
+ok "radio has the 16 MHz DMA image" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmawide.img ]'
+ok "the log says which and why" 'grep -q "from the menu.s setting" $H/aa.log && grep -q "radio image analogascention-dmawide.img (16 MHz stream)" $H/aa.log'
+ok "the receiver is told the image" 'grep -qx AA_RADIO_IMAGE=analogascention-dmawide.img $H/receiver.env'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+fresh_box
+rm -f $H/fw/analogascention-dmawide.img
+AA_CONF=$H/etc/aa.conf $CTL start > $H/out 2>&1; rc=$?
+wait_for receiver_up
+ok "without it: the older DMA image" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmastream.img ] && grep -q "the older radio image analogascention-dmastream.img (narrow filter only)" $H/aa.log'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+fresh_box
+printf 'sample_path: 0\n' > $H/etc/aa.conf
+AA_CONF=$H/etc/aa.conf $CTL start > $H/out 2>&1; rc=$?
+wait_for receiver_up
+ok "sample path standard: the analog image, named so" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention.img ] && grep -qx AA_RADIO_IMAGE=analogascention.img $H/receiver.env'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+rm -f $H/fw/analogascention-dmastream.img
 
 pkill -f "$H/bin/kestrel-gnd" 2> /dev/null
 echo "== $SHELLNAME: $pass passed, $fail failed"

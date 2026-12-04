@@ -13,10 +13,13 @@
 BIN=${AA_BIN:-/usr/bin/analogascention}
 FWDIR=${AA_FWDIR:-/lib/firmware}
 IMG=${AA_IMG:-analogascention.img}
-# The sample path DMA (AA_SAMPLE_PATH=dma, in the environment or a test-settings file below) needs the radio image's
-# DMA-stream variant, IMG_DMA (firmware/open8030-analog-dmastream.patch); it is used when it is there (and AA_IMG is
-# not given). Without it the receiver runs the CPU path on the image above.
-IMG_DMA=${AA_IMG_DMA:-analogascention-dmastream.img}
+# The sample path DMA (AA_SAMPLE_PATH=dma, in the environment or a test-settings file below, or the menu's SIGNAL >
+# Sample path) needs a DMA-stream variant of the radio image (when AA_IMG is not given): IMG_DMA, the 16 MHz wide
+# stream (firmware/open8030-analog-dmawide.patch: STREAM mode 43, the receiver's default there), else IMG_DMA_OLD, the
+# older variant (firmware/open8030-analog-dmastream.patch: mode 29 only, the narrow filter only). Without either the
+# receiver runs the CPU path on the image above.
+IMG_DMA=${AA_IMG_DMA:-analogascention-dmawide.img}
+IMG_DMA_OLD=${AA_IMG_DMA_OLD:-analogascention-dmastream.img}
 # The receiver's settings file (its menu's SIGNAL > Sample path is "sample_path: 1" there for DMA)
 CONF=${AA_CONF:-/etc/analogascention.conf}
 # The radio config is not shipped (its content is the radio vendor's, see docs/THIRD_PARTY.md): it is made at each
@@ -50,7 +53,7 @@ case $0 in /*) SELF=$0 ;; *) SELF=$(cd "$(dirname "$0")" && pwd)/${0##*/} ;; esa
 
 say() { echo "analogascention-ctl: $*"; }
 # A reason not to start: to the caller and into the log (the menus that start this discard its output).
-fail() { say "$*"; say "$*" >> "$LOG" 2> /dev/null; }
+fail() { say "$*"; { [ -z "$PICK_NOTE" ] || echo "$PICK_NOTE"; say "$*"; } >> "$LOG" 2> /dev/null; PICK_NOTE=; }
 
 # This script, and so everything it starts (the radio bring-up, the init scripts, the supervisor, the receiver), in
 # the normal scheduling class on all cores, whatever its caller had: kestrel-gnd's menu starts it from a real-time
@@ -153,6 +156,10 @@ load_testenv() {
 # The radio image for the sample path asked for (see IMG_DMA): the environment's AA_SAMPLE_PATH, else the last one in
 # the test-settings files, else the menu's setting (CONF). Read before the radio comes up (load_testenv runs later, at
 # each start of the receiver).
+# What it chose goes into the receiver's log after start has moved the last one aside (PICK_NOTE, as SCHED_NOTE).
+PICK_NOTE=
+pick_note() { PICK_NOTE="${PICK_NOTE:+$PICK_NOTE
+}analogascention-ctl: $*"; }
 pick_image() {
     [ -z "$AA_IMG" ] || return 0
     sp=$AA_SAMPLE_PATH
@@ -164,11 +171,13 @@ pick_image() {
         done
     fi
     if [ -z "$sp" ] && [ -f "$CONF" ] && [ "$(sed -n 's/^sample_path: *\([0-9]*\)$/\1/p' "$CONF" | tail -n 1)" = 1 ]; then
-        sp=dma; echo "sample path DMA: from the menu's setting ($CONF)" >> "$LOG"
+        sp=dma; pick_note "sample path DMA: from the menu's setting ($CONF)"
     fi
     [ "$sp" = dma ] || return 0
-    if [ -f "$FWDIR/$IMG_DMA" ]; then IMG=$IMG_DMA; echo "sample path DMA: radio image $IMG" >> "$LOG"
-    else echo "sample path DMA asked for, but $FWDIR/$IMG_DMA is missing: $IMG (the receiver uses the CPU path)" >> "$LOG"; fi
+    if [ -f "$FWDIR/$IMG_DMA" ]; then IMG=$IMG_DMA; pick_note "sample path DMA: radio image $IMG (16 MHz stream)"
+    elif [ -f "$FWDIR/$IMG_DMA_OLD" ]; then
+        IMG=$IMG_DMA_OLD; pick_note "sample path DMA: $FWDIR/$IMG_DMA missing: the older radio image $IMG (narrow filter only)"
+    else pick_note "sample path DMA asked for, but $FWDIR/$IMG_DMA is missing: $IMG (the receiver uses the CPU path)"; fi
 }
 
 # The receiver, restarted if it dies; after three quick deaths back to HD. Runs in a session of its own
@@ -316,9 +325,12 @@ start() {
         mv -f "$STATE/irqs.new" "$STATE/irqs"
     fi
     while read -r i v m; do echo "$m" > "$PROC/irq/$i/smp_affinity" 2> /dev/null; done < "$STATE/irqs"
-    # The receiver in a session of its own, with none of our descriptors (8: the lock).
+    # The receiver in a session of its own, with none of our descriptors (8: the lock). AA_RADIO_IMAGE: the image
+    # loaded, for its menu (SYSTEM > Radio image) and its diagnostic capture.
+    AA_RADIO_IMAGE=$IMG; export AA_RADIO_IMAGE
     mv -f "$LOG" "$LOG.prev" 2> /dev/null
     [ -z "$SCHED_NOTE" ] || say "$SCHED_NOTE" >> "$LOG" 2> /dev/null
+    [ -z "$PICK_NOTE" ] || echo "$PICK_NOTE" >> "$LOG" 2> /dev/null
     setsid "$SELF" _supervise < /dev/null >> "$LOG" 2>&1 8>&- &
     echo $! > "$STATE/supervisor"
     # Analog is now the mode in use (for "Start-up: REMEMBER"): a temporary file renamed over the marker, so a

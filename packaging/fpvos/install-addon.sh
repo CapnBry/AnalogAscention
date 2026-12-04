@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Put AnalogAscention onto an fpvOS card that is already running. Run on the box, as root, from a directory that
 # holds the four files (analogascention, analogascention-ctl, S75analogascention, analogascention.img), or from a
-# copy of the repository after "make" and "firmware/build.sh". The radio config is not among them: it is made from
+# copy of the repository after "make" and "firmware/build.sh". The radio image for SIGNAL > Sample path DMA,
+# analogascention-dmawide.img, is installed too when it is there (without it that setting runs the standard path). The radio config is not among them: it is made from
 # the box's own HD radio config each time analog mode starts (analogascention-ctl); this checks that it can be.
 # Only the card is written: /usr/bin, /usr/sbin, /etc/init.d, /lib/firmware. Remove with: install-addon.sh remove
 # (the receiver's settings, /etc/analogascention.conf, are kept). AA_ROOT=/some/dir installs below that directory
@@ -27,7 +28,8 @@ running() { [ -x "$R/usr/sbin/analogascention-ctl" ] && "$R/usr/sbin/analogascen
 if [ "$1" = remove ]; then
     if running; then "$R/usr/sbin/analogascention-ctl" stop; fi
     rm -f "$R/usr/bin/analogascention" "$R/usr/sbin/analogascention-ctl" "$R/etc/init.d/S75analogascention" \
-        "$R/lib/firmware/analogascention.img" "$R/lib/firmware/analogascention.json" "$R/etc/analogascention.mode"
+        "$R/lib/firmware/analogascention.img" "$R/lib/firmware/analogascention-dmawide.img" \
+        "$R/lib/firmware/analogascention.json" "$R/etc/analogascention.mode"
     echo "removed (settings kept in /etc/analogascention.conf)"
     exit 0
 fi
@@ -40,6 +42,7 @@ bin=$(find_file analogascention)
 ctl=$(find_file analogascention-ctl)
 initd=$(find_file S75analogascention)
 img=$(find_file analogascention.img)
+imgd=$(find_file analogascention-dmawide.img 2> /dev/null) || imgd=
 # Copied under a temporary name and renamed: a full card or a pulled cable leaves the old file, not half a new one.
 put() {
     cp "$2" "$R$3.new"
@@ -51,6 +54,7 @@ put 0755 "$bin" /usr/bin/analogascention
 put 0755 "$ctl" /usr/sbin/analogascention-ctl
 put 0755 "$initd" /etc/init.d/S75analogascention
 put 0644 "$img" /lib/firmware/analogascention.img
+[ -z "$imgd" ] || put 0644 "$imgd" /lib/firmware/analogascention-dmawide.img
 # A radio config of its own from an earlier version would be found by the firmware loader after the one that is
 # made: taken away, so that nothing but the made one can be loaded.
 rm -f "$R/lib/firmware/analogascention.json"
