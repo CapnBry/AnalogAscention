@@ -72,7 +72,7 @@ struct dtl4 {
     uint32_t next_first; int have_first;
     double sig;                                    // the rotation noise (1/65536 turn)
     dtl4_ev_t *ev; dtl4_evf_t *evf;                // the evidence stage of dtl4_push
-    int M, Mb, dbg, thr, widen, timing;
+    int M, Mb, dbg, thr, widen, timing, fit;
     dtl4_stats_t st;
 };
 
@@ -101,6 +101,7 @@ dtl4_t *dtl4_new(void) {
     const char *e = getenv("DTL4_M"); t->M = e ? atoi(e) : 0; e = getenv("DTL4_MB"); t->Mb = e ? atoi(e) : 0;
     e = getenv("DTL4_TH"); t->thr = e ? atoi(e) : 10 * QC; e = getenv("DTL4_WIDE"); t->widen = e ? atoi(e) : 0;
     e = getenv("DTL4_DBG"); t->dbg = e ? atoi(e) : 0;
+    e = getenv("DTL4_FIT"); t->fit = e ? atoi(e) : 5 * QC;   // the usual spacing fits: cost over the least possible at most this
     t->b0 = -HB;
     dtl4_reset(t); return t;
 }
@@ -702,7 +703,7 @@ int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *in, dtl4_out_t *o) {
             int64_t nl = p->nat; int pl = p->ph; ADV(nl, pl, (uint32_t)(S24 * cnt));
             const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)u0; const int phn = (int)(qn % T);
             const int e0 = ev_cost(t, J, (int)(qn / T)), look = mask_sum(t, J, la, phn);
-            if (e0 + look - nfloor <= 5 * QC) {
+            if (e0 + look - nfloor <= t->fit) {
                 int64_t n2a = p->nat; int pa = p->ph; ADV(n2a, pa, (uint32_t)(S24 * (cnt - 2)));
                 const uint32_t qr = (uint32_t)pa + 7u * (uint32_t)u0;
                 const int pb = pa + 43 >= T ? pa + 43 - T : pa + 43, p2 = (int)(qr % T), p3 = p2 + 43 >= T ? p2 + 43 - T : p2 + 43;
@@ -757,7 +758,7 @@ int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *in, dtl4_out_t *o) {
                 }
                 // the rare spacings: only from a hypothesis near the best, and only where the usual one does not
                 // already fit the reads after it about as well as anything could (no path costs less than nfloor)
-                if (z == 0 && c <= rare_lim && (noisy || all || e0 + look - nfloor > 5 * QC)) nz = NSZ;
+                if (z == 0 && c <= rare_lim && (noisy || all || e0 + look - nfloor > t->fit)) nz = NSZ;
             }
             if (c <= rare_lim && n2 + nv < MAXH) {            // the group was 2 reads shorter: its long spacing came at J - 2
                 // (from read J on the two are the same: only reads J - 2 .. J tell)
