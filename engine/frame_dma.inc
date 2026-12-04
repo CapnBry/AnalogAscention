@@ -78,6 +78,8 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
     // sample after a stamped block boundary and BB+0xe90 (100 MHz) read by the DMA in that boundary
     const int hl = h->level >= 3 ? 78 : h->level >= 2 ? 54 : 46;   // (level 3: the zero-copy images, dma16/radio/NOTES.md)
     h->st_idx = hl == 54 && len >= 54 ? dma_u32(p + 46) : 0; h->st_e90 = hl == 54 && len >= 54 ? dma_u32(p + 50) : 0;
+    h->guard = hl == 78 && len >= 78 ? p[66] | p[67] << 8 : 0xffff;
+    h->b_level = hl == 78 && len >= 78 ? p[72] | p[73] << 8 : 0; h->a_level = hl == 78 && len >= 78 ? p[74] | p[75] << 8 : 0;
     if (h->k > 8192 || hl + 2 * (int)h->k > len) return 0;
     *smp = (const uint16_t *)(const void *)(p + hl);                 // (little-endian hosts; 2-aligned when p is)
     return 1;
@@ -437,7 +439,7 @@ static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_
     static dtl_out_t o;
     if (!tb->tl) { tb->tl = dtl_new(); tb->tl_have = 0; }
     if (!tb->tl) return n0;
-    const dtl_in_t in = {h->first, h->k, s, h->level, h->chain, h->flags, h->st_idx, h->st_e90};
+    const dtl_in_t in = {h->first, h->k, s, h->level, h->chain, h->flags, h->st_idx, h->st_e90, h->mode, h->guard};
     static double tl_ns; static uint64_t tl_rd; struct timespec c0, c1; clock_gettime(CLOCK_MONOTONIC, &c0);
     dtl_push(tb->tl, &in, &o);
     clock_gettime(CLOCK_MONOTONIC, &c1); tl_ns += (double)(c1.tv_sec - c0.tv_sec) * 1e9 + (double)(c1.tv_nsec - c0.tv_nsec); tl_rd += (uint64_t)h->k;

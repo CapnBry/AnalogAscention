@@ -156,7 +156,7 @@ static int dmaw_records(const ardsp_dmahdr_t *h, const uint16_t *s, int64_t s0, 
     if (!t4) t4 = dtl4_new();
     if (!t4) return -1;
     const dtl_in_t in = {.first = h->first, .k = h->k, .s = s, .level = h->level, .chain = h->chain, .flags = h->flags, .st_idx = h->st_idx,
-                         .st_e90 = h->st_e90, .mode = h->mode, .guard = 0xffff};   // (guard: level 3's u16 at byte 66; not in the header struct yet)
+                         .st_e90 = h->st_e90, .mode = h->mode, .guard = h->guard};
     return dtl4_push(t4, &in, o);
 }
 static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, int64_t s0, int64_t t0, double T,
