@@ -89,6 +89,8 @@ typedef struct {
     int c_ok; volatile float *c_out;                       // (wide: the native clock's phase, from and for the frames around)
     int unif; float tu0;                                   // narrow: the samples are uniform, tt[i] = tu0 + i Tn (the hold count)
     int ngap; int16_t gap_i[48]; uint8_t gap_n[48];        // narrow, timeline: native samples put in (not read) at buf[gap_i] .. + gap_n (ARDSP_DMAGAPMASK)
+    int w4, nrl; int16_t rl_i[16]; uint8_t rl_conf[16]; const void *w4fir;   // wide on the timeline (dma_wide.inc): reloads (buf index, conf); the luma filter
+    double w4e;                                            // (wide on the timeline: the frame stamps' read time minus the native count's, cycles)
 } ardsp_dplan_t;
 typedef struct ardsp_dscratch ardsp_dscratch_t;
 ardsp_dscratch_t *ardsp_dma_scratch_new(void);

@@ -27,12 +27,15 @@
 // mean as v3's three steps; chroma: v3's products and gate over a 1 us box) and taken at every second fine sample.
 // The output is v3's: ardsp_smp_t on the 8.4 MS/s grid, so the tracker (stage 2) is the same for both sample paths.
 #include "dma_tl.h"
+#include "dma_tl4.h"
 #define DMA_PRE 64                                 // samples of the frame before kept in front of each frame (filter support, vote)
 #define DMA_MAXS (4096 + DMA_PRE + 8)
 #define DMA_FL 8                                   // luma filter: 2 DMA_FL + 1 taps on the fine grid
 #define DMA_WOFF 8.93f                             // read lag against the native sample, mean (half a 22.4 MS/s sample): the CPU path's convention
 #define DMA_NF (2 * 8192 + 64)                      // fine grid samples a frame, at most
+struct dmaw_scratch;
 struct ardsp_dscratch {
+    struct dmaw_scratch *w;                                                         // (DMA wide on the timeline: dma_wide.inc)
     float a2[DMA_MAXS], f[DMA_MAXS]; uint8_t v[DMA_MAXS], stv[DMA_MAXS];          // (narrow uses only these)
     float I[DMA_MAXS], Q[DMA_MAXS], re[DMA_MAXS], im[DMA_MAXS], th[DMA_MAXS], tau[DMA_MAXS];
     uint8_t kk[DMA_MAXS], dv[DMA_MAXS], dm[DMA_MAXS];
@@ -73,7 +76,7 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
     h->r9f8 = dma_u32(p + 36); h->maxgap = p[40] | p[41] << 8; h->maxfill = p[42] | p[43] << 8; h->bad = p[44] | p[45] << 8;
     // format level 2 (dmaradio lab images s1024 / s4094): a 54-byte header, the block stamp at 46: the index of the first
     // sample after a stamped block boundary and BB+0xe90 (100 MHz) read by the DMA in that boundary
-    const int hl = h->level >= 2 ? 54 : 46;
+    const int hl = h->level >= 3 ? 78 : h->level >= 2 ? 54 : 46;   // (level 3: the zero-copy images, dma16/radio/NOTES.md)
     h->st_idx = hl == 54 && len >= 54 ? dma_u32(p + 46) : 0; h->st_e90 = hl == 54 && len >= 54 ? dma_u32(p + 50) : 0;
     if (h->k > 8192 || hl + 2 * (int)h->k > len) return 0;
     *smp = (const uint16_t *)(const void *)(p + hl);                 // (little-endian hosts; 2-aligned when p is)
@@ -838,6 +841,13 @@ static int dma_narrow(ardsp_tbd_t *tb, const uint16_t *s, int k, int64_t s0, int
     return n;
 }
 
+// DMA wide on a sample timeline (dma_wide.inc, below)
+#define DMAW_HALO 24                                // native samples a frame's last grid sample keeps from its last record
+static int dmaw_on(void);
+static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, int64_t s0, int64_t t0, double T,
+                             uint16_t *buf, float *tt, int n0, int cap, ardsp_dplan_t *pl);
+typedef struct dmaw_fir dmaw_fir_t;
+static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal);
 static int dma_tb_slow(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMATB") || atoi(getenv("ARDSP_DMATB")) != 0; return v; }
 int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dplan_t *pl,
                    uint16_t *buf, float *tt, int cap) {
@@ -845,7 +855,7 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
     v3_rx_init();
     if (v3_l5c == 0) { const char *e = getenv("ARDSP_L5"); v3_set_l5(e ? atof(e) : 0.85); v3_l5g = (float)(e ? atof(e) : 0.85); }
     const int k = (int)h->k;
-    pl->n = 0; pl->m_pre = pl->m_main = 0; pl->fill = 0; pl->hold = 0; pl->unif = 0; pl->tu0 = 0; pl->ngap = 0;
+    pl->n = 0; pl->m_pre = pl->m_main = 0; pl->fill = 0; pl->hold = 0; pl->unif = 0; pl->tu0 = 0; pl->ngap = 0; pl->w4 = 0; pl->nrl = 0; pl->w4e = 0;
     if (h->flags & 4) { tb->have = 0; tb->npre = 0; return 0; }     // (error frame: the stream is over)
     if (k < 32 || k > 4096) return 0;
     // ---- time base: absolute sample index and radio time; t(s) = A + (s - S) T, A a smoothed anchor on the frame stamps
@@ -918,7 +928,10 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
         for (int i = 0; i < tb->npre; i++) { buf[n] = tb->pre_s[i]; tt[n] = (float)(tb->pre_t[i] - (double)t0); n++; }
     } else tb->npre = 0;
     pl->npre = n;
-    if (!narrow) {
+    int nw4 = -1;
+    if (!narrow && dmaw_on()) { nw4 = dmaw_plan_samples(tb, h, s, s0, t0, T, buf, tt, n, cap, pl); if (nw4 >= 0) { n = nw4; pl->w4 = 1; } }
+    if (!narrow && nw4 >= 0) { tb->nt_have = 0; tb->narrow_blk = 0; }
+    else if (!narrow) {
         for (int i = 0; i < k && n < cap; i++) { buf[n] = s[i]; tt[n] = (float)((double)(s0 + i - tb->S) * T + tb->A - (double)t0); n++; }
         tb->nt_have = 0; tb->narrow_blk = 0;
     } else { DPROF(10, "plan start"); {   // (the block-aware count while its bursts can be trusted: with C/N from 13 dB, to below 11; under that the read-by-read
@@ -929,7 +942,7 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
     }
     if (dma_tl_on()) n = dma_narrow_tl(tb, h, s, s0, t0, T, buf, tt, n, cap, pl);
     else if (dma_blk_on() && tb->blk_sel) n = dma_narrow_blk(tb, s, k, s0, t0, T, contig, buf, tt, n, cap, pl, d->pal); else { tb->narrow_blk = 0; n = dma_narrow(tb, s, k, s0, t0, T, contig, buf, tt, n, cap, pl); } }
-    pl->n = n; pl->t0 = t0; pl->Tn = narrow ? (float)tb->Tn : V3_NATIVE_CYC;
+    pl->n = n; pl->t0 = t0; pl->Tn = narrow ? (float)tb->Tn : pl->w4 ? pl->Tn : V3_NATIVE_CYC;
     {   // the native clock's phase the frames before found (a starting point for this one's; written back by the work)
         const double cr = (double)tb->c_abs + (double)t0 * (7.0 / 125.0);
         pl->c_prev = tb->c_abs >= 0 ? (float)(cr - floor(cr)) : 0.5f; pl->c_ok = 0; pl->c_out = &tb->c_abs;
@@ -960,9 +973,9 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
                 if (x != s[j - 1] && a > thr) { si += I; sq += Q; dn++; }
             }
             // Sweep hole: as v3's six sampled stream lines (22 us) of no signal; nine (31 us) inside the broad pulses' lines
-            const int64_t tb_ = t0 + (int64_t)tt[pl->npre + (narrow ? 0 : b)];
+            const int64_t tb_ = narrow || pl->w4 ? 0 : t0 + (int64_t)tt[pl->npre + b];
             if (weak == 3) {
-                if (d->hole_run++ == 0) d->hole_t0 = narrow ? (int64_t)(tb->A + (double)(s0 + b - tb->S) * T) : tb_;
+                if (d->hole_run++ == 0) d->hole_t0 = narrow || pl->w4 ? (int64_t)(tb->A + (double)(s0 + b - tb->S) * T - (pl->w4 ? pl->w4e : 0)) : tb_;
                 if (d->hole_run == 16 && d->hole_qk < 8) { d->hole_qt[d->hole_qk] = d->hole_t0; d->hole_qn[d->hole_qk++] = 9; }
             } else {
                 if (d->hole_run >= 11 && d->hole_run < 16 && d->hole_qk < 8) { d->hole_qt[d->hole_qk] = d->hole_t0; d->hole_qn[d->hole_qk++] = 6; }
@@ -1073,6 +1086,7 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
         const float a5 = l5x ? v3_l5low[0] : v3_l5a, b5 = l5x ? v3_l5low[1] : v3_l5b, c5 = l5x ? v3_l5low[2] : v3_l5c;
         if (key[l5x][0] != a5 || key[l5x][1] != b5 || key[l5x][2] != c5) { dma_design(a5, b5, c5, tab[l5x]); key[l5x][0] = a5; key[l5x][1] = b5; key[l5x][2] = c5; }
         memcpy(pl->fir, tab[l5x], sizeof pl->fir);
+        if (pl->w4) pl->w4fir = dmaw_fir(a5, b5, c5, d->pal);
     }
     { float t = d->recgate * d->amp; pl->a2rec = t * t; }
     pl->chroma = d->colour;
@@ -1081,7 +1095,7 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
     // ---- grid bookkeeping, as v3: the output continues exactly from the frame before; after a hole in the stream the
     // missing stretch is filled with empty samples (pl->fill), so that line and field timing stay right
     const double step = 400e6 / d->fs, hf = 0.5 * step;
-    const double margin = (DMA_FL + 4) * hf;                             // (the filters' reach on the fine grid)
+    const double margin = pl->w4 ? DMAW_HALO * (double)V3_NATIVE_CYC : (DMA_FL + 4) * hf;   // (the filters' reach on the fine grid; wide on the timeline: on the native samples)
     const double tfirst = (double)tt[0] + margin + (pl->npre ? 0 : hf), tend = (double)tt[n - 1] - margin;
     double tg = tb->gh ? tb->t_next : (double)t0 + tfirst;
     {
@@ -1347,6 +1361,7 @@ static inline float dma_turns(float yy, float xx) {
 // The tail, from the fine grid to the output, in chunks of DMA_CM output samples: everything a chunk needs (its fine
 // samples and DMA_CR either side) stays in the first-level cache (32 KB on the box's cores: passes over whole frames
 // ran at the speed of the shared cache). Narrow: the fine samples are made here too, from the uniform samples.
+#include "dma_wide.inc"
 #ifndef DMA_CM
 #define DMA_CM 192
 #endif
@@ -1355,6 +1370,7 @@ static inline float dma_turns(float yy, float xx) {
 int ardsp_dma_work(ardsp_dscratch_t *sc, const ardsp_dplan_t *pl, const uint16_t *buf, const float *tt, ardsp_smp_t *restrict out) {
     static const ardsp_smp_t none = {0, 0, 0, 0, 0, 0, 0};
     const int n = pl->n, M = pl->m_pre + pl->m_main;
+    if (pl->w4) return dmaw_work(sc, pl, buf, tt, out);
     if (pl->hold || n < 16) { for (int m = 0; m < M; m++) out[m] = none; return M; }
     const int J0 = DMA_FL + 4, NF = 2 * (M - pl->m_pre) + 2 * J0 + 1;
     if (NF > DMA_NF) return 0;

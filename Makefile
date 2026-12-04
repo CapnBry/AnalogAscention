@@ -19,8 +19,8 @@ VERSION := $(shell cat VERSION)
 CFLAGS  ?= -O3 -ffast-math -mcpu=cortex-a55 -Wall
 DEFS    := -DAA_VERSION=\"$(VERSION)\"
 
-ENGINE  := engine/aa_engine.c engine/ardsp.c engine/dma_tl.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c
-ENGINE_INC := engine/frame_dma.inc engine/dma_tl.h
+ENGINE  := engine/aa_engine.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c
+ENGINE_INC := engine/frame_dma.inc engine/dma_wide.inc engine/dma_tl.h engine/dma_tl4.h
 UI      := ui/ui.c ui/ui_draw.c ui/osd.c ui/settings.c ui/chan.c ui/stbtt_impl.c
 APP     := app/main.c app/drmout.c app/modepick.c app/vlock.c app/dvr.c app/audio.c app/fieldout.c app/boards/$(BOARD).c
 
@@ -47,9 +47,9 @@ splice:
 	python3 engine/splice.py
 
 tools: build/rxfile
-build/rxfile: engine/rxfile.c engine/ardsp.c engine/dma_tl.c engine/dma_tl.h engine/frame_dma.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+build/rxfile: engine/rxfile.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/dma_tl.h engine/frame_dma.inc engine/dma_wide.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
 	@mkdir -p build
-	$(HOSTCC) -O2 -w -o $@ engine/rxfile.c engine/ardsp.c engine/dma_tl.c engine/aa_latdbg.c -lm
+	$(HOSTCC) -O2 -w -o $@ engine/rxfile.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm
 
 test:
 	bash ui/build.sh build/ui-out
@@ -63,14 +63,14 @@ apptest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -o build/modepick_test app/tests/modepick_test.c app/modepick.c -lm && build/modepick_test
 	$(HOSTCC) -O2 -Wall -Wextra -o build/vlock_sim app/tests/vlock_sim.c -lm && build/vlock_sim
-	$(HOSTCC) -O2 -Wall -Wextra -o build/fieldout_test app/tests/fieldout_test.c app/fieldout.c engine/ardsp.c engine/dma_tl.c engine/aa_latdbg.c -lm && build/fieldout_test
-	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/restart_test engine/tests/restart_test.c engine/ardsp.c engine/dma_tl.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/restart_test $(REC) 2>build/restart_test.log
+	$(HOSTCC) -O2 -Wall -Wextra -o build/fieldout_test app/tests/fieldout_test.c app/fieldout.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/fieldout_test
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/restart_test engine/tests/restart_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/restart_test $(REC) 2>build/restart_test.log
 
 # the colour decoder against the standard: synthetic 75 % colour bars (NTSC with and without setup, PAL; the camera's
 # subcarrier off by up to 300 Hz) through the tracker, measured against full-range BT.601 (engine/tests/colourbars.c)
 colourtest:
 	@mkdir -p build
-	$(HOSTCC) -O2 -Wall -o build/colourbars engine/tests/colourbars.c engine/ardsp.c engine/dma_tl.c engine/aa_latdbg.c -lm && build/colourbars
+	$(HOSTCC) -O2 -Wall -o build/colourbars engine/tests/colourbars.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/colourbars
 
 # the reception log (engine/aa_rxlog.c) against 10 s of synthetic frames and fields; then tools/rxlog_stats.py reads it
 rxlogtest:
@@ -83,9 +83,9 @@ rxlogtest:
 # --variant weak:RX_WEAK=1")
 rxbench: build/rxbench
 	python3 -I tools/rxbench.py $(RXBENCH)
-build/rxbench: tools/rxbench.c engine/ardsp.c engine/dma_tl.c engine/dma_tl.h engine/frame_dma.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+build/rxbench: tools/rxbench.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/dma_tl.h engine/frame_dma.inc engine/dma_wide.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
 	@mkdir -p build
-	$(HOSTCC) -O2 -Wall -Iengine -o $@ tools/rxbench.c engine/ardsp.c engine/dma_tl.c engine/aa_latdbg.c -lm
+	$(HOSTCC) -O2 -Wall -Iengine -o $@ tools/rxbench.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm
 
 # time to picture (tools/acqbench.py, build/rxbench event): per event ms to lock, first field, first right field, colour
 # lock; options in ACQBENCH, e.g. ACQBENCH="--events drop:300:1500 --cn 999,8 --env ARDSP_FADE=0". AA_SESSIONS=DIR:
@@ -98,12 +98,12 @@ acqtest: build/rxbench
 # the DMA stream's stage 1 cost (tools/dmaperf.c): build/dmaperf for this machine, build/dmaperf-a64 for the box (static;
 # both with the per-pass timers). Run: dmaperf REC.bin [repeat] [max_frames] on AADR recordings
 dmaperf: build/dmaperf build/dmaperf-a64
-build/dmaperf: tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/dma_tl.h engine/frame_dma.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+build/dmaperf: tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/dma_tl.h engine/frame_dma.inc engine/dma_wide.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
 	@mkdir -p build
-	$(HOSTCC) -O3 -ffast-math -Wall -Iengine -DARDSP_DMA_PROF -o $@ tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/aa_latdbg.c -lm
-build/dmaperf-a64: tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/dma_tl.h engine/frame_dma.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+	$(HOSTCC) -O3 -ffast-math -Wall -Iengine -DARDSP_DMA_PROF -o $@ tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm
+build/dmaperf-a64: tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/dma_tl.h engine/frame_dma.inc engine/dma_wide.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) -Iengine -DARDSP_DMA_PROF -static -o $@ tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/aa_latdbg.c -lm
+	$(CC) $(CFLAGS) -Iengine -DARDSP_DMA_PROF -static -o $@ tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm
 
 # no lock on snow: raw recordings of the box with no transmitter on (VTX off), CPU path wide / narrow ALWAYS / AUTO and
 # DMA path narrow / wide, through build/rxfile; the locked share of the stream per kind must stay at or under 2 %
