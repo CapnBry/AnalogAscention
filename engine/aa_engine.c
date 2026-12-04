@@ -331,8 +331,13 @@ typedef struct { ardsp_dmahdr_t h; int64_t t_rd; int fresh, has_ev; ardsp_dmaev_
 static pframe_t *pq; static uint64_t pq_head, pq_tail; static uint32_t pq_word; static int plan_thread;
 static void *planner(void *arg) {
     (void)arg;
-    { const char *e = getenv("AA_DMA_PLANCORE"); if (e && atoi(e) >= 0) pin(atoi(e)); }   // (not pinned unless asked: it takes most of a core)
-    if (!getenv("ANALOGRX_NORT")) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -20);
+    // Core 1 with the first worker, real-time priority 5: under the reader (10) and the tracker (9), over the workers
+    // (nice -20, not real-time), which take what it leaves. Unpinned (the kernel's choice) it landed with the reader on
+    // core 3 and the plan queue overflowed; sharing core 2 at equal nice it got 60 % of it: both dropped frames.
+    // (AA_DMA_PLANCORE=n: another core, -1 not pinned; AA_DMA_PLANPRIO=p: another priority, 0 not real-time, nice -20)
+    { const char *e = getenv("AA_DMA_PLANCORE"); const int c = e ? atoi(e) : 1; if (c >= 0) pin(c); }
+    { const char *e = getenv("AA_DMA_PLANPRIO"); const int pr = e ? atoi(e) : 5;
+      if (pr > 0) rt_prio(pr); else if (!getenv("ANALOGRX_NORT")) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -20); }
     while (running) {
         const uint32_t w = __atomic_load_n(&pq_word, __ATOMIC_SEQ_CST);
         const uint64_t t = pq_tail;
@@ -469,9 +474,11 @@ static void *reader(void *arg) {
 }
 // demod workers: FM-demodulate planned frames; any worker takes any frame
 static void *worker(void *arg) {
-    // (sample path DMA: the reader's plan takes most of core 3, and a worker there, starved by it, would hold up the
-    // frames after its own; that worker goes to core 0, with the tracker)
-    { const int c = 1 + (int)(intptr_t)arg; pin(sample_dma && c == 3 && !getenv("AA_DMA_W3CORE3") ? 0 : c); }
+    // (sample path DMA with the plan in the reader (mode 29): the plan takes most of core 3, and a worker there, starved
+    // by it, would hold up the frames after its own; that worker goes to core 0, with the tracker. With the plan in its
+    // own thread (the timeline modes) core 3 has only the reader left: the worker stays there. AA_DMA_W3CORE3=0 / 1.)
+    { const int c = 1 + (int)(intptr_t)arg; const char *e = getenv("AA_DMA_W3CORE3"); const int w3c3 = e ? atoi(e) != 0 : plan_thread;
+      pin(sample_dma && c == 3 && !w3c3 ? 0 : c); }
     // ahead of everything ordinary on the box (shells, loggers, network): a worker that loses its core for a few
     // milliseconds means dropped blocks. Not real-time: a worker may use its whole core, and the kernel stops
     // real-time threads that do for 50 ms in every second.
