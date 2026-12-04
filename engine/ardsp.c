@@ -2897,7 +2897,19 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         if (gen != d->pic_gen || d->pic_pal != d->pal) { d->pic = d->pic_req; d->pic_gen = gen; d->pic_pal = d->pal; pic_apply(d); }
     }
     double L = (double)(b - a), us = 1e-6 * d->fs;
-    int cnt; double lmean = wmean(d, a, b, &cnt);
+    // (plan-native experiment ARDSP_ONEPASS=1: the line's count and mean from the vertical test's 1 us blocks, one pass
+    // over the line instead of two; the same integers, so the same values)
+    static int onepass = -1; if (onepass < 0) onepass = getenv("ARDSP_ONEPASS") ? atoi(getenv("ARDSP_ONEPASS")) : 0;
+    enum { NBK = 96 }; double bk_m[NBK]; int bk_c[NBK], nbk = 0, op = 0; const int blk0 = (int)us;
+    int cnt; double lmean;
+    if (onepass && blk0 > 0 && b > a + blk0 && (b - a) / blk0 < NBK) {
+        int32_t st = 0; int ct = 0; op = 1;
+        { const double m0 = wmean(d, a, a + blk0, &ct); st = (int32_t)llrint(m0 * ARDSP_KV * ct); }
+        int64_t k = a + blk0;
+        for (; k + blk0 <= b; k += blk0) { int c; const double m = wmean(d, k, k + blk0, &c); bk_m[nbk] = m; bk_c[nbk++] = c; st += (int32_t)llrint(m * ARDSP_KV * c); ct += c; }
+        if (k < b) { int c; const double m = wmean(d, k, b, &c); st += (int32_t)llrint(m * ARDSP_KV * c); ct += c; }
+        cnt = ct; lmean = ct ? (double)st / ((double)ARDSP_KV * ct) : 0;
+    } else lmean = wmean(d, a, b, &cnt);
     // A sync edge in the middle of the line: only the vertical interval has those (equalising and broad pulses come
     // every half line). Same test as the horizontal loop's: front porch level before, sync tip level after.
     int midp = 0, midv = 0;
@@ -2918,9 +2930,9 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     int vline = 0, blankish = 0, invalid = cnt < L * 0.6;
     if (!invalid && g > 0.3) {
         double thr = S - 0.25 * g, bl = S - g;
-        int above = 0, nearb = 0, tot = 0, blk = (int)us;
-        for (int64_t k = a + blk; k + blk <= b; k += blk) {
-            int c; double m = wmean(d, k, k + blk, &c);
+        int above = 0, nearb = 0, tot = 0, blk = (int)us, bi_ = 0;
+        for (int64_t k = a + blk; k + blk <= b; k += blk, bi_++) {
+            int c; double m = op ? (c = bk_c[bi_], bk_m[bi_]) : wmean(d, k, k + blk, &c);
             if (c > blk / 2) { tot++; if (m > thr) above++; else if (m > bl - 0.3 * g && m < bl + 0.3 * g) nearb++; }
         }
         vline = tot > 20 && above > 0.7 * tot;

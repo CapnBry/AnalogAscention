@@ -19,9 +19,12 @@
 extern double ardsp_dma_prof[32]; extern const char *ardsp_dma_prof_name[32];
 #endif
 static double now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e6 + t.tv_nsec / 1e3; }
-static uint64_t fields;
+static uint64_t fields; static uint32_t fck = 2166136261u; static ardsp_t *cur_d;   // (fck: FNV-1a over every field's luma and chroma, the tracker's output)
 static void on_field(void *u, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t no) {
-    (void)u; (void)luma; (void)lines; (void)pal; (void)line_us; (void)parity; (void)no; fields++;
+    (void)u; (void)pal; (void)line_us; (void)parity; (void)no; fields++;
+    if (!cur_d) return;
+    const uint8_t *c = ardsp_field_chroma(cur_d);
+    for (size_t i = 0; i < (size_t)lines * ARDSP_COLS; i++) { fck = (fck ^ luma[i]) * 16777619u; fck = (fck ^ c[i]) * 16777619u; }
 }
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: dmaperf REC.bin [repeat] [max_frames]\n"); return 2; }
@@ -40,7 +43,7 @@ int main(int argc, char **argv) {
     static float fpl[1 << 20], fwk[1 << 20], ftr[1 << 20]; uint64_t nfs = 0;
     uint32_t ck = 2166136261u;
     for (int r = 0; r < rep; r++) {
-        ardsp_t *d = ardsp_new(getenv("DMAPERF_FS") ? atof(getenv("DMAPERF_FS")) : 8.4e6, on_field, NULL, NULL);   // (DMAPERF_FS: the grid rate; DMA wide on the timeline: 11.2e6)
+        ardsp_t *d = ardsp_new(getenv("DMAPERF_FS") ? atof(getenv("DMAPERF_FS")) : 8.4e6, on_field, NULL, NULL); cur_d = r == 0 && getenv("DMAPERF_FCK") ? d : NULL;   /* (DMAPERF_FCK=1: the fields checksum, in the tracker time) */   // (DMAPERF_FS: the grid rate; DMA wide on the timeline: 11.2e6)
         static ardsp_tbd_t tbd; memset(&tbd, 0, sizeof tbd);
         int nf = 0;
         for (long off = 0; off + 16 <= sz && nf < maxf; ) {
@@ -126,6 +129,6 @@ int main(int argc, char **argv) {
         }
         printf("\nC/N %.1f dB (tracker, mean), frames dropped %llu\n", cn_n ? cn_s / (double)cn_n : 0.0, (unsigned long long)ndrop);
     }
-    printf("checksum %08x\n", ck);
+    printf("checksum %08x  fields %08x\n", ck, fck);
     return 0;
 }
