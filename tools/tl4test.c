@@ -42,6 +42,6 @@ int main(int argc, char **argv) {
            (unsigned long long)s.gap_other, (unsigned long long)s.back, s.sigma);
     printf("gaps:"); for (int i = 0; i < 40; i++) if (s.gaph[i]) printf(" %d: %llu", 92 + 2 * i, (unsigned long long)s.gaph[i]); printf("; lattice shifts %llu\n", (unsigned long long)s.shifts);
     printf("speed (CPU time): %.2f ns a read (%.1f M reads/s)\n", sec * 1e9 / (double)(reads ? reads : 1), (double)reads / sec / 1e6);
-    printf("per read: evidence %.1f ns, search %.1f ns, output %.1f ns; hypotheses at a frame end %.1f\n", s.ns_ev / (double)s.reads, s.ns_beam / (double)s.reads, s.ns_out / (double)s.reads, (double)s.hyps / (double)s.frames);
+    printf("per read: evidence %.1f ns, search %.1f ns, output %.1f ns; hypotheses at a frame end %.1f, long spacings without a search %.0f %%\n", s.ns_ev / (double)s.reads, s.ns_beam / (double)s.reads, s.ns_out / (double)s.reads, (double)s.hyps / (double)s.frames, 100.0 * (double)s.coast / (double)(s.groups ? s.groups : 1));
     return 0;
 }

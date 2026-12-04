@@ -31,6 +31,7 @@ typedef struct {
     uint64_t shifts;                   // block changes where the path left its 2-cycle lattice
     uint64_t back;                     // reads whose index had to be forced (the best path changed its past)
     double ns_ev, ns_beam, ns_out;     // CPU time spent: evidence, search, output (ns, total)
+    uint64_t coast;                    // long spacings passed without a search (one hypothesis, the usual spacing fits)
     uint64_t hyps;                     // hypotheses alive at the frames' ends (total)
     double sigma;                      // the rotation noise now (turns)
     double cost;                       // mean cost of the path per read, last frame (1 = as the noise predicts)
@@ -42,6 +43,18 @@ dtl4_t *dtl4_new(void);
 void dtl4_free(dtl4_t *t);
 void dtl4_reset(dtl4_t *t);                                  // forget everything (a retune, a restart)
 int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl_out_t *o);  // one frame in; records out up to 64 reads before its end
+// The same in two stages, for two threads: the evidence of a frame (its own state: frames in order), then the search.
+typedef struct dtl4_ev dtl4_ev_t;
+typedef struct {
+    uint32_t first, k; int flags, level, chain;             // as the frame's (k = 0: nothing to push)
+    double sig;                                             // the rotation noise after this frame (1/65536 turn)
+    uint16_t x[4096]; int16_t a[4096], th[4096]; uint16_t gi[4096]; int8_t dc[4096];
+} dtl4_evf_t;
+dtl4_ev_t *dtl4_ev_new(void);
+void dtl4_ev_free(dtl4_ev_t *e);
+void dtl4_ev_reset(dtl4_ev_t *e);
+void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f);
+int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *f, dtl_out_t *o);
 int dtl4_flush(dtl4_t *t, dtl_out_t *o);                     // the reads held back, out
 void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s);
 #endif
