@@ -33,6 +33,11 @@ int main(int argc, char **argv) {
     ardsp_dscratch_t *sc = ardsp_dma_scratch_new();
     static uint16_t buf[4096 + 72]; static float tt[4096 + 72]; static ardsp_smp_t out[16384], empty[4096];
     double t_plan = 0, t_work = 0, t_trk = 0, t_ev = 0, sig_us = 0; uint64_t nfr = 0, reads = 0, kept = 0, grid = 0, wide = 0;
+    // (DMAPERF_DROP=P: P per mille of the frames dropped at random before the plan, as the engine does when its block queue
+    // is full; DMAPERF_DROP_SEED. Printed: the C/N the tracker measures, and the frames' plan / work / tracker times by size)
+    const int dropp = getenv("DMAPERF_DROP") ? atoi(getenv("DMAPERF_DROP")) : 0; uint32_t drs = getenv("DMAPERF_DROP_SEED") ? (uint32_t)atoi(getenv("DMAPERF_DROP_SEED")) : 1;
+    uint64_t ndrop = 0; double cn_s = 0; uint64_t cn_n = 0;
+    static float fpl[1 << 20], fwk[1 << 20], ftr[1 << 20]; uint64_t nfs = 0;
     uint32_t ck = 2166136261u;
     for (int r = 0; r < rep; r++) {
         ardsp_t *d = ardsp_new(getenv("DMAPERF_FS") ? atof(getenv("DMAPERF_FS")) : 8.4e6, on_field, NULL, NULL);   // (DMAPERF_FS: the grid rate; DMA wide on the timeline: 11.2e6)
@@ -44,6 +49,7 @@ int main(int argc, char **argv) {
             const uint8_t *p = all + off + 16; const int len = (int)h[1]; off += 16 + len;
             ardsp_dmahdr_t dh; const uint16_t *s;
             if (!ardsp_dma_parse(p, len, &dh, &s)) continue;
+            if (dropp > 0) { drs = drs * 1664525u + 1013904223u; if ((int)((drs >> 8) % 1000u) < dropp) { ndrop++; continue; } }
             ardsp_dplan_t pl;
             // (DMAPERF_EV=1: the plan in two calls, the evidence timed apart: the reader thread's share)
             static int two = -1; static ardsp_dmaev_t *ev; if (two < 0) { two = getenv("DMAPERF_EV") && atoi(getenv("DMAPERF_EV")); if (two) ev = ardsp_dmaev_new(); }
@@ -72,6 +78,8 @@ int main(int argc, char **argv) {
             }
             const double e = now_us();
             t_plan += b - a; t_work += c - b; t_trk += e - c;
+            if (nfs < (1u << 20)) { fpl[nfs] = (float)(b - a); fwk[nfs] = (float)(c - b); ftr[nfs] = (float)(e - c); nfs++; }
+            if ((nfr & 63) == 0) { ardsp_stats_t st_; ardsp_stats(d, &st_); if (st_.cn_db > 0) { cn_s += st_.cn_db; cn_n++; } }
             nfr++; nf++; reads += dh.k; kept += pl.n > pl.npre ? (uint64_t)(pl.n - pl.npre) : 0; grid += (uint64_t)mw; wide += pl.wide;
             sig_us += dh.k * (double)pl.T / 400.0;
             if (r == 0) for (int i = 0; i < mw; i++) {             // (FNV-1a over the bits of every output sample)
@@ -104,6 +112,16 @@ int main(int argc, char **argv) {
 #endif
     if (ardsp_dma_prof_name[31]) printf("  %s: %.0f us once (one-off, at the first frame; not in the plan's time above)\n", ardsp_dma_prof_name[31], t_des);
 #endif
+    {   // (the frames' times: median, 90th / 99th percentile, the largest; the C/N)
+        static float srt[1 << 20]; float *v3[3] = {fpl, fwk, ftr}; const char *nm[3] = {"plan", "work", "tracker"};
+        printf("per frame us (median / p90 / p99 / max):");
+        for (int k = 0; k < 3; k++) {
+            memcpy(srt, v3[k], sizeof(float) * nfs);
+            for (uint64_t g = nfs / 2; g > 0; g /= 2) for (uint64_t i = g; i < nfs; i++) { const float x = srt[i]; uint64_t j = i; while (j >= g && srt[j - g] > x) { srt[j] = srt[j - g]; j -= g; } srt[j] = x; }
+            if (nfs) printf(" %s %.0f / %.0f / %.0f / %.0f", nm[k], srt[nfs / 2], srt[nfs * 9 / 10], srt[nfs * 99 / 100], srt[nfs - 1]);
+        }
+        printf("\nC/N %.1f dB (tracker, mean), frames dropped %llu\n", cn_n ? cn_s / (double)cn_n : 0.0, (unsigned long long)ndrop);
+    }
     printf("checksum %08x\n", ck);
     return 0;
 }
