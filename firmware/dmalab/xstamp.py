@@ -1,12 +1,22 @@
 """WSL: lab image only: the DMA stream with a hardware stamp per 1024-item block (an LLI reading the BB's 100 MHz frame
 timer BB+0xe90 after each tap block), AAD1 header level 2 (54 bytes: + u32 stamp item index at 46, u32 e90 at 50).
-python3 xstamp.py TREE"""
+python3 xstamp.py TREE [dblk=N] [bufw=N] [nostamp]
+dblk: items per tap block (default 1024; 4094 = the longest even block the DMA takes, 12-bit BLOCK_TS);
+bufw: aa_buf words (default 16384; 24576 makes room for four 4094-item blocks: image RAM end 0x2abee0 < 0x2b0000);
+nostamp: only the block / buffer sizes, header level 1."""
 import sys
 tree = sys.argv[1]
+opt = dict(a.split('=') if '=' in a else (a, '1') for a in sys.argv[2:])
 def rep(s, a, b, n=1):
     assert s.count(a) == n, (a[:90], s.count(a))
     return s.replace(a, b)
 p = tree + '/src/rf_device.c'; s = open(p).read()
+if 'dblk' in opt:
+    s = rep(s, '#define AA_DBLK 1024u ', '#define AA_DBLK %du ' % int(opt['dblk']))
+if 'bufw' in opt:
+    s = rep(s, '#define AA_BUF_WORDS 16384u', '#define AA_BUF_WORDS %du' % int(opt['bufw']))
+if 'nostamp' in opt:
+    open(p, 'w').write(s); print('xstamp: sizes only', opt); sys.exit(0)
 s = rep(s, '#define AA_DHDR 46u ', '#define AA_CNT UINT32_C(0x0a110e90)\n#define AA_DHDR 54u ')
 # ok: LLI pairs, stamps after them
 s = rep(s, '''	const uint32_t lo = (uint32_t)(uintptr_t)L, hi = lo + 32u * s->nblk, bl = (uint32_t)(uintptr_t)AA_NRA(aa_buf);
@@ -60,6 +70,7 @@ s = rep(s, '''		for (uint32_t k = 0; k < s->nblk; k++) {
 		aa_dc(L, 64u * s->nblk + 64u, 2);''')
 # service: LLP inside the pair table; header level 2 with the stamp of the last block read
 s = rep(s, 'llp < lo || llp >= lo + 32u * s->nblk', 'llp < lo || llp >= lo + 64u * s->nblk')
+s = rep(s, '(sar != AA_TAPA && sar != AA_TAPB)', '(sar != AA_TAPA && sar != AA_TAPB && sar != AA_CNT)')
 s = rep(s, '		uint32_t hw[12];  ', '		uint32_t hw[14];  ')
 s = rep(s, 'hw[6] = s->mode | ch << 8 | (flags | (s->err ? 4u : 0u)) << 16 | UINT32_C(1) << 24;',
         'hw[6] = s->mode | ch << 8 | (flags | (s->err ? 4u : 0u)) << 16 | UINT32_C(2) << 24;')
@@ -72,4 +83,4 @@ s = rep(s, '''		hw[11] = s->bad > 0xffffu ? 0xffffu : s->bad;''', '''		uint32_t 
 		}
 		hw[11] = (s->bad > 0xffffu ? 0xffffu : s->bad) | sit << 16; hw[12] = sit >> 16 | sv << 16; hw[13] = sv >> 16;''')
 open(p, 'w').write(s)
-print('xstamp ok')
+print('xstamp ok', opt)

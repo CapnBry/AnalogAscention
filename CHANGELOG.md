@@ -13,6 +13,9 @@
   - code 4's channel filter is +-8.85 MHz at -6 dB (the 15-18 MHz analog IF); code 5 is noise-dominated;
   - BB+0xe90 is a 100 MHz frame timer that resets every 17.039 ms;
   - two DMA channels share the bus in 16-read runs (8.3 MS/s a chain).
+  - stream images (lab): n4094 (4094-item blocks: 4x fewer reloads, 16.19 MS/s), s4094 / s1024 (a BB+0xe90 stamp
+    LLI after every block, AAD1 level 2); all streamed clean on the box. The stamp fixes each block's first read to
+    +-0.5 hold (95 %), without accumulation.
 
 - Narrow filter AUTO, faster (sessions/2026-12-04/narrowfast/NOTES.md).
   - Decided every 10 ms on the gain thread (was 50 ms), and the gain's 150 ms pause after a change no longer stops it:

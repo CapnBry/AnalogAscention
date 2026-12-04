@@ -864,7 +864,7 @@ index de30477..4d95419 100644
  		/* Leave one entry for a reply to an already granted host request. */
  		if (bus->tx_room() > 1) {
 diff --git a/src/rf_device.c b/src/rf_device.c
-index 5806f20..c2e34d0 100644
+index 5806f20..65825db 100644
 --- a/src/rf_device.c
 +++ b/src/rf_device.c
 @@ -39,6 +39,8 @@ static void progress(uint32_t stage, uint32_t a, uint32_t b, uint32_t c) { (void
@@ -927,7 +927,7 @@ index 5806f20..c2e34d0 100644
  }
 +
 +/* ---- AscentAnalog: tuned raw-sample capture (experimental, RX only) ---- */
-+#define AA_BUF_WORDS 16384u
++#define AA_BUF_WORDS 24576u
 +static uint32_t aa_buf[AA_BUF_WORDS] __attribute__((aligned(512)));
 +__attribute__((noinline)) static void aa_bank_read(unsigned off, uint8_t b[5])
 +{
@@ -993,7 +993,7 @@ index 5806f20..c2e34d0 100644
 +   memory with the DMA as flow controller, source on AHB master 1 (the faster one to the BB), destination master 0,
 +   source and destination taken from the LLIs (LLP_SRC_EN, LLP_DST_EN) */
 +#define AA_DCTL (UINT32_C(2) << 1 | UINT32_C(2) << 4 | UINT32_C(2) << 9 | UINT32_C(1) << 25 | UINT32_C(1) << 27 | UINT32_C(1) << 28)
-+#define AA_DBLK 1024u                 /* items per LLI block (4 KiB) */
++#define AA_DBLK 4094u                 /* items per LLI block (4 KiB) */
 +#define AA_CNT UINT32_C(0x0a110e90)
 +#define AA_DHDR 54u                   /* AAD1 header bytes (after the 18-byte frame header: samples 4-byte aligned) */
 +#define AA_DPER256 6333u              /* the DMA's read period, cycles x 256 (24.74 cycles a read, master 1, measured) */
@@ -1271,7 +1271,7 @@ index 5806f20..c2e34d0 100644
 +		if (s->mode != 35u) {
 +			const struct aa_lli *const L = AA_DLLI(s);
 +			const uint32_t en = aa_dr(0x3a0), re = aa_dr(0x2e0), sar = aa_dr(0x00), llp = aa_dr(0x10) & ~3u, lo = (uint32_t)(uintptr_t)L;
-+			if (!(en & 1u) || (re & 1u) || (sar != AA_TAPA && sar != AA_TAPB) || llp < lo || llp >= lo + 64u * s->nblk || AA_CALL(ar_aa_dms_pos)(&tpos)) {
++			if (!(en & 1u) || (re & 1u) || (sar != AA_TAPA && sar != AA_TAPB && sar != AA_CNT) || llp < lo || llp >= lo + 64u * s->nblk || AA_CALL(ar_aa_dms_pos)(&tpos)) {
 +				flags = 4; (void)AA_CALL(ar_aa_dms_stop)(!(en & 1u) ? 94 : (re & 1u) ? 95 : 96);
 +			} else {
 +				const uint32_t avail = s->prod - 16u - s->cons;      /* (the last items may still be on their way) */

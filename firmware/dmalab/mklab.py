@@ -14,7 +14,7 @@ for extra in sorted(__import__('glob').glob(H + 'x_*.inc')):
     s += '\n' + open(extra).read().replace('\r', '')
 open(p, 'w').write(s)
 
-import subprocess; subprocess.check_call(['python3', H + '../wsl/xstamp.py', tree])
+import subprocess; subprocess.check_call(['python3', H + '../wsl/xstamp.py', tree] + __import__('os').environ.get('XS_ARGS', '').split())
 p = tree + '/src/main.c'; s = open(p).read()
 s = rep(s, '\t/* AscentAnalog PEEK (0x0c5a0040): u32 address, u32 count -> count raw 32-bit MMIO/memory words. */\n',
 '''	/* AscentAnalog DLAB (0x0c5a004c; DMA lab image only): rf_device.c ar_aa_dlab. */
