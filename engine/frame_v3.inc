@@ -678,24 +678,13 @@ static inline void smp_put4(ardsp_smp_t *restrict o, const float vt, const float
     o->vt = ardsp_qv(vt); o->vv = ardsp_qv(vv); o->cu = ardsp_qc(cu); o->cv = ardsp_qc(cv);
 #endif
 }
-// n grid samples from arrays (MHz; flags, counts) into the ring, as smp_put4 each: four samples a time where the machine
-// has it (one dependency chain per sample stalls the in-order A55: the values are made first, then put in one pass)
-static inline void smp_pack(ardsp_smp_t *restrict o, const float *restrict t, const float *restrict v, const float *restrict u,
-                            const float *restrict c, const uint16_t *restrict ok, const uint16_t *restrict pc, const int n) {
-    int k = 0;
+// n values x k into int16 as ardsp_q16 (round to nearest even, held at the ends): four at a time with NEON, the same values
+static inline void smp_q16n(const float *restrict x, const float k, int16_t *restrict q, const int n) {
+    int i = 0;
 #ifdef V3_NEON
-    for (; k + 4 <= n; k += 4) {
-        const int16x4_t T = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(t + k), ARDSP_KV))), V = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(v + k), ARDSP_KV)));
-        const int16x4_t U = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(u + k), ARDSP_KC))), C = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(c + k), ARDSP_KC)));
-        const uint16x4_t O = vld1_u16(ok + k), P = vld1_u16(pc + k);
-        uint32x4x3_t w;                                                // ((vt | vv << 16), (cu | cv << 16), (ok | pc << 16)) of four
-        w.val[0] = vreinterpretq_u32_s16(vcombine_s16(vzip1_s16(T, V), vzip2_s16(T, V)));
-        w.val[1] = vreinterpretq_u32_s16(vcombine_s16(vzip1_s16(U, C), vzip2_s16(U, C)));
-        w.val[2] = vreinterpretq_u32_u16(vcombine_u16(vzip1_u16(O, P), vzip2_u16(O, P)));
-        vst3q_u32((uint32_t *)(void *)(o + k), w);
-    }
+    for (; i + 4 <= n; i += 4) vst1_s16(q + i, vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + i), k))));
 #endif
-    for (; k < n; k++) { smp_put4(o + k, t[k], v[k], u[k], c[k]); o[k].ok = ok[k]; o[k].pc = pc[k]; }
+    for (; i < n; i++) q[i] = ardsp_q16(x[i] * k);
 }
 
 // angle of (x, y) for whole arrays, 1/65536 turn units (the same polynomial as atan2_u), four at a time on ARM

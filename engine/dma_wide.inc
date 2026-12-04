@@ -541,9 +541,11 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
     dmaw_q4 BP[LN / 4 + 12]; float CU[LN / 4 + 8] __attribute__((aligned(16))), CV[LN / 4 + 8] __attribute__((aligned(16)));
     for (int t = 0; t < 8; t++) hr16[t] = ok16[t] = 0;                // (native lo - 1: none; the [1 2 1] at lo reads it)
     unsigned pc = 0; int m = 0; int64_t Xm = X32;
-    enum { QN = 128 };                                                  // (the grid samples' values first, then into the ring: smp_pack)
-    float QT[QN] __attribute__((aligned(16))), QV[QN] __attribute__((aligned(16))), QU[QN] __attribute__((aligned(16))), QC[QN] __attribute__((aligned(16)));
-    uint16_t QO[QN] __attribute__((aligned(16))), QP[QN] __attribute__((aligned(16)));
+    // (the ring's units straight from the integers, no float a sample (on the in-order A55 a float conversion chain a
+    // sample cost +30 us a frame): vt = 1024 cw + (1024 U / 32) X, vv = 1024 cw + (1024 U / 16384) L in 2^-36 fixed
+    // point, rounded half up; chroma: the windows' table in int16 once a chunk (smp_q16n))
+    const int64_t A36 = llrint(1024.0 * (double)cw * 68719476736.0), KT = llrint(1024.0 * (double)kvt * 68719476736.0), KL = llrint(1024.0 * (double)kvv * 68719476736.0);
+    int16_t CUq[LN / 4 + 8] __attribute__((aligned(16))), CVq[LN / 4 + 8] __attribute__((aligned(16)));
     for (int b = DMAW_L + 4; b < NU && m < Mo; b += CH) {
         const int e = b + CH < NU ? b + CH : NU, lo = b - MG;
         if ((int)((Xm + (1 << 26)) >> 32) >= e) continue;             // (no grid sample in this chunk: next)
@@ -557,28 +559,28 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             dmaw_chromapass(hr16 + 8, ok16 + 8, nl, zr, zi, rr, ri, BP);
             for (int q = nl / 4 + 1; q < nl / 4 + 10; q++) BP[q] = BP[nl / 4];   // (the windows past the end: read, not used)
             dmaw_gate(BP, nl / 4 - 5, KG, Kc, CU, CV);
+            const int nq = (nl / 4 - 5 + 3) & ~3;                     // (what the gate wrote)
+            smp_q16n(CU, ARDSP_KC, CUq, nq); smp_q16n(CV, ARDSP_KC, CVq, nq);
         }
-        int mb = m;                                                     // (QT .. QP [j]: grid sample mb + j)
         for (; m < Mo; m++, Xm += R32) {
-            if (m - mb == QN) { smp_pack(out + pl->m_pre + mb, QT, QV, QU, QC, QO, QP, QN); mb = m; }
-            const int j = m - mb;
+            ardsp_smp_t *const o = &out[pl->m_pre + m];
             const int64_t Xr = Xm + (1 << 26); const int i0 = (int)(Xr >> 32), p = (int)((Xr >> 27) & (DMAW_NP - 1));
             if (i0 >= e) break;
             // (data at the point: the box's nine samples read around both natives either side; near a fill: one not
             // read within the luma's reach)
-            if (i0 < DMAW_L + 4 || i0 + DMAW_L + 4 >= NU || rl[i0 + 5] < 10) { QT[j] = QV[j] = QU[j] = QC[j] = 0; QO[j] = 0; QP[j] = (uint16_t)pc; continue; }
+            if (i0 < DMAW_L + 4 || i0 + DMAW_L + 4 >= NU || rl[i0 + 5] < 10) { *o = none; o->pc = (uint16_t)pc; continue; }
             const int nearfill = rl[i0 + DMAW_L] < 2 * DMAW_L;
-            const float vv = cw + kvv * (float)dmaw_luma(F->hq[p], g + i0 - DMAW_L + 1);
+            const int64_t L = dmaw_luma(F->hq[p], g + i0 - DMAW_L + 1);
             const int ti = i0 - lo;
-            const float vt = cw + kvt * (float)(32 * vt16[ti] - 16 + p * (vt16[ti + 1] - vt16[ti]));
+            const int64_t X = 32 * vt16[ti] - 16 + p * (vt16[ti + 1] - vt16[ti]);
+            const int64_t qv = (A36 + KL * L + (1ll << 35)) >> 36, qt = (A36 + KT * X + (1ll << 35)) >> 36;
+            o->vv = (int16_t)(qv < -32768 ? -32768 : qv > 32767 ? 32767 : qv); o->vt = (int16_t)(qt < -32768 ? -32768 : qt > 32767 ? 32767 : qt);
             // (chroma: the window of six blocks (24 natives, 1.07 us) whose centre is nearest the point, within 1.5 natives;
             // each grid sample its own (no longer every other held, ARDSP_DMAW_CH2: the table per window costs less))
-            QT[j] = vt; QV[j] = vv;
-            if (chroma) { const int bs = (ti + (p >= DMAW_NP / 2) - 10) >> 2; QU[j] = CU[bs]; QC[j] = CV[bs]; } else QU[j] = QC[j] = 0;
+            if (chroma) { const int bs = (ti + (p >= DMAW_NP / 2) - 10) >> 2; o->cu = CUq[bs]; o->cv = CVq[bs]; } else o->cu = o->cv = 0;
             pc++;
-            QP[j] = (uint16_t)pc; QO[j] = (uint16_t)(nearfill ? 3 : 1);
+            o->pc = (uint16_t)pc; o->ok = (uint16_t)(nearfill ? 3 : 1);
         }
-        smp_pack(out + pl->m_pre + mb, QT, QV, QU, QC, QO, QP, m - mb);
     }
     for (; m < Mo; m++) { ardsp_smp_t *o = &out[pl->m_pre + m]; *o = none; o->pc = (uint16_t)pc; }
     DPROF(9, "w4 output");
