@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
     unsigned char *buf = malloc((size_t)len); if (fread(buf, 1, (size_t)len, f) != (size_t)len) return 1; fclose(f);
     FILE *out = argc > 2 && argv[2][0] != '-' ? fopen(argv[2], "wb") : NULL;
     long skip = argc > 3 ? atol(argv[3]) : 0, maxf = argc > 4 ? atol(argv[4]) : 0, nf = 0;
-    dtl4_t *t = dtl4_new(); static dtl_out_t o; static unsigned short al[4100];
+    dtl4_t *t = dtl4_new(); dtl4_timing(t, 1); static dtl_out_t o; static unsigned short al[4100];
     struct timespec t0, t1; double sec = 0; long reads = 0; long long lastnat = 0; int have = 0;
     for (long p = 0; p + 16 <= len; ) {
         unsigned ln; memcpy(&ln, buf + p + 4, 4); const unsigned char *a = buf + p + 16; const int isrec = !memcmp(buf + p, "AADR", 4); p += 16 + ln;
@@ -43,5 +43,7 @@ int main(int argc, char **argv) {
     printf("gaps:"); for (int i = 0; i < 40; i++) if (s.gaph[i]) printf(" %d: %llu", 92 + 2 * i, (unsigned long long)s.gaph[i]); printf("; lattice shifts %llu\n", (unsigned long long)s.shifts);
     printf("speed (CPU time): %.2f ns a read (%.1f M reads/s)\n", sec * 1e9 / (double)(reads ? reads : 1), (double)reads / sec / 1e6);
     printf("per read: evidence %.1f ns, search %.1f ns, output %.1f ns; hypotheses at a frame end %.1f, long spacings without a search %.0f %%\n", s.ns_ev / (double)s.reads, s.ns_beam / (double)s.reads, s.ns_out / (double)s.reads, (double)s.hyps / (double)s.frames, 100.0 * (double)s.coast / (double)(s.groups ? s.groups : 1));
+    { const double ns = (double)(s.coast + s.search[0] + s.search[1] + s.search[2] + s.search[3]); printf("long spacings: without a search %.1f %%, searched: several hypotheses %.1f %%, noise / start %.1f %%, usual spacing did not fit %.1f %%, 28 group possible %.1f %%\n",
+      100.0 * (double)s.coast / ns, 100.0 * (double)s.search[0] / ns, 100.0 * (double)s.search[1] / ns, 100.0 * (double)s.search[2] / ns, 100.0 * (double)s.search[3] / ns); }
     return 0;
 }
