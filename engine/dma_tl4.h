@@ -44,6 +44,7 @@ typedef struct {
     uint64_t search[4];                // long spacings searched: more than one hypothesis, noise or a start, the usual spacing
                                        // did not fit, a group of 28 was possible (coast + these = groups seen by the search)
     uint64_t bwins, bwin;              // windows the frame stamps opened for the radio CPU's bursts; long spacings searched in them
+    uint64_t qsp;                      // long spacings in quiet stamp spacings (the usual spacing only there)
 } dtl4_stats_t;
 
 typedef struct {

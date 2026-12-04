@@ -101,6 +101,8 @@ struct dtl4 {
     uint32_t bw0[2], bw1[2];                       // reads (32-bit item index) where the radio's CPU took slots: [bw0, bw1)
     int blate, bmarg, bhard;
     int bwb[2], bwopen; uint8_t bwi[2], bwn;       // their budgets (48s), ids; the last stamp spacing opened one; ids given
+    uint32_t qa[2], qb[2]; uint8_t qq[2];          // the last two stamp spacings' reads [qa, qb) and whether quiet (quiet_in)
+    double qthr; int qmarg;
     int angles;                                    // the records' ang written (dtl4_angles)
     dtl4_stats_t st;
 };
@@ -137,11 +139,13 @@ dtl4_t *dtl4_new(void) {
     e = getenv("DTL4_BUSYM"); t->bmarg = e ? atoi(e) : 0;    // 48s a window may take over its stamps' count
     e = getenv("DTL4_BUSYH"); t->bhard = e ? atoi(e) : 1;     // 1: no 48s in a window past its budget
     e = getenv("DTL4_BUSYP"); t->bpr = e ? atoi(e) : 3 * QC;   // the price of a burst's first 48 inside a window
+    e = getenv("DTL4_QUIET"); t->qthr = e ? atof(e) : 2.5;  // stamp spacings within this of the median are quiet (quiet_in); 0: off
+    e = getenv("DTL4_QUIETM"); t->qmarg = e ? atoi(e) : 32; // reads at a quiet spacing's start that need the one before quiet too
     t->b0 = -HB; t->angles = 1;
     dtl4_reset(t); return t;
 }
 void dtl4_free(dtl4_t *t) { if (t) { free(t->h); free(t->h2); free(t->pool); free(t->ev); free(t->evf); free(t); } }
-void dtl4_reset(dtl4_t *t) { t->nh = 0; t->have_first = 0; t->prev_guard = 0; t->st_have = 0; t->st_n = 0; t->bwb[0] = t->bwb[1] = 0; t->bwopen = 0; dtl4_ev_reset(t->ev); }
+void dtl4_reset(dtl4_t *t) { t->nh = 0; t->have_first = 0; t->prev_guard = 0; t->st_have = 0; t->st_n = 0; t->bwb[0] = t->bwb[1] = 0; t->bwopen = 0; t->qq[0] = t->qq[1] = 0; dtl4_ev_reset(t->ev); }
 void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s) { *s = t->st; s->sigma = t->sig / 65536.0; }
 void dtl4_timing(dtl4_t *t, int on) { t->timing = on; }
 void dtl4_angles(dtl4_t *t, int on) { t->angles = on; }
@@ -689,6 +693,20 @@ static inline int busy_in(const dtl4_t *t, uint32_t r) {   // 0: none, else 1 + 
     for (int i = 1; i >= 0; i--) if (t->bwb[i] > 0 && (int32_t)(r - t->bw0[i]) >= 0 && (int32_t)(r - t->bw1[i]) < 0) return 1 + i;
     return 0;
 }
+// read r (32-bit item index) between two frame stamps whose spacing was within qthr (2.5) cycles of the median: no cycle
+// there was taken by anything but the usual spacings, so no long spacing there is 38, 42, 50 or a 48 the block's probes
+// do not explain (each adds 4 - 16 cycles; the stamps' spacings are the median +-2 in nine of ten, and 4 or more only
+// where those are). zi43_w4 against its stamps: in the quiet spacings (91 %) the search took 37 of them at 18 dB, 785 at
+// 11 dB and 1885 at 9.5 dB C/N, i.e. it made them up in the noise, and it tried four spacings at every long spacing to
+// do so. The first qmarg reads of a spacing count only if the one before was quiet too (the stamped read's place in
+// its group moves the border by a few reads).
+static inline int quiet_in(const dtl4_t *t, uint32_t r) {
+    for (int i = 1; i >= 0; i--) {
+        const int32_t a = (int32_t)(r - t->qa[i]), b = (int32_t)(r - t->qb[i]);
+        if (a >= 0 && b < 0) return t->qq[i] && (a >= t->qmarg || (i == 1 && t->qq[0] && t->qb[0] == t->qa[1])) && -b > t->qmarg;
+    }
+    return 0;
+}
 // The frame stamps (format level 3, modes 37 / 41 / 43): mcycle when the radio wrote `items`, i.e. at read items - 1.
 // Between two stamps the reads take their count x the mean spacing to +-4 cycles (+-10 where the stamped read moves
 // within its group); the radio's CPU taking slots adds 14 (48) - 18 (52 on the counter) cycles a slot (zi43_e90
@@ -707,6 +725,8 @@ static void busy_gate(dtl4_t *t, const dtl4_evf_t *in) {
             memcpy(m, t->st_e, sizeof m);
             for (int i = 1; i < n; i++) for (int j = i; j > 0 && m[j] < m[j - 1]; j--) { const double x = m[j]; m[j] = m[j - 1]; m[j - 1] = x; }
             const double x = n >= 5 ? E - m[n / 2] : 0;
+            t->qa[0] = t->qa[1]; t->qb[0] = t->qb[1]; t->qq[0] = t->qq[1];
+            t->qa[1] = t->st_it - 1; t->qb[1] = in->items - 1; t->qq[1] = (uint8_t)(n >= 5 && t->qthr > 0 && fabs(x) <= t->qthr);
             // (the stamp after a long burst comes ~30 cycles late: the next spacing is that much short, so a short burst
             // right after one needs less to open its window, and gets that back in its budget)
             if (n >= 5 && x > (t->bwopen ? t->bthr / 2 : t->bthr)) {
@@ -716,8 +736,22 @@ static void busy_gate(dtl4_t *t, const dtl4_evf_t *in) {
                 t->bwopen = 1;
             } else t->bwopen = 0;
             t->st_e[t->st_n % 9] = E; t->st_n++;
-        } else t->st_n = 0;
-    }
+        } else {
+            // (frames dropped between the two stamps, or not one frame's reads: this spacing says nothing, but the
+            // median of the spacings before still holds, so the next one is judged at once. Forgotten (as before), it
+            // left five frames without windows and quiet spacings after every dropped frame: the full search there, at
+            // a weak signal ~60 % more plan time in that stretch, i.e. a drop made the next drop likelier)
+            // A spacing of m frames' reads (frames dropped) is quiet if within qthr of m medians.
+            int q = 0; const uint32_t m = (dR + 2016) / 4032;
+            if (m >= 2 && m < 64 && (uint32_t)abs((int32_t)(dR - m * 4032)) < 64 && t->st_n >= 5 && t->qthr > 0) {
+                double s[9]; const int n = t->st_n < 9 ? t->st_n : 9; memcpy(s, t->st_e, sizeof s);
+                for (int i = 1; i < n; i++) for (int j = i; j > 0 && s[j] < s[j - 1]; j--) { const double x = s[j]; s[j] = s[j - 1]; s[j - 1] = x; }
+                q = fabs((double)dM - 24.3527 * (double)dR - (double)m * s[n / 2]) <= t->qthr;
+            }
+            t->qa[0] = t->qa[1]; t->qb[0] = t->qb[1]; t->qq[0] = t->qq[1];
+            t->qa[1] = t->st_it - 1; t->qb[1] = in->items - 1; t->qq[1] = (uint8_t)q; t->bwopen = 0;
+        }
+    } else t->qq[0] = t->qq[1] = 0;
     t->st_it = in->items; t->st_mc = in->mcycle; t->st_have = 1;
 }
 int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
@@ -800,6 +834,8 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
         const int la = gend - 1 - J < LA ? (int)(gend - 1 - J) : LA;
         const int u0g = probes && J - g0 < 126 ? 48 : 34;  // (the block's first four long spacings carry the probes)
         const int gw = busy_in(t, in->first + (uint32_t)(J - g0)), wid = gw ? t->bwi[gw - 1] : 0, bud = gw ? t->bwb[gw - 1] : 0;
+        const int qz = !gw && quiet_in(t, in->first + (uint32_t)(J - g0));   // (quiet: the usual spacing only)
+        t->st.qsp += qz;
         t->st.bwin += gw != 0;
 #define BUSY(p_) (gw && busy_cnt(p_, wid) < bud ? t->busy : 0)
 #define SPENT(p_) (t->bhard && gw && u0g == 34 && busy_cnt(p_, wid) >= bud)
@@ -840,7 +876,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                 else {
                     int64_t nl = p->nat; int pl = ph; ADV(nl, pl, (uint32_t)(S24 * (p->L - 1))); int bz = INT32_MAX;
                     const int ux = busy_u0(p, probes && nx - g0 < 126 ? 48 : 34, BUSY(p)), spent = SPENT(p) && ux == 34;
-                    for (int z = 0; z < NSZ; z++) {
+                    for (int z = 0; z < (qz ? 1 : NSZ); z++) {
                         const int sx = sz_cy(z, ux); if (spent && (sx == 48 || sx == 50)) continue;
                         const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)sx; const int k = (int)(qn / T);
                         const int cz = (z == 4 && ux == 34 ? P48(p) : sz_pr(z)) + ev_cost(t, nx, k) + mask_sum(t, nx, (int)(e - nx), (int)(qn % T));
@@ -869,7 +905,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                 }
                 // the rare spacings: only from a hypothesis near the best, and only where the usual one does not
                 // already fit the reads after it about as well as anything could (no path costs less than nfloor)
-                if (z == 0 && c <= rare_lim) { rare = noisy || all || e0 + look - nfloor > t->fit; if (rare || BUSY(p)) nz = NSZ; }
+                if (z == 0 && c <= rare_lim && !qz) { rare = noisy || all || e0 + look - nfloor > t->fit; if (rare || BUSY(p)) nz = NSZ; }
             }
             if (c <= rare_lim && n2 + nv < MAXH) {            // the group was 2 reads shorter: its long spacing came at J - 2
                 // (from read J on the two are the same: only reads J - 2 .. J tell)
