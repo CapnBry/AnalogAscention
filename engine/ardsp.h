@@ -59,9 +59,19 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
 // by the radio's DMA (16.15 MS/s, no pauses; filter codes 0-3 repeat 31 % of the values, which are dropped on a tracked
 // hold grid). Same output as v3: grid samples for ardsp_consume / ardsp_push_block. plan() in frame order (time base,
 // de-duplication, levels), work() in any worker.
-typedef struct { uint32_t seq, k, first, mcycle, items, lost, busy, r9f8; int mode, chain, flags, level, maxgap, maxfill, bad; } ardsp_dmahdr_t;   // the AAD1 header's fields
+typedef struct { uint32_t seq, k, first, mcycle, items, lost, busy, r9f8; int mode, chain, flags, level, maxgap, maxfill, bad; uint32_t st_idx, st_e90; } ardsp_dmahdr_t;   // the AAD1 header's fields (st_: format level 2's block stamp, 0 without)
 // parse one AAD1 frame (len bytes at p): 1 and the header, *smp = its k samples (I low byte, Q high); 0 if it is not one
 int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t **smp);
+typedef struct {                                           // narrow codes' block-aware count (frame_dma.inc, dma_narrow_blk)
+    int B, bc_n[4], bc_e[4];                               // the DMA's block (0: not known yet); per candidate, boundary reads and equal ones
+    float lr, li, lf;                                      // the last sample out (I, Q) and its frequency (turns a hold)
+    float fh[4], tip, bl; int lev_n;                       // FM history (box filter); sync tip and a lower level (turns a hold)
+    int run, bu_bad; unsigned shr; double runs_t;                                // holds above the sync threshold so far, the first one's time
+    int bu_on, bu_cnt; double bu_x, bu_re, bu_im;          // a burst window open: after the sync's end bu_x (cycles)
+    int lb_have, par, pend, pend_m, late; double lb_t, lb_ph;   // the last burst; boundaries since; the one in this frame (kept index); a late decision
+    double ex[2], eo, thc, gm, gacc; float sc_a, sc_b, bamp; int ex_ok, ph_flip;                      // the burst's step line to line (radians, per line parity); PAL: which parity is which
+    uint64_t nb, ndec, nlate, nhist[5];                    // statistics: boundaries, decided, decided a frame late, decisions -2..2
+} ardsp_dblk_t;
 typedef struct {
     int have, s_have, mc_have, chain, narrow, npre, nt_have, gh; uint64_t s_hi, mc_hi; uint32_t s_last, mc_last;
     double T, T0, A; int64_t S, s_next, it_p, mc_p; int nst;   // read period (cycles; T0: a start value), anchor: sample S was read at A; last stamp
@@ -70,6 +80,7 @@ typedef struct {
     double t_next;                                         // output grid: the next sample's time (cycles)
     volatile float c_abs;                                  // wide: native sample of a read at t = floor(7 t / 125 + c_abs); -1 unknown
     double tcn, Th; int hc_have, hc_age, zrun, cn_skip; int64_t pre_i[64];        // narrow: the hold count's time of the next kept sample (cycles), hold period; the pre tail's reads
+    ardsp_dblk_t bk; int narrow_blk, blk_sel;                       // narrow: the block-aware count's state (narrow_blk: its count last frame)
 } ardsp_tbd_t;
 typedef struct {
     int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg;

@@ -526,7 +526,7 @@ static void record_if_asked(void) {
     int n = 0; if (fscanf(f, "%d", &n) != 1) n = 2600;
     fclose(f); unlink(AA_HOOK "rec");
     FILE *o = fopen(AA_HOOK "rec.tmp", "wb");
-    if (o) { rec_left = n > 0 && n < 40000 ? n : 2600; rec_f = o; }
+    if (o) { rec_left = n > 0 && n < 400000 ? n : 2600; rec_f = o; }   // (DMA: ~4000 frames a second; a long one needs a sink faster than /tmp: a FIFO)
 }
 
 // Automatic gain. FM has a constant envelope and the carrier-to-noise ratio does not depend on the level (measured:
@@ -1395,6 +1395,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_SAMPLE_PATH")) sample_dma = !strcmp(getenv("AA_SAMPLE_PATH"), "dma");
     dma_chain = ant_want == 2; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;
     n_workers = cfg.workers < 1 ? 1 : cfg.workers > 4 ? 4 : cfg.workers; fixed_gain = cfg.fixed_gain; lo_off_khz = cfg.lo_offset_khz;
+    if (getenv("AA_LO_OFF")) lo_off_khz = atoi(getenv("AA_LO_OFF"));   // (test switch: the wide LO against the channel, kHz)
     start_fresh();
     running = 1;
     // The demodulator's debug messages: lock events, line-length and edge statistics. Without a signal they are about

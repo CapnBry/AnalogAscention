@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Sample path DMA, narrow codes: colour (sessions/2026-12-04/dmacolour/NOTES.md).
+  - Cause of the jittery verticals and the missing colour: the radio's DMA reads the tap in blocks of 1024 items, and
+    between two blocks the reads stop for a time that varies with the bus (3.06 holds sd 0.74 on the owner's VTX).
+    The first read of a block is always a new hold, so nothing in the reads shows the gap; the read-by-read count lost
+    or doubled a hold at about a third of the block starts, once a line. The colour burst jumped 115 degrees on 27 % of
+    the lines, and the colour killer kept the picture black and white.
+  - New block-aware count (frame_dma.inc dma_narrow_blk; ARDSP_DMABLK=0 = the read-by-read count). The block size is
+    found from the reads (1024, or dmaradio's 4094-item images). The holds inside a block are counted, the time is the
+    count itself (250/7 cycles a hold), and 2 holds are put in at each block start. The colour burst then corrects
+    each block start: a line's burst against the line before's moves 115 degrees a hold (NTSC; 142.5 PAL, which also
+    needs the V-switch parity). 87 % of the block starts are decided this way; the mean gap is learnt from them.
+  - Used from C/N 13 dB down to 11 dB; below that, the read-by-read count, whose sync held better at C/N 7.
+  - Owner's VTX (colour scene, C/N 19, replayed): burst line to line sd 59.5 -> 24.2 degrees (standard path 24.4).
+    Lines with a jump over 45 degrees: 26.7 % -> 2.8 % (standard 6.3 %). Mean chroma 0.29 -> 4-5.7 (standard narrow
+    10.2, wide 8.4). The picture is in colour. Sync is a little worse in the replays: edge sd 1.12 -> 1.2 samples,
+    hsync 87 % -> 85 %, more lines lost. On the box (dark scene, 55 s): hsync 62 -> 80 %, vertical resyncs 22 -> 0,
+    lines lost 522 -> 1403. Weak (C/N 7): unchanged. The short dark clips from dmaradio acquire worse (open).
+  - The DMA header's format level 2 (dmaradio's stamped images) is parsed: a 54-byte header with the block stamp.
+    The stamp is not used yet. The reader thread keeps up on the box (0 frames lost).
+  - Test switches: ARDSP_DMABLK, _DMABLKDEC (0 = no burst decisions), _DMABLKG0, _DMABLKCN, _DMABLKRES, _DMABLKLATE,
+    _DMABLKB (block size), _DMABLKDBG, _DMABLKGRID; AA_LO_OFF (LO offset, kHz).
+
 - Narrow filter AUTO, faster (sessions/2026-12-04/narrowfast/NOTES.md).
   - Decided every 10 ms on the gain thread (was 50 ms), and the gain's 150 ms pause after a change no longer stops it:
     that pause made 11 of the owner's 66 takeovers 205 - 235 ms. Box: request -> filter taken 10 - 21 ms (was 50 - 61,

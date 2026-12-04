@@ -293,6 +293,7 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
         const float br = (float)(sr / bc), bi = (float)(si / bc), am = sqrtf(br * br + bi * bi);
         if (am > 0.5f * d->bur_amp || d->bur_amp < 0.02f) {                // a line with a burst (not the vertical interval)
             const double ph = atan2(bi, br), gap = (double)(n - d->bl_line);
+            if (d->coldbg == 3) fprintf(stderr, "bph %llu %.4f %.4f %.3f %d" NL, (unsigned long long)n, ph, am, d->ls_exact, bc);
             double e = 0;
             if (!d->bl_on || gap > 60) {                                    // (re)start the loop on this burst
                 d->bl_ph = ph; d->bl_om = 0; d->bl_A = am; d->bl_on = 1; d->pal_sw = 1; d->pal_ph = par; d->pal_vote = 0;
