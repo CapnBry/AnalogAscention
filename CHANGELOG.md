@@ -23,6 +23,20 @@
     The stamp is not used yet. The reader thread keeps up on the box (0 frames lost).
   - Test switches: ARDSP_DMABLK, _DMABLKDEC (0 = no burst decisions), _DMABLKG0, _DMABLKCN, _DMABLKRES, _DMABLKLATE,
     _DMABLKB (block size), _DMABLKDBG, _DMABLKGRID; AA_LO_OFF (LO offset, kHz).
+- DMA radio lab (sessions/2026-12-04/dmaradio; lab image only, not the product image). `firmware/dmalab/`: the DLAB
+  request (DMA programs from the host with every source, LLI and handshake checked on the radio), a clock log, and
+  the DMA stream with a hardware stamp per 1024-item block (BB+0xe90 read by the DMA; AAD1 format level 2, 54-byte
+  header). `tools/dmaradio/`: the box drivers (aalab, aadmarec2) and the analysis scripts. Measured:
+  - no BB DMA request line exists (handshake scan 0x00-0xff): the DMA free-runs;
+  - with no other bus traffic the read timing is exact: 24 cycles a read, a longer spacing every 15 reads, 96 cycles
+    per block boundary (the stream's -3.6-sample steps);
+  - native tap rates locked to the radio clock: 11.2 MS/s (codes 0-3), 22.4 (code 4), 44.8 (code 5);
+  - code 4's channel filter is +-8.85 MHz at -6 dB (the 15-18 MHz analog IF); code 5 is noise-dominated;
+  - BB+0xe90 is a 100 MHz frame timer that resets every 17.039 ms;
+  - two DMA channels share the bus in 16-read runs (8.3 MS/s a chain).
+  - stream images (lab): n4094 (4094-item blocks: 4x fewer reloads, 16.19 MS/s), s4094 / s1024 (a BB+0xe90 stamp
+    LLI after every block, AAD1 level 2); all streamed clean on the box. The stamp fixes each block's first read to
+    +-0.5 hold (95 %), without accumulation.
 
 - Narrow filter AUTO, faster (sessions/2026-12-04/narrowfast/NOTES.md).
   - Decided every 10 ms on the gain thread (was 50 ms), and the gain's 150 ms pause after a change no longer stops it:
