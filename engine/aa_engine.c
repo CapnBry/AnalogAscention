@@ -1565,6 +1565,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     ardsp_set_weak_decoder(dsp, ws_rlev, ws_cr, ws_lowsync); ardsp_set_narrow_colour(dsp, ncol_want);
     if (getenv("AA_DIVERSITY")) div_want = atoi(getenv("AA_DIVERSITY"));   // (test switch: 0 / 1 / 2, as aa_set_diversity)
     if (sample_dma) {
+        ardsp_dma_prewarm(dsp);                                      // (the wide stage's filters, before any frame comes)
         int r = stream(1);
         if (!r) r = dma_probe();
         fprintf(stderr, "aa: sample path DMA (STREAM mode %d, chain %c) -> %d%s\n", dma_mode, dma_chain ? 'B' : 'A', r,

@@ -80,6 +80,10 @@ int main(int argc, char **argv) {
             t_plan += b - a; t_work += c - b; t_trk += e - c;
             if (nfs < (1u << 20)) { fpl[nfs] = (float)(b - a); fwk[nfs] = (float)(c - b); ftr[nfs] = (float)(e - c); nfs++; }
             if ((nfr & 63) == 0) { ardsp_stats_t st_; ardsp_stats(d, &st_); if (st_.cn_db > 0) { cn_s += st_.cn_db; cn_n++; } }
+            {   // (DMAPERF_FT=n: each of the first n frames' times, us: evidence, plan (FIR design included), work, tracker)
+                static int ft = -1; if (ft < 0) ft = getenv("DMAPERF_FT") ? atoi(getenv("DMAPERF_FT")) : 0;
+                if (r == 0 && nf < ft) fprintf(stderr, "ft %d ev %.1f plan %.1f work %.1f trk %.1f fill %d m %d\n", nf, a - a0, b - a, c - b, e - c, pl.fill, m);
+            }
             nfr++; nf++; reads += dh.k; kept += pl.n > pl.npre ? (uint64_t)(pl.n - pl.npre) : 0; grid += (uint64_t)mw; wide += pl.wide;
             sig_us += dh.k * (double)pl.T / 400.0;
             if (r == 0) for (int i = 0; i < mw; i++) {             // (FNV-1a over the bits of every output sample)

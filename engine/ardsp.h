@@ -129,6 +129,7 @@ int ardsp_dma_work(ardsp_dscratch_t *sc, const ardsp_dplan_t *pl, const uint16_t
 // history in front of the frame's evidence).
 typedef struct ardsp_dmaev ardsp_dmaev_t;                    // one frame's evidence (about 20 KB)
 ardsp_dmaev_t *ardsp_dmaev_new(void);
+void ardsp_dma_prewarm(ardsp_t *d);              // (sample path DMA: the wide stage's filters designed before the stream: aa_start)
 void ardsp_dmaev_free(ardsp_dmaev_t *e);
 int ardsp_dma_evidence(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *e);   // 1: evidence made, 0: none needed
 int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *e,

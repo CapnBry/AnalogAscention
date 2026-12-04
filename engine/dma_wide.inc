@@ -58,7 +58,26 @@ static int dmaw_curv(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMA
 // so T is divided by that box's response.
 // The work uses the taps in Q14 (hq), each phase's sum exactly 16384 (the rounding's rest on its largest tap).
 struct dmaw_fir { float a5, b5, c5; int pal; float h[DMAW_NP][2 * DMAW_L]; int16_t hq[DMAW_NP][2 * DMAW_L] __attribute__((aligned(16))); };
+// (The inner sum's cosine: tn = K / 32 with K = 32 (j - L + 1) - p an integer, so the angle is 2 pi q K / 131072 and
+// every cosine is an entry of one quarter-wave table, made once: no trigonometry a tap. The taps are bit-identical to
+// the cos() a term of before (tools/firdes_test.c: hq and h for sharpness 0.5 .. 1.2, NTSC and PAL), 8x faster on x86,
+// 16x under qemu-aarch64: the first frame's 0.25 s on the A55 was a third of the start-up drops.)
+enum { DMAW_CN = 131072 };
+static double dmaw_cq[DMAW_CN / 4 + 1];
+static void dmaw_cos_init(void) {
+    static int done; if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return;
+    for (int i = 0; i <= DMAW_CN / 4; i++) dmaw_cq[i] = cos(2 * M_PI * i / DMAW_CN);
+    __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+}
+static inline double dmaw_cos_i(int64_t i) {               // cos(2 pi i / 131072)
+    i %= DMAW_CN; if (i < 0) i += DMAW_CN;
+    if (i <= DMAW_CN / 4) return dmaw_cq[i];
+    if (i <= DMAW_CN / 2) return -dmaw_cq[DMAW_CN / 2 - i];
+    if (i <= 3 * DMAW_CN / 4) return -dmaw_cq[i - DMAW_CN / 2];
+    return dmaw_cq[DMAW_CN - i];
+}
 static void dmaw_design(dmaw_fir_t *F) {
+    dmaw_cos_init();
     const double fsr = 400.0 / V3_READ_CYC, sc = F->pal ? 4.43361875 / 3.579545 : 1.0, fnull = 3.579545;
     // (the v3 response is symmetric about fsr / 2 = 4.348; up to 4.0 as the old DMA design, then a taper to 4.9 MHz)
     const double fa = 4.0 * sc, fb = 4.9 * sc;
@@ -68,15 +87,16 @@ static void dmaw_design(dmaw_fir_t *F) {
         double t = F->c5 + 2 * F->b5 * cos(x) + 2 * F->a5 * cos(2 * x);
         if (f > fa) t *= f >= fb ? 0 : 0.5 * (1 + cos(M_PI * (f - fa) / (fb - fa)));
         const double bx = M_PI * f / 22.4; t /= f > 0 ? sin(bx) / bx : 1;
-        T[q] = t;
+        T[q] = (q == 0 || q == NFq ? 0.5 : 1.0) * t;           // (the trapezoid's end weights in T)
     }
     (void)fnull;
     for (int p = 0; p < DMAW_NP; p++) {
         double s = 0, hh[2 * DMAW_L];
         for (int j = 0; j < 2 * DMAW_L; j++) {
             const double tn = (double)(j - DMAW_L + 1) - (double)p / DMAW_NP;      // (native samples from the grid point)
-            double a = 0;
-            for (int q = 0; q <= NFq; q++) a += (q == 0 || q == NFq ? 0.5 : 1.0) * T[q] * cos(2 * M_PI * (11.2 * q / NFq) * tn / 22.4);
+            const int64_t K = 32 * (j - DMAW_L + 1) - p;
+            double a = 0; int64_t idx = 0;
+            for (int q = 0; q <= NFq; q++, idx += K) a += T[q] * dmaw_cos_i(idx);
             const double w = fabs(tn) < DMAW_L ? 0.5 * (1 + cos(M_PI * tn / DMAW_L)) : 0;
             hh[j] = a * w; s += hh[j];
         }

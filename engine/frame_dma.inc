@@ -1665,3 +1665,16 @@ int ardsp_frame_dma(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const 
     }
     return ardsp_dma_work(sc, &pl, buf, tt, out);
 }
+
+// Before the stream starts (aa_start, sample path DMA): the wide stage's luma filters for the sharpness now in force,
+// the usual and the low-C/N taps, each in both bands (dmaw_fir designs the pair), so that no frame waits for a design.
+// Without it the first frame designed them on the plan thread (0.25 s on the A55 before the trig-free design, ~1000
+// frames dropped at the plan queue). The same filters as before: the output does not change.
+void ardsp_dma_prewarm(ardsp_t *d) {
+    (void)d;
+    v3_rx_init();
+    if (v3_l5c == 0) { const char *e = getenv("ARDSP_L5"); v3_set_l5(e ? atof(e) : 0.85); v3_l5g = (float)(e ? atof(e) : 0.85); }
+    if (!dmaw_on()) return;
+    dmaw_fir(v3_l5a, v3_l5b, v3_l5c, 0);
+    dmaw_fir(v3_l5low[0], v3_l5low[1], v3_l5low[2], 0);
+}
