@@ -132,8 +132,12 @@ static uint64_t d_flagged, d_badw, d_errs, d_switch, d_lost_radio, d_kept, d_rea
 // filter setting (OFF / AUTO / ALWAYS), the channel search included. AA_DMA_WIDE=1: the setting as on the CPU path (test).
 static int dma_wide_ok;
 static int dma_narrow_only(void) { return sample_dma && !dma_wide_ok; }
+// AA_DMA_MODE=37: the zero-copy stream of radio image zn (16-bit reads, one frame = one DMA block, AAD1 level 3;
+// chain A only, so no chain switching): what the wide timeline (dma_tl4) is made for. Default 29.
+static int dma_mode = 29;
 static int dma_request(int chain) {
-    uint8_t in[12] = {0}; in[0] = 29;
+    if (dma_mode == 37) chain = 0;
+    uint8_t in[12] = {0}; in[0] = (uint8_t)dma_mode;
     const uint32_t tap = chain ? 0x0a110e74u : 0x0a110e78u;
     in[4] = (uint8_t)tap; in[5] = (uint8_t)(tap >> 8); in[6] = (uint8_t)(tap >> 16); in[7] = (uint8_t)(tap >> 24);
     uint8_t o[16]; uint32_t got = 0;
@@ -229,6 +233,7 @@ static void *dmadiv(void *arg) {
     const int swtest_ms = getenv("AA_DMA_SWTEST") ? atoi(getenv("AA_DMA_SWTEST")) : 0;   // (test: switch every N ms, blind)
     while (running) {
         usleep(2000);
+        if (dma_mode == 37) continue;                                   // (chain A only)
         if (swtest_ms > 0) {
             const double tn = now_s();
             if ((tn - t_sw) * 1000.0 >= swtest_ms && !dma_request(!dma_chain)) { t_sw = tn; dv_switches++; }
@@ -1393,6 +1398,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     stream_mode = cfg.stream_mode; sweep_mode = cfg.sweep;
     sample_dma = cfg.sample_path == 1;                               // AA_SAMPLE_PATH (cpu | dma) over the setting
     if (getenv("AA_SAMPLE_PATH")) sample_dma = !strcmp(getenv("AA_SAMPLE_PATH"), "dma");
+    if (getenv("AA_DMA_MODE") && atoi(getenv("AA_DMA_MODE")) == 37) dma_mode = 37;
     dma_chain = ant_want == 2; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;
     n_workers = cfg.workers < 1 ? 1 : cfg.workers > 4 ? 4 : cfg.workers; fixed_gain = cfg.fixed_gain; lo_off_khz = cfg.lo_offset_khz;
     if (getenv("AA_LO_OFF")) lo_off_khz = atoi(getenv("AA_LO_OFF"));   // (test switch: the wide LO against the channel, kHz)
@@ -1476,7 +1482,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (sample_dma) {
         int r = stream(1);
         if (!r) r = dma_probe();
-        fprintf(stderr, "aa: sample path DMA (STREAM mode 29, chain %c) -> %d%s\n", dma_chain ? 'B' : 'A', r,
+        fprintf(stderr, "aa: sample path DMA (STREAM mode %d, chain %c) -> %d%s\n", dma_mode, dma_chain ? 'B' : 'A', r,
                 r ? ": this radio image has no DMA stream (the DMA-stream variant is needed); sample path CPU" : "");
         if (r) { sample_dma = 0; stream(0); }                        // (an image without it: the CPU path, as always)
         else streaming = 1;
