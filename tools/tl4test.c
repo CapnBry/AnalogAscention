@@ -32,6 +32,7 @@ int main(int argc, char **argv) {
         if (out) for (int i = 0; i < n; i++) { const long long d = have ? o.nat[i] - lastnat : 0; const unsigned char c = (unsigned char)(d > 255 ? 255 : d); fwrite(&c, 1, 1, out); lastnat = o.nat[i]; have = 1; }
         if (maxf && ++nf >= maxf) break;
     }
+    { const int n = dtl4_flush(t, &o); if (out) for (int i = 0; i < n; i++) { const long long d = have ? o.nat[i] - lastnat : 0; const unsigned char c = (unsigned char)(d > 255 ? 255 : d); fwrite(&c, 1, 1, out); lastnat = o.nat[i]; have = 1; } }
     if (out) fclose(out);
     dtl4_stats_t s; dtl4_get_stats(t, &s);
     printf("frames %llu reads %llu resets %llu; long spacings %llu: 34: %llu 38: %llu 42: %llu 50: %llu 36: %llu 32: %llu, after 28 reads %llu\n",
@@ -39,6 +40,7 @@ int main(int argc, char **argv) {
            (unsigned long long)s.size[1], (unsigned long long)s.size[2], (unsigned long long)s.size[3], (unsigned long long)s.size[4], (unsigned long long)s.size[5], (unsigned long long)s.g28);
     printf("block changes: 96: %llu, 104-114: %llu, other: %llu; forced indices %llu; sigma %.4f turns\n", (unsigned long long)s.gap96, (unsigned long long)s.gap104,
            (unsigned long long)s.gap_other, (unsigned long long)s.back, s.sigma);
+    printf("gaps:"); for (int i = 0; i < 40; i++) if (s.gaph[i]) printf(" %d: %llu", 92 + 2 * i, (unsigned long long)s.gaph[i]); printf("; lattice shifts %llu\n", (unsigned long long)s.shifts);
     printf("speed: %.2f ns a read (%.1f M reads/s)\n", sec * 1e9 / (double)(reads ? reads : 1), (double)reads / sec / 1e6);
     return 0;
 }

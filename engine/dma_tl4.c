@@ -23,17 +23,20 @@
 #define RM (RB - 1)
 #define GL 30                          // reads between long spacings
 #define GFIRST 32                      // the first group of a block
-#define NPOOL 32768                    // history nodes (a ring)
-#define MAXH 4096
+#define NPOOL 65536                    // history nodes (a ring)
+#define MAXH 8192
 #define QC 16                          // cost units per log unit
 #define CAPQ 48                        // cost cap: 3 sigma (Q4)
+#define LAG 64                         // reads held back at a frame's end (decided with the next frame)
+#define COLDF 2                        // frames with every phase kept after a cold start
 
-typedef struct { int64_t tt; int64_t j0; int32_t cost; int32_t node; int16_t L; int16_t ev; } hyp_t;
-typedef struct { int64_t tt; int64_t j0; int32_t parent; int16_t L; int16_t ev; } node_t;   // ev: the spacing before j0 (cycles; 0 cold)
+typedef struct { int64_t tt; int64_t j0; int32_t cost; int32_t node; int32_t par; int16_t L; int16_t ev; int16_t sh; } hyp_t;   // node -2: not made yet (parent par)
+typedef struct { int64_t tt; int64_t j0; int32_t parent; int16_t L; int16_t ev; int16_t L2; } node_t;   // ev: the spacing before j0 (cycles; 0 cold)
 
 static const int16_t SZ_CY[6] = {34, 38, 42, 50, 36, 32};
 static const int16_t SZ_PR[6] = {0, 6 * QC, 6 * QC, 13 * QC / 2, 7 * QC, 7 * QC};
 #define L28_PR (13 * QC / 2)
+#define SHIFT_PR (5 * QC)
 
 struct dtl4 {
     uint16_t x[RB]; int16_t a[RB], th[RB]; uint16_t gi[RB]; int8_t dc[RB];
@@ -41,7 +44,9 @@ struct dtl4 {
     node_t *pool; int32_t pn;                      // next node (monotonic counter; index & (NPOOL-1))
     uint32_t mask[T];                              // bit i-1: step i of a group from phase s spans 2 native samples
     int64_t g0;                                    // global index of the frame's first read
-    int64_t emitted;                               // reads given out
+    int64_t src0;                                  // absolute item index of ring read 0
+    int64_t ej;                                    // next read to give out
+    int coldn;                                     // frames left with every phase kept
     int64_t last_nat; int have;
     uint32_t next_first; int have_first;
     double dci, dcq, amp, sig;                     // running DC, mean amplitude, rotation noise (1/65536 turn)
@@ -80,15 +85,18 @@ static inline int mask_sum(const dtl4_t *t, int64_t j0, int cnt, int s) {
     while (m) { const int b = __builtin_ctz(m); m &= m - 1; sum += t->dc[(j0 + 1 + b) & RM]; }
     return sum;
 }
-static inline int32_t new_node(dtl4_t *t, int32_t parent, int64_t tt, int64_t j0, int L, int ev) {
+static inline int32_t new_node(dtl4_t *t, int32_t parent, int64_t tt, int64_t j0, int L, int ev, int sh) {
     const int32_t id = t->pn++; node_t *n = &t->pool[id & (NPOOL - 1)];
-    n->parent = parent; n->tt = tt; n->j0 = j0; n->L = (int16_t)L; n->ev = (int16_t)ev; return id;
+    n->parent = parent; n->tt = tt; n->j0 = j0; n->L = (int16_t)L; n->ev = (int16_t)ev; n->L2 = (int16_t)sh; return id;
 }
-static inline int gap_prior(int G) {
+static inline int gap_prior(int G) {                   // measured on zn: 96 61 %, 106 19 %, 110 12 %, 112 5 %
     if (G == 96) return QC / 2;
-    if (G >= 104 && G <= 112) return 22 * QC / 10;
-    if (G < 104) return 5 * QC;
-    return 5 * QC + (G - 112) * QC / 20;
+    if (G == 106) return 17 * QC / 10;
+    if (G == 110) return 22 * QC / 10;
+    if (G == 112) return 3 * QC;
+    if (G >= 100 && G <= 120) return 9 * QC / 2;
+    if (G < 100) return 6 * QC;
+    return 6 * QC + (G - 120) * QC / 20;
 }
 
 // keep the best m of h2[0..n) in h (one per phase and next event), costs taken up to read J (inclusive)
@@ -124,6 +132,7 @@ static int prune(dtl4_t *t, int n, int m, int64_t J) {
         cmp[w] = cmp[n - 1]; src[w] = src[n - 1]; n--;
     }
     memcpy(t->h, src, sizeof(hyp_t) * (size_t)n);
+    for (int i = 0; i < n; i++) { hyp_t *q = &t->h[i]; if (q->node == -2) q->node = new_node(t, q->par, q->tt, q->j0, q->L, q->ev, q->sh); }
     return n;
 }
 
@@ -176,6 +185,55 @@ static void evidence(dtl4_t *t, const uint16_t *s, int n) {
     const uint32_t before = acc - hist[b]; const double med = (b + (hist[b] ? ((double)n / 2 - before) / hist[b] : 0.5)) * 128.0;
     const double sg = 1.4826 * med;
     if (!t->warm) t->sig = sg; else t->sig += 0.25 * (sg - t->sig);
+    if (t->dbg > 2) { FILE *f = fopen("dtl4_ev.bin", "ab"); for (int i = 0; i < n; i++) { const int j = (g0 + i) & RM; int16_t r[4] = {t->a[j], t->th[j], (int16_t)t->gi[j], t->dc[j]}; fwrite(r, 2, 4, f); } fclose(f); }
+}
+
+// the reads up to jend (not included) out, along the best hypothesis' past
+static int emit(dtl4_t *t, int64_t jend, dtl_out_t *o) {
+    const int64_t gend = t->g0; const int nh = t->nh; o->n = 0;
+    if (!nh) return 0;
+    // ---- the best hypothesis and its past: this frame's groups
+    int bi = 0; int32_t bc = INT32_MAX;
+    for (int i = 0; i < nh; i++) {
+        const hyp_t *p = &t->h[i]; const int cnt = (int)(gend - 1 - p->j0);
+        const int c = p->cost + (cnt > 0 ? mask_sum(t, p->j0, cnt, phase_of(p->tt)) : 0);
+        if (c < bc) { bc = c; bi = i; }
+    }
+    static _Thread_local int32_t chain[1024]; int nc = 0;
+    for (int32_t id = t->h[bi].node; id >= 0 && nc < 1024; ) {
+        const node_t *nd = &t->pool[id & (NPOOL - 1)];
+        if (t->pn - id >= NPOOL) break;
+        chain[nc++] = id; if (nd->j0 <= t->ej) break;
+        id = nd->parent;
+    }
+    int64_t prev = t->last_nat; int have = t->have; int m = 0;
+    for (int ci = nc - 1; ci >= 0; ci--) {
+        const node_t *nd = &t->pool[chain[ci] & (NPOOL - 1)];
+        int64_t jn = ci > 0 ? t->pool[chain[ci - 1] & (NPOOL - 1)].j0 : gend;
+        if (jn > jend) jn = jend;
+        int64_t ja = nd->j0 > t->ej ? nd->j0 : t->ej;
+        if (ci == nc - 1 && ja > t->ej) t->ej = ja;      // (history lost: skip)
+        if (nd->ev && nd->j0 >= t->ej && nd->j0 < jend) {
+            const int bc_ = nd->L == GFIRST;
+            t->st.groups += !bc_;
+            if (bc_) { const int gi_ = (nd->ev - 92) / 2; if (gi_ >= 0 && gi_ < 40) t->st.gaph[gi_]++; if (nd->L2) t->st.shifts++; }
+            if (bc_) { if (nd->ev == 96) t->st.gap96++; else if (nd->ev >= 104 && nd->ev <= 114) t->st.gap104++; else t->st.gap_other++; }
+            else for (int z = 0; z < 6; z++) if (nd->ev == SZ_CY[z]) t->st.size[z]++;
+            if (nd->L == GL - 2) t->st.g28++;
+        }
+        for (int64_t j = ja; j < jn && m < DTL_MAXOUT; j++) {
+            int64_t nat = nat_of(nd->tt + (int64_t)S24 * (j - nd->j0)); int conf = 255;
+            if (j == nd->j0 && nd->L == GFIRST) conf = nd->ev ? 200 : 0;
+            if (have && nat <= prev) { nat = prev + 1; if (conf > 64) conf = 64; t->st.back++; }
+            const int64_t gp = have ? nat - prev - 1 : 0;
+            o->x[m] = t->x[j & RM]; o->nat[m] = nat; o->gap[m] = (uint8_t)(gp > 255 ? 255 : gp); o->conf[m] = (uint8_t)conf;
+            o->src[m] = t->src0 + j; m++;
+            prev = nat; have = 1;
+        }
+    }
+    if (jend > t->ej) t->ej = jend;
+    t->last_nat = prev; t->have = have; o->n = m;
+    return m;
 }
 
 int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl_out_t *o) {
@@ -194,20 +252,28 @@ int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl_out_t *o) {
         t->st.resets++;
         // (time goes on by the reads lost at the mean spacing, so the native index stays near the truth)
         const int64_t base = (t->have ? (t->last_nat + 1) * T : 0) + (int64_t)((double)skipped * 24.353 * 7.0) + 8 * T;
-        for (int s = 0; s < T; s++) { hyp_t *q = &H[nh++]; q->tt = base - base % T + s; q->j0 = g0; q->L = GFIRST; q->cost = 0; q->ev = 0; q->node = new_node(t, -1, q->tt, g0, GFIRST, 0); }
+        for (int s = 0; s < T; s++) { hyp_t *q = &H[nh++]; q->tt = base - base % T + s; q->j0 = g0; q->L = GFIRST; q->cost = 0; q->ev = 0; q->sh = 0; q->node = -2; q->par = -1; }
     } else {
         for (int i = 0; i < t->nh; i++) {
             const hyp_t *p = &t->h[i]; const int cnt = (int)(g0 - 1 - p->j0);
             const int c = p->cost + (cnt > 0 ? mask_sum(t, p->j0, cnt, phase_of(p->tt)) : 0);
             const int64_t tl = p->tt + (int64_t)S24 * cnt;
             for (int G = 92; G < 160 && nh < MAXH; G += 2) {
-                hyp_t *q = &H[nh++]; q->tt = tl + 7 * G; q->j0 = g0; q->L = GFIRST; q->cost = c + gap_prior(G); q->ev = (int16_t)G;
-                q->node = new_node(t, p->node, q->tt, g0, GFIRST, G);
+                hyp_t *q = &H[nh++]; q->tt = tl + 7 * G; q->j0 = g0; q->L = GFIRST; q->cost = c + gap_prior(G); q->ev = (int16_t)G; q->sh = 0;
+                q->node = -2; q->par = p->node;
+            }
+            // off the 2-cycle lattice (the path's lattice is only as good as its start): a way back
+            for (int u = -6; u <= 6 && nh < MAXH; u++) {
+                if (!u) continue;
+                hyp_t *q = &H[nh++]; q->tt = tl + 7 * 96 + u; q->j0 = g0; q->L = GFIRST; q->cost = c + SHIFT_PR; q->ev = 96; q->sh = (int16_t)u;
+                q->node = -2; q->par = p->node;
             }
         }
     }
-    nh = prune(t, nh, cold ? T : t->Mb, g0);
-    int wide = cold ? 600 : 300;
+    if (cold) t->coldn = COLDF;
+    const int all = t->coldn > 0; if (all) t->coldn--;
+    nh = prune(t, nh, all ? T : t->Mb, g0);
+    int wide = 300;
     // ---- the long spacings
     const int64_t gend = g0 + n;
     for (;;) {
@@ -223,51 +289,21 @@ int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl_out_t *o) {
             for (int z = 0; z < 6 && n2 + 2 < MAXH; z++) {
                 const int64_t tn = tl + 7 * SZ_CY[z]; const int k = (int)(nat_of(tn) - nl);
                 const int cc = c + SZ_PR[z] + ev_cost(t, J, k > 6 ? 6 : k);
-                hyp_t *q = &H[n2++]; q->tt = tn; q->j0 = J; q->L = GL; q->cost = cc; q->ev = SZ_CY[z]; q->node = new_node(t, p->node, tn, J, GL, SZ_CY[z]);
-                if (z == 0) { hyp_t *r = &H[n2++]; *r = *q; r->L = GL - 2; r->cost = cc + L28_PR; r->node = new_node(t, p->node, tn, J, GL - 2, SZ_CY[z]); }
+                hyp_t *q = &H[n2++]; q->tt = tn; q->j0 = J; q->L = GL; q->cost = cc; q->ev = SZ_CY[z]; q->sh = 0; q->node = -2; q->par = p->node;
+                if (z == 0) { hyp_t *r = &H[n2++]; *r = *q; r->L = GL - 2; r->cost = cc + L28_PR; }
             }
         }
         wide -= GL;
-        nh = prune(t, n2, wide > 0 ? t->Mb : t->M, J);
+        nh = prune(t, n2, all ? T : wide > 0 ? t->Mb : t->M, J);
     }
-    // ---- the best hypothesis and its past: this frame's groups
-    int bi = 0; int32_t bc = INT32_MAX;
-    for (int i = 0; i < nh; i++) {
-        const hyp_t *p = &t->h[i]; const int cnt = (int)(gend - 1 - p->j0);
-        const int c = p->cost + (cnt > 0 ? mask_sum(t, p->j0, cnt, phase_of(p->tt)) : 0);
-        if (c < bc) { bc = c; bi = i; }
-    }
-    static _Thread_local int32_t chain[512]; int nc = 0;
-    for (int32_t id = t->h[bi].node; id >= 0 && nc < 512; ) {
-        const node_t *nd = &t->pool[id & (NPOOL - 1)];
-        if (t->pn - id >= NPOOL || nd->j0 < g0) break;
-        chain[nc++] = id; id = nd->parent;
-    }
-    int64_t prev = t->last_nat; int have = t->have; int m = 0;
-    for (int ci = nc - 1; ci >= 0; ci--) {
-        const node_t *nd = &t->pool[chain[ci] & (NPOOL - 1)];
-        const int64_t jn = ci > 0 ? t->pool[chain[ci - 1] & (NPOOL - 1)].j0 : gend;
-        if (nd->ev) {
-            t->st.groups += nd->j0 != g0;
-            if (nd->j0 == g0) { if (nd->ev == 96) t->st.gap96++; else if (nd->ev >= 104 && nd->ev <= 114) t->st.gap104++; else t->st.gap_other++; }
-            else for (int z = 0; z < 6; z++) if (nd->ev == SZ_CY[z]) t->st.size[z]++;
-            if (nd->L == GL - 2 && jn - nd->j0 == GL - 2) t->st.g28++;
-        }
-        for (int64_t j = nd->j0; j < jn && m < DTL_MAXOUT; j++) {
-            int64_t nat = nat_of(nd->tt + (int64_t)S24 * (j - nd->j0)); int conf = 255;
-            if (j == g0) conf = cold ? 0 : 200;
-            if (have && nat <= prev) { nat = prev + 1; conf = 0; t->st.back++; }
-            const int64_t gp = have ? nat - prev - 1 : 0;
-            o->x[m] = t->x[j & RM]; o->nat[m] = nat; o->gap[m] = (uint8_t)(gp > 255 ? 255 : gp); o->conf[m] = (uint8_t)conf;
-            o->src[m] = (int64_t)in->first + (j - g0); m++;
-            prev = nat; have = 1;
-        }
-    }
-    t->last_nat = prev; t->have = have; o->n = m;
+    t->nh = nh; t->g0 = gend; t->src0 = (int64_t)in->first - g0;
+    if (cold) t->ej = g0;                                // (the reads held back from before the break are dropped)
+    const int m = emit(t, gend - LAG, o);
     // costs back to a small range
     { int32_t mn = INT32_MAX; for (int i = 0; i < nh; i++) if (t->h[i].cost < mn) mn = t->h[i].cost; for (int i = 0; i < nh; i++) t->h[i].cost -= mn; }
-    t->nh = nh; t->g0 = gend; t->emitted += m;
     t->st.frames++; t->st.reads += (uint64_t)n;
     if (t->dbg > 1) fprintf(stderr, "dtl4: frame first %u n %d cold %d hyps %d sigma %.4f out %d\n", in->first, n, cold, nh, t->sig / 65536.0, m);
     return m;
 }
+
+int dtl4_flush(dtl4_t *t, dtl_out_t *o) { return emit(t, t->g0, o); }

@@ -11,7 +11,9 @@
 // layer tracks that phase with a beam search: the data's evidence is the rotation from read to read, which is k
 // times the local rotation per native sample.
 //
-// Out: the same records as the narrow layer (dma_tl.h): one per read here (every read is a new native sample).
+// Out: the same records as the narrow layer (dma_tl.h), one per read (every read is a new native sample), 64 reads
+// behind the stream. conf: 0 only at a cold start (first frame, lost frames, a restart), 200 on the first read after a
+// block change, 64 where an index had to be forced forward, else 255.
 #ifndef DMA_TL4_H
 #define DMA_TL4_H
 #include <stdint.h>
@@ -25,6 +27,8 @@ typedef struct {
     uint64_t groups, g28;              // long spacings seen; those after a group of 28
     uint64_t size[6];                  // long spacing 34, 38, 42, 50, 36, 32 cycles
     uint64_t gap96, gap104, gap_other; // block changes of 96, 104 .. 114, other
+    uint64_t gaph[40];                 // block changes by size: 92 + 2 i cycles
+    uint64_t shifts;                   // block changes where the path left its 2-cycle lattice
     uint64_t back;                     // reads whose index had to be forced (the best path changed its past)
     double sigma;                      // the rotation noise now (turns)
     double cost;                       // mean cost of the path per read, last frame (1 = as the noise predicts)
@@ -35,6 +39,7 @@ typedef struct dtl4 dtl4_t;
 dtl4_t *dtl4_new(void);
 void dtl4_free(dtl4_t *t);
 void dtl4_reset(dtl4_t *t);                                  // forget everything (a retune, a restart)
-int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl_out_t *o);  // one frame in, in->k records out (returns o->n)
+int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl_out_t *o);  // one frame in; records out up to 64 reads before its end
+int dtl4_flush(dtl4_t *t, dtl_out_t *o);                     // the reads held back, out
 void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s);
 #endif
