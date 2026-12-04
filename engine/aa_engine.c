@@ -28,7 +28,8 @@
 #include "aa_latdbg.h"
 #include "aa_rxlog.h"
 
-#define QN 18                      // blocks that may wait (QN x BLK = ARDSP_RING_AHEAD): rides out ~10 ms hiccups
+#define QN 40                      // block slots made; qn of them used: 18 (18 x BLK = ARDSP_RING_AHEAD), rides out ~10 ms hiccups;
+                                   // sample path DMA: 26, AA_QN=2 .. 40 (past 18 the ring's room is checked a block: dma_room)
 #define BLK 8192                   // grid samples per block (a frame gives ~4600, plus up to ~2000 for a long gap before it)
 #define FS_OUT 8.4e6
 typedef struct {
@@ -41,8 +42,16 @@ typedef struct {
     ardsp_dplan_t dpl; uint16_t dbuf[4096 + 72]; float dtt[4096 + 72];
 } block_t;
 static block_t q[QN];
+static int qn = 18;
+// (sample path DMA, the thread that plans: the end of the ring's reservations, and where each block's begins (also an
+// empty block's); the tracker's lead may not pass ARDSP_RING_AHEAD whatever the block count)
+static int64_t res_end, res_at[QN];
 // frame sequence counters: the reader plans frame head_seq, workers claim job_seq, the tracking thread consumes tail_seq
 static volatile uint64_t head_seq, job_seq, tail_seq;
+static int dma_room(uint64_t hs, int n) {
+    const uint64_t t = __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE);
+    return t >= hs || res_end - res_at[t % QN] + n <= ARDSP_RING_AHEAD;
+}
 static int n_workers = 3;
 static volatile int running = 1;                   // (set again by every aa_start, cleared by aa_stop / aa_request_stop)
 static pthread_mutex_t req_mu;                     // (radio requests from several threads: defined with poke below)
@@ -50,6 +59,7 @@ static volatile int ant_want;                      // (the antenna choice: decla
 static ardsp_t *dsp;                               // the demodulator of the run: made by aa_start, freed by aa_stop
 static int sfd = -1;                               // the sample socket's file (attached by aa_start, closed by aa_stop)
 static uint64_t r_frames, r_lost, r_dropped, r_bytes, r_filled, r_gaps, r_gap_us, r_antb;
+static uint64_t r_drop_pq;                  // (of r_dropped: at the plan queue, sample path DMA; the rest at the block queue)
 static volatile int last_ant;
 static uint64_t r_lines, r_linesb;                  // stream lines and those from chain B (per-line diversity counts lines)
 static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t no);
@@ -289,17 +299,17 @@ static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, ardsp_
     if (fresh) { memset(&tbd, 0, sizeof tbd); lat_hi = 0; lat_last = 0; }
     const ardsp_dmahdr_t h = *hp;
     uint64_t hs = head_seq;
-    if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= QN - 1) { r_dropped++; return; }
+    if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= (uint64_t)qn - 1 || !dma_room(hs, BLK)) { r_dropped++; return; }
     block_t *b = &q[hs % QN];
     ardsp_dplan_t pl;
     const int bn = ev ? ardsp_dma_plan_ev(dsp, &tbd, &h, smp, ev, &pl, b->dbuf, b->dtt, 4096 + 72)
                       : ardsp_dma_plan(dsp, &tbd, &h, smp, &pl, b->dbuf, b->dtt, 4096 + 72);
     d_kept += pl.n > pl.npre ? (uint64_t)(pl.n - pl.npre) : 0; d_narrowf += !pl.wide;
     for (int left = pl.fill; left > 0 && running; ) {               // empty blocks for a hole in the stream
-        if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= QN - 1) { usleep(200); continue; }
+        if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= (uint64_t)qn - 1 || !dma_room(hs, BLK)) { usleep(200); continue; }
         block_t *g = &q[hs % QN];
         g->n = left > BLK ? BLK : left; left -= g->n; g->seq = h.seq; g->dma = 1;
-        g->start = ardsp_ring_reserve(dsp, g->n);
+        g->start = ardsp_ring_reserve(dsp, g->n); res_at[hs % QN] = g->start; res_end = g->start + g->n;
         memset(g->lt, 0, sizeof g->lt);
         ardsp_ring_fill_empty(dsp, g->start, g->n);
         __atomic_store_n(&g->state, 2, __ATOMIC_RELEASE);
@@ -313,6 +323,7 @@ static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, ardsp_
     }
     b->dma = 1; b->dpl = pl; b->n = bn;
     b->start = b->n > 0 ? ardsp_ring_reserve(dsp, b->n) : 0;
+    if (b->n > 0) { res_at[hs % QN] = b->start; res_end = b->start + b->n; } else res_at[hs % QN] = res_end;
     b->seq = h.seq;
     if (aa_lat_on) {                                                 // radio stamps: the frame's last read and its first
         if (h.mcycle < lat_last) lat_hi += 1ull << 32;
@@ -377,7 +388,7 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
     if (fw_level != h.level) fw_level = h.level;
     if (!plan_thread || h.k > 4096) { dma_plan_queue(&h, smp, NULL, t_rd, fresh); return; }
     const uint64_t ph = pq_head;
-    if (ph - __atomic_load_n(&pq_tail, __ATOMIC_ACQUIRE) >= (uint64_t)pqn) { r_dropped++; return; }   // (the plan thread is behind)
+    if (ph - __atomic_load_n(&pq_tail, __ATOMIC_ACQUIRE) >= (uint64_t)pqn) { r_dropped++; r_drop_pq++; return; }   // (the plan thread is behind)
     pframe_t *f = &pq[ph % (uint64_t)pqn];
     f->h = h; f->t_rd = t_rd; f->fresh = fresh; memcpy(f->s, smp, sizeof(uint16_t) * (size_t)h.k);
     f->has_ev = ardsp_dma_evidence(&f->h, f->s, f->ev) > 0;
@@ -421,7 +432,7 @@ static void *reader(void *arg) {
         uint64_t hs = head_seq;
         // Behind (the queue is full): this frame is dropped before it touches the time base; the hole it leaves
         // is filled with empty samples when the next frame is taken (pl.fill), so the timing stays exact.
-        if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= QN - 1) { r_dropped++; continue; }
+        if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= (uint64_t)qn - 1) { r_dropped++; continue; }
         block_t *b = &q[hs % QN];
         memcpy(b->ln, p + 46, 32 * (size_t)nl);
         tb3.mode = p[24]; tb3.ant = p[26] & 1;                       // (the receive chain this frame is from: modes 23, 25, 27)
@@ -446,7 +457,7 @@ static void *reader(void *arg) {
             r_lines += nl; r_linesb += nb; last_ant = pl.chl[nl - 1];
         }
         for (int left = pl.fill; left > 0 && running; ) {               // empty blocks for a hole in the stream
-            if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= QN - 1) { usleep(200); continue; }
+            if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= (uint64_t)qn - 1) { usleep(200); continue; }
             block_t *g = &q[hs % QN];
             g->n = left > BLK ? BLK : left; left -= g->n; g->seq = seq;
             g->start = ardsp_ring_reserve(dsp, g->n);
@@ -1365,10 +1376,10 @@ static void *tracker(void *arg) {
                     st.lev_ok, (unsigned long long)st.hlost, (unsigned long long)st.vresync, (unsigned long long)st.vshift, st.amp, st.clip_pct, cur_gain, st.cn_db, st.burst_mhz, ci_.sc_hz, ci_.chroma_gain, sweep_holes, sweep_err, sweep_pokes, sweep_cur, (unsigned long long)r_gaps, (unsigned long long)r_gap_us, r_lines > pv_lines ? 100.0 * (double)(r_linesb - pv_linesb) / (double)(r_lines - pv_lines) : 0.0, lsync_sent);
             if (sample_dma) {                                       // (sample path DMA: its own line)
                 static uint64_t p_reads, p_kept;
-                fprintf(stderr, "%6.1fs dma | chain %c | %.2f MS/s read, %.2f kept (%s) | flagged %llu bad %llu err %llu lost(radio) %llu | switches %llu (probes %llu, back %llu) lead %.0f us landed %+.1f lines\n",
+                fprintf(stderr, "%6.1fs dma | chain %c | %.2f MS/s read, %.2f kept (%s) | flagged %llu bad %llu err %llu lost(radio) %llu | switches %llu (probes %llu, back %llu) lead %.0f us landed %+.1f lines | drop at the plan queue %llu\n",
                         now - t0, dma_chain ? 'B' : 'A', (double)(d_reads - p_reads) / dt / 1e6, (double)(d_kept - p_kept) / dt / 1e6,
                         d_narrowf ? "narrow codes: de-duplicated" : "wide", (unsigned long long)d_flagged, (unsigned long long)d_badw, (unsigned long long)d_errs,
-                        (unsigned long long)d_lost_radio, (unsigned long long)dv_switches, (unsigned long long)dv_probes, (unsigned long long)dv_backs, dv_lead_us, dv_land_err);
+                        (unsigned long long)d_lost_radio, (unsigned long long)dv_switches, (unsigned long long)dv_probes, (unsigned long long)dv_backs, dv_lead_us, dv_land_err, (unsigned long long)r_drop_pq);
                 p_reads = d_reads; p_kept = d_kept; d_narrowf = 0;
             }
             prev = st; tl = now; pv_lines = r_lines; pv_linesb = r_linesb;
@@ -1393,7 +1404,7 @@ static void start_fresh(void) {
     memset(q, 0, sizeof q);                        // no block of the last run is planned, demodulated or consumed again
     head_seq = job_seq = tail_seq = 0;             // (the new demodulator's ring starts at 0 too)
     job_waiters = 0; trk_waiting = 0;              // (AA_WAKE; futex words may keep their values)
-    r_frames = r_lost = r_dropped = r_bytes = r_filled = r_gaps = r_gap_us = r_antb = 0; r_lines = r_linesb = 0;
+    r_drop_pq = 0; r_frames = r_lost = r_dropped = r_bytes = r_filled = r_gaps = r_gap_us = r_antb = 0; r_lines = r_linesb = 0;
     last_ant = 0; fw_level = 0;                    // (the radio image may have been loaded again meanwhile)
     cur_gain = -1; agc_hint = AGC_HINT0;
     sweep_ok = 0; sweep_err = 0; sweep_pokes = sweep_holes = sweep_cur = 0;
@@ -1539,6 +1550,9 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         if (stream(1)) { fprintf(stderr, "aa: stream start failed\n"); return start_failed(); }
         streaming = 1;
     }
+    // (sample path DMA: 26 blocks may wait (6.4 ms), 8 more than the other paths: at 16 MHz the queue stood at ~9 and
+    // bursts past 17 dropped ~15 blocks a second although no core was full; 26 dropped none in 2 minutes. AA_QN=2 .. 40)
+    { const char *e = getenv("AA_QN"); const int v = !sample_dma ? 18 : e ? atoi(e) : 26; qn = v < 2 ? 2 : v > QN ? QN : v; }
     // (the plan in its own thread: the timeline modes, or AA_DMA_PLANTHREAD=1 / 0)
     plan_thread = sample_dma && (getenv("AA_DMA_PLANTHREAD") ? atoi(getenv("AA_DMA_PLANTHREAD")) != 0 : dma_mode != 29);
     if (plan_thread) {
