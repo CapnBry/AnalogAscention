@@ -81,12 +81,14 @@ typedef struct {
     volatile float c_abs;                                  // wide: native sample of a read at t = floor(7 t / 125 + c_abs); -1 unknown
     double tcn, Th; int hc_have, hc_age, zrun, cn_skip; int64_t pre_i[64];        // narrow: the hold count's time of the next kept sample (cycles), hold period; the pre tail's reads
     ardsp_dblk_t bk; int narrow_blk, blk_sel;                       // narrow: the block-aware count's state (narrow_blk: its count last frame)
+    struct dtl *tl; int tl_have; int64_t tl_nat0; double tl_t0;      // narrow: the sample timeline (engine/dma_tl.h): native index nat at tl_t0 + (nat - tl_nat0) 250/7 cycles
 } ardsp_tbd_t;
 typedef struct {
     int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg;
     int64_t t0; float T, Tn, tr0, fstep, g, qa, qb, dI, dQ, wtop, a2rec, c_prev; double sc0, fsc; float fir[9];
     int c_ok; volatile float *c_out;                       // (wide: the native clock's phase, from and for the frames around)
     int unif; float tu0;                                   // narrow: the samples are uniform, tt[i] = tu0 + i Tn (the hold count)
+    int ngap; int16_t gap_i[48]; uint8_t gap_n[48];        // narrow, timeline: native samples put in (not read) at buf[gap_i] .. + gap_n (ARDSP_DMAGAPMASK)
 } ardsp_dplan_t;
 typedef struct ardsp_dscratch ardsp_dscratch_t;
 ardsp_dscratch_t *ardsp_dma_scratch_new(void);

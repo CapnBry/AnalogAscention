@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Sample path DMA, narrow codes: a sample timeline layer** (`engine/dma_tl.[ch]`, contract in
+  docs/DECODER_INTERFACE.md, measurements in sessions/2026-12-04/dmadata/NOTES.md).
+  - What it does:
+    - turns the AAD1 frames into one record per native sample read, with its native index, the samples missing
+      before it, and a confidence;
+    - works on any radio image (1024- or 4094-item blocks, with or without stamps);
+    - decides each block reload without the colour burst, so it works on dark scenes.
+  - **It is now the narrow hold count** (`ARDSP_DMATL=0`: the counts before). On the radio's dark clips, edge sd drops
+    from 1.15-2.57 to 0.90-1.51 holds and fewer lines are lost. On the owner corpus it is on a par.
+  - The samples put in at a reload are no longer used for frequency (`ARDSP_DMAGAPMASK=0`: as before).
+  - Perfect reload decisions (an offline ground truth, `tools/dmagt.c`) do not bring the DMA-N edge sd near the
+    standard path's 0.41. The remaining error is the decoder's own, for the new decoder to fix.
+  - The standard path is unchanged.
 - Sample path DMA, narrow codes: colour (sessions/2026-12-04/dmacolour/NOTES.md).
   - Cause of the jittery verticals and the missing colour: the radio's DMA reads the tap in blocks of 1024 items, and
     between two blocks the reads stop for a time that varies with the bus (3.06 holds sd 0.74 on the owner's VTX).
