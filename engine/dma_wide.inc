@@ -563,7 +563,13 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             kk[i] = (uint8_t)(int32_t)q;
         }
         tt0 = nt > 0 ? tt[0] : pl->w4tb;
-        if (pl->w4c) {
+        static int kkgap = -1; if (kkgap < 0) kkgap = getenv("ARDSP_DMAW_KKGAP") ? atoi(getenv("ARDSP_DMAW_KKGAP")) : 0;
+        if (pl->w4c && kkgap) {
+            // (plan-native experiment: the run's steps straight from the timeline's gaps, k = 1 + gap, no times rebuilt)
+            const int np = pl->npre; const uint8_t *restrict gb = (const uint8_t *)(tt + np + 1);
+            if (np > 0) { float q = (pl->w4tb - tt[np - 1]) * iTn + 0.5f; q = q < 0.0f ? 0.0f : q > 255.0f ? 255.0f : q; kk[np] = (uint8_t)(int32_t)q; }
+            for (int i = np + 1; i < n; i++) { const int k_ = 1 + gb[i - np]; kk[i] = (uint8_t)(k_ > 255 ? 255 : k_); }
+        } else if (pl->w4c) {
             const int np = pl->npre; const uint8_t *restrict gb = (const uint8_t *)(tt + np + 1); const float tb_ = pl->w4tb, Tf = pl->w4tf;
             float tp = np ? tt[np - 1] : 0; int32_t r = -1 - gb[0];  // (r: native samples from the run's first; its own counted from -1 - gap)
             for (int c0 = np; c0 < n; c0 += 256) {                     // (in pieces: running sums with the times, then the steps)
