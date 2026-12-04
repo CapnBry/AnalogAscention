@@ -1675,6 +1675,6 @@ void ardsp_dma_prewarm(ardsp_t *d) {
     v3_rx_init();
     if (v3_l5c == 0) { const char *e = getenv("ARDSP_L5"); v3_set_l5(e ? atof(e) : 0.85); v3_l5g = (float)(e ? atof(e) : 0.85); }
     if (!dmaw_on()) return;
-    dmaw_fir(v3_l5a, v3_l5b, v3_l5c, 0);
-    dmaw_fir(v3_l5low[0], v3_l5low[1], v3_l5low[2], 0);
+    dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 0);
+    dmaw_fir_get(v3_l5low[0], v3_l5low[1], v3_l5low[2], 0, 0);
 }

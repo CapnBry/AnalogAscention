@@ -2897,9 +2897,9 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         if (gen != d->pic_gen || d->pic_pal != d->pal) { d->pic = d->pic_req; d->pic_gen = gen; d->pic_pal = d->pal; pic_apply(d); }
     }
     double L = (double)(b - a), us = 1e-6 * d->fs;
-    // (plan-native experiment ARDSP_ONEPASS=1: the line's count and mean from the vertical test's 1 us blocks, one pass
-    // over the line instead of two; the same integers, so the same values)
-    static int onepass = -1; if (onepass < 0) onepass = getenv("ARDSP_ONEPASS") ? atoi(getenv("ARDSP_ONEPASS")) : 0;
+    // (the line's count and mean from the vertical test's 1 us blocks, one pass over the line instead of two; the same
+    // integers, so the same values; ARDSP_ONEPASS=0: two passes as before)
+    static int onepass = -1; if (onepass < 0) onepass = getenv("ARDSP_ONEPASS") ? atoi(getenv("ARDSP_ONEPASS")) : 1;
     enum { NBK = 96 }; double bk_m[NBK]; int bk_c[NBK], nbk = 0, op = 0; const int blk0 = (int)us;
     int cnt; double lmean;
     if (onepass && blk0 > 0 && b > a + blk0 && (b - a) / blk0 < NBK) {
@@ -4329,7 +4329,13 @@ void ardsp_set_standard(ardsp_t *d, int mode) { d->std_req = mode == 1 || mode =
 // path (sync, levels) does not go through it.
 void ardsp_set_sharpness(ardsp_t *d, int level) {
     static const double g[ARDSP_SHARP_LEVELS] = {0.70, 0.78, 0.85, 1.0, 1.15, 1.3, 1.45, 1.6};
-    (void)d; v3_set_l5(g[level < 0 ? 0 : level >= ARDSP_SHARP_LEVELS ? ARDSP_SHARP_LEVELS - 1 : level]);
+    const double G = g[level < 0 ? 0 : level >= ARDSP_SHARP_LEVELS ? ARDSP_SHARP_LEVELS - 1 : level];
+    // (DMA wide: the new taps' FIR is designed here, on the caller's thread, before the plan sees them: the plan thread
+    // designing it at its next frame stalled it ~15 ms, ~60 frames dropped. Again after the switch, in case the taps
+    // came out other than v3_calc_l5's: then it is found, or designed here and not by the plan.)
+    if (dmaw_on()) { float o[3]; v3_calc_l5(G, o); dmaw_fir_get(o[0], o[1], o[2], 0, 0); }
+    (void)d; v3_set_l5(G);
+    if (dmaw_on()) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 0);
 }
 void ardsp_set_noise_reduction(ardsp_t *d, int on) { d->tnr_on = on != 0; }
 void ardsp_set_weak_assist(ardsp_t *d, int mode) { d->weak_assist = mode != 0; }

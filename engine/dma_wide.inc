@@ -115,22 +115,47 @@ static int dmaw_weak(const ardsp_t *d) {
     if (!w && cn > 0 && cn < on) w = 1; else if (w && cn > on + 2) w = 0;
     return w;
 }
-static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal) {
-    static dmaw_fir_t tab[4]; static int nt;
-    for (int i = 0; i < nt; i++) if (tab[i].a5 == a5 && tab[i].b5 == b5 && tab[i].c5 == c5 && tab[i].pal == pal) return &tab[i];
+// The designed filters, by taps and band. Each is designed into its own memory and then published (a pointer appended
+// with release), never changed or freed after: the plan reads them without a lock, and a thread that is not the plan's
+// (ardsp_set_sharpness, ardsp_dma_prewarm) may design one at the same time. Two threads designing the same one at
+// once both publish it; the first is found. DMAW_FT entries (eight sharpness levels and the low-C/N taps, both bands,
+// take 18); past that a design is kept in dmaw_fir_x, the last one only.
+enum { DMAW_FT = 48 };
+static dmaw_fir_t *dmaw_fir_p[DMAW_FT], *dmaw_fir_x; static int dmaw_fir_n;
+static const dmaw_fir_t *dmaw_fir_find(float a5, float b5, float c5, int pal) {
+    const int n = __atomic_load_n(&dmaw_fir_n, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n && i < DMAW_FT; i++) {
+        const dmaw_fir_t *F = __atomic_load_n(&dmaw_fir_p[i], __ATOMIC_ACQUIRE);
+        if (F && F->a5 == a5 && F->b5 == b5 && F->c5 == c5 && F->pal == pal) return F;
+    }
+    const dmaw_fir_t *X = __atomic_load_n(&dmaw_fir_x, __ATOMIC_ACQUIRE);
+    return X && X->a5 == a5 && X->b5 == b5 && X->c5 == c5 && X->pal == pal ? X : NULL;
+}
+static dmaw_fir_t *dmaw_fir_new(float a5, float b5, float c5, int pal) {
+    static dmaw_fir_t oom; dmaw_fir_t *F = aligned_alloc(16, sizeof *F);
+    if (!F) { oom.a5 = a5; oom.b5 = b5; oom.c5 = c5; oom.pal = pal; dmaw_design(&oom); return &oom; }   // (no memory: as before 2026-12-05, one static filter)
+    F->a5 = a5; F->b5 = b5; F->c5 = c5; F->pal = pal; dmaw_design(F);
+    const int i = __atomic_fetch_add(&dmaw_fir_n, 1, __ATOMIC_ACQ_REL);
+    if (i < DMAW_FT) __atomic_store_n(&dmaw_fir_p[i], F, __ATOMIC_RELEASE);
+    else { __atomic_store_n(&dmaw_fir_n, DMAW_FT, __ATOMIC_RELEASE); __atomic_store_n(&dmaw_fir_x, F, __ATOMIC_RELEASE); }   // (the one before stays allocated: a worker may still use it)
+    return F;
+}
+static const dmaw_fir_t *dmaw_fir_get(float a5, float b5, float c5, int pal, int prof) {
+    const dmaw_fir_t *F = dmaw_fir_find(a5, b5, c5, pal); if (F) return F;
     // (a miss designs both bands: PAL's switch to the narrow one on a weak signal then costs nothing in the plan)
 #ifdef ARDSP_DMA_PROF
     const double td0 = dprof_now();
 #endif
-    dmaw_fir_t *F = &tab[nt < 4 ? nt++ : 3];
-    F->a5 = a5; F->b5 = b5; F->c5 = c5; F->pal = pal; dmaw_design(F);
-    if (nt < 4) { dmaw_fir_t *G = &tab[nt++]; G->a5 = a5; G->b5 = b5; G->c5 = c5; G->pal = !pal; dmaw_design(G); }
+    F = dmaw_fir_new(a5, b5, c5, pal);
+    if (!dmaw_fir_find(a5, b5, c5, !pal)) dmaw_fir_new(a5, b5, c5, !pal);
 #ifdef ARDSP_DMA_PROF
     // (one-off: its own slot, 31, and out of the plan's slots; dmaperf takes it out of the plan's time)
-    { const double dt_ = dprof_now() - td0; ardsp_dma_prof[31] += dt_; ardsp_dma_prof_name[31] = "w4 FIR design"; dprof_t += dt_; }
+    if (prof) { const double dt_ = dprof_now() - td0; ardsp_dma_prof[31] += dt_; ardsp_dma_prof_name[31] = "w4 FIR design"; dprof_t += dt_; }
 #endif
+    (void)prof;
     return F;
 }
+static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal) { return dmaw_fir_get(a5, b5, c5, pal, 1); }
 
 // ---- records: the timeline of this frame's reads (native index, confidence)
 // ARDSP_DMAW_TRUTH=file (rxbench syn ... dma4 with RXB_TRUTH): the oracle, each read's native step from the synthetic
@@ -563,9 +588,10 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             kk[i] = (uint8_t)(int32_t)q;
         }
         tt0 = nt > 0 ? tt[0] : pl->w4tb;
-        static int kkgap = -1; if (kkgap < 0) kkgap = getenv("ARDSP_DMAW_KKGAP") ? atoi(getenv("ARDSP_DMAW_KKGAP")) : 0;
+        // (the run's steps straight from the timeline's gaps, k = 1 + gap, no times rebuilt: the same steps as the times'
+        // rounded differences below, ~20 us a frame less on the A55; ARDSP_DMAW_KKGAP=0: the times as before)
+        static int kkgap = -1; if (kkgap < 0) kkgap = getenv("ARDSP_DMAW_KKGAP") ? atoi(getenv("ARDSP_DMAW_KKGAP")) : 1;
         if (pl->w4c && kkgap) {
-            // (plan-native experiment: the run's steps straight from the timeline's gaps, k = 1 + gap, no times rebuilt)
             const int np = pl->npre; const uint8_t *restrict gb = (const uint8_t *)(tt + np + 1);
             if (np > 0) { float q = (pl->w4tb - tt[np - 1]) * iTn + 0.5f; q = q < 0.0f ? 0.0f : q > 255.0f ? 255.0f : q; kk[np] = (uint8_t)(int32_t)q; }
             for (int i = np + 1; i < n; i++) { const int k_ = 1 + gb[i - np]; kk[i] = (uint8_t)(k_ > 255 ? 255 : k_); }
