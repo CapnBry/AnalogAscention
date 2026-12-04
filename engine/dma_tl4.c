@@ -59,7 +59,7 @@ dtl4_t *dtl4_new(void) {
     dtl4_t *t = calloc(1, sizeof *t); if (!t) return NULL;
     t->h = malloc(sizeof(hyp_t) * MAXH); t->h2 = malloc(sizeof(hyp_t) * MAXH); t->pool = malloc(sizeof(node_t) * NPOOL);
     for (int s = 0; s < T; s++) { uint32_t m = 0; int p = s; for (int i = 0; i < 32; i++) { if (p >= T - 43) m |= 1u << i; p = (p + 43) % T; } t->mask[s] = m; }
-    const char *e = getenv("DTL4_M"); t->M = e ? atoi(e) : 8; e = getenv("DTL4_MB"); t->Mb = e ? atoi(e) : 48;
+    const char *e = getenv("DTL4_M"); t->M = e ? atoi(e) : 0; e = getenv("DTL4_MB"); t->Mb = e ? atoi(e) : 0;
     e = getenv("DTL4_DBG"); t->dbg = e ? atoi(e) : 0;
     dtl4_reset(t); return t;
 }
@@ -272,7 +272,10 @@ int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl_out_t *o) {
     }
     if (cold) t->coldn = COLDF;
     const int all = t->coldn > 0; if (all) t->coldn--;
-    nh = prune(t, nh, all ? T : t->Mb, g0);
+    // the beam: wider in noise (rotation noise over 0.045 turn: under about 12 dB C/N), where 8 lose the path
+    const int noisy = t->sig > 0.045 * 65536.0;
+    const int M = t->M ? t->M : noisy ? 24 : 8, Mb = t->Mb ? t->Mb : noisy ? 96 : 48;
+    nh = prune(t, nh, all ? T : Mb, g0);
     int wide = 300;
     // ---- the long spacings
     const int64_t gend = g0 + n;
@@ -294,7 +297,7 @@ int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl_out_t *o) {
             }
         }
         wide -= GL;
-        nh = prune(t, n2, all ? T : wide > 0 ? t->Mb : t->M, J);
+        nh = prune(t, n2, all ? T : wide > 0 ? Mb : M, J);
     }
     t->nh = nh; t->g0 = gend; t->src0 = (int64_t)in->first - g0;
     if (cold) t->ej = g0;                                // (the reads held back from before the break are dropped)
