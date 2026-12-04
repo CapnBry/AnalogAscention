@@ -95,7 +95,13 @@ int main(int argc, char **argv) {
 #ifdef ARDSP_DMA_PROF
     double tot = 0; for (int k = 0; k < 31; k++) tot += ardsp_dma_prof[k];
     for (int k = 0; k < 31; k++) if (ardsp_dma_prof_name[k])
+#ifdef DMAW_PMU
+    {   extern double ardsp_dma_pmu[32][5]; const double *c = ardsp_dma_pmu[k];
+        printf("  %-16s %7.1f us a frame (%4.1f %%) | kcyc %7.1f IPC %.2f L1D refills %6.0f stall_be %4.1f %% L2D refills %5.0f\n", ardsp_dma_prof_name[k], ardsp_dma_prof[k] / nfr, tot > 0 ? 100.0 * ardsp_dma_prof[k] / tot : 0,
+               c[0] / nfr / 1000, c[0] > 0 ? c[1] / c[0] : 0, c[2] / nfr, c[0] > 0 ? 100.0 * c[3] / c[0] : 0, c[4] / nfr); }
+#else
         printf("  %-16s %7.1f us a frame (%4.1f %%)\n", ardsp_dma_prof_name[k], ardsp_dma_prof[k] / nfr, tot > 0 ? 100.0 * ardsp_dma_prof[k] / tot : 0);
+#endif
     if (ardsp_dma_prof_name[31]) printf("  %s: %.0f us once (one-off, at the first frame; not in the plan's time above)\n", ardsp_dma_prof_name[31], t_des);
 #endif
     printf("checksum %08x\n", ck);

@@ -47,8 +47,37 @@ struct ardsp_dscratch {
 double ardsp_dma_prof[32]; const char *ardsp_dma_prof_name[32];
 static double dprof_t;
 static double dprof_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3; }
-#define DPROF0() (dprof_t = dprof_now())
-#define DPROF(k, nm) do { const double t_ = dprof_now(); ardsp_dma_prof[k] += t_ - dprof_t; dprof_t = t_; ardsp_dma_prof_name[k] = nm; } while (0)
+#ifdef DMAW_PMU
+// (-DDMAW_PMU as well: the core's counters per slot (perf_event_open, this thread, user time only): cycles,
+// instructions, L1D refills, back-end stall cycles, L2D refills; the box's A55 has them, a read costs a system call)
+#include <linux/perf_event.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+double ardsp_dma_pmu[32][5]; static uint64_t dpmu_last[5]; static int dpmu_fd = -2;
+int ardsp_pmu_read(uint64_t *v) {
+    if (dpmu_fd == -2) {
+        static const uint32_t ty[5] = {PERF_TYPE_HARDWARE, PERF_TYPE_HARDWARE, PERF_TYPE_RAW, PERF_TYPE_RAW, PERF_TYPE_RAW};
+        static const uint64_t cf[5] = {PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS, 0x03, 0x24, 0x17};
+        dpmu_fd = -1;
+        for (int i = 0; i < 5; i++) {
+            struct perf_event_attr a; memset(&a, 0, sizeof a); a.size = sizeof a; a.type = ty[i]; a.config = cf[i];
+            a.exclude_kernel = 1; a.exclude_hv = 1; a.read_format = PERF_FORMAT_GROUP;
+            const int fd = (int)syscall(SYS_perf_event_open, &a, 0, -1, i ? dpmu_fd : -1, 0);
+            if (fd < 0) { fprintf(stderr, "dmaperf: perf_event_open %d failed\n", i); break; }
+            if (!i) dpmu_fd = fd;
+        }
+    }
+    if (dpmu_fd < 0) return 0;
+    struct { uint64_t nr, val[5]; } r;
+    if (read(dpmu_fd, &r, sizeof r) != (ssize_t)sizeof r) return 0;
+    memcpy(v, r.val, sizeof r.val); return 1;
+}
+static void dpmu_mark(int k) { uint64_t v[5]; if (ardsp_pmu_read(v)) { if (k >= 0) for (int i = 0; i < 5; i++) ardsp_dma_pmu[k][i] += (double)(v[i] - dpmu_last[i]); memcpy(dpmu_last, v, sizeof v); } }
+#else
+#define dpmu_mark(k) ((void)0)
+#endif
+#define DPROF0() (dprof_t = dprof_now(), dpmu_mark(-1))
+#define DPROF(k, nm) do { const double t_ = dprof_now(); ardsp_dma_prof[k] += t_ - dprof_t; dprof_t = t_; ardsp_dma_prof_name[k] = nm; dpmu_mark(k); } while (0)
 #else
 #define DPROF0() ((void)0)
 #define DPROF(k, nm) ((void)0)

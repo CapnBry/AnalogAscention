@@ -638,7 +638,13 @@ int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl4_out_t *o) {
 #ifdef DMAW_PROF_SPLIT
 extern double ardsp_dma_prof[32]; extern const char *ardsp_dma_prof_name[32];
 static double sp_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e6 + (double)t.tv_nsec / 1e3; }
-#define SPLIT(k, nm) do { const double t_ = sp_now(); ardsp_dma_prof[k] += t_ - sp_t; sp_t = t_; ardsp_dma_prof_name[k] = nm; } while (0)
+#ifdef DMAW_PMU
+extern int ardsp_pmu_read(uint64_t *v); extern double ardsp_dma_pmu[32][5];
+#define SPLIT_PMU(k) do { uint64_t v_[5]; if (ardsp_pmu_read(v_)) { for (int i_ = 0; i_ < 5; i_++) ardsp_dma_pmu[k][i_] += (double)(v_[i_] - sp_v[i_]); memcpy(sp_v, v_, sizeof v_); } } while (0)
+#else
+#define SPLIT_PMU(k) ((void)0)
+#endif
+#define SPLIT(k, nm) do { const double t_ = sp_now(); ardsp_dma_prof[k] += t_ - sp_t; sp_t = t_; ardsp_dma_prof_name[k] = nm; SPLIT_PMU(k); } while (0)
 #else
 #define SPLIT(k, nm) ((void)0)
 #endif
@@ -648,6 +654,9 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
     uint16_t *const xo = t->xo; const int xcap = t->xcap; t->xo = NULL;
 #ifdef DMAW_PROF_SPLIT
     double sp_t = sp_now();
+#ifdef DMAW_PMU
+    uint64_t sp_v[5] = {0}; ardsp_pmu_read(sp_v);
+#endif
 #endif
     const int n = (int)in->k;
     if (n < 64 || n > EVN || (in->flags & 4)) return 0;
