@@ -333,39 +333,36 @@ static inline int16_t am_s(int16_t x, int16_t y) {
     const int16_t ax = (int16_t)(x < 0 ? -x : x), ay = (int16_t)(y < 0 ? -y : y), mx = ax > ay ? ax : ay, mn = ax > ay ? ay : ax;
     return (int16_t)(mx + (mn >> 2) + (mn >> 3));
 }
-static inline int16_t gh_s(const evq_t *q, int16_t wm) {
-    const int16_t wc = wm < q->lo ? q->lo : wm > q->hi ? q->hi : wm;
-    return (int16_t)((2 * (int32_t)(int16_t)(wc << q->sh) * q->F) >> 16);
-}
-// angles a (an) and gains gh of reads s[0 .. c)
-static void evA_s(evq_t *q, const uint16_t *s, int c, int16_t *restrict an, int16_t *restrict gh) {
-    int16_t px = q->px, py = q->py, pam = q->pam; uint32_t asum = 0;
+// (written as flat passes over arrays, so that the compiler can vectorise them where there is no NEON code)
+static void evA_s(evq_t *q, const uint16_t *restrict s, int c, int16_t *restrict an, int16_t *restrict gh) {
+    int16_t xs[513], ys[513], ams[513];                  // [0]: the read before
+    if (c > 512) { evA_s(q, s, 512, an, gh); evA_s(q, s + 512, c - 512, an + 512, gh + 512); return; }
+    xs[0] = q->px; ys[0] = q->py; ams[0] = q->pam;
+    const int16_t dI = q->dI, dQ = q->dQ, lo = q->lo, hi = q->hi, sh = q->sh; const int32_t F2 = 2 * q->F;
+    for (int i = 0; i < c; i++) { xs[i + 1] = (int16_t)(4 * (int8_t)(s[i] & 0xff) - dI); ys[i + 1] = (int16_t)(4 * (int8_t)(s[i] >> 8) - dQ); }
+    for (int i = 0; i < c; i++) an[i] = ang_s((int32_t)xs[i + 1] * xs[i] + (int32_t)ys[i + 1] * ys[i], (int32_t)ys[i + 1] * xs[i] - (int32_t)xs[i + 1] * ys[i]);
+    for (int i = 0; i < c; i++) ams[i + 1] = am_s(xs[i + 1], ys[i + 1]);
+    uint32_t asum = 0;
     for (int i = 0; i < c; i++) {
-        const int16_t x = (int16_t)(4 * (int8_t)(s[i] & 0xff) - q->dI), y = (int16_t)(4 * (int8_t)(s[i] >> 8) - q->dQ);
-        an[i] = ang_s((int32_t)x * px + (int32_t)y * py, (int32_t)y * px - (int32_t)x * py);
-        const int16_t am = am_s(x, y);
-        gh[i] = gh_s(q, am < pam ? am : pam); asum += (uint16_t)am;
-        px = x; py = y; pam = am;
+        int16_t wc = ams[i + 1] < ams[i] ? ams[i + 1] : ams[i]; wc = wc < lo ? lo : wc > hi ? hi : wc;
+        gh[i] = (int16_t)(((int32_t)(int16_t)(wc << sh) * F2) >> 16); asum += (uint16_t)ams[i + 1];
     }
-    q->px = px; q->py = py; q->pam = pam; q->asum += asum;
+    q->px = xs[c]; q->py = ys[c]; q->pam = ams[c]; q->asum += asum;
 }
 // th = median of an[i .. i+6], a = an[i+3]: dc, dc3, dm
-static inline void costs_s(int16_t a, int16_t th, int16_t g, int8_t *dc, int8_t *dc3, uint8_t *dm) {
-    int32_t d[3], r[3];
-    for (int k = 0; k < 3; k++) {
-        const int16_t e = (int16_t)(a - (k + 1) * th); d[k] = e == INT16_MIN ? 32767 : e < 0 ? -e : e;
-        r[k] = (2 * d[k] * g) >> 16; if (r[k] > CAPQ) r[k] = CAPQ;
-    }
-    *dc = (int8_t)((r[1] * r[1] - r[0] * r[0]) >> 5); *dc3 = (int8_t)((r[2] * r[2] - r[0] * r[0]) >> 5);
-    const int32_t m = (d[0] < d[1] ? d[0] : d[1]) >> 7; *dm = (uint8_t)(m > 63 ? 63 : m);
-}
 static void evB_s(const int16_t *restrict an, const int16_t *restrict gh, int8_t *restrict dc, int8_t *restrict dc3, uint8_t *restrict dm, int n) {
     for (int i = 0; i < n; i++) {
         int16_t v0 = an[i], v1 = an[i + 1], v2 = an[i + 2], v3 = an[i + 3], v4 = an[i + 4], v5 = an[i + 5], v6 = an[i + 6], lo;
 #define SW(p, q) lo = mn16(p, q); q = mx16(p, q); p = lo;
         SW(v0, v5) SW(v0, v3) SW(v1, v6) SW(v2, v4) SW(v0, v1) SW(v3, v5) SW(v2, v6) SW(v2, v3) SW(v3, v6) SW(v4, v5) SW(v1, v4) SW(v1, v3) SW(v3, v4)
 #undef SW
-        costs_s(an[i + 3], v3, gh[i], dc + i, dc3 + i, dm + i);
+        const int16_t a = an[i + 3], th = v3; const int32_t g = gh[i];
+        const int16_t e1 = (int16_t)(a - th), e2 = (int16_t)(a - 2 * th), e3 = (int16_t)(a - 3 * th);
+        const int32_t d1 = e1 == INT16_MIN ? 32767 : e1 < 0 ? -e1 : e1, d2 = e2 == INT16_MIN ? 32767 : e2 < 0 ? -e2 : e2, d3 = e3 == INT16_MIN ? 32767 : e3 < 0 ? -e3 : e3;
+        int32_t r1 = (d1 * g) >> 15, r2 = (d2 * g) >> 15, r3 = (d3 * g) >> 15;
+        r1 = r1 > CAPQ ? CAPQ : r1; r2 = r2 > CAPQ ? CAPQ : r2; r3 = r3 > CAPQ ? CAPQ : r3;
+        dc[i] = (int8_t)((r2 * r2 - r1 * r1) >> 5); dc3[i] = (int8_t)((r3 * r3 - r1 * r1) >> 5);
+        const int32_t m = (d1 < d2 ? d1 : d2) >> 7; dm[i] = (uint8_t)(m > 63 ? 63 : m);
     }
 }
 #ifdef __aarch64__
@@ -572,7 +569,7 @@ static int emit(dtl4_t *t, int64_t jend, dtl4_out_t *o) {
         chain[nc++] = id; if (nd->j0 <= t->ej) break;
         id = nd->parent;
     }
-    int64_t prev = t->last_nat; int have = t->have; int m = 0;
+    int64_t prev = t->last_nat, j1 = 0; int have = t->have; int m = 0;
     for (int ci = nc - 1; ci >= 0; ci--) {
         const node_t *nd = &t->pool[chain[ci] & (NPOOL - 1)];
         int64_t jn = ci > 0 ? t->pool[chain[ci - 1] & (NPOOL - 1)].j0 : gend;
@@ -596,13 +593,13 @@ static int emit(dtl4_t *t, int64_t jend, dtl4_out_t *o) {
             if (have && nat <= prev) { natj = nat = prev + 1; if (conf > 64) conf = 64; t->st.back++; }
             const int64_t gp = have ? nat - prev - 1 : 0;
             if (gp > 255) conf = 0;                      // (a step the record cannot hold: only at a cold start)
-            if (!m) { o->nat0 = nat; o->src0 = t->src0 + ja; }
-            xcopy(t, o->x + m, o->ang + m, ja, 1); o->gap[m] = (uint8_t)(gp > 255 ? 255 : gp); o->conf[m] = (uint8_t)conf; m++;
+            if (!m) { o->nat0 = nat; o->src0 = t->src0 + ja; j1 = ja; }
+            o->gap[m] = (uint8_t)(gp > 255 ? 255 : gp); o->conf[m] = (uint8_t)conf; m++;
             have = 1;
         }
         const int c = (int)(jn - ja - 1);
         if (c > 0) {
-            xcopy(t, o->x + m, o->ang + m, ja + 1, c); memset(o->conf + m, 255, (size_t)c);
+            memset(o->conf + m, 255, (size_t)c);
             if (k0 + c <= 32) {                          // (always but where history was lost)
                 const uint8_t *E = t->E[nd->ph] + k0;
                 memcpy(o->gap + m, t->G[nd->ph] + k0 + 1, (size_t)c);
@@ -617,6 +614,7 @@ static int emit(dtl4_t *t, int64_t jend, dtl4_out_t *o) {
         }
         prev = natj;
     }
+    if (m) xcopy(t, o->x, o->ang, j1, m);                // (the records are consecutive reads)
     if (jend > t->ej) t->ej = jend;
     t->last_nat = prev; t->have = have; o->n = m;
     return m;
