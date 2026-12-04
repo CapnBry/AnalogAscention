@@ -272,7 +272,7 @@ static void ev_costs(const int16_t *restrict a, const int16_t *restrict th, cons
         const int32_t m = (d1 < d2 ? d1 : d2) >> 7; dm[i] = (uint8_t)(m > 63 ? 63 : m);
     }
 }
-struct dtl4_ev { double dci, dcq, amp, sig; int warm; uint16_t xp; };   // running DC, mean amplitude, rotation noise (1/65536 turn), the read before
+struct dtl4_ev { double dci, dcq, amp, sig; int warm; uint16_t xp; int mode; };   // running DC, mean amplitude, rotation noise (1/65536 turn), the read before
 static void evidence(dtl4_ev_t *e, const uint16_t *s, int n, dtl4_evf_t *f) {
     static _Thread_local float fr[EVN + 8], fi[EVN + 8], am[EVN + 8];
     static _Thread_local int16_t an[EVN + 16], th[EVN + 16]; static _Thread_local uint8_t dm[EVN + 8];
@@ -312,15 +312,237 @@ static void evidence(dtl4_ev_t *e, const uint16_t *s, int n, dtl4_evf_t *f) {
     const double sg = 1.4826 * med;
     if (!e->warm) e->sig = sg; else e->sig += 0.25 * (sg - e->sig);
 }
-dtl4_ev_t *dtl4_ev_new(void) { return calloc(1, sizeof(dtl4_ev_t)); }
+// ---- the evidence in integers (the old one above: DTL4_EVOLD=1, for comparison; DTL4_EVSCALAR=1: no NEON)
+// A read's I / Q less the DC in 1/4 LSB (int16); the product x_i conj(x_i-1) in int32; its angle in float:
+// atan2 from v = (|X| - |Y|) / (|X| + |Y|) (one reciprocal step), atan(v) to 1e-4 turn, the quadrant by copying
+// signs. The weight from the amplitudes (max + 3/8 min, int16) of the read and the one before, as before, in a
+// fixed-point gain gh = g / 2 so that r = (2 d gh) >> 16 (a saturating doubling multiply-high).
+#define AT1 10381.9652f                              // atan(v) ~ v (a1 + a3 v^2 + a5 v^4), 1/65536 turn
+#define AT3 (-3011.1773f)
+#define AT5 827.565931f
+typedef struct { int16_t px, py, pam; int16_t dI, dQ, lo, hi, sh, F; uint32_t asum; } evq_t;
+static inline int16_t ang_s(int32_t re, int32_t im) {
+    const float X = (float)re, Y = (float)im, ax = fabsf(X), ay = fabsf(Y);
+    float den = ax + ay; den = den < 0.5f ? 0.5f : den;
+    const float v = (ax - ay) / den, v2 = v * v;
+    const float p = AT1 + v2 * (AT3 + v2 * AT5), ps = 8192.0f + v * p;
+    const float ph = 16384.0f - (re < 0 ? -ps : ps);
+    return (int16_t)(int32_t)(im < 0 ? -ph : ph);
+}
+static inline int16_t am_s(int16_t x, int16_t y) {
+    const int16_t ax = (int16_t)(x < 0 ? -x : x), ay = (int16_t)(y < 0 ? -y : y), mx = ax > ay ? ax : ay, mn = ax > ay ? ay : ax;
+    return (int16_t)(mx + (mn >> 2) + (mn >> 3));
+}
+static inline int16_t gh_s(const evq_t *q, int16_t wm) {
+    const int16_t wc = wm < q->lo ? q->lo : wm > q->hi ? q->hi : wm;
+    return (int16_t)((2 * (int32_t)(int16_t)(wc << q->sh) * q->F) >> 16);
+}
+// angles a (an) and gains gh of reads s[0 .. c)
+static void evA_s(evq_t *q, const uint16_t *s, int c, int16_t *restrict an, int16_t *restrict gh) {
+    int16_t px = q->px, py = q->py, pam = q->pam; uint32_t asum = 0;
+    for (int i = 0; i < c; i++) {
+        const int16_t x = (int16_t)(4 * (int8_t)(s[i] & 0xff) - q->dI), y = (int16_t)(4 * (int8_t)(s[i] >> 8) - q->dQ);
+        an[i] = ang_s((int32_t)x * px + (int32_t)y * py, (int32_t)y * px - (int32_t)x * py);
+        const int16_t am = am_s(x, y);
+        gh[i] = gh_s(q, am < pam ? am : pam); asum += (uint16_t)am;
+        px = x; py = y; pam = am;
+    }
+    q->px = px; q->py = py; q->pam = pam; q->asum += asum;
+}
+// th = median of an[i .. i+6], a = an[i+3]: dc, dc3, dm
+static inline void costs_s(int16_t a, int16_t th, int16_t g, int8_t *dc, int8_t *dc3, uint8_t *dm) {
+    int32_t d[3], r[3];
+    for (int k = 0; k < 3; k++) {
+        const int16_t e = (int16_t)(a - (k + 1) * th); d[k] = e == INT16_MIN ? 32767 : e < 0 ? -e : e;
+        r[k] = (2 * d[k] * g) >> 16; if (r[k] > CAPQ) r[k] = CAPQ;
+    }
+    *dc = (int8_t)((r[1] * r[1] - r[0] * r[0]) >> 5); *dc3 = (int8_t)((r[2] * r[2] - r[0] * r[0]) >> 5);
+    const int32_t m = (d[0] < d[1] ? d[0] : d[1]) >> 7; *dm = (uint8_t)(m > 63 ? 63 : m);
+}
+static void evB_s(const int16_t *restrict an, const int16_t *restrict gh, int8_t *restrict dc, int8_t *restrict dc3, uint8_t *restrict dm, int n) {
+    for (int i = 0; i < n; i++) {
+        int16_t v0 = an[i], v1 = an[i + 1], v2 = an[i + 2], v3 = an[i + 3], v4 = an[i + 4], v5 = an[i + 5], v6 = an[i + 6], lo;
+#define SW(p, q) lo = mn16(p, q); q = mx16(p, q); p = lo;
+        SW(v0, v5) SW(v0, v3) SW(v1, v6) SW(v2, v4) SW(v0, v1) SW(v3, v5) SW(v2, v6) SW(v2, v3) SW(v3, v6) SW(v4, v5) SW(v1, v4) SW(v1, v3) SW(v3, v4)
+#undef SW
+        costs_s(an[i + 3], v3, gh[i], dc + i, dc3 + i, dm + i);
+    }
+}
+#ifdef __aarch64__
+#ifndef UH
+#define UH 2
+#endif
+#define FOR_U for (int u = 0; u < UH; u++)
+#define SCHED __attribute__((optimize("schedule-insns")))   // (in-order core: the vector chains interleaved before register allocation)
+static inline int32x4_t ang_v(int32x4_t re, int32x4_t im) {
+    const float32x4_t X = vcvtq_f32_s32(re), Y = vcvtq_f32_s32(im), ax = vabsq_f32(X), ay = vabsq_f32(Y);
+    const float32x4_t den = vmaxq_f32(vaddq_f32(ax, ay), vdupq_n_f32(0.5f));
+    float32x4_t rc = vrecpeq_f32(den); rc = vmulq_f32(rc, vrecpsq_f32(den, rc));
+    const float32x4_t v = vmulq_f32(vsubq_f32(ax, ay), rc), v2 = vmulq_f32(v, v);
+    const float32x4_t p = vfmaq_f32(vdupq_n_f32(AT1), v2, vfmaq_f32(vdupq_n_f32(AT3), v2, vdupq_n_f32(AT5)));
+    const float32x4_t ps = vfmaq_f32(vdupq_n_f32(8192.0f), v, p);
+    const uint32x4_t sg = vdupq_n_u32(0x80000000u);
+    const float32x4_t ph = vsubq_f32(vdupq_n_f32(16384.0f), vbslq_f32(sg, X, ps));
+    return vcvtq_s32_f32(vbslq_f32(sg, Y, ph));
+}
+SCHED static void evA_v(evq_t *q, const uint16_t *restrict s, int c, int16_t *restrict an, int16_t *restrict gh) {
+    int i = 0;
+    if (c >= 8) {
+        int16x8_t xp = vdupq_n_s16(q->px), yp = vdupq_n_s16(q->py), amp = vdupq_n_s16(q->pam);
+        const int16x8_t dI = vdupq_n_s16(q->dI), dQ = vdupq_n_s16(q->dQ), lo = vdupq_n_s16(q->lo), hi = vdupq_n_s16(q->hi), sh = vdupq_n_s16(q->sh), F = vdupq_n_s16(q->F);
+        uint32x4_t acc = vdupq_n_u32(0);
+#pragma GCC unroll 2
+        for (; i + 8 <= c; i += 8) {
+            const int8x8x2_t v = vld2_s8((const int8_t *)(s + i));
+            const int16x8_t x = vsubq_s16(vshll_n_s8(v.val[0], 2), dI), y = vsubq_s16(vshll_n_s8(v.val[1], 2), dQ);
+            const int16x8_t x0 = vextq_s16(xp, x, 7), y0 = vextq_s16(yp, y, 7);
+            const int32x4_t rl = vmlal_s16(vmull_s16(vget_low_s16(x), vget_low_s16(x0)), vget_low_s16(y), vget_low_s16(y0));
+            const int32x4_t rh = vmlal_high_s16(vmull_high_s16(x, x0), y, y0);
+            const int32x4_t il = vmlsl_s16(vmull_s16(vget_low_s16(y), vget_low_s16(x0)), vget_low_s16(x), vget_low_s16(y0));
+            const int32x4_t ih = vmlsl_high_s16(vmull_high_s16(y, x0), x, y0);
+            vst1q_s16(an + i, vuzp1q_s16(vreinterpretq_s16_s32(ang_v(rl, il)), vreinterpretq_s16_s32(ang_v(rh, ih))));
+            const int16x8_t ax = vabsq_s16(x), ay = vabsq_s16(y), mx = vmaxq_s16(ax, ay), mn = vminq_s16(ax, ay);
+            const int16x8_t am = vsraq_n_s16(vsraq_n_s16(mx, mn, 2), mn, 3);
+            const int16x8_t wm = vminq_s16(am, vextq_s16(amp, am, 7));
+            vst1q_s16(gh + i, vqdmulhq_s16(vshlq_s16(vminq_s16(vmaxq_s16(wm, lo), hi), sh), F));
+            acc = vpadalq_u16(acc, vreinterpretq_u16_s16(am));
+            xp = x; yp = y; amp = am;
+        }
+        q->px = vgetq_lane_s16(xp, 7); q->py = vgetq_lane_s16(yp, 7); q->pam = vgetq_lane_s16(amp, 7); q->asum += vaddvq_u32(acc);
+    }
+    if (i < c) evA_s(q, s + i, c - i, an + i, gh + i);
+}
+// the same with the products and the arctangent in half precision (8 lanes): the angle to about 1e-4 turn.
+// UH blocks of 8 reads at a time, written step by step across the blocks: the A55 issues in order, and each block
+// is one long chain of 4-cycle operations.
+SCHED static void evA_h(evq_t *q, const uint16_t *restrict s, int c, int16_t *restrict an, int16_t *restrict gh) {
+    int i = 0;
+    if (c >= 8 * UH) {
+        const int16x8_t dI = vdupq_n_s16(q->dI), dQ = vdupq_n_s16(q->dQ), lo = vdupq_n_s16(q->lo), hi = vdupq_n_s16(q->hi), sh = vdupq_n_s16(q->sh), F = vdupq_n_s16(q->F);
+        const float16x8_t eps = vdupq_n_f16(1.0f / 2048), a1 = vdupq_n_f16(AT1), a3 = vdupq_n_f16(AT3), a5 = vdupq_n_f16(AT5), c8 = vdupq_n_f16(8192.0f), c16 = vdupq_n_f16(16384.0f);
+        const uint16x8_t sg = vdupq_n_u16(0x8000u);
+        float16x8_t xp = vcvtq_n_f16_s16(vdupq_n_s16(q->px), 5), yp = vcvtq_n_f16_s16(vdupq_n_s16(q->py), 5); int16x8_t amp = vdupq_n_s16(q->pam);
+        int16x8_t x[UH], y[UH], am[UH]; float16x8_t xh[UH], yh[UH], X[UH], Y[UH], t0[UH], t1[UH], t2[UH], v[UH];
+        uint32x4_t acc = vdupq_n_u32(0);
+        for (; i + 8 * UH <= c; i += 8 * UH) {
+            FOR_U { const int8x8x2_t w = vld2_s8((const int8_t *)(s + i + 8 * u)); x[u] = vsubq_s16(vshll_n_s8(w.val[0], 2), dI); y[u] = vsubq_s16(vshll_n_s8(w.val[1], 2), dQ); }
+            FOR_U { xh[u] = vcvtq_n_f16_s16(x[u], 5); yh[u] = vcvtq_n_f16_s16(y[u], 5); }   // (1/32: the products stay under 2048)
+            FOR_U { t0[u] = vextq_f16(u ? xh[u - 1] : xp, xh[u], 7); t1[u] = vextq_f16(u ? yh[u - 1] : yp, yh[u], 7); }
+            FOR_U { X[u] = vmulq_f16(xh[u], t0[u]); Y[u] = vmulq_f16(yh[u], t0[u]); }
+            FOR_U { X[u] = vfmaq_f16(X[u], yh[u], t1[u]); Y[u] = vfmsq_f16(Y[u], xh[u], t1[u]); }
+            FOR_U { t0[u] = vabsq_f16(X[u]); t1[u] = vabsq_f16(Y[u]); }
+            FOR_U { t2[u] = vaddq_f16(t0[u], t1[u]); v[u] = vsubq_f16(t0[u], t1[u]); }
+            FOR_U { t2[u] = vmaxq_f16(t2[u], eps); }
+            FOR_U { t0[u] = vrecpeq_f16(t2[u]); }
+            FOR_U { t1[u] = vrecpsq_f16(t2[u], t0[u]); }
+            FOR_U { t0[u] = vmulq_f16(t0[u], t1[u]); }
+            FOR_U { v[u] = vmulq_f16(v[u], t0[u]); }                                  // v = (|X| - |Y|) / (|X| + |Y|)
+            FOR_U { t2[u] = vmulq_f16(v[u], v[u]); }
+            FOR_U { t1[u] = vfmaq_f16(a3, t2[u], a5); }
+            FOR_U { t1[u] = vfmaq_f16(a1, t2[u], t1[u]); }
+            FOR_U { t1[u] = vfmaq_f16(c8, v[u], t1[u]); }                              // 1/4 turn less the angle of (|X|, |Y|)
+            FOR_U { t1[u] = vsubq_f16(c16, vbslq_f16(sg, X[u], t1[u])); }
+            FOR_U { vst1q_s16(an + i + 8 * u, vcvtq_s16_f16(vbslq_f16(sg, Y[u], t1[u]))); }
+            FOR_U { const int16x8_t ax = vabsq_s16(x[u]), ay = vabsq_s16(y[u]), mn = vminq_s16(ax, ay); am[u] = vsraq_n_s16(vsraq_n_s16(vmaxq_s16(ax, ay), mn, 2), mn, 3); }
+            FOR_U { const int16x8_t wm = vminq_s16(am[u], vextq_s16(u ? am[u - 1] : amp, am[u], 7));
+                    vst1q_s16(gh + i + 8 * u, vqdmulhq_s16(vshlq_s16(vminq_s16(vmaxq_s16(wm, lo), hi), sh), F)); acc = vpadalq_u16(acc, vreinterpretq_u16_s16(am[u])); }
+            xp = xh[UH - 1]; yp = yh[UH - 1]; amp = am[UH - 1];
+        }
+        q->px = vgetq_lane_s16(x[UH - 1], 7); q->py = vgetq_lane_s16(y[UH - 1], 7); q->pam = vgetq_lane_s16(amp, 7); q->asum += vaddvq_u32(acc);
+    }
+    if (i < c) evA_s(q, s + i, c - i, an + i, gh + i);
+}
+SCHED static void evB_v(const int16_t *restrict an, const int16_t *restrict gh, int8_t *restrict dc, int8_t *restrict dc3, uint8_t *restrict dm, int n) {
+    int i = 0;
+    const int16x8_t cap = vdupq_n_s16(CAPQ), c63 = vdupq_n_s16(63);
+    int16x8_t v0[UH], v1[UH], v2[UH], v3[UH], v4[UH], v5[UH], v6[UH], a[UH], lo[UH], d1[UH], d2[UH], d3[UH], r1[UH], r2[UH], r3[UH];
+    for (; i + 8 * UH <= n; i += 8 * UH) {
+        FOR_U { const int16_t *p = an + i + 8 * u; v0[u] = vld1q_s16(p); v1[u] = vld1q_s16(p + 1); v2[u] = vld1q_s16(p + 2); v3[u] = vld1q_s16(p + 3); v4[u] = vld1q_s16(p + 4); v5[u] = vld1q_s16(p + 5); v6[u] = vld1q_s16(p + 6); a[u] = v3[u]; }
+#define SW(p, q) FOR_U { lo[u] = vminq_s16(p[u], q[u]); q[u] = vmaxq_s16(p[u], q[u]); p[u] = lo[u]; }
+        SW(v0, v5) SW(v0, v3) SW(v1, v6) SW(v2, v4) SW(v0, v1) SW(v3, v5) SW(v2, v6) SW(v2, v3) SW(v3, v6) SW(v4, v5) SW(v1, v4) SW(v1, v3) SW(v3, v4)
+#undef SW
+        FOR_U { const int16x8_t th2 = vaddq_s16(v3[u], v3[u]); d1[u] = vqabsq_s16(vsubq_s16(a[u], v3[u])); d2[u] = vqabsq_s16(vsubq_s16(a[u], th2)); d3[u] = vqabsq_s16(vsubq_s16(a[u], vaddq_s16(th2, v3[u]))); }
+        FOR_U { const int16x8_t g = vld1q_s16(gh + i + 8 * u); r1[u] = vqdmulhq_s16(d1[u], g); r2[u] = vqdmulhq_s16(d2[u], g); r3[u] = vqdmulhq_s16(d3[u], g); }
+        FOR_U { r1[u] = vminq_s16(r1[u], cap); r2[u] = vminq_s16(r2[u], cap); r3[u] = vminq_s16(r3[u], cap); }
+        FOR_U { r2[u] = vmlsq_s16(vmulq_s16(r2[u], r2[u]), r1[u], r1[u]); r3[u] = vmlsq_s16(vmulq_s16(r3[u], r3[u]), r1[u], r1[u]); }
+        FOR_U { vst1_s8(dc + i + 8 * u, vshrn_n_s16(r2[u], 5)); vst1_s8(dc3 + i + 8 * u, vshrn_n_s16(r3[u], 5));
+                vst1_u8(dm + i + 8 * u, vmovn_u16(vreinterpretq_u16_s16(vminq_s16(vshrq_n_s16(vminq_s16(d1[u], d2[u]), 7), c63)))); }
+    }
+    if (i < n) evB_s(an + i, gh + i, dc + i, dc3 + i, dm + i, n - i);
+}
+static void dc_sums(const uint16_t *s, int n, int32_t *si, int32_t *sq) {
+    int i = 0; int32x4_t aI = vdupq_n_s32(0), aQ = vdupq_n_s32(0);
+    for (; i + 16 <= n; i += 16) { const int8x16x2_t v = vld2q_s8((const int8_t *)(s + i)); aI = vpadalq_s16(aI, vpaddlq_s8(v.val[0])); aQ = vpadalq_s16(aQ, vpaddlq_s8(v.val[1])); }
+    int32_t I = vaddvq_s32(aI), Q = vaddvq_s32(aQ);
+    for (; i < n; i++) { I += (int8_t)(s[i] & 0xff); Q += (int8_t)(s[i] >> 8); }
+    *si = I; *sq = Q;
+}
+#else
+static void dc_sums(const uint16_t *s, int n, int32_t *si, int32_t *sq) {
+    const uint8_t *b = (const uint8_t *)s; int32_t I = 0, Q = 0;
+    for (int i = 0; i < n; i++) { I += (int8_t)b[2 * i]; Q += (int8_t)b[2 * i + 1]; }
+    *si = I; *sq = Q;
+}
+#endif
+static void evidence2(dtl4_ev_t *e, const uint16_t *s, int n, dtl4_evf_t *f, int vec) {
+    static _Thread_local int16_t an[EVN + 16], gh[EVN + 8]; static _Thread_local uint8_t dm[EVN + 8];
+    (void)vec;
+    int32_t si_, sq_; dc_sums(s, n, &si_, &sq_);
+    const double si = (double)si_ / n, sq = (double)sq_ / n;
+    if (!e->warm) { e->dci = si; e->dcq = sq; } else { e->dci += 0.25 * (si - e->dci); e->dcq += 0.25 * (sq - e->dcq); }
+    evq_t q; q.dI = (int16_t)lrint(4 * e->dci); q.dQ = (int16_t)lrint(4 * e->dcq); q.asum = 0;
+    {   // the gain (the frame before's noise and amplitude): g = clamp(w, 0.05 amp, 1.5 amp) / amp * 2^20 / sigma
+        const double ginv = 1048576.0 / (e->sig > 262 ? e->sig : 262), amp = e->amp > 1e-3 ? e->amp : 1e-3;
+        int hi = (int)(1.5 * amp), lo = (int)(0.05 * amp); if (hi < 1) hi = 1; if (hi > 16383) hi = 16383; if (lo > hi) lo = hi;
+        int sh = 0; while (sh < 14 && (hi << (sh + 1)) <= 32767) sh++;
+        double F = ginv / (2 * amp) * (double)(1 << (15 - sh)); F = F > 32767 ? 32767 : F < 1 ? 1 : F;
+        q.lo = (int16_t)lo; q.hi = (int16_t)hi; q.sh = (int16_t)sh; q.F = (int16_t)lrint(F);
+    }
+    q.px = (int16_t)(4 * (int8_t)(e->xp & 0xff) - q.dI); q.py = (int16_t)(4 * (int8_t)(e->xp >> 8) - q.dQ); q.pam = am_s(q.px, q.py);
+    uint32_t hist[64]; memset(hist, 0, sizeof hist);
+    int8_t *restrict dc = f->dc, *restrict dc3 = f->dc3;
+    // in pieces that stay in the first-level cache; the median and the costs run 3 reads behind the angles
+    for (int s0 = 0; s0 < n; s0 += 512) {
+        const int e0 = s0 + 512 < n ? s0 + 512 : n, c = e0 - s0;
+#ifdef __aarch64__
+        if (vec == 1) evA_h(&q, s + s0, c, an + 3 + s0, gh + s0); else if (vec == 2) evA_v(&q, s + s0, c, an + 3 + s0, gh + s0); else
+#endif
+        evA_s(&q, s + s0, c, an + 3 + s0, gh + s0);
+        if (!s0) an[0] = an[1] = an[2] = an[3];
+        if (e0 == n) an[n + 3] = an[n + 4] = an[n + 5] = an[n + 2];
+        const int a0 = s0 ? s0 - 3 : 0, a1 = e0 == n ? n : e0 - 3;
+#ifdef __aarch64__
+        if (vec) evB_v(an + a0, gh + a0, dc + a0, dc3 + a0, dm + a0, a1 - a0); else
+#endif
+        evB_s(an + a0, gh + a0, dc + a0, dc3 + a0, dm + a0, a1 - a0);
+        for (int i = a0; i < a1; i += 4) hist[dm[i]]++;
+    }
+    const double sa = (double)q.asum / n;
+    if (!e->warm) e->amp = sa; else e->amp += 0.25 * (sa - e->amp);
+    memcpy(f->x, s, 2 * (size_t)n);
+    // the noise for the next frame: 1.4826 x the median of the distance to the nearer of k = 1, 2 (every 4th read)
+    const uint32_t nhh = (uint32_t)((n + 3) / 4);
+    uint32_t acc = 0; int bb = 0; for (; bb < 63; bb++) { acc += hist[bb]; if (acc * 2 >= nhh) break; }
+    const uint32_t before = acc - hist[bb]; const double med = (bb + (hist[bb] ? ((double)nhh / 2 - before) / hist[bb] : 0.5)) * 128.0;
+    const double sg = 1.4826 * med;
+    if (!e->warm) e->sig = sg; else e->sig += 0.25 * (sg - e->sig);
+}
+static int ev_mode(void) {                         // (for comparisons: the old float evidence, no NEON, NEON in single precision)
+    const char *v = getenv("DTL4_EVOLD"); if (v && atoi(v)) return 1;
+    v = getenv("DTL4_EVSCALAR"); if (v && atoi(v)) return 2;
+    v = getenv("DTL4_EVF32"); return v && atoi(v) ? 3 : 0;
+}
+dtl4_ev_t *dtl4_ev_new(void) { dtl4_ev_t *e = calloc(1, sizeof(dtl4_ev_t)); if (e) e->mode = ev_mode(); return e; }
 void dtl4_ev_free(dtl4_ev_t *e) { free(e); }
-void dtl4_ev_reset(dtl4_ev_t *e) { memset(e, 0, sizeof *e); }
+void dtl4_ev_reset(dtl4_ev_t *e) { const int m = e->mode; memset(e, 0, sizeof *e); e->mode = m; }
 void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f) {
     f->first = in->first; f->k = in->k; f->flags = in->flags; f->level = in->level; f->chain = in->chain; f->mode = in->mode; f->guard = in->guard;
     const int n = (int)in->k;
     if (n < 64 || n > EVN || (in->flags & 4)) { f->k = 0; return; }
-    if (!e->warm) evidence(e, in->s, n, f);              // first frame: the noise and DC from itself, then again
-    evidence(e, in->s, n, f); e->warm = 1; e->xp = in->s[n - 1]; f->sig = e->sig;
+    for (int pass = e->warm; pass < 2; pass++) {      // first frame: the noise and DC from itself, then again
+        if (e->mode == 1) evidence(e, in->s, n, f); else evidence2(e, in->s, n, f, e->mode == 0 ? 1 : e->mode == 3 ? 2 : 0);
+    }
+    e->warm = 1; e->xp = in->s[n - 1]; f->sig = e->sig;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
