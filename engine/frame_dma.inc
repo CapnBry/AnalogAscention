@@ -846,14 +846,16 @@ static int dma_narrow(ardsp_tbd_t *tb, const uint16_t *s, int k, int64_t s0, int
 // DMA wide on a sample timeline (dma_wide.inc, below)
 #define DMAW_HALO 24                                // native samples a frame's last grid sample keeps from its last record
 static int dmaw_on(void);
-static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, int64_t s0, int64_t t0, double T,
+static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, const ardsp_dmaev_t *ev, int64_t s0, int64_t t0, double T,
                              uint16_t *buf, float *tt, int n0, int cap, ardsp_dplan_t *pl);
 typedef struct dmaw_fir dmaw_fir_t;
 static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal);
 static int dmaw_weak(const ardsp_t *d);
 static int dma_tb_slow(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMATB") || atoi(getenv("ARDSP_DMATB")) != 0; return v; }
 int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dplan_t *pl,
-                   uint16_t *buf, float *tt, int cap) {
+                   uint16_t *buf, float *tt, int cap) { return ardsp_dma_plan_ev(d, tb, h, s, NULL, pl, buf, tt, cap); }
+int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, const ardsp_dmaev_t *ev,
+                      ardsp_dplan_t *pl, uint16_t *buf, float *tt, int cap) {
     DPROF0();
     v3_rx_init();
     if (v3_l5c == 0) { const char *e = getenv("ARDSP_L5"); v3_set_l5(e ? atof(e) : 0.85); v3_l5g = (float)(e ? atof(e) : 0.85); }
@@ -932,7 +934,7 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
     } else tb->npre = 0;
     pl->npre = n;
     int nw4 = -1;
-    if (!narrow && dmaw_on()) { nw4 = dmaw_plan_samples(tb, h, s, s0, t0, T, buf, tt, n, cap, pl); if (nw4 >= 0) { n = nw4; pl->w4 = 1; } }
+    if (!narrow && dmaw_on()) { nw4 = dmaw_plan_samples(tb, h, s, ev, s0, t0, T, buf, tt, n, cap, pl); if (nw4 >= 0) { n = nw4; pl->w4 = 1; } }
     if (!narrow && nw4 >= 0) { tb->nt_have = 0; tb->narrow_blk = 0; }
     else if (!narrow) {
         for (int i = 0; i < k && n < cap; i++) { buf[n] = s[i]; tt[n] = (float)((double)(s0 + i - tb->S) * T + tb->A - (double)t0); n++; }

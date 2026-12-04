@@ -99,6 +99,16 @@ ardsp_dscratch_t *ardsp_dma_scratch_new(void);
 int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dplan_t *pl,
                    uint16_t *buf, float *tt, int cap);
 int ardsp_dma_work(ardsp_dscratch_t *sc, const ardsp_dplan_t *pl, const uint16_t *buf, const float *tt, ardsp_smp_t *out);
+// The plan in two calls, for two threads (DMA wide on the timeline, ARDSP_DMAW=1; else evidence() does nothing and
+// plan_ev() is plan()): evidence() the timeline's evidence of each frame, in frame order (the reader thread: about 14 ns a
+// read on the A55), then plan_ev() with it, in the same order (the plan thread: the timeline's search, records, plan).
+// plan() alone does both. Use one form or the other for a stream, not both.
+typedef struct ardsp_dmaev ardsp_dmaev_t;                    // one frame's evidence (about 20 KB)
+ardsp_dmaev_t *ardsp_dmaev_new(void);
+void ardsp_dmaev_free(ardsp_dmaev_t *e);
+int ardsp_dma_evidence(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *e);   // 1: evidence made, 0: none needed
+int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, const ardsp_dmaev_t *e,
+                      ardsp_dplan_t *pl, uint16_t *buf, float *tt, int cap);
 int ardsp_frame_dma(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_smp_t *out, int cap);
 
 // Stage 2 (DSP thread): grid samples -> sync, levels, fields, callbacks.
