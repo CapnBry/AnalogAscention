@@ -69,6 +69,10 @@ struct ardsp {
     // loop), line of the last burst, the line before's burst; burst window (us after the line start) and its envelope
     int bl_on, pal_sw, pal_ph, palcol, benv_n; float pal_vote; double bl_ph, bl_om; float bl_A; uint64_t bl_line; float bl_prev_re, bl_prev_im; uint64_t bl_prev_line;
     float bw0, bw1, benv[20];
+    // DMA wide on the timeline (dma_wide.inc; w4live: set by the plan): the native samples a line is miscounted by, from
+    // its burst (burst_kq): on (ARDSP_BKQ), this line's (bkq, for line bkq_line), the line before's, the bursts' rest
+    // a line against the loop (mean square, rad^2)
+    volatile int w4live; int bkq_on, bkq, bkq_prev, bkq_run, bkq_l; uint64_t bkq_line; float bkq_v;
     // stats / options
     uint64_t s_samples, s_lines, s_hsync, s_coast, s_broad, s_hlost, s_vresync, s_vshift; int last_field_lines;
     int rlev; float rlev_x, rlev_rip;            // low-C/N level estimation (rlev_mean, rlev_on)
@@ -261,6 +265,60 @@ static void pic_apply(ardsp_t *d) {
     d->clut_std = d->clut_env || p->levelfix != 0;
 }
 
+// DMA wide on the timeline: the native samples (k) this line's picture is miscounted by, told by its burst. The
+// timeline (dma_tl4.c) can lose count where the radio's CPU takes bus slots in bursts (once or twice a field), and the
+// frame stamps put it right only one or two frames later (dma_wide.inc): 4 - 10 lines with the picture k x 44.6 ns
+// early or late and its chroma turned by k dn, dn = 2 pi fsc / 22.4 MHz = 1.004 rad (58 degrees), up to 3 dn. On the
+// box at 33 - 36 dB C/N that was the "rainbow": bands of false colour, and the burst loop pulled off by them (its
+// amplitude down, the colour killer on: walls and a green chair grey for 50 lines and more). Against the loop's
+// prediction a burst lies within 0.1 - 0.2 rad of a whole k dn on a usable signal (zi43_w4 recording: 0.2 rad rms with
+// steps of 1.0, 1.9, 2.9 rad at the stamps' corrections, one native sample each), so: k = the nearest whole number,
+// taken where the burst lies within 0.35 rad of it (or within 0.75 of the line before's k, which is kept), |k| <= 3,
+// for 20 lines at most; and only while the bursts' distance to the nearest k dn stays under 0.2 rad rms (otherwise
+// k = 0, as before). The line's colour reference is turned by k dn (burst_lock), the loop follows e - k dn, the picture
+// is taken k native samples earlier (emit_line_body), and the chroma is not averaged with the line before where that
+// line's k differs. NTSC, the STANDARD decode only (PAL's burst swings 90 degrees line to line). The same lines' luma,
+// k x 0.6 px aside (measured live: -1 +0.6, -2 +1.2, -3 +1.9 px), was the owner's "small horizontal lines when the
+// camera pans" and the rows of dots on stills (14 % of the lines of a live 36 dB recording more than 0.7 px off the
+// field before, 5 % with this). ARDSP_BKQ=0: off. Before the luma, from the burst's own samples; keeps k for burst_lock (bkq_line), returns the
+// picture's k (below).
+#define BKQ_DN (2.0 * M_PI * 3.579545 / 22.4)
+static int burst_kq(ardsp_t *d, int64_t a, double us, int synced) {
+    const uint64_t n = d->s_lines;
+    int k = d->bkq; d->bkq_prev = d->bkq;
+    if (!d->bl_on || n - d->bl_line > 60) k = 0;
+    else {
+        double sr = 0, si = 0; int bc = 0;
+        for (int64_t q = a + (int64_t)(d->bw0 * us), qe = a + (int64_t)(d->bw1 * us); q < qe; q++) {
+            const int r = R(q); if (d->rb[r].ok) { sr += ardsp_cu(&d->rb[r]); si += ardsp_cv(&d->rb[r]); bc++; }
+        }
+        if (bc >= 6 && synced) {
+            const float br = (float)(sr / bc), bi = (float)(si / bc), am = sqrtf(br * br + bi * bi);
+            if (am > 0.5f * d->bur_amp) {
+                const double e = remainder(atan2(bi, br) - (d->bl_ph + d->bl_om * (double)(n - d->bl_line)), 2 * M_PI);
+                int kn = (int)lrint(e / BKQ_DN); kn = kn < -3 ? -3 : kn > 3 ? 3 : kn;
+                const double rn = e - kn * BKQ_DN, rk = e - k * BKQ_DN;
+                if (kn != k && (fabs(rn) < 0.35 || fabs(rk) > 0.75)) k = kn;
+                const float r2 = (float)(rn * rn);
+                d->bkq_v += 0.02f * ((r2 < 1.0f ? r2 : 1.0f) - d->bkq_v);
+            }
+        }
+    }
+    if (d->bkq_v >= 0.04f) k = 0;
+    // (a k held for 20 lines is no miscount the stamps will put right: the count has moved for good, or was put right
+    // after the loop had settled on the wrong one. The loop takes it as its phase, k is 0 from here)
+    d->bkq_run = k && k == d->bkq_prev ? d->bkq_run + 1 : 0;
+    if (d->bkq_run >= 20) { d->bl_ph = remainder(d->bl_ph + k * BKQ_DN, 2 * M_PI); k = 0; d->bkq_run = 0; }
+    d->bkq = k; d->bkq_line = n;
+    // (the picture's k: k and k -+ 6 turn the burst alike to 0.26 rad (6 dn = 2 pi + 0.26), so a k 4 or more from the
+    // line before's picture k is taken for its twin on the other side. Live at 36 dB the count went -1, -2, -3, -4,
+    // and -4 reads as +2: the picture moved 3.7 px the wrong way. The colour takes k as it is: the same turn)
+    int kl = k;
+    if (k && abs(k - d->bkq_l) >= 4) { const int ka = k - (k > 0 ? 6 : -6); if (abs(ka) <= 4) kl = ka; }
+    d->bkq_l = kl;
+    return kl;
+}
+
 // The standard decode's colour reference for this line (a = line start, us = samples per microsecond). The burst is
 // measured on its plateau (the window follows the burst's envelope, learnt from the signal) and followed by a
 // second-order loop: phase and the turn per line. Against the receiver's clock the camera's subcarrier is never
@@ -302,7 +360,7 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
         const float br = (float)(sr / bc), bi = (float)(si / bc), am = sqrtf(br * br + bi * bi);
         if (am > 0.5f * d->bur_amp || d->bur_amp < 0.02f) {                // a line with a burst (not the vertical interval)
             const double ph = atan2(bi, br), gap = (double)(n - d->bl_line);
-            if (d->coldbg == 3) fprintf(stderr, "bph %llu %.4f %.4f %.3f %d" NL, (unsigned long long)n, ph, am, d->ls_exact, bc);
+            if (d->coldbg == 3) fprintf(stderr, "bph %llu %.4f %.4f %.3f %d %d %.4f %d %llu" NL, (unsigned long long)n, ph, am, d->ls_exact, bc, d->bkq_line == n ? d->bkq : 0, d->bl_A, d->field_line - 1 - d->lexp_toggle, (unsigned long long)d->fields);
             double e = 0;
             if (!d->bl_on || gap > 60) {                                    // (re)start the loop on this burst
                 d->bl_ph = ph; d->bl_om = 0; d->bl_A = am; d->bl_on = 1; d->pal_sw = 1; d->pal_ph = par; d->pal_vote = 0;
@@ -315,6 +373,7 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
                     if ((float)d->pal_ph * d->pal_vote < -0.25f) { d->pal_ph = -d->pal_ph; d->pal_sw = -d->pal_sw; }
                     e += d->pal_sw * (M_PI / 4);
                 } else if (d->pal) { d->pal_sw = e > 0 ? -1 : 1; e += d->pal_sw * (M_PI / 4); }   // (burst at -45 deg: V not inverted)
+                else if (d->bkq_line == n && d->bkq) e -= d->bkq * BKQ_DN;       // (DMA wide: the line's miscount, burst_kq)
                 // gains: phase 0.06 a line (as the 0.1.0 mean), turn critically damped; noise of 5 degrees a line in the
                 // recordings leaves about 1 degree on the reference
                 d->bl_ph = remainder(pred + 0.06 * e, 2 * M_PI); d->bl_om += 0.0009 * e;
@@ -364,7 +423,8 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
     // the chroma of a cell is the mean of this line and the line before (half a line's turn back), at the picture's
     // middle (the turn from the burst to there): the reference is turned the same way
     const double L = d->line_len / us, tb = 0.5 * (d->bw0 + d->bw1);
-    const double phu = d->bl_ph + d->bl_om * ((pic_mid_us - tb) / L - 0.5) - d->hue_user - (d->narrow && d->nprof ? d->nhue : 0.0);
+    const double phu = d->bl_ph + d->bl_om * ((pic_mid_us - tb) / L - 0.5) - d->hue_user - (d->narrow && d->nprof ? d->nhue : 0.0)
+                     + (d->bkq_line == n ? d->bkq * BKQ_DN : 0.0);
     *kr = (float)(cos(phu) / d->bl_A); *ki = (float)(sin(phu) / d->bl_A);
     *dk = (float)(d->bl_om * 0.25 * pic_w_us / L);                    // (the turn over a quarter of the picture's width)
     return 1;
@@ -458,6 +518,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->holekeep = getenv("ARDSP_HOLEKEEP") ? atoi(getenv("ARDSP_HOLEKEEP")) : 20;   // 0: always take the filled-in value
     d->edgedir = getenv("ARDSP_EDGEDIR") ? atoi(getenv("ARDSP_EDGEDIR")) : 1;
     d->csm = getenv("ARDSP_CSM") ? atoi(getenv("ARDSP_CSM")) : 1;
+    d->bkq_on = getenv("ARDSP_BKQ") ? atoi(getenv("ARDSP_BKQ")) : 1; d->bkq_v = 1.0f;
     d->despeck = getenv("ARDSP_DESPECK") ? atoi(getenv("ARDSP_DESPECK")) : 0;    // off: with line-synchronous capture it took more thin strokes than specks (40 places per field against 18)
     d->iqbal = getenv("ARDSP_IQBAL") ? atoi(getenv("ARDSP_IQBAL")) : 2;
     d->iq_r = 1.0733; d->iq_x = 0.0738;                         // measured: I/Q power ratio, correlation
@@ -2981,6 +3042,9 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     if (!(frac >= 0 && frac < 1.0 && fabs(Lx - L) < 2.0)) { frac = 0.5; Lx = L; }
     double scale = Lx / d->line_len;
     double a0 = (d->hofs > 0 ? d->hofs : d->pal ? 10.1 : 9.0) * us * scale + frac - 0.5;   // matched to a reference receiver
+    if (d->w4live && d->bkq_on && d->colour && !d->legacy && !d->pal) {   // (DMA wide: this line's miscount, from its burst)
+        a0 -= burst_kq(d, a, us, synced) * (125.0 / 7.0 / 400.0) * us;     // (k native samples, in samples of the grid)
+    }
     if (d->tedge_ok && d->useedge) a0 += d->tedge - d->edge_nom;
     if (d->edge_cur_ok) {                                         // statistics only: where the sync's 50% point sits
         double er = d->edge_cur - d->ls_exact;
@@ -3133,7 +3197,7 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             // Noise and cross-colour: average with the line before (against the absolute-time reference the same
             // colour gives the same phasor on both lines, while luma detail leaking into the chroma band flips sign),
             // drop very small chroma (greys), and average with the previous field's value.
-            const int Lr = (int)(d->line_len + 0.5);
+            const int Lr = d->bkq_line == d->s_lines && d->bkq != d->bkq_prev ? 0 : (int)(d->line_len + 0.5);   // (0: this line alone)
             const float core2 = d->narrow && d->nprof ? d->ncore * d->ncore : d->core * d->core;
             // Colour against brightness. Measured against a reference receiver (same picture, 8 x 8 blocks, 1500
             // of them): our hue and saturation depend on the brightness under the colour, in a resonance around

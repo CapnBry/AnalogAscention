@@ -964,6 +964,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     pl->npre = n;
     int nw4 = -1;
     if (!narrow && dmaw_on()) { nw4 = dmaw_plan_samples(tb, h, s, ev, s0, t0, T, buf, tt, n, cap, pl); if (nw4 >= 0) { n = nw4; pl->w4 = 1; } }
+    d->w4live = nw4 >= 0;                                              // (the tracker's burst_kq: on the timeline only)
     if (!narrow && nw4 >= 0) { tb->nt_have = 0; tb->narrow_blk = 0; }
     else if (!narrow) {
         for (int i = 0; i < k && n < cap; i++) { buf[n] = s[i]; tt[n] = (float)((double)(s0 + i - tb->S) * T + tb->A - (double)t0); n++; }
