@@ -24,7 +24,7 @@
 //      stretched to its 4.43 MHz null), the tracking value a 357 ns box (as v3's three steps), chroma as v3 / DMA: the
 //      high pass (native value less its 357 ns box) times the subcarrier on the native time axis, summed over 1 us,
 //      with the coherence gate.
-// Output: ardsp_smp_t on the grid, the tracker (stage 2) unchanged.
+// Output: ardsp_smp_t on the grid (int16 in the ring's units), the tracker (stage 2) unchanged.
 #define DMAW_NN 8192                                // native samples a frame (4032 reads + pre tail: ~5800), at most
 #define DMAW_L 12                                   // luma FIR: taps -L+1 .. L around the native sample below the grid point
 #define DMAW_NP 32                                  // its phases (1/32 native sample = 0.56 ns)
@@ -387,7 +387,7 @@ static inline void dmaw_gate(const dmaw_q4 *BP, int nb, float kg, float kc, floa
 
 // ---- work
 static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const uint16_t *buf, const float *tt, ardsp_smp_t *restrict out) {
-    static const ardsp_smp_t none = {0, 0, 0, 0, 0, 0, 0};
+    static const ardsp_smp_t none = {0};
     const int n = pl->n, M = pl->m_pre + pl->m_main;
     for (int m = 0; m < pl->m_pre; m++) out[m] = none;
     if (pl->hold || n < 16) { for (int m = pl->m_pre; m < M; m++) out[m] = none; return M; }
@@ -540,7 +540,10 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
     int16_t vt16[LN] __attribute__((aligned(16))), hr16[LN + 16] __attribute__((aligned(16))), ok16[LN + 16] __attribute__((aligned(16)));
     dmaw_q4 BP[LN / 4 + 12]; float CU[LN / 4 + 8] __attribute__((aligned(16))), CV[LN / 4 + 8] __attribute__((aligned(16)));
     for (int t = 0; t < 8; t++) hr16[t] = ok16[t] = 0;                // (native lo - 1: none; the [1 2 1] at lo reads it)
-    double ps = 0; unsigned pc = 0; int m = 0; int64_t Xm = X32;
+    unsigned pc = 0; int m = 0; int64_t Xm = X32;
+    enum { QN = 128 };                                                  // (the grid samples' values first, then into the ring: smp_pack)
+    float QT[QN] __attribute__((aligned(16))), QV[QN] __attribute__((aligned(16))), QU[QN] __attribute__((aligned(16))), QC[QN] __attribute__((aligned(16)));
+    uint16_t QO[QN] __attribute__((aligned(16))), QP[QN] __attribute__((aligned(16)));
     for (int b = DMAW_L + 4; b < NU && m < Mo; b += CH) {
         const int e = b + CH < NU ? b + CH : NU, lo = b - MG;
         if ((int)((Xm + (1 << 26)) >> 32) >= e) continue;             // (no grid sample in this chunk: next)
@@ -555,25 +558,29 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             for (int q = nl / 4 + 1; q < nl / 4 + 10; q++) BP[q] = BP[nl / 4];   // (the windows past the end: read, not used)
             dmaw_gate(BP, nl / 4 - 5, KG, Kc, CU, CV);
         }
+        int mb = m;                                                     // (QT .. QP [j]: grid sample mb + j)
         for (; m < Mo; m++, Xm += R32) {
-            ardsp_smp_t *o = &out[pl->m_pre + m];
+            if (m - mb == QN) { smp_pack(out + pl->m_pre + mb, QT, QV, QU, QC, QO, QP, QN); mb = m; }
+            const int j = m - mb;
             const int64_t Xr = Xm + (1 << 26); const int i0 = (int)(Xr >> 32), p = (int)((Xr >> 27) & (DMAW_NP - 1));
             if (i0 >= e) break;
             // (data at the point: the box's nine samples read around both natives either side; near a fill: one not
             // read within the luma's reach)
-            if (i0 < DMAW_L + 4 || i0 + DMAW_L + 4 >= NU || rl[i0 + 5] < 10) { *o = none; o->ps = (float)ps; o->pc = (uint16_t)pc; continue; }
+            if (i0 < DMAW_L + 4 || i0 + DMAW_L + 4 >= NU || rl[i0 + 5] < 10) { QT[j] = QV[j] = QU[j] = QC[j] = 0; QO[j] = 0; QP[j] = (uint16_t)pc; continue; }
             const int nearfill = rl[i0 + DMAW_L] < 2 * DMAW_L;
-            o->vv = cw + kvv * (float)dmaw_luma(F->hq[p], g + i0 - DMAW_L + 1);
+            const float vv = cw + kvv * (float)dmaw_luma(F->hq[p], g + i0 - DMAW_L + 1);
             const int ti = i0 - lo;
-            o->vt = cw + kvt * (float)(32 * vt16[ti] - 16 + p * (vt16[ti + 1] - vt16[ti]));
+            const float vt = cw + kvt * (float)(32 * vt16[ti] - 16 + p * (vt16[ti + 1] - vt16[ti]));
             // (chroma: the window of six blocks (24 natives, 1.07 us) whose centre is nearest the point, within 1.5 natives;
             // each grid sample its own (no longer every other held, ARDSP_DMAW_CH2: the table per window costs less))
-            if (chroma) { const int bs = (ti + (p >= DMAW_NP / 2) - 10) >> 2; o->cu = CU[bs]; o->cv = CV[bs]; } else o->cu = o->cv = 0;
-            ps += o->vt; pc++;
-            o->ps = (float)ps; o->pc = (uint16_t)pc; o->ok = (uint16_t)(nearfill ? 3 : 1);
+            QT[j] = vt; QV[j] = vv;
+            if (chroma) { const int bs = (ti + (p >= DMAW_NP / 2) - 10) >> 2; QU[j] = CU[bs]; QC[j] = CV[bs]; } else QU[j] = QC[j] = 0;
+            pc++;
+            QP[j] = (uint16_t)pc; QO[j] = (uint16_t)(nearfill ? 3 : 1);
         }
+        smp_pack(out + pl->m_pre + mb, QT, QV, QU, QC, QO, QP, m - mb);
     }
-    for (; m < Mo; m++) { ardsp_smp_t *o = &out[pl->m_pre + m]; *o = none; o->ps = (float)ps; o->pc = (uint16_t)pc; }
+    for (; m < Mo; m++) { ardsp_smp_t *o = &out[pl->m_pre + m]; *o = none; o->pc = (uint16_t)pc; }
     DPROF(9, "w4 output");
     return M;
 }

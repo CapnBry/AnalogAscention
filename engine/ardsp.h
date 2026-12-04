@@ -45,8 +45,24 @@ int ardsp_frame_knots(ardsp_t *d, ardsp_tb_t *tb, const uint16_t *s, int n, cons
 typedef struct { int have; uint64_t hi; uint32_t raw_last; double t_next; int mode, ant, perline, plmask; } ardsp_tb3_t;   // mode: the frame's stream mode (header byte 24), set by the caller; ant: its receive chain (header byte 26 bit 0); perline: header byte 26 bit 1, the radio switches the chain in the line pauses; plmask: then 0x100 | header byte 40
 // (bit k: the chain after the frame's line pause k + 1; the pauses are where the stamps jump); without 0x100 (recordings
 // of the first per-line image, cbc47579) each stream line's chain is bit 0 of its stamp
-// One demodulated grid sample: tracking and video value (MHz, sync tip highest), complex chroma, validity.
-typedef struct { float vt, vv, cu, cv, ps; uint16_t pc, ok; } ardsp_smp_t;   // ok: bit 0 data, bit 1 next to a step filled in across a pause, bit 2 from a stream line of uncertain timing (ARDSP_POSTPAUSE: line timing only, not the picture)
+// One demodulated grid sample (12 bytes: the ring between the workers and the tracker is the receiver's biggest memory
+// stream, so the values are kept in int16 fixed point): tracking and video value in 1/1024 MHz (+-32 MHz; sync tip
+// highest), complex chroma in 1/2048 MHz (+-16 MHz), validity, and the valid samples of its block so far (pc: the
+// writer's running count, the block's last sample holds the block's total). Writers quantise with ardsp_qv / ardsp_qc
+// (round to nearest, held at the int16 ends), readers take MHz with ardsp_vt() .. ardsp_cv() (exact).
+typedef struct { int16_t vt, vv, cu, cv; uint16_t ok, pc; } ardsp_smp_t;   // ok: bit 0 data, bit 1 next to a step filled in across a pause, bit 2 from a stream line of uncertain timing (ARDSP_POSTPAUSE: line timing only, not the picture)
+#define ARDSP_KV 1024.0f                                   // vt, vv: units a MHz
+#define ARDSP_KC 2048.0f                                   // cu, cv: units a MHz
+static inline int16_t ardsp_q16(float x) {                 // round to nearest (even), held at the int16 ends (NEON: vcvtnq + vqmovn)
+    const float r = __builtin_rintf(x);
+    return (int16_t)(r <= -32768.0f ? -32768 : r >= 32767.0f ? 32767 : (int32_t)r);
+}
+static inline int16_t ardsp_qv(float mhz) { return ardsp_q16(mhz * ARDSP_KV); }
+static inline int16_t ardsp_qc(float mhz) { return ardsp_q16(mhz * ARDSP_KC); }
+static inline float ardsp_vt(const ardsp_smp_t *p) { return (float)p->vt * (1.0f / ARDSP_KV); }
+static inline float ardsp_vv(const ardsp_smp_t *p) { return (float)p->vv * (1.0f / ARDSP_KV); }
+static inline float ardsp_cu(const ardsp_smp_t *p) { return (float)p->cu * (1.0f / ARDSP_KC); }
+static inline float ardsp_cv(const ardsp_smp_t *p) { return (float)p->cv * (1.0f / ARDSP_KC); }
 int ardsp_frame_v3(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, uint32_t endstamp, ardsp_smp_t *out, int cap);
 // The same in two parts, for several demod threads: plan() in frame order (cheap), work() anywhere.
 typedef struct { int nl, m_pre, m_main, dI, dQ, vsmooth, chroma, lev_ok; uint32_t kn; float gk[8], f_lo, f_hi; int32_t a2thr, a2rec; int dbg_m, fill, qa, qb, edgedir; float g; int nsz; float zlo[2], zhi[2], ylo[3], yhi[3], zt0[16], zt1[16]; int32_t Ct, over, bright; float tr0, fstep; int64_t t0; int64_t nxt[256]; int osdfix; float osd_b20, osd_w30; uint32_t *wl; float wt[4]; int lowcn; float amp2; int perline, dIc[2], dQc[2], hold, cr, l5x; uint8_t chl[256]; int rc; uint8_t lbad[256]; int nbad; int palimg; uint8_t ppb[256]; int npb; int narrow; } ardsp_v3plan_t;   // (lowcn .. l5x: reception options, frame_v3.inc; rc: the frame's read period in cycles, 46 or chain B's; lbad, nbad: ARDSP_LHOLD's stream lines left out; palimg: PAL, the chroma's image taken out; ppb, npb: ARDSP_POSTPAUSE's stream lines kept out of the picture)   // wl, wt: the white-extent statistic (frame_v3.inc)

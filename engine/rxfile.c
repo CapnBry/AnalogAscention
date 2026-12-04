@@ -188,7 +188,7 @@ int main(int argc, char **argv) {
             kn[0] = h[1]; kn[1] = h[2]; ki[0] = 0; ki[1] = (int)n; nk = 2;
         }
         int m = ardsp_frame_knots(d, &tb, s, (int)n, kn, ki, nk, vt, vv, ok, 16384);
-        for (int k = 0; k < m; k++) { sm[k].vt = vt[k]; sm[k].vv = vv[k]; sm[k].cu = sm[k].cv = 0; sm[k].ok = ok[k]; }
+        for (int k = 0; k < m; k++) { sm[k].vt = ardsp_qv(vt[k]); sm[k].vv = ardsp_qv(vv[k]); sm[k].cu = sm[k].cv = 0; sm[k].ok = ok[k]; }
         ardsp_push_block(d, sm, m); total += n;
     }
     double cpu = (double)(clock() - c0) / CLOCKS_PER_SEC;

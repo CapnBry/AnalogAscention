@@ -1373,7 +1373,7 @@ static inline float dma_turns(float yy, float xx) {
 #define DMA_CR 12
 #define DMA_CN (2 * DMA_CM + 2 * DMA_CR + 1)
 int ardsp_dma_work(ardsp_dscratch_t *sc, const ardsp_dplan_t *pl, const uint16_t *buf, const float *tt, ardsp_smp_t *restrict out) {
-    static const ardsp_smp_t none = {0, 0, 0, 0, 0, 0, 0};
+    static const ardsp_smp_t none = {0};
     const int n = pl->n, M = pl->m_pre + pl->m_main;
     if (pl->w4) return dmaw_work(sc, pl, buf, tt, out);
     if (pl->hold || n < 16) { for (int m = 0; m < M; m++) out[m] = none; return M; }
@@ -1510,7 +1510,7 @@ int ardsp_dma_work(ardsp_dscratch_t *sc, const ardsp_dplan_t *pl, const uint16_t
     const float r4r = (float)cos(4 * wst), r4i = (float)sin(4 * wst);
     float l1r[4], l1i[4]; for (int l = 0; l < 4; l++) { l1r[l] = (float)cos(l * wst); l1i[l] = (float)sin(l * wst); }
     const float *restrict fir = pl->fir; const int chroma = pl->chroma, vs = pl->vsmooth;
-    double ps = 0; unsigned pc = 0;
+    unsigned pc = 0;
     for (int m0 = 0; m0 < Mo; m0 += DMA_CM) {
         const int m1 = m0 + DMA_CM < Mo ? m0 + DMA_CM : Mo, L0 = J0 + 2 * m0 - DMA_CR, LN = 2 * (m1 - m0 - 1) + 2 * DMA_CR + 1, MC = m1 - m0;
         const float *restrict g; const uint8_t *restrict gv;
@@ -1599,12 +1599,10 @@ int ardsp_dma_work(ardsp_dscratch_t *sc, const ardsp_dplan_t *pl, const uint16_t
         for (int m = m0; m < m1; m++) {
             const int q = m - m0, u = 2 * q + DMA_CR;                     // (fine sample J0 + 2 m)
             ardsp_smp_t *o = &out[pl->m_pre + m];
-            if (!a3[u]) { *o = none; o->ps = (float)ps; o->pc = (uint16_t)pc; continue; }
-            o->vt = pt[u];
-            o->vv = vs == 2 && a17[u] ? yv[q] : vs ? 0.25f * (g[u - 1] + g[u + 1]) + 0.5f * g[u] : g[u];
-            o->cu = chroma ? cu[q] : 0; o->cv = chroma ? cv[q] : 0;
-            ps += o->vt; pc++;
-            o->ps = (float)ps; o->pc = (uint16_t)pc; o->ok = 1;
+            if (!a3[u]) { *o = none; o->pc = (uint16_t)pc; continue; }
+            smp_put4(o, pt[u], vs == 2 && a17[u] ? yv[q] : vs ? 0.25f * (g[u - 1] + g[u + 1]) + 0.5f * g[u] : g[u], chroma ? cu[q] : 0, chroma ? cv[q] : 0);
+            pc++;
+            o->pc = (uint16_t)pc; o->ok = 1;
         }
         DPROF(9, "output");
     }
