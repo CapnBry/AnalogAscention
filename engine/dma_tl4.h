@@ -30,6 +30,8 @@ typedef struct {
     uint64_t gaph[40];                 // block changes by size: 92 + 2 i cycles
     uint64_t shifts;                   // block changes where the path left its 2-cycle lattice
     uint64_t back;                     // reads whose index had to be forced (the best path changed its past)
+    double ns_ev, ns_beam, ns_out;     // CPU time spent: evidence, search, output (ns, total)
+    uint64_t hyps;                     // hypotheses alive at the frames' ends (total)
     double sigma;                      // the rotation noise now (turns)
     double cost;                       // mean cost of the path per read, last frame (1 = as the noise predicts)
     double margin;                     // cost of the best other phase at the last block change over the best (log units)

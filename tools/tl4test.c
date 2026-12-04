@@ -26,9 +26,9 @@ int main(int argc, char **argv) {
         const int hl = in.level >= 3 ? 78 : in.level == 2 ? 54 : 46;
         if (in.k > 4096) continue;
         memcpy(al, a + hl, 2 * (size_t)in.k); in.s = al;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
         const int n = dtl4_push(t, &in, &o);
-        clock_gettime(CLOCK_MONOTONIC, &t1); sec += (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9; reads += n;
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1); sec += (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9; reads += n;
         if (out) for (int i = 0; i < n; i++) { const long long d = have ? o.nat[i] - lastnat : 0; const unsigned char c = (unsigned char)(d > 255 ? 255 : d); fwrite(&c, 1, 1, out); lastnat = o.nat[i]; have = 1; }
         if (maxf && ++nf >= maxf) break;
     }
@@ -41,6 +41,7 @@ int main(int argc, char **argv) {
     printf("block changes: 96: %llu, 104-114: %llu, other: %llu; forced indices %llu; sigma %.4f turns\n", (unsigned long long)s.gap96, (unsigned long long)s.gap104,
            (unsigned long long)s.gap_other, (unsigned long long)s.back, s.sigma);
     printf("gaps:"); for (int i = 0; i < 40; i++) if (s.gaph[i]) printf(" %d: %llu", 92 + 2 * i, (unsigned long long)s.gaph[i]); printf("; lattice shifts %llu\n", (unsigned long long)s.shifts);
-    printf("speed: %.2f ns a read (%.1f M reads/s)\n", sec * 1e9 / (double)(reads ? reads : 1), (double)reads / sec / 1e6);
+    printf("speed (CPU time): %.2f ns a read (%.1f M reads/s)\n", sec * 1e9 / (double)(reads ? reads : 1), (double)reads / sec / 1e6);
+    printf("per read: evidence %.1f ns, search %.1f ns, output %.1f ns; hypotheses at a frame end %.1f\n", s.ns_ev / (double)s.reads, s.ns_beam / (double)s.reads, s.ns_out / (double)s.reads, (double)s.hyps / (double)s.frames);
     return 0;
 }
