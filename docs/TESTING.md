@@ -8,9 +8,9 @@ what to send.
 
 | Build | Where | Notes |
 |---|---|---|
-| Public pre-releases (0.1.0-beta1 to beta3) | [Releases](https://github.com/abdukir/AnalogAscention/releases), marked *Pre-release* | the test image `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz`, its `SHA256SUMS-image` and `INSTALL-image.txt`; also the fpvOS add-on |
-| Test builds between releases (for example 0.1.0-beta4-test*) | `<test build link>`, handed out by the maintainer | may come with their own session plan (for example [TESTERS.txt](TESTERS.txt)) |
-| The next pre-release | `<next test image asset>` on the Releases page | |
+| Public pre-releases (0.1.0-beta1 to beta4) | [Releases](https://github.com/abdukir/AnalogAscention/releases), marked *Pre-release* | the test image `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz`, its `SHA256SUMS-image` and `INSTALL-image.txt`; also the fpvOS add-on |
+| The current pre-release, 0.1.0-beta4 | [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta4/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4.img.xz) on [its release page](https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta4) | its session plan: [TESTERS.txt](TESTERS.txt) |
+| Test builds between releases (for example 0.1.0-beta4-test1 and -test2, before 0.1.0-beta4) | a private download link from the maintainer | may come with their own session plan |
 
 Install as in [INSTALL.md](INSTALL.md), part A. A spare SD card is best: you can go back to your normal setup by
 swapping cards.
@@ -49,6 +49,8 @@ description.
 12. [ ] At the edge of range, with SIGNAL > Narrow filter AUTO (the default): did the picture hold further than with
     OFF? Did you see the switches (a short disturbance, then a softer, paler picture; colour back when the signal
     recovers)? Did it switch back and forth often in one place?
+13. [ ] Optional, on the bench: SIGNAL > Sample path DMA (EXPERIMENTAL) once. The receiver restarts (about 30 s);
+    compare the picture for a minute, then set STANDARD again (another restart). Fly with STANDARD.
 
 Do not switch between HD and analog in flight.
 
@@ -61,7 +63,7 @@ Do not switch between HD and analog in flight.
 | **Receiver log** | `/var/log/analogascention.log` and `/var/log/analogascention.log.prev` (the run before) | what the receiver did and why it lost a lock |
 | **Radio bring-up log** | `/var/log/ar8030-boot.log` | when switching between HD and analog went wrong |
 | **Start-at-boot log** | `/var/log/analogascention-boot.log` | only with Start-up REMEMBER |
-| **Versions** | SYSTEM > About; `cat /etc/fpvos-version`; `sha256sum /lib/firmware/analogascention.img` | |
+| **Versions** | SYSTEM > About; `cat /etc/fpvos-version`; `sha256sum /lib/firmware/analogascention*.img` | |
 | **Your setup** | camera, VTX and power, flight controller and its OSD, antennas on both sides, screen and its mode, NTSC or PAL | transmitters differ, and that is often the cause |
 
 The logs under `/var/log` may not survive a reboot: copy them before you power off, or make a diagnostic capture,

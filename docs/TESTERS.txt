@@ -1,113 +1,134 @@
-AnalogAscention 0.1.0-beta4-test1 - test guide for pilots
-=========================================================
+AnalogAscention 0.1.0-beta4 - test guide for pilots
+===================================================
 
 WHAT THIS IS
-A test build of the analog receiver for the Caddx Ascent VRX Pro (fpvOS). It adds new ways of using the box's two
-antennas, help for a weak picture, and a small signal log for every recording. With the settings as they come it
-works like 0.1.0-beta3.
+A pre-release of the analog receiver for the Caddx Ascent VRX Pro (fpvOS). Since 0.1.0-beta3 it receives on BOTH of
+the box's antennas, narrows its filter by itself at the edge of range, decodes a weak picture better, gets the picture
+back at once after a short drop-out, works properly with PAL cameras and keeps the picture and the OSD still. The
+settings as they come are the ones we fly with: leave them as they are unless a session below says otherwise.
+Checked on our own box with an HDMI capture card and in flight, with one camera and one VTX. Your flights are the
+real test.
 
 INSTALL
-Flash fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4-test1.img.xz to a microSD card the same way as beta3
-(fpvOS install guide: https://github.com/gehee/fpvOS/blob/main/docs/INSTALL.md), boot, then RADIO > Analog Receiver.
-Check the download first: SHA256SUMS lists its checksum.
+Flash fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4.img.xz (from the release page:
+https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta4) to a microSD card the same way as an fpvOS
+release (fpvOS install guide: https://github.com/gehee/fpvOS/blob/main/docs/INSTALL.md, "1. Flash the card"), boot
+(it comes up in HD), then fpvOS's menu > RADIO > Analog Receiver. Check the download first if you like:
+SHA256SUMS-image on the release page lists its checksum.
+
+BACK TO HD
+The receiver's menu: SYSTEM > Back to HD, OK twice. Or switch the box off and on. To leave the test image
+altogether, put your previous card back.
 
 SAFETY
-The analog radio software is only loaded into the radio's memory while analog mode runs. Nothing is written to
-the radio or to the box's own memory, and HD mode is not changed. If anything goes wrong, put your old card back.
-Do not switch modes in flight.
-
-WHAT MATTERS MOST TO US, IN THIS ORDER
-1. Range: how far the picture holds, and how it behaves behind obstacles (the antenna tests, sessions 1 to 3).
-2. A weak picture: noise, sparkles, freezes near the edge of range (sessions 4 and 5).
-3. Picture and colour look (session 6, no flying needed).
-
-WHAT TO SEND BACK
-- For every session: the recording (.mp4) and the log with the same name ending in .csv. Both are in the card's
-  recordings folder (DVR). The log is written by itself next to every recording. It notes the settings that were
-  on, so you do not have to write them down.
-- If something looks wrong: SYSTEM > Diagnostic capture right after it happens. Send the .zip it saves.
-- The answers in the reply template at the end (a few words each are fine).
+The analog radio software is only loaded into the radio's memory while analog mode runs. Nothing is written to the
+radio or to the box's own memory, and HD mode is not changed. If anything goes wrong, put your old card back. Do not
+switch modes in flight.
 
 HOW TO USE THE MENU
 In live view press OK, choose MENU, then LEFT / RIGHT for the tabs, UP / DOWN for the rows, OK to change, OK to keep.
-"SIGNAL > RECEPTION TESTS > Diversity" means: tab SIGNAL, section RECEPTION TESTS, row Diversity.
+"SIGNAL > RECEPTION > Narrow filter" means: tab SIGNAL, section RECEPTION, row Narrow filter.
 
-BACK TO NORMAL
-SIGNAL > RECEPTION TESTS: Diversity FRAME, Weak signal assist OFF, Narrow filter OFF, Fade hold OFF.
-PICTURE > Reset picture.
+
+THE RECEPTION SETTINGS (SIGNAL > RECEPTION), AS THEY COME
+- Diversity PER LINE: the better antenna is picked for every video line. FRAME (per frame, as before) and LAST-LINE
+  PROBE are there to compare.
+- Weak signal assist AUTO: less noise and fewer sparkles when the picture is weak; a strong picture is unchanged.
+- Narrow filter AUTO: when the wide picture fails at the edge of range, the receiver halves its filter within a few
+  hundredths of a second. The picture holds further (about 3 dB) but is softer and paler; colour comes back as soon as
+  the signal allows. OFF keeps the wide filter (colour, but snow sooner); ALWAYS is for the bench only.
+- Fade hold 1 s: through a short drop-out the last picture stays on screen instead of static.
+- Sample path STANDARD. DMA (EXPERIMENTAL) reads the radio another way, with another radio image: the receiver
+  restarts itself (about 30 s) and the picture is black-and-white and grainier. Compare it once on the bench
+  (session S4), then set STANDARD again. Do not fly with DMA.
+- Weak-signal decoder and colour with the narrow filter: always on, no menu rows any more.
+
+If you had a card with an earlier test build (0.1.0-beta4-test1 or -test2): its OFF in Narrow filter, Weak signal
+assist and Fade hold becomes the new default once; anything else you set is kept.
+
+BACK TO THE DEFAULTS
+SIGNAL > RECEPTION: Diversity PER LINE, Weak signal assist AUTO, Narrow filter AUTO, Fade hold 1 s, Sample path
+STANDARD; SIGNAL > Antenna AUTO; PICTURE > Reset picture.
+
+
+WHAT MATTERS MOST TO US, IN THIS ORDER
+1. Range and drop-outs with the defaults, and what Narrow filter AUTO adds (sessions S1 and S2).
+2. Anything that looks wrong: jumping, colour flashes, bands, dots, OSD problems, a picture slow to come back (all
+   sessions).
+3. PAL, if you have a PAL camera (S3).
+
+WHAT TO SEND BACK
+- For every session: the recording (.mp4) and the log with the same name ending in .csv, both from the card's
+  recordings folder (DVR). The log notes the settings, so you do not have to.
+- If something looks wrong: SYSTEM > Diagnostic capture right after it happens, and send the .zip.
+- The answers in the reply template at the end (a few words each are fine), in a "Test report" issue:
+  https://github.com/abdukir/AnalogAscention/issues/new/choose
 
 
 TEST SESSIONS
 -------------
-One battery each (3 to 5 minutes). Change only what the session says. Start recording (REC) before take-off and
-stop it after landing: one recording per session.
+One battery each (3 to 5 minutes). Change only what the session says. Start recording (REC) before take-off and stop
+it after landing: one recording per session. If you can, fly the same route every time: out in a straight line until
+the picture starts to break up, back, then once behind an obstacle (trees, a building) and back. Same quad, same VTX
+power, same antennas. Antennas on BOTH connectors of the box.
 
-The route: if you can, fly the same route every time. Fly out in a straight line until the picture starts to break
-up, turn, come back. Then once behind an obstacle (a tree line, a building) and back. Same quad, same VTX power,
-same antennas.
+S1  The defaults
+    Set: nothing (see "Back to the defaults" above).
+    Fly: the route, and stay a while at the edge of range.
+    Note: where the picture starts to break up, where it is lost; how it compares to beta3 or your usual receiver.
+    Watch for: the narrow filter's switches (a short disturbance, then a softer, paler picture; colour back when the
+    signal recovers). Did it switch back and forth often in one place?
 
-S1  Baseline
-    Set: SIGNAL > RECEPTION TESTS > Diversity FRAME, Weak signal assist OFF, Narrow filter OFF, Fade hold OFF.
-    Fly: the route.
-    Note: where the picture starts to break up, and where it is lost.
-
-S2  Antennas switched every line
-    Set: Diversity PER LINE (the rest as in S1).
+S2  Wide filter only, for comparison
+    Set: SIGNAL > RECEPTION > Narrow filter OFF.
     Fly: the same route.
-    Watch for: whether the picture holds further or breaks up less. Also anything new: bands, flicker in the
-    colour, lines that jump. If you see that, go back to FRAME and tell us.
+    Note: range better, same or worse than S1; colour at the edge.
+    Afterwards: Narrow filter AUTO again.
 
-S3  Antennas, the other new way
-    Set: Diversity LAST-LINE PROBE (the rest as in S1).
-    Fly: the same route.
-    Note: better, same or worse than S1 and S2.
+S3  Bench check, no flying (PAL camera if you have one)
+    - Cover both antennas with your hand for 1 to 3 seconds, then take it away, five times: NO SIGNAL after half a
+      second, then the picture back at once, in place and in colour.
+    - Switch the VTX off for a minute: black-and-white static and NO SIGNAL, never a false picture.
+    - Change channels from the panel and back: does the picture come back at once?
+    - Cover the camera lens for 10 s, then uncover: the picture should stay (dark), no NO SIGNAL.
+    - If your camera can switch to PAL: do the same in PAL. The picture should hold and have colour.
+    - Look at the picture and the OSD for a minute: do they stand still? Any dots at the left edge?
+    - Make one SYSTEM > Diagnostic capture with the OSD on screen.
 
-S4  Weak-signal help
-    Set: Diversity PER LINE, Weak signal assist AUTO, Fade hold OFF.
-    Fly: the same route, and spend some time at the edge of range.
-    Watch for: less noise and fewer sparkles while the picture is weak. Also smearing or ghosting on movement.
-    A good, strong picture should look exactly as before.
+S4  Sample path DMA, once, on the bench (optional)
+    Set: SIGNAL > RECEPTION > Sample path DMA (EXPERIMENTAL). The receiver restarts by itself (about 30 s).
+    Look: a minute at the picture with the VTX near and, if you can, further away; make a short recording.
+    Then: Sample path STANDARD again (another restart) and leave it there.
+    Note: how it compares with STANDARD (we expect it to be worse for now: black-and-white, grainier).
 
-S5  Hold the picture through drop-outs
-    Set: Diversity PER LINE, Weak signal assist AUTO, Fade hold 0.5 s.
-    Fly: the same route, with the obstacle part.
-    Watch for: in a short drop-out the last picture stays on screen, frozen, instead of static. Tell us whether that
-    helps you or bothers you, and whether 0.5 s feels too long or too short.
+Words you may see: "C/N" or the "dB" number in the banner is the signal strength against the noise. Above about 20 dB
+the picture is clean, below about 10 dB it breaks up.
 
-S5b Narrow filter
-    Set: Diversity PER LINE, Weak signal assist AUTO, Narrow filter AUTO, Fade hold OFF.
-    Fly: the same route, and spend some time at the edge of range.
-    Watch for: at the edge the receiver halves its filter: the picture should hold further (about 3 dB, a third
-    more distance) but with less colour and softer lettering. The change itself should not show (no jump, no lost
-    line). A strong picture should look exactly as before. Narrow filter ALWAYS is for comparing on the bench only.
 
-S6  Picture and colour (on the bench, no flying)
-    Point the camera at something colourful with the flight controller's OSD on screen. Compare, one at a time:
-    - PICTURE > Level colour fix ON and OFF (bright, pinkish areas).
-    - PICTURE > PRESETS > Goggle look (PICTURE > Reset picture undoes it).
-    - PICTURE > SCREEN > Field display STEADY PICTURE and STEADY OSD (which looks steadier to you).
-    Then make one SYSTEM > Diagnostic capture with the OSD on screen, and a short recording.
-
-Words you may see: "C/N" or the "dB" number in the banner is the signal strength against the noise. Above about
-20 dB the picture is clean, below about 10 dB it breaks up.
+KNOWN ISSUES
+- DVR recordings are clamped to 16..235 while tagged full range (players may show crushed blacks / clipped whites).
+- A few dots remain at the picture's left edge in Diversity PER LINE.
+- The narrow filter can leave dark patches on bright OSD lettering with some transmitters.
+- Sample path DMA: grainier black-and-white picture, much more CPU; an experiment.
+- Range against a standard analog receiver has not been measured yet.
 
 
 REPLY TEMPLATE (copy, fill in, send with the files)
 ---------------------------------------------------
+Build: 0.1.0-beta4 (SYSTEM > About)
 Hardware
-  Camera:
+  Camera (and NTSC or PAL):
   VTX and power (mW):
   Flight controller / OSD:
   Antennas on the quad:
-  Antennas on the box (which on A, which on B, if you know):
+  Antennas on the box (left and right):
   Screen or goggles, and its resolution / refresh rate:
   Where you flew (open field, trees, buildings):
-Per session (S1 .. S6)
-  S1: range: - (baseline) | worst moment (time in the recording): | anything odd:
-  S2: range better / same / worse than S1: | worst moment: | anything odd:
-  S3: range better / same / worse than S1: | worst moment: | anything odd:
-  S4: weak picture better / same / worse than S2: | worst moment: | anything odd:
-  S5: the frozen picture in drop-outs helps / bothers / no difference: | worst moment: | anything odd:
-  S5b: range better / same / worse than S4: | colour at the edge: | did you see the switch (when): | anything odd:
-  S6: Level colour fix ON or OFF looks better: | Goggle look: | Field display you prefer:
+Per session
+  S1: range: | compared to beta3 / your usual receiver: | narrow switches seen (when): | worst moment (time in the
+      recording): | anything odd:
+  S2: range better / same / worse than S1: | colour at the edge: | worst moment: | anything odd:
+  S3: hand over antennas, picture back at once: | VTX off, no false picture: | channel change: | lens covered held:
+      | PAL: | picture and OSD still, left-edge dots:
+  S4: DMA against STANDARD (better / same / worse): | anything odd:
 Files attached (recording + .csv per session, Diagnostic capture .zip files):

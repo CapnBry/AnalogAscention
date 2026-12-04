@@ -89,9 +89,9 @@ enum ui_setting_id {
     UI_SET_FADE_HOLD,       /* last picture through a fade or a lost lock: 0 off, else ms (250, 500, 1000)  1000 */
     UI_SET_RXLOG,           /* reception log: 0 off, 1 with each recording, 2 always          1 */
     UI_SET_NARROW,          /* narrow receive filter: 0 off, 1 auto (only while the wide filter fails), 2 always  1 */
-    /* (Narrow colour, Robust levels, Click repair and Low-signal sync were settings in 0.1.0-beta5; since settings version
-       6 they are always on, each acting only below its C/N threshold; ARDSP_NCOLOUR / ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC
-       for tests) */
+    /* (Narrow colour, Robust levels, Click repair and Low-signal sync were settings in the development builds before
+       0.1.0-beta4; since settings version 6 (0.1.0-beta4) they are always on, each acting only below its C/N
+       threshold; ARDSP_NCOLOUR / ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC for tests) */
     UI_SET_SAMPLE_PATH,     /* how the radio's samples are read: 0 standard (CPU), 1 DMA (experimental; the other radio image, the
                                receiver restarts: the application does that, see main.c)  0 */
     UI_SET_COUNT

@@ -2,7 +2,7 @@
 
 Every setting in the receiver's menu, what it does and what it starts at. The descriptions follow the help line the
 receiver shows under each row (`ui/ui.c`); the defaults and ranges come from `ui/settings.c`. This page describes
-the current development version (`main`). Rows that are new since 0.1.0-beta3 are marked *new*.
+0.1.0-beta4. Rows that are new since 0.1.0-beta3 are marked *new*.
 
 Settings are kept on the card in `/etc/analogascention.conf` (one `key: value` line each; the *Key* column). They
 are saved a moment after each change and survive a power cut. A key missing from the file takes its default.

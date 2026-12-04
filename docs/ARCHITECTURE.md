@@ -38,7 +38,7 @@ that within 0.2 s of `aa_set_antenna()`, without restarting the stream. Header b
 (1 = it understands those bits; images before it send 0 and ignore them), and the menu shows its Antenna row only
 then.
 
-Diversity schemes (radio image feature level 2, LSYNC word 7 bits 26..27, menu SIGNAL > RECEPTION TESTS > Diversity;
+Diversity schemes (radio image feature level 2, LSYNC word 7 bits 26..27, menu SIGNAL > RECEPTION > Diversity;
 research/reception/REPORT.txt for why): 0 = FRAME, as above; 1 = LAST-LINE PROBE, the same probe in the frame's last
 line pause, so the decision is one line old when the next frame starts instead of six; 2 = PER LINE, in every line's
 pause (horizontal blanking) 2 reads of the other chain against the last 2 samples of this one, the same 25 % rule, and
@@ -55,7 +55,7 @@ Weak-signal assist and fade hold: `ardsp.h` (`ardsp_set_weak_assist`, `ardsp_set
 thresholds of estimated C/N whatever the menu says (byte-identical above them): the tracker's levels from the samples near
 the levels already known (`rlev_mean`, ARDSP_RLEV), click repair in the demodulator (pass 3b, ARDSP_CR=3) and low-C/N sync
 acquisition (`lowsync_on`, ARDSP_LOWSYNC).
-Narrow receive filter (SIGNAL > RECEPTION TESTS > Narrow filter; research/firmware_re/DEEPDIVE.txt E): the measurement
+Narrow receive filter (SIGNAL > RECEPTION > Narrow filter; research/firmware_re/DEEPDIVE.txt E): the measurement
 step's channel filter is BB+0x9f8[10:8] (4 = +-8.7 MHz, 3 = +-4.3 MHz). `aa_engine.c` (`rx_tick`, gain thread) decides
 (AUTO: C/N from each chain's level against that chain's own noise, which the receiver measures whenever there is no
 carrier), and writes filter code and synthesizer word (LO 1 MHz instead of 3 MHz below the channel) in one no-reply

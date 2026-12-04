@@ -38,15 +38,17 @@ AnalogAscention: an analog 5.8 GHz receiver mode for the VRX Pro, as an optional
 
 AnalogAscention (https://github.com/abdukir/AnalogAscention, GPL-3.0-or-later)
 is its own project; this is its Buildroot package, fetching its $version
-release: the source and the analog radio image, both hashed. Off unless a
+release: the source and the analog radio images, all hashed. Off unless a
 defconfig says BR2_PACKAGE_ANALOGASCENTION=y.
 
 It installs /usr/bin/analogascention, /usr/sbin/analogascention-ctl (the
 switch between HD and analog: stops kestrel-gnd, loads the analog radio
 image into the radio's RAM with bb_only.sh, and back), the start-up script
 S75analogascention (does nothing unless the receiver's Start-up is
-REMEMBER), and /lib/firmware/analogascention.img. No radio config: it is
-made at each start from the box's own open8030.json. Nothing is written to
+REMEMBER), /lib/firmware/analogascention.img and its DMA-stream variant
+analogascention-dmastream.img (for the receiver's experimental Sample path
+DMA). No radio config: it is made at each start from the box's own
+open8030.json. Nothing is written to
 NAND or the radio's flash; HD mode is unchanged.
 EOF
 
@@ -63,7 +65,7 @@ VRX Pro: AnalogAscention in the image
 The package of the commit before, on for the VRX Pro only. Nothing of it runs
 until the analog mode is started (kestrel-gnd's RADIO > Analog Receiver, or
 analogascention-ctl start), and the box boots into HD as before unless the
-receiver's own Start-up setting is REMEMBER. About 0.77 MB in the image (the
-receiver 0.60 MB stripped, the radio image 0.16 MB, two scripts 20 kB).
+receiver's own Start-up setting is REMEMBER. About 1 MB in the image (the
+receiver stripped, the two radio images 0.16 MB each, two scripts).
 EOF
 git log --oneline -3
