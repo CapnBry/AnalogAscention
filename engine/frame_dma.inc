@@ -846,7 +846,7 @@ static int dma_narrow(ardsp_tbd_t *tb, const uint16_t *s, int k, int64_t s0, int
 // DMA wide on a sample timeline (dma_wide.inc, below)
 #define DMAW_HALO 24                                // native samples a frame's last grid sample keeps from its last record
 static int dmaw_on(void);
-static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, const ardsp_dmaev_t *ev, int64_t s0, int64_t t0, double T,
+static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *ev, int64_t s0, int64_t t0, double T,
                              uint16_t *buf, float *tt, int n0, int cap, ardsp_dplan_t *pl);
 typedef struct dmaw_fir dmaw_fir_t;
 static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal);
@@ -854,13 +854,13 @@ static int dmaw_weak(const ardsp_t *d);
 static int dma_tb_slow(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMATB") || atoi(getenv("ARDSP_DMATB")) != 0; return v; }
 int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dplan_t *pl,
                    uint16_t *buf, float *tt, int cap) { return ardsp_dma_plan_ev(d, tb, h, s, NULL, pl, buf, tt, cap); }
-int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, const ardsp_dmaev_t *ev,
+int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *ev,
                       ardsp_dplan_t *pl, uint16_t *buf, float *tt, int cap) {
     DPROF0();
     v3_rx_init();
     if (v3_l5c == 0) { const char *e = getenv("ARDSP_L5"); v3_set_l5(e ? atof(e) : 0.85); v3_l5g = (float)(e ? atof(e) : 0.85); }
     const int k = (int)h->k;
-    pl->n = 0; pl->m_pre = pl->m_main = 0; pl->fill = 0; pl->hold = 0; pl->unif = 0; pl->tu0 = 0; pl->ngap = 0; pl->w4 = 0; pl->nrl = 0; pl->w4e = 0;
+    pl->n = 0; pl->m_pre = pl->m_main = 0; pl->fill = 0; pl->hold = 0; pl->unif = 0; pl->tu0 = 0; pl->ngap = 0; pl->w4 = 0; pl->w4c = 0; pl->w4e = 0;
     if (h->flags & 4) { tb->have = 0; tb->npre = 0; return 0; }     // (error frame: the stream is over)
     if (k < 32 || k > 4096) return 0;
     // ---- time base: absolute sample index and radio time; t(s) = A + (s - S) T, A a smoothed anchor on the frame stamps
@@ -1345,6 +1345,11 @@ static void dma_valid(struct ardsp_dscratch *sc, int n, float a2rec, int nlow, i
     for (int j = 0; j < nn; j++) strong += a2[j] > a2rec;
     int rec = strong < 5;
     for (int i = 0; i < n; i++) {
+        // (sixteen at once where nothing can happen: no off time running, none of them low; the usual case)
+        if (!rec && !(i & 15) && i + 16 <= n) {
+            float lo = a2[i]; for (int j = 1; j < 16; j++) lo = a2[i + j] < lo ? a2[i + j] : lo;
+            if (!(lo < a2off)) { lowrun = 0; __builtin_memset(v + i, 1, 16); i += 15; continue; }
+        }
         const float p = a2[i]; int vi = 1;
         if (p < a2off) {
             if (++lowrun == nlow) { rec = 1; good = 0; for (int bk = 1; bk <= nback && i - bk >= 0; bk++) v[i - bk] = 0; }

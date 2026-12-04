@@ -24,6 +24,8 @@
 
 #define DTL4_T 125                     // native period in 1/7 radio cycle
 #define DTL4_RATE 22.4e6               // native samples a second
+#define DTL4_HB 256                    // reads of the frames before kept in front of the frame's own (search, output)
+#define DTL4_PAD 64
 
 typedef struct {
     uint64_t frames, reads, resets;    // resets: cold starts (first frame, lost frames, restarts)
@@ -50,6 +52,7 @@ typedef struct {
     int16_t ang[DTL_MAXOUT];           // rotation against the read before (1/65536 turn)
     uint8_t gap[DTL_MAXOUT];           // native samples missing before the record
     uint8_t conf[DTL_MAXOUT];          // 255 sure .. 0 guessed
+    const uint16_t *xp;                // where the reads went: x, or the caller's buffer (dtl4_out_to)
 } dtl4_out_t;
 
 typedef struct dtl4 dtl4_t;
@@ -64,14 +67,18 @@ typedef struct {
     double sig;                                             // the rotation noise after this frame (1/65536 turn)
     const uint16_t *x;                                      // the reads: the caller's (dtl_in_t.s), kept until dtl4_push_ev has returned
     int has_ang; int16_t ang[4096];                         // rotation against the read before (as dtl4_out_t); not made after dtl4_ev_angles(e, 0)
-    int8_t dc[4096], dc3[4096];                             // cost of 2 and of 3 native samples less that of 1
+    // cost of 2 and of 3 native samples less that of 1: read i at dc[DTL4_HB + i], dc3[DTL4_HB + i]; the DTL4_HB bytes
+    // in front are the search's (dtl4_push_ev puts the frames before's last costs there: no copy of the frame's), and
+    // DTL4_PAD after (read, never counted)
+    int8_t dc[DTL4_HB + 4096 + DTL4_PAD] __attribute__((aligned(16))), dc3[DTL4_HB + 4096 + DTL4_PAD] __attribute__((aligned(16)));
 } dtl4_evf_t;
 dtl4_ev_t *dtl4_ev_new(void);
 void dtl4_ev_free(dtl4_ev_t *e);
 void dtl4_ev_reset(dtl4_ev_t *e);
 void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f);
 void dtl4_ev_angles(dtl4_ev_t *e, int on);                  // the rotations made (1, the default) or not (0: for a dtl4_angles(t, 0) search)
-int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *f, dtl4_out_t *o);
+int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *f, dtl4_out_t *o);   // (writes f's history room; f only read after it returns)
+void dtl4_out_to(dtl4_t *t, uint16_t *x, int cap);          // the next push's reads into x (room for cap) instead of o->x (if they fit)
 int dtl4_flush(dtl4_t *t, dtl4_out_t *o);                    // the reads held back, out
 void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s);
 void dtl4_angles(dtl4_t *t, int on);                         // the records' ang: written (the default) or not (1 / 0; the engine's wide stage does not use them)

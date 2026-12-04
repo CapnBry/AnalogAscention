@@ -106,24 +106,27 @@ typedef struct {
     int c_ok; volatile float *c_out;                       // (wide: the native clock's phase, from and for the frames around)
     int unif; float tu0;                                   // narrow: the samples are uniform, tt[i] = tu0 + i Tn (the hold count)
     int ngap; int16_t gap_i[48]; uint8_t gap_n[48];        // narrow, timeline: native samples put in (not read) at buf[gap_i] .. + gap_n (ARDSP_DMAGAPMASK)
-    int w4, nrl; int16_t rl_i[16]; uint8_t rl_conf[16]; const void *w4fir;   // wide on the timeline (dma_wide.inc): reloads (buf index, conf); the luma filter
+    int w4; const void *w4fir;                             // wide on the timeline (dma_wide.inc); its luma filter
+    int w4c; float w4tb, w4tf;                             // (wide, timeline: tt compact, the run's first time and native period: dmaw_plan_samples)
     double w4e;                                            // (wide on the timeline: the frame stamps' read time minus the native count's, cycles)
 } ardsp_dplan_t;
 typedef struct ardsp_dscratch ardsp_dscratch_t;
 ardsp_dscratch_t *ardsp_dma_scratch_new(void);
-// buf, tt: room for k + 64 samples and their times (filled by the plan, read by the work); returns the grid samples
+// buf, tt: room for k + 64 samples and their times (filled by the plan, read by the work: the same buffers, unchanged in
+// between; the wide timeline stage keeps the gaps in tt's memory instead of most times); returns the grid samples
 int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dplan_t *pl,
                    uint16_t *buf, float *tt, int cap);
 int ardsp_dma_work(ardsp_dscratch_t *sc, const ardsp_dplan_t *pl, const uint16_t *buf, const float *tt, ardsp_smp_t *out);
 // The plan in two calls, for two threads (DMA wide on the timeline, ARDSP_DMAW=1; else evidence() does nothing and
 // plan_ev() is plan()): evidence() the timeline's evidence of each frame, in frame order (the reader thread: about 14 ns a
 // read on the A55), then plan_ev() with it, in the same order (the plan thread: the timeline's search, records, plan).
-// plan() alone does both. Use one form or the other for a stream, not both.
+// plan() alone does both. Use one form or the other for a stream, not both. plan_ev() writes into e (the timeline's
+// history in front of the frame's evidence).
 typedef struct ardsp_dmaev ardsp_dmaev_t;                    // one frame's evidence (about 20 KB)
 ardsp_dmaev_t *ardsp_dmaev_new(void);
 void ardsp_dmaev_free(ardsp_dmaev_t *e);
 int ardsp_dma_evidence(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *e);   // 1: evidence made, 0: none needed
-int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, const ardsp_dmaev_t *e,
+int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *e,
                       ardsp_dplan_t *pl, uint16_t *buf, float *tt, int cap);
 int ardsp_frame_dma(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_smp_t *out, int cap);
 
