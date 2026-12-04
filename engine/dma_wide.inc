@@ -90,9 +90,16 @@ static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal) {
     static dmaw_fir_t tab[4]; static int nt;
     for (int i = 0; i < nt; i++) if (tab[i].a5 == a5 && tab[i].b5 == b5 && tab[i].c5 == c5 && tab[i].pal == pal) return &tab[i];
     // (a miss designs both bands: PAL's switch to the narrow one on a weak signal then costs nothing in the plan)
+#ifdef ARDSP_DMA_PROF
+    const double td0 = dprof_now();
+#endif
     dmaw_fir_t *F = &tab[nt < 4 ? nt++ : 3];
     F->a5 = a5; F->b5 = b5; F->c5 = c5; F->pal = pal; dmaw_design(F);
     if (nt < 4) { dmaw_fir_t *G = &tab[nt++]; G->a5 = a5; G->b5 = b5; G->c5 = c5; G->pal = !pal; dmaw_design(G); }
+#ifdef ARDSP_DMA_PROF
+    // (one-off: its own slot, 31, and out of the plan's slots; dmaperf takes it out of the plan's time)
+    { const double dt_ = dprof_now() - td0; ardsp_dma_prof[31] += dt_; ardsp_dma_prof_name[31] = "w4 FIR design"; dprof_t += dt_; }
+#endif
     return F;
 }
 

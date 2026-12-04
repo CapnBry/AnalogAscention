@@ -69,6 +69,9 @@ int main(int argc, char **argv) {
         ardsp_free(d);
     }
     if (!nfr) { fprintf(stderr, "no AADR frames\n"); return 1; }
+#ifdef ARDSP_DMA_PROF
+    const double t_des = ardsp_dma_prof[31]; t_plan -= t_des;   // (the one-off FIR design of the wide stage: printed once, not in the plan)
+#endif
     const double fu = sig_us / (double)nfr;
     printf("frames %llu (%s %llu), %.1f us of signal a frame, reads %.0f kept %.0f grid %.0f a frame, fields %llu\n",
            (unsigned long long)nfr, wide * 2 > nfr ? "wide" : "narrow", (unsigned long long)(wide * 2 > nfr ? wide : nfr - wide), fu,
@@ -77,9 +80,10 @@ int main(int argc, char **argv) {
            t_plan / nfr, t_work / nfr, t_trk / nfr, t_plan / nfr / fu, t_work / nfr / fu, t_trk / nfr / fu);
     if (t_ev > 0) printf("  evidence (two calls, DMAPERF_EV=1): %.1f us a frame (cores %.3f), not in the plan's time\n", t_ev / nfr, t_ev / nfr / fu);
 #ifdef ARDSP_DMA_PROF
-    double tot = 0; for (int k = 0; k < 32; k++) tot += ardsp_dma_prof[k];
-    for (int k = 0; k < 32; k++) if (ardsp_dma_prof_name[k])
+    double tot = 0; for (int k = 0; k < 31; k++) tot += ardsp_dma_prof[k];
+    for (int k = 0; k < 31; k++) if (ardsp_dma_prof_name[k])
         printf("  %-16s %7.1f us a frame (%4.1f %%)\n", ardsp_dma_prof_name[k], ardsp_dma_prof[k] / nfr, tot > 0 ? 100.0 * ardsp_dma_prof[k] / tot : 0);
+    if (ardsp_dma_prof_name[31]) printf("  %s: %.0f us once (one-off, at the first frame; not in the plan's time above)\n", ardsp_dma_prof_name[31], t_des);
 #endif
     printf("checksum %08x\n", ck);
     return 0;
