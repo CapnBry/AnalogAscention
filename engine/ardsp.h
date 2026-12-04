@@ -109,6 +109,7 @@ typedef struct {
     int w4; const void *w4fir;                             // wide on the timeline (dma_wide.inc); its luma filter
     int w4c; float w4tb, w4tf;                             // (wide, timeline: tt compact, the run's first time and native period: dmaw_plan_samples)
     double w4e;                                            // (wide on the timeline: the frame stamps' read time minus the native count's, cycles)
+    float w4top1, w4z2;                                    // (wide on the timeline: the one-native steps' window top; two-native steps under w4z2 have two candidates, MHz)
 } ardsp_dplan_t;
 typedef struct ardsp_dscratch ardsp_dscratch_t;
 ardsp_dscratch_t *ardsp_dma_scratch_new(void);

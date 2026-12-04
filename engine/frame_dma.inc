@@ -1102,6 +1102,14 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         double top = pl->lev_ok ? Sc_ + 1.1 * G + 0.1 : Ct_ * (double)d->unit_mhz + 0.5 * d->wrap_mhz;
         if (rf_pend) top += 0.5 * rf_dl;
         pl->wtop = (float)top;
+        // (the wide stage on the timeline, dma_wide.inc: a one-native step's alias is 22.4 MHz, so its window is centred on
+        // the signal (the middle of sync tip .. white, or the boot's window centre) and holds every overshoot; a
+        // two-native step's 11.2 MHz cannot hold both the sync edge's overshoot and white's: below w4z2 (v3's sync-zone
+        // top, ztop x 40 IRE over the tip, less 11.2 MHz) its value may be that overshoot wrapped, and the neighbours decide)
+        double t1 = pl->lev_ok ? Sc_ - 1.75 * G + 11.2 : Ct_ * (double)d->unit_mhz + 11.2;
+        if (rf_pend) t1 += 0.5 * rf_dl;
+        pl->w4top1 = (float)t1;
+        pl->w4z2 = pl->lev_ok && !rf_pend ? (float)(Sc_ + d->ztop * G - 11.2) : -1e9f;
     }
     {   // reception options: as v3
         const int wk = d->weak_assist, weak = v3_rx_weak(d);

@@ -39,7 +39,7 @@
 // 22.4 / 32768 MHz). Everything else is made where it is used: the tracking box and the chroma products in the output
 // pass, per chunk of DMAW_CH native samples. g has 16 zeros in front (the box reaches 4 back from native 0).)
 struct dmaw_scratch {
-    int16_t f[DMA_MAXS]; uint8_t k[DMA_MAXS], stv[DMA_MAXS]; int16_t k3[DMA_MAXS], an[DMA_MAXS];
+    int16_t f[DMA_MAXS]; uint8_t k[DMA_MAXS], stv[DMA_MAXS], cz[DMA_MAXS]; int16_t k3[DMA_MAXS], an[DMA_MAXS];
     int16_t g[16 + DMAW_NN + 64] __attribute__((aligned(16))); uint16_t rl[DMAW_NN + 64]; int32_t gs[DMAW_NN / 2], ge[DMAW_NN / 2];
 };
 static int dmaw_on(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW") && atoi(getenv("ARDSP_DMAW")) != 0; return v; }
@@ -177,6 +177,18 @@ static int dmaw_oracle(const ardsp_dmahdr_t *h, const uint16_t *s, int64_t s0, d
 // cycles) goes to the sweep holes' times (pl->w4e). More than 100000 cycles apart (a timeline that lost count without
 // saying so): a fresh start from the reads.
 typedef struct { int have; int64_t nat0, nat_last; double t0, Tn, e; } dmaw_tb_t;
+// The count against the frame stamps. mcycle is exact for the read `items` - 1 (radio image zi: to the 100 MHz
+// counter's 4 cycles over 8000 frames, with a stamp 28 - 40 cycles late in about one frame in thirty), so the native
+// time of that read less the stamp stays the same along a right count. The timeline loses count where the radio's CPU
+// takes bus slots for long (the sweep step, once a field: ~17 long spacings of 48 cycles in a row, read as 34 where the
+// picture is flat): zi43_w4, 1.7 - 9.8 native samples short at each sweep step, i.e. the picture 0.1 - 0.5 us early
+// from there on, the tracker's sync edge 1 - 4 grid samples off (live: the picture jumped sideways once a field and the
+// loop fell back to the template about once a second). So: that difference (r) against its mean (ref); off by 0.7 native
+// samples or more in two stamps in a row (one late stamp is not enough), the count is put right in whole native samples
+// from the next records on (dt.t0). The sweep step sits in the vertical interval (the engine steers it there), and so
+// do the frame or two before the correction. ARDSP_DMAW_STC=0: off.
+typedef struct { int have, pend, ns, got; double ref, d1, dl; uint32_t R[4]; int64_t mc[4]; int8_t ga[4], gb[4]; uint64_t fix, nat_fix; } dmaw_st_t;
+static int dmaw_stc(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW_STC") ? atoi(getenv("ARDSP_DMAW_STC")) != 0 : 1; return v; }
 // (the two-call form: the evidence made in another thread, in frame order)
 struct ardsp_dmaev { int have; dtl4_evf_t f; };
 ardsp_dmaev_t *ardsp_dmaev_new(void) { return calloc(1, sizeof(ardsp_dmaev_t)); }
@@ -216,7 +228,7 @@ static inline int32_t dmaw_bsum(const uint8_t *g, int n) { int32_t s = 0; for (i
 // frames) every time is written (pl->w4c = 0).
 static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *ev, int64_t s0, int64_t t0, double T,
                              uint16_t *buf, float *tt, int n0, int cap, ardsp_dplan_t *pl) {
-    static dtl4_out_t o; static dmaw_tb_t W;
+    static dtl4_out_t o; static dmaw_tb_t W; static dmaw_st_t St;
     static int edbg = -1, ecnt; if (edbg < 0) edbg = getenv("ARDSP_DMAW_EDBG") != NULL;
     if (dmaw_records(h, s, ev, s0, &o, buf + n0, cap - n0) < 0) return -1;   // (no timeline: the caller takes the old path)
 #ifdef DMAW_PROF_SPLIT
@@ -229,6 +241,40 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
     int32_t rq = 0;
 #define NAT(q_) (o.nat0 + rq)                                              // (of record q only: rq is its)
     const double rd = tb->A - (double)tb->S * T;                       // (read r at about rd + r T)
+    if (dmaw_stc() && h->level >= 3 && (h->mode == 37 || h->mode == 41 || h->mode == 43)) {
+        // ---- the stamps whose read is among these records (above dmaw_st_t): the count against them (the zero-copy
+        // images' 16-bit reads, 24 cycles apart in a group)
+        int keep = 0; St.got = 0;
+        for (int j = 0; j < St.ns; j++) {
+            const int32_t q = (int32_t)(St.R[j] - (uint32_t)o.src0);
+            const int a = q + St.ga[j], b = q + St.gb[j];
+            if (b >= o.n) { St.R[keep] = St.R[j]; St.mc[keep] = St.mc[j]; St.ga[keep] = St.ga[j]; St.gb[keep] = St.gb[j]; keep++; continue; }   // (not yet: a later push)
+            if (a < 1 || !W.have || !o.conf[0] || o.nat0 <= W.nat_last || o.nat0 - W.nat_last > 4096 || memchr(o.conf + 1, 0, (size_t)b)) { St.have = 0; St.pend = 0; continue; }
+            // (the stamped read's native time from its group's reads, 24 cycles apart: their whole native samples
+            // spread over the native period, so their mean is good to a cycle or two where one read's is to +-9)
+            int64_t na = o.nat0 + a + dmaw_bsum(o.gap + 1, a); double sx = 0;
+            for (int i = a; i <= b; i++) { if (i > a) na += 1 + o.gap[i]; sx += (double)(na - W.nat0) * W.Tn - 24.0 * (double)(i - q); }
+            const double r = (double)St.mc[j] - (W.t0 + sx / (double)(b - a + 1));
+            if (!St.have) { St.have = 1; St.ref = r; St.pend = 0; continue; }
+            const double dv = r - St.ref, lim = 0.6 * W.Tn;
+            if (fabs(dv) < lim) { St.pend = 0; St.got = 1; St.dl = dv; }
+            else if (St.pend && fabs(dv - St.d1) < lim) {
+                const int64_t c = (int64_t)llrint(0.5 * (dv + St.d1) / W.Tn);
+                W.t0 += (double)c * W.Tn; St.fix++; St.nat_fix += (uint64_t)(c < 0 ? -c : c); St.pend = 0; St.got = 1; St.dl = dv - (double)c * W.Tn;
+                if (edbg) fprintf(stderr, "dmaw stamps: frame %d count off by %+.1f / %+.1f cycles: %+lld native samples\n", ecnt, St.d1, dv, (long long)c);
+            } else { St.pend = 1; St.d1 = dv; }
+        }
+        St.ns = keep;
+        if (St.ns == 4) { memmove(St.R, St.R + 1, 3 * sizeof St.R[0]); memmove(St.mc, St.mc + 1, 3 * sizeof St.mc[0]); memmove(St.ga, St.ga + 1, 3); memmove(St.gb, St.gb + 1, 3); St.ns = 3; }
+        {   // (this frame's: mcycle when `items` were written, i.e. read items - 1, as a rule 141 reads into the next block;
+            // its group there: reads 0 .. 31 of a block, then 30 at a time between the long spacings)
+            const uint32_t p_ = h->items - h->first - h->k - 1;
+            if (p_ < 4000) {
+                const int g0_ = p_ < 32 ? 0 : 32 + 30 * (int)((p_ - 32) / 30), g1_ = p_ < 32 ? 31 : g0_ + 29;
+                St.R[St.ns] = h->items - 1; St.mc[St.ns] = tb->mc_p; St.ga[St.ns] = (int8_t)(g0_ - (int)p_); St.gb[St.ns] = (int8_t)(g1_ - (int)p_); St.ns++;
+            }
+        }
+    }
     int n = n0, qs = -1, es = 0; float tbs = 0, Tfs = 0; int32_t rs = 0;
     // (runs of records without a restart: their times as float steps from the run's first, which is exact in double.
     // A run after the first starts at a conf 0, i.e. with a restart: only the last run is left in buf, from npre on)
@@ -236,7 +282,7 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
         if (!W.have || o.conf[q] == 0 || NAT(q) <= W.nat_last || NAT(q) - W.nat_last > 4096) {
             // (a fresh start, after lost frames or a restart: the mapping from the reads' own time; the grid fills between)
             if (edbg) fprintf(stderr, "dmaw restart: have %d conf %d nat %lld last %lld q %d\n", W.have, o.conf[q], (long long)NAT(q), (long long)W.nat_last, q);
-            W.nat0 = NAT(q); W.t0 = rd + (double)(o.src0 + q) * T; W.Tn = V3_NATIVE_CYC; W.have = 1; W.e = 0;
+            W.nat0 = NAT(q); W.t0 = rd + (double)(o.src0 + q) * T; W.Tn = V3_NATIVE_CYC; W.have = 1; W.e = 0; St.have = 0; St.pend = 0;
             n = 0; pl->npre = 0;
         }
         // (the run: up to the next conf 0, the only place a step can be over 256 or the count restart)
@@ -277,11 +323,14 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
             e /= c; W.e = e;
             // (re-base at the last record, so that a new period applies from here on and nothing before moves)
             W.t0 += (double)(W.nat_last - W.nat0) * W.Tn; W.nat0 = W.nat_last;
-            if (fabs(e) > 100000.0) { W.t0 += e; W.Tn = V3_NATIVE_CYC; e = 0; }
+            if (fabs(e) > 100000.0) { W.t0 += e; W.Tn = V3_NATIVE_CYC; e = 0; St.have = 0; St.pend = 0; }
             else {
                 static double g1 = -1; if (g1 < 0) g1 = getenv("ARDSP_DMAW_TG") ? 1.0 / atof(getenv("ARDSP_DMAW_TG")) : 1.0 / 16384;
                 const double span = (double)(o.n - 1 + dmaw_bsum(o.gap + 1, o.n - 1)) + 1.0;   // (the last record's less the first's, + 1)
-                W.t0 += g1 * e; W.Tn += 0.25 * g1 * g1 * e / span;
+                // (steered by the exact stamp where there is one: the frame stamps' read-time model smooths the sweep
+                // steps' longer frames into its period and runs from a right count by ~4 cycles a frame between them)
+                const double es = St.got ? St.dl : e;
+                W.t0 += g1 * es; W.Tn += 0.25 * g1 * g1 * es / span;
                 if (W.Tn < 0.999 * V3_NATIVE_CYC) W.Tn = 0.999 * V3_NATIVE_CYC;
                 if (W.Tn > 1.001 * V3_NATIVE_CYC) W.Tn = 1.001 * V3_NATIVE_CYC;
             }
@@ -520,30 +569,42 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
     // (u 21846) >> 17 + 5461). (Half the angle's resolution, so that a click repair has a whole window of room either
     // side: with 22.4 / 65536 the k = 1 window filled int16, and the repairs held at its ends cost 2 % more luma noise
     // at 4 - 6 dB C/N.)
+    // k = 1's window is O1 units higher, [w4top1 - 22.4, w4top1) (centred on the signal): with wtop as its top too, the
+    // sync edge's overshoot (up to 2 - 3 MHz over wtop, the wide filter passes it) wrapped 22.4 MHz down on a step in
+    // eight or so and the tracker read that line's edge 4 - 5 grid samples late (live, 2026-12-04: the picture jumped
+    // sideways). k = 2 values under w4z2 (cz) may be that overshoot 11.2 MHz down: the click pass below puts them on
+    // the alias nearest their neighbours, as it does the threes.
     int16_t *restrict f = sc->f; uint8_t *restrict stv = sc->stv; const uint8_t *restrict v = sc0->v;
     const float wtop = pl->wtop, cw = wtop - 11.2f, U = 22.4f / 32768.0f;
     stv[0] = 0; int n3 = 0;
     {
         int32_t Wk[4] = {0, 0, 0, 0};
         for (int k = 1; k < 4; k++) { const float P = 22.4f / (float)k; Wk[k] = (int32_t)lrintf((wtop / P - 1.0f) * 65536.0f); }
-        const int32_t W1 = Wk[1], W2 = Wk[2], W3 = Wk[3];
+        float d1 = (pl->w4top1 - wtop) / U; d1 = d1 < 0.0f ? 0.0f : d1 > 16000.0f ? 16000.0f : d1;
+        const int32_t O1 = (int32_t)lrintf(d1), W1 = Wk[1] + 2 * O1, W2 = Wk[2], W3 = Wk[3];
+        float z2 = (pl->w4z2 - cw) / U; z2 = z2 < -1.0f ? -1.0f : z2 > 16384.0f ? 16384.0f : z2;
+        const int32_t Z2 = (int32_t)lrintf(z2);
+        uint8_t *restrict cz = sc->cz;
         for (int i = 1; i < n; i++) {                                  // (selects, no table: vectorised)
             const int32_t k = kk[i]; const uint32_t u = (uint16_t)(an[i] - (k == 1 ? W1 : k == 2 ? W2 : W3));
-            f[i] = (int16_t)(k == 1 ? ((int32_t)u - 32768) >> 1 : k == 2 ? (int32_t)(u >> 2) : (int32_t)((u * 21846u) >> 17) + 5461);
-            stv[i] = (uint8_t)(v[i] & v[i - 1] & ((uint32_t)(k - 1) < 3u));
+            const int32_t fv = k == 1 ? (((int32_t)u - 32768) >> 1) + O1 : k == 2 ? (int32_t)(u >> 2) : (int32_t)((u * 21846u) >> 17) + 5461;
+            f[i] = (int16_t)fv;
+            const uint8_t sv = (uint8_t)(v[i] & v[i - 1] & ((uint32_t)(k - 1) < 3u));
+            stv[i] = sv; cz[i] = (uint8_t)(sv & ((k == 3) | ((k == 2) & (fv < Z2))));
         }
-        // (the valid steps of three, for the click pass: eight at a time, a word looked into only where a byte may be one)
+        // (the steps for the click pass, threes and the two-candidate twos: eight at a time, a word looked into only
+        // where a byte is one)
         int i = 1;
         for (; i + 8 <= n; i += 8) {
-            uint64_t a_, b_; memcpy(&a_, kk + i, 8); memcpy(&b_, stv + i, 8);
-            const uint64_t x_ = a_ ^ 0x0303030303030303ull, z_ = (x_ - 0x0101010101010101ull) & ~x_ & (b_ << 7) & 0x8080808080808080ull;
-            if (z_) for (int l = 0; l < 8; l++) { sc->k3[n3] = (int16_t)(i + l); n3 += stv[i + l] & (kk[i + l] == 3); }
+            uint64_t a_; memcpy(&a_, cz + i, 8);
+            if (a_) for (int l = 0; l < 8; l++) { sc->k3[n3] = (int16_t)(i + l); n3 += cz[i + l]; }
         }
-        for (; i < n; i++) { sc->k3[n3] = (int16_t)i; n3 += stv[i] & (kk[i] == 3); }
+        for (; i < n; i++) { sc->k3[n3] = (int16_t)i; n3 += cz[i]; }
     }
     DPROF(3, "w4 freq");
-    // ---- click repair (v3's median rule, ARDSP_CR=3) at low C/N; the k = 3 steps always. In the units above (the alias
-    // P = 32768 / k units); a value moved out of int16 (never, in practice) is held at its end.
+    // ---- click repair (v3's median rule, ARDSP_CR=3) at low C/N; the k = 3 steps and the k = 2 steps under w4z2 (cz)
+    // always, onto the alias nearest the neighbours. In the units above (the alias P = 32768 / k units); a value moved
+    // out of int16 (never, in practice) is held at its end.
     {
         const int all = pl->lowcn && pl->cr >= 3; const float big = v3_cr_big, near = v3_cr_near;
         for (int qi = 0; qi < (all ? n - 1 : n3); qi++) {           // (all steps at low C/N, else the list of threes)
@@ -554,10 +615,10 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             if (nv < 2) { if (kk[q] == 3) stv[q] = 0; continue; }
             for (int a_ = 1; a_ < nv; a_++) { const float t = vb[a_]; int b_ = a_ - 1; while (b_ >= 0 && vb[b_] > t) { vb[b_ + 1] = vb[b_]; b_--; } vb[b_ + 1] = t; }
             const float pr = nv & 1 ? vb[nv >> 1] : 0.5f * (vb[(nv >> 1) - 1] + vb[nv >> 1]);
-            const float P = 32768.0f / (float)kk[q], x = (float)f[q], dv_ = x - pr;
-            if (kk[q] != 3 && fabsf(dv_) <= big * P) continue;
+            const float P = 32768.0f / (float)kk[q], x = (float)f[q], dv_ = x - pr; const int fz = sc->cz[q];
+            if (!fz && fabsf(dv_) <= big * P) continue;
             const float alt = x - P * floorf(dv_ / P + 0.5f);
-            if (kk[q] == 3 || fabsf(alt - pr) < near * P) { const int32_t a_ = (int32_t)lrintf(alt); f[q] = (int16_t)(a_ < -32768 ? -32768 : a_ > 32767 ? 32767 : a_); }
+            if (fz || fabsf(alt - pr) < near * P) { const int32_t a_ = (int32_t)lrintf(alt); f[q] = (int16_t)(a_ < -32768 ? -32768 : a_ > 32767 ? 32767 : a_); }
         }
     }
     DPROF(4, "w4 click");
