@@ -848,6 +848,7 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
                              uint16_t *buf, float *tt, int n0, int cap, ardsp_dplan_t *pl);
 typedef struct dmaw_fir dmaw_fir_t;
 static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal);
+static int dmaw_weak(const ardsp_t *d);
 static int dma_tb_slow(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMATB") || atoi(getenv("ARDSP_DMATB")) != 0; return v; }
 int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dplan_t *pl,
                    uint16_t *buf, float *tt, int cap) {
@@ -1086,7 +1087,7 @@ int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const u
         const float a5 = l5x ? v3_l5low[0] : v3_l5a, b5 = l5x ? v3_l5low[1] : v3_l5b, c5 = l5x ? v3_l5low[2] : v3_l5c;
         if (key[l5x][0] != a5 || key[l5x][1] != b5 || key[l5x][2] != c5) { dma_design(a5, b5, c5, tab[l5x]); key[l5x][0] = a5; key[l5x][1] = b5; key[l5x][2] = c5; }
         memcpy(pl->fir, tab[l5x], sizeof pl->fir);
-        if (pl->w4) pl->w4fir = dmaw_fir(a5, b5, c5, d->pal);
+        if (pl->w4) pl->w4fir = dmaw_fir(a5, b5, c5, d->pal && !l5x && !dmaw_weak(d));   // (PAL weak: NTSC's band, as the CPU path's)
     }
     { float t = d->recgate * d->amp; pl->a2rec = t * t; }
     pl->chroma = d->colour;

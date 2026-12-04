@@ -42,7 +42,7 @@ static int dmaw_curv(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMA
 // ---- the luma filter: polyphase taps h[p][j], j = 0 .. 2L-1 for native samples i0 - L + 1 + j, the grid point at
 // i0 + p / NP. The prototype is the target response T(f) (v3's five-tap filter a5, b5, c5 at 8.696 MS/s, its null on the
 // subcarrier, to 0.95 of the null's mirror; then down to 0 by a raised cosine over 0.9 MHz; PAL: the same frequency axis
-// x 4.434 / 3.580), as a continuous impulse response (the inverse transform on 2048 points to 11.2 MHz), a Hann window of
+// x 4.434 / 3.580, except on a weak signal (v3's low-C/N taps: pal = 0 here)), as a continuous impulse response (the inverse transform on 2048 points to 11.2 MHz), a Hann window of
 // +-L native samples, each phase scaled to 1 at DC. The per-native-sample value is the mean frequency over its 44.6 ns,
 // so T is divided by that box's response.
 struct dmaw_fir { float a5, b5, c5; int pal; float h[DMAW_NP][2 * DMAW_L]; };
@@ -70,6 +70,15 @@ static void dmaw_design(dmaw_fir_t *F) {
         }
         for (int j = 0; j < 2 * DMAW_L; j++) F->h[p][j] = (float)(hh[j] / s);
     }
+}
+// (PAL's wide band (to 6.1 MHz) costs luma noise on a weak signal: FM noise grows with f^2; 0.5 dB of PSNR against the
+// CPU path at 8 - 15 dB C/N. Below ARDSP_DMAW_PALCN (18 dB, estimated: the ripple) PAL takes NTSC's band, back from
+// 2 dB more.)
+static int dmaw_weak(const ardsp_t *d) {
+    static double on = -1; static int w; if (on < 0) on = getenv("ARDSP_DMAW_PALCN") ? atof(getenv("ARDSP_DMAW_PALCN")) : 18;
+    const double cn = d->ripple > 0.002f ? -20.0 * log10((double)d->ripple) - 3.0 : 0;
+    if (!w && cn > 0 && cn < on) w = 1; else if (w && cn > on + 2) w = 0;
+    return w;
 }
 static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal) {
     static dmaw_fir_t tab[4]; static int nt;
@@ -146,7 +155,8 @@ static int dmaw_records(const ardsp_dmahdr_t *h, const uint16_t *s, int64_t s0, 
     if (src) return dmaw_oracle(h, s, s0, o);
     if (!t4) t4 = dtl4_new();
     if (!t4) return -1;
-    const dtl_in_t in = {h->first, h->k, s, h->level, h->chain, h->flags, h->st_idx, h->st_e90};
+    const dtl_in_t in = {.first = h->first, .k = h->k, .s = s, .level = h->level, .chain = h->chain, .flags = h->flags, .st_idx = h->st_idx,
+                         .st_e90 = h->st_e90, .mode = h->mode, .guard = 0xffff};   // (guard: level 3's u16 at byte 66; not in the header struct yet)
     return dtl4_push(t4, &in, o);
 }
 static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, int64_t s0, int64_t t0, double T,
@@ -301,10 +311,12 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
         // FM noise grows with f^2, and up to 11.2 MHz it filled the coherence gate's energy, which then closed on the
         // burst first under noise (colour 1.2 - 1.3 x too strong at 8 - 12 dB after the burst's gain control).
         // Compensated: the native box's sinc and the [1 2 1]'s cos^2 at the subcarrier.)
-        const float gcomp = (float)(1.0 / (sin(M_PI * kf) / (M_PI * kf)) / (cos(M_PI * kf) * cos(M_PI * kf)));
+        static int cf = -1; if (cf < 0) cf = getenv("ARDSP_DMAW_CF") ? atoi(getenv("ARDSP_DMAW_CF")) : 1;   // (1: [1 2 1] / 4; 2: [1 4 6 4 1] / 16)
+        const double c2 = cos(M_PI * kf) * cos(M_PI * kf);
+        const float gcomp = (float)(1.0 / (sin(M_PI * kf) / (M_PI * kf)) / (cf == 2 ? c2 * c2 : c2));
         float *restrict hr = sc->hr; uint8_t *restrict cv = sc->cv;
         for (int j = 0; j < NU; j++) { const int c = hv[j] & gv[j] & 1; cv[j] = (uint8_t)c; hr[j] = c ? g[j] - vtn[j] : 0; }
-        cv[NU] = 0; hr[NU] = 0;
+        cv[NU] = 0; hr[NU] = 0; cv[NU + 1] = 0; hr[NU + 1] = 0;
         float *restrict Sr = sc->Sr, *restrict Si = sc->Si, *restrict Se = sc->Se, *restrict Sw = sc->Sw;
         float ar = 0, ai = 0, ae = 0, aw = 0;
         Sr[0] = Si[0] = Se[0] = Sw[0] = 0;
@@ -313,8 +325,10 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             const double w0 = 2 * M_PI * (ph0 + kf * b), ws = 2 * M_PI * kf;
             float zr = (float)cos(w0), zi = (float)sin(w0); const float rr = (float)cos(ws), ri = (float)sin(ws);
             for (int j = b; j < e; j++) {
-                const int c3 = j > 0 && cv[j - 1] & cv[j] & cv[j + 1];
-                const float ok = (float)c3, hp = c3 ? (0.25f * (hr[j - 1] + hr[j + 1]) + 0.5f * hr[j]) * gcomp : 0.0f;
+                int c3; float y_;
+                if (cf == 2) { c3 = j > 1 && cv[j - 2] & cv[j - 1] & cv[j] & cv[j + 1] & cv[j + 2]; y_ = c3 ? 0.0625f * (hr[j - 2] + hr[j + 2]) + 0.25f * (hr[j - 1] + hr[j + 1]) + 0.375f * hr[j] : 0.0f; }
+                else { c3 = j > 0 && cv[j - 1] & cv[j] & cv[j + 1]; y_ = c3 ? 0.25f * (hr[j - 1] + hr[j + 1]) + 0.5f * hr[j] : 0.0f; }
+                const float ok = (float)c3, hp = y_ * gcomp;
                 ar += hp * zr; ai -= hp * zi; ae += hp * hp; aw += ok;
                 Sr[j + 1] = ar; Si[j + 1] = ai; Se[j + 1] = ae; Sw[j + 1] = aw;
                 const float t_ = zr * rr - zi * ri; zi = zr * ri + zi * rr; zr = t_;
