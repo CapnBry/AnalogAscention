@@ -54,8 +54,8 @@ static inline int sz_pr(int z) { return z == 4 ? 13 * QC / 2 : SZ_PR[z]; }
 
 struct dtl4 {
     int8_t dcb[HB + EVN + PADB], dc3b[HB + EVN + PADB];   // dc, dc3 of reads b0 .. (the HB reads before the frame, the frame)
-    uint16_t xt[HB];                               // the reads xg0 - HB .. xg0 - 1
-    const uint16_t *xf;                            // the reads from xg0 on (the frame being pushed; NULL: none)
+    uint16_t xt[HB]; int16_t at[HB];               // the reads xg0 - HB .. xg0 - 1, their rotations
+    const uint16_t *xf; const int16_t *af;         // the same from xg0 on (the frame being pushed; NULL: none)
     int64_t b0, xg0;
     hyp_t *h, *h2; int nh;
     node_t *pool; int32_t pn;                      // next node (monotonic counter; index & (NPOOL-1))
@@ -304,7 +304,7 @@ static void evidence(dtl4_ev_t *e, const uint16_t *s, int n, dtl4_evf_t *f) {
     }
     const double sa = (double)sa_ / n;
     if (!e->warm) e->amp = sa; else e->amp += 0.25 * (sa - e->amp);
-    memcpy(f->x, s, 2 * (size_t)n);
+    memcpy(f->x, s, 2 * (size_t)n); memcpy(f->ang, an + 3, 2 * (size_t)n);
     // the noise for the next frame: 1.4826 x the median of the distance to the nearer of k = 1, 2 (every 4th read)
     const uint32_t nhh = (uint32_t)((n + 3) / 4);
     uint32_t acc = 0; int bb = 0; for (; bb < 63; bb++) { acc += hist[bb]; if (acc * 2 >= nhh) break; }
@@ -519,7 +519,7 @@ static void evidence2(dtl4_ev_t *e, const uint16_t *s, int n, dtl4_evf_t *f, int
     }
     const double sa = (double)q.asum / n;
     if (!e->warm) e->amp = sa; else e->amp += 0.25 * (sa - e->amp);
-    memcpy(f->x, s, 2 * (size_t)n);
+    memcpy(f->x, s, 2 * (size_t)n); memcpy(f->ang, an + 3, 2 * (size_t)n);
     // the noise for the next frame: 1.4826 x the median of the distance to the nearer of k = 1, 2 (every 4th read)
     const uint32_t nhh = (uint32_t)((n + 3) / 4);
     uint32_t acc = 0; int bb = 0; for (; bb < 63; bb++) { acc += hist[bb]; if (acc * 2 >= nhh) break; }
@@ -547,13 +547,16 @@ void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // the reads j .. j+cnt-1 into dst
-static void xcopy(const dtl4_t *t, uint16_t *dst, int64_t j, int cnt) {
-    if (j < t->xg0) { const int c1 = (int)(t->xg0 - j) < cnt ? (int)(t->xg0 - j) : cnt; memcpy(dst, t->xt + (j - (t->xg0 - HB)), 2 * (size_t)c1); dst += c1; j += c1; cnt -= c1; }
-    if (cnt > 0) memcpy(dst, t->xf + (j - t->xg0), 2 * (size_t)cnt);
+static void xcopy(const dtl4_t *t, uint16_t *dst, int16_t *dang, int64_t j, int cnt) {
+    if (j < t->xg0) {
+        const int c1 = (int)(t->xg0 - j) < cnt ? (int)(t->xg0 - j) : cnt; const int64_t i = j - (t->xg0 - HB);
+        memcpy(dst, t->xt + i, 2 * (size_t)c1); memcpy(dang, t->at + i, 2 * (size_t)c1); dst += c1; dang += c1; j += c1; cnt -= c1;
+    }
+    if (cnt > 0) { memcpy(dst, t->xf + (j - t->xg0), 2 * (size_t)cnt); memcpy(dang, t->af + (j - t->xg0), 2 * (size_t)cnt); }
 }
 // the reads up to jend (not included) out, along the best hypothesis' past
-static int emit(dtl4_t *t, int64_t jend, dtl_out_t *o) {
-    const int64_t gend = t->g0; const int nh = t->nh; o->n = 0;
+static int emit(dtl4_t *t, int64_t jend, dtl4_out_t *o) {
+    const int64_t gend = t->g0; const int nh = t->nh; o->n = 0; o->nat0 = o->src0 = 0;
     if (!nh) return 0;
     // ---- the best hypothesis and its past: this frame's groups
     int bi = 0; int32_t bc = INT32_MAX;
@@ -592,22 +595,22 @@ static int emit(dtl4_t *t, int64_t jend, dtl_out_t *o) {
             if (ja == nd->j0 && nd->L == GFIRST) conf = nd->ev ? 200 : 0;
             if (have && nat <= prev) { natj = nat = prev + 1; if (conf > 64) conf = 64; t->st.back++; }
             const int64_t gp = have ? nat - prev - 1 : 0;
-            xcopy(t, o->x + m, ja, 1); o->nat[m] = nat; o->gap[m] = (uint8_t)(gp > 255 ? 255 : gp); o->conf[m] = (uint8_t)conf; o->src[m] = t->src0 + ja; m++;
+            if (gp > 255) conf = 0;                      // (a step the record cannot hold: only at a cold start)
+            if (!m) { o->nat0 = nat; o->src0 = t->src0 + ja; }
+            xcopy(t, o->x + m, o->ang + m, ja, 1); o->gap[m] = (uint8_t)(gp > 255 ? 255 : gp); o->conf[m] = (uint8_t)conf; m++;
             have = 1;
         }
         const int c = (int)(jn - ja - 1);
         if (c > 0) {
-            xcopy(t, o->x + m, ja + 1, c); memset(o->conf + m, 255, (size_t)c);
-            { int64_t *restrict os = o->src + m; const int64_t s1 = t->src0 + ja + 1; for (int i = 0; i < c; i++) os[i] = s1 + i; }
+            xcopy(t, o->x + m, o->ang + m, ja + 1, c); memset(o->conf + m, 255, (size_t)c);
             if (k0 + c <= 32) {                          // (always but where history was lost)
-                const uint8_t *restrict E = t->E[nd->ph] + k0; const int64_t base = natj - E[0];
-                int64_t *restrict on = o->nat + m; for (int i = 0; i < c; i++) on[i] = base + E[i + 1];
+                const uint8_t *E = t->E[nd->ph] + k0;
                 memcpy(o->gap + m, t->G[nd->ph] + k0 + 1, (size_t)c);
-                natj = base + E[c];
+                natj += E[c] - E[0];
             } else {
                 for (int i = 0; i < c; i++) {
                     const int two = phj >= T - 43; phj += two ? 43 - T : 43; natj += 1 + two;
-                    o->nat[m + i] = natj; o->gap[m + i] = (uint8_t)two;
+                    o->gap[m + i] = (uint8_t)two;
                 }
             }
             m += c;
@@ -619,13 +622,13 @@ static int emit(dtl4_t *t, int64_t jend, dtl_out_t *o) {
     return m;
 }
 
-int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl_out_t *o) {
+int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl4_out_t *o) {
     const double c0 = t->timing ? cpu_ns() : 0;
     dtl4_evidence(t->ev, in, t->evf);
     if (t->timing) t->st.ns_ev += cpu_ns() - c0;
     return dtl4_push_ev(t, t->evf, o);
 }
-int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *in, dtl_out_t *o) {
+int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *in, dtl4_out_t *o) {
     o->n = 0;
     const int n = (int)in->k;
     if (n < 64 || n > EVN || (in->flags & 4)) return 0;
@@ -642,7 +645,7 @@ int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *in, dtl_out_t *o) {
         const int64_t nb0 = t->g0 - HB; const int sh = (int)(nb0 - t->b0);
         memmove(t->dcb, t->dcb + sh, HB); memmove(t->dc3b, t->dc3b + sh, HB);
         memcpy(t->dcb + HB, in->dc, (size_t)n); memcpy(t->dc3b + HB, in->dc3, (size_t)n);
-        t->b0 = nb0; t->xf = in->x;
+        t->b0 = nb0; t->xf = in->x; t->af = in->ang;
         t->sig = in->sig;
     }
     const int64_t g0 = t->g0, gend = g0 + n; hyp_t *H = t->h2; int nh = 0, nv = 0;
@@ -784,9 +787,10 @@ int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *in, dtl_out_t *o) {
     const double c2 = t->timing ? cpu_ns() : 0;
     const int m = emit(t, gend - LAG, o);
     {   // the last HB reads for the next frame's output
-        if (n >= HB) memcpy(t->xt, in->x + n - HB, 2 * HB);
-        else { memmove(t->xt, t->xt + n, 2 * (size_t)(HB - n)); memcpy(t->xt + HB - n, in->x, 2 * (size_t)n); }
-        t->xg0 = gend; t->xf = NULL;
+        if (n >= HB) { memcpy(t->xt, in->x + n - HB, 2 * HB); memcpy(t->at, in->ang + n - HB, 2 * HB); }
+        else { memmove(t->xt, t->xt + n, 2 * (size_t)(HB - n)); memcpy(t->xt + HB - n, in->x, 2 * (size_t)n);
+               memmove(t->at, t->at + n, 2 * (size_t)(HB - n)); memcpy(t->at + HB - n, in->ang, 2 * (size_t)n); }
+        t->xg0 = gend; t->xf = NULL; t->af = NULL;
     }
     if (t->timing) { const double c3 = cpu_ns(); t->st.ns_beam += c2 - c1; t->st.ns_out += c3 - c2; }
     t->st.hyps += (uint64_t)nh;
@@ -797,4 +801,4 @@ int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *in, dtl_out_t *o) {
     return m;
 }
 
-int dtl4_flush(dtl4_t *t, dtl_out_t *o) { return emit(t, t->g0, o); }
+int dtl4_flush(dtl4_t *t, dtl4_out_t *o) { return emit(t, t->g0, o); }

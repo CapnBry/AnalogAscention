@@ -7,7 +7,27 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <math.h>
 #include "dma_tl4.h"
+// one call's records: OUT.k gets the native samples from the read before; the records are checked against their
+// contract (reads consecutive across calls but at a cold start; gap[0] = nat0 - the last native index - 1)
+static double angd; static long angn;               // ang against atan2 of the reads themselves (no DC): a check of its alignment
+static void put(const dtl4_out_t *o, FILE *out, long long *lastnat, long long *nextsrc, int *have, long *badsrc, long *badgap) {
+    long long nat = o->nat0;
+    for (int i = 1; i < o->n; i++) {
+        const double xr = (signed char)(o->x[i] & 255), xi = (signed char)(o->x[i] >> 8), pr = (signed char)(o->x[i - 1] & 255), pi = (signed char)(o->x[i - 1] >> 8);
+        const double a = atan2(xi * pr - xr * pi, xr * pr + xi * pi) * 32768.0 / M_PI; double d = fabs(a - o->ang[i]); if (d > 32768) d = 65536 - d;
+        angd += d; angn++;
+    }
+    if (o->n && *have && o->conf[0] && (o->src0 != *nextsrc || o->gap[0] != nat - *lastnat - 1)) { if (o->src0 != *nextsrc) (*badsrc)++; else (*badgap)++; }
+    for (int i = 0; i < o->n; i++) {
+        if (i) nat += 1 + o->gap[i];
+        const long long d = *have ? nat - *lastnat : 0; const unsigned char c = (unsigned char)(d > 255 ? 255 : d);
+        if (out) fwrite(&c, 1, 1, out);
+        *lastnat = nat; *have = 1;
+    }
+    if (o->n) *nextsrc = o->src0 + o->n;
+}
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "tl4test REC.bin [OUT.k] [skip] [frames]\n"); return 2; }
     FILE *f = fopen(argv[1], "rb"); if (!f) { perror(argv[1]); return 1; }
@@ -15,8 +35,8 @@ int main(int argc, char **argv) {
     unsigned char *buf = malloc((size_t)len); if (fread(buf, 1, (size_t)len, f) != (size_t)len) return 1; fclose(f);
     FILE *out = argc > 2 && argv[2][0] != '-' ? fopen(argv[2], "wb") : NULL;
     long skip = argc > 3 ? atol(argv[3]) : 0, maxf = argc > 4 ? atol(argv[4]) : 0, nf = 0;
-    dtl4_t *t = dtl4_new(); dtl4_timing(t, 1); static dtl_out_t o; static unsigned short al[4100];
-    struct timespec t0, t1; double sec = 0; long reads = 0; long long lastnat = 0; int have = 0;
+    dtl4_t *t = dtl4_new(); dtl4_timing(t, 1); static dtl4_out_t o; static unsigned short al[4100];
+    struct timespec t0, t1; double sec = 0; long reads = 0; long long lastnat = 0, nextsrc = 0; int have = 0; long badsrc = 0, badgap = 0;
     for (long p = 0; p + 16 <= len; ) {
         unsigned ln; memcpy(&ln, buf + p + 4, 4); const unsigned char *a = buf + p + 16; const int isrec = !memcmp(buf + p, "AADR", 4); p += 16 + ln;
         if (!isrec || p > len || memcmp(a, "AAD1", 4)) continue;
@@ -29,10 +49,10 @@ int main(int argc, char **argv) {
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
         const int n = dtl4_push(t, &in, &o);
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1); sec += (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9; reads += n;
-        if (out) for (int i = 0; i < n; i++) { const long long d = have ? o.nat[i] - lastnat : 0; const unsigned char c = (unsigned char)(d > 255 ? 255 : d); fwrite(&c, 1, 1, out); lastnat = o.nat[i]; have = 1; }
+        put(&o, out, &lastnat, &nextsrc, &have, &badsrc, &badgap);
         if (maxf && ++nf >= maxf) break;
     }
-    { const int n = dtl4_flush(t, &o); if (out) for (int i = 0; i < n; i++) { const long long d = have ? o.nat[i] - lastnat : 0; const unsigned char c = (unsigned char)(d > 255 ? 255 : d); fwrite(&c, 1, 1, out); lastnat = o.nat[i]; have = 1; } }
+    dtl4_flush(t, &o); put(&o, out, &lastnat, &nextsrc, &have, &badsrc, &badgap);
     if (out) fclose(out);
     dtl4_stats_t s; dtl4_get_stats(t, &s);
     printf("frames %llu reads %llu resets %llu; long spacings %llu: 34: %llu 38: %llu 42: %llu 50: %llu 48: %llu, after 28 reads %llu\n",
@@ -41,6 +61,8 @@ int main(int argc, char **argv) {
     printf("block changes: 96: %llu, 104-114: %llu, other: %llu; forced indices %llu; sigma %.4f turns\n", (unsigned long long)s.gap96, (unsigned long long)s.gap104,
            (unsigned long long)s.gap_other, (unsigned long long)s.back, s.sigma);
     printf("gaps:"); for (int i = 0; i < 40; i++) if (s.gaph[i]) printf(" %d: %llu", 92 + 2 * i, (unsigned long long)s.gaph[i]); printf("; lattice shifts %llu\n", (unsigned long long)s.shifts);
+    printf("ang against atan2 of the reads (no DC): mean |difference| %.1f / 65536 turn\n", angd / (double)(angn ? angn : 1));
+    if (badsrc || badgap) printf("RECORD ERRORS: reads not consecutive %ld, gap[0] wrong %ld\n", badsrc, badgap);
     printf("speed (CPU time): %.2f ns a read (%.1f M reads/s)\n", sec * 1e9 / (double)(reads ? reads : 1), (double)reads / sec / 1e6);
     printf("per read: evidence %.1f ns, search %.1f ns, output %.1f ns; hypotheses at a frame end %.1f, long spacings without a search %.0f %%\n", s.ns_ev / (double)s.reads, s.ns_beam / (double)s.reads, s.ns_out / (double)s.reads, (double)s.hyps / (double)s.frames, 100.0 * (double)s.coast / (double)(s.groups ? s.groups : 1));
     { const double ns = (double)(s.coast + s.search[0] + s.search[1] + s.search[2] + s.search[3]); printf("long spacings: without a search %.1f %%, searched: several hypotheses %.1f %%, noise / start %.1f %%, usual spacing did not fit %.1f %%, 28 group possible %.1f %%\n",

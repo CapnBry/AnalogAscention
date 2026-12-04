@@ -11,9 +11,12 @@
 // layer tracks that phase with a beam search: the data's evidence is the rotation from read to read, which is k
 // times the local rotation per native sample.
 //
-// Out: the same records as the narrow layer (dma_tl.h), one per read (every read is a new native sample), 64 reads
-// behind the stream. conf: 0 only at a cold start (first frame, lost frames, a restart), 200 on the first read after a
-// block change, 64 where an index had to be forced forward, else 255.
+// Out (dtl4_out_t): one record per read (every read is a new native sample), in stream order, 64 reads behind the
+// stream. The records of one call are consecutive reads: read (absolute item index) of record i = src0 + i. Native
+// index of record 0 = nat0, of record i = that of record i-1 + 1 + gap[i]; gap[0]: native samples missing before
+// record 0 (from the call before; over 255 only with conf 0). ang: the rotation of the read against the one before,
+// angle(x_j conj x_j-1) less the DC, 1/65536 turn. conf: 0 only at a cold start (first frame, lost frames, a
+// restart), 200 on the first read after a block change, 64 where an index had to be forced forward, else 255.
 #ifndef DMA_TL4_H
 #define DMA_TL4_H
 #include <stdint.h>
@@ -40,24 +43,34 @@ typedef struct {
                                        // did not fit, a group of 28 was possible (coast + these = groups seen by the search)
 } dtl4_stats_t;
 
+typedef struct {
+    int n;                             // records
+    int64_t nat0, src0;                // native index and read of record 0
+    uint16_t x[DTL_MAXOUT];            // the reads (I low byte, Q high byte)
+    int16_t ang[DTL_MAXOUT];           // rotation against the read before (1/65536 turn)
+    uint8_t gap[DTL_MAXOUT];           // native samples missing before the record
+    uint8_t conf[DTL_MAXOUT];          // 255 sure .. 0 guessed
+} dtl4_out_t;
+
 typedef struct dtl4 dtl4_t;
 dtl4_t *dtl4_new(void);
 void dtl4_free(dtl4_t *t);
 void dtl4_reset(dtl4_t *t);                                  // forget everything (a retune, a restart)
-int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl_out_t *o);  // one frame in; records out up to 64 reads before its end
+int dtl4_push(dtl4_t *t, const dtl_in_t *in, dtl4_out_t *o);  // one frame in; records out up to 64 reads before its end
 // The same in two stages, for two threads: the evidence of a frame (its own state: frames in order), then the search.
 typedef struct dtl4_ev dtl4_ev_t;
 typedef struct {
     uint32_t first, k; int flags, level, chain, mode, guard; // as the frame's (k = 0: nothing to push)
     double sig;                                             // the rotation noise after this frame (1/65536 turn)
-    uint16_t x[4096]; int8_t dc[4096], dc3[4096];           // the reads; cost of 2 and of 3 native samples less that of 1
+    uint16_t x[4096]; int16_t ang[4096];                    // the reads; rotation against the read before (as dtl4_out_t)
+    int8_t dc[4096], dc3[4096];                             // cost of 2 and of 3 native samples less that of 1
 } dtl4_evf_t;
 dtl4_ev_t *dtl4_ev_new(void);
 void dtl4_ev_free(dtl4_ev_t *e);
 void dtl4_ev_reset(dtl4_ev_t *e);
 void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f);
-int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *f, dtl_out_t *o);
-int dtl4_flush(dtl4_t *t, dtl_out_t *o);                     // the reads held back, out
+int dtl4_push_ev(dtl4_t *t, const dtl4_evf_t *f, dtl4_out_t *o);
+int dtl4_flush(dtl4_t *t, dtl4_out_t *o);                    // the reads held back, out
 void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s);
 void dtl4_timing(dtl4_t *t, int on);                         // measure the stages' CPU time into the stats (4 clock reads a frame)
 #endif
