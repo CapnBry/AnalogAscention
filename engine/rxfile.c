@@ -300,9 +300,22 @@ int main(int argc, char **argv) {
                     memcpy(o_, s_, 2 * (size_t)k_);
                     static int old_ = -1; if (old_ < 0) old_ = getenv("RX_DMANOISE_OLD") && atoi(getenv("RX_DMANOISE_OLD"));
                     static int nzoff_ = -1; if (nzoff_ < 0) nzoff_ = getenv("RX_DMANOISE_OFF") && atoi(getenv("RX_DMANOISE_OFF"));
+                    // RX_DMAFADE=F0:R:H:DB[,...]: a hand over the antenna - from frame F0 the signal (not the off time, not the
+                    // noise) falls by DB dB over R frames (linear in dB), stays H frames, comes back over R frames (4072
+                    // frames a second); with RX_DMANOISE as the receiver's own noise floor
+                    double fg_ = 1.0;
+                    if (getenv("RX_DMAFADE")) for (const char *q = getenv("RX_DMAFADE"); q && *q; ) {
+                        int f0 = 0, r_ = 1, h_ = 0; double db = 0;
+                        if (sscanf(q, "%d:%d:%d:%lf", &f0, &r_, &h_, &db) == 4 && r_ > 0) {
+                            const int u = fno - f0; double a_ = 0;
+                            if (u >= 0 && u < r_) a_ = db * u / r_; else if (u >= r_ && u < r_ + h_) a_ = db; else if (u >= r_ + h_ && u < 2 * r_ + h_) a_ = db * (2 * r_ + h_ - u) / r_;
+                            if (a_ > 0) fg_ *= pow(10.0, -a_ / 20.0);
+                        }
+                        q = strchr(q, ','); if (q) q++;
+                    }
                     for (int i = 0, jp = 0; i < k_; i++) {
                         const uint16_t w = o_[i]; const int rp = i > 0 && w == o_[i - 1], j = rp ? (old_ ? 2 * i - 2 : jp) : 2 * i; jp = j;
-                        int lo = (int8_t)(w & 0xff) + z[j], hi = (int8_t)(w >> 8) + z[j + 1];
+                        int lo = (int)lrint((int8_t)(w & 0xff) * fg_) + z[j], hi = (int)lrint((int8_t)(w >> 8) * fg_) + z[j + 1];
                         lo = lo < -128 ? -128 : lo > 127 ? 127 : lo; hi = hi < -128 ? -128 : hi > 127 ? 127 : hi;
                         const int wi = (int8_t)(w & 0xff), wq = (int8_t)(w >> 8);
                         s_[i] = wi * wi + wq * wq >= 64 || (nzoff_ && w) ? (uint16_t)((uint8_t)lo | ((uint16_t)(uint8_t)hi << 8)) : w;
