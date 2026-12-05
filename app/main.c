@@ -944,6 +944,12 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_SATURATION:  pic.saturation = v; aa_set_picture(&pic); break;
         case UI_SET_HUE:         pic.hue = v; aa_set_picture(&pic); break;
         case UI_SET_SHARPNESS:  aa_set_sharpness(v); break;
+        case UI_SET_DMA_DETAIL:                       // (DMA wide's luma taps, live, also at start-up; the standard path and
+            // DMA narrow ignore it. ARDSP_DMAW_LCOMP in the environment wins for the run (tests). CRISP takes FINE's taps
+            // while the signal is weak: the engine's)
+            if (getenv("ARDSP_DMAW_LCOMP")) { fprintf(stderr, "app: DMA detail %d asked; ARDSP_DMAW_LCOMP=%s holds for this run\n", v, getenv("ARDSP_DMAW_LCOMP")); break; }
+            if (v < 0 || v > 2) v = 0;
+            aa_set_dma_detail(v); fprintf(stderr, "app: DMA detail %d (menu)\n", v); break;
         case UI_SET_NOISE_REDUCTION: aa_set_noise_reduction(v); break;
         case UI_SET_COLOUR:     aa_set_colour(v); break;
         case UI_SET_ASPECT:     drmout_aspect(&out, v); if (lowlat && have_out && use_plane && !playing) { show_req_vis = plane_vis; show_req = 1; } break;   // (lowest delay: no flips put it up)
@@ -1194,7 +1200,8 @@ static void cmd_if_asked(void) {
     }
     else if (sscanf(ln, "sharp %d", &a) == 1) { aa_set_sharpness(a); fprintf(stderr, "app: sharpness %d\n", a); }
     // (picture tests on DMA wide: "dmadetail N" the luma taps' detail mode (ardsp_set_dma_detail), "dmagate LO HI" the
-    // colour gate's thresholds in hundredths; not in the menu: they hold until the next start)
+    // colour gate's thresholds in hundredths; the menu not told (PICTURE > DMA detail offers 0 / 1 / 2): they hold until
+    // the menu's next change or the next start)
     else if (sscanf(ln, "dmadetail %d", &a) == 1) { aa_set_dma_detail(a); fprintf(stderr, "app: DMA detail %d\n", a); }
     else if (sscanf(ln, "dmagate %d %d", &a, &b) == 2) { aa_set_dma_chroma_gate(a, b); fprintf(stderr, "app: DMA colour gate %d %d\n", a, b); }
     else if (sscanf(ln, "colour %d", &a) == 1) { aa_set_colour(a); fprintf(stderr, "app: colour %d\n", a); }

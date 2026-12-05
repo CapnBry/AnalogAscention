@@ -453,6 +453,11 @@ static void sc_menu_dma_antenna(ui_t *ui)        /* sample path DMA: one antenna
     st.can_force_antenna = 1; st.antenna_hint = "DMA: AUTO stays on antenna A; B uses the narrow filter";
     open_menu(ui); menu_goto(ui, 2, ROW_SET, UI_SET_ANTENNA); tick(ui);
 }
+static void sc_menu_dma_detail(ui_t *ui)         /* sample path DMA: PICTURE > DMA detail shown under Sharpness, CRISP picked */
+{
+    ui->val[UI_SET_SAMPLE_PATH] = 1;
+    open_menu(ui); menu_goto(ui, 1, ROW_SET, UI_SET_DMA_DETAIL); key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_DOWN); tick(ui);
+}
 static void sc_display_confirm(ui_t *ui) { sc_menu_res_edit(ui); key(ui, UI_KEY_OK); adv(ui, 3200); }
 static void sc_details_output(ui_t *ui)
 {
@@ -510,6 +515,7 @@ static const struct { const char *name; scene_fn fn; } scenes[] = {
     { "40_menu_refresh_sync_help", sc_menu_vsync },
     { "41_menu_system_diag_saved", sc_menu_diag_saved },
     { "42_menu_signal_dma_antenna", sc_menu_dma_antenna },
+    { "43_menu_picture_dma_detail", sc_menu_dma_detail },
 };
 #define NSCENES (int)(sizeof scenes / sizeof scenes[0])
 
@@ -745,13 +751,13 @@ static void test_behaviour(const char *dir)
     key(ui, UI_KEY_ESC);
     for (int i = 0; i < 11; i++) key(ui, UI_KEY_UP);
     CHECK(ui->sel[1] == 0, "back on Brightness (%d)", ui->sel[1]);
-    /* headers are skipped, rows wrap */
+    /* headers and hidden rows (DMA detail, after Sharpness) are skipped, rows wrap */
     for (int i = 0; i < 13; i++) key(ui, UI_KEY_DOWN);
-    CHECK(ui->sel[1] == 13, "on Colour (%d)", ui->sel[1]);
+    CHECK(ui->sel[1] == 14, "on Colour (%d)", ui->sel[1]);
     key(ui, UI_KEY_DOWN);
-    CHECK(ui->sel[1] == 15, "header skipped: on Aspect (%d)", ui->sel[1]);
+    CHECK(ui->sel[1] == 16, "header skipped: on Aspect (%d)", ui->sel[1]);
     key(ui, UI_KEY_UP);
-    CHECK(ui->sel[1] == 13, "header skipped going up (%d)", ui->sel[1]);
+    CHECK(ui->sel[1] == 14, "header skipped going up (%d)", ui->sel[1]);
     for (int i = 0; i < 13; i++) key(ui, UI_KEY_UP);
     CHECK(ui->sel[1] == 0, "first row");
     key(ui, UI_KEY_UP);
@@ -1518,6 +1524,55 @@ static void test_followups(void)
         st.can_diversity = 1; tick(ui);
         CHECK(ui_row_visible(ui, &dv), "Diversity shown with one");
         st.can_diversity = 0;
+        ui_free(ui);
+    }
+    /* PICTURE > DMA detail: right after Sharpness, shown only with Sample path DMA; STANDARD (0) by default and for a
+       file without the key; saved and read back; sent through ops->setting at start and when stepped; Reset picture
+       puts it back */
+    {
+        int sharp_at = -1, det_at = -1;
+        for (int i = 0; i < ui_tabs[1].nrows; i++) if (ui_tabs[1].rows[i].kind == ROW_SET) {
+            if (ui_tabs[1].rows[i].id == UI_SET_SHARPNESS) sharp_at = i;
+            if (ui_tabs[1].rows[i].id == UI_SET_DMA_DETAIL) det_at = i;
+        }
+        CHECK(sharp_at >= 0 && det_at == sharp_at + 1, "DMA detail row right after Sharpness");
+        char b0[32], b1[32], b2[32];
+        set_label(UI_SET_DMA_DETAIL, 0, b0, sizeof b0); set_label(UI_SET_DMA_DETAIL, 1, b1, sizeof b1); set_label(UI_SET_DMA_DETAIL, 2, b2, sizeof b2);
+        CHECK(!strcmp(ui_setting_key(UI_SET_DMA_DETAIL), "dma_detail") && !strcmp(b0, "STANDARD") && !strcmp(b1, "FINE") && !strcmp(b2, "CRISP") &&
+              !set_valid(UI_SET_DMA_DETAIL, 5) && ui_setdesc[UI_SET_DMA_DETAIL].picture, "dma_detail key, STANDARD / FINE / CRISP, no mode 5, a picture setting");
+        ui = fresh(NULL);
+        CHECK(ui_get(ui, UI_SET_DMA_DETAIL) == 0 && last_set(UI_SET_DMA_DETAIL) == 0, "DMA detail STANDARD by default, sent at start");
+        const ui_row_t *dr = &ui_tabs[1].rows[det_at];
+        CHECK(!ui_row_visible(ui, dr), "DMA detail hidden with Sample path STANDARD");
+        open_menu(ui);
+        menu_goto(ui, 1, ROW_SET, UI_SET_SHARPNESS); key(ui, UI_KEY_DOWN);
+        CHECK(ui_tabs[1].rows[ui->sel[1]].id == UI_SET_NOISE_REDUCTION, "DOWN from Sharpness skips the hidden row");
+        ui->val[UI_SET_SAMPLE_PATH] = 1; tick(ui);
+        CHECK(ui_row_visible(ui, dr), "DMA detail shown with Sample path DMA");
+        menu_goto(ui, 1, ROW_SET, UI_SET_SHARPNESS); key(ui, UI_KEY_DOWN);
+        CHECK(ui_tabs[1].rows[ui->sel[1]].id == UI_SET_DMA_DETAIL, "DOWN from Sharpness lands on DMA detail");
+        clear_calls();
+        key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+        CHECK(ui_get(ui, UI_SET_DMA_DETAIL) == 2 && last_set(UI_SET_DMA_DETAIL) == 2, "stepped to CRISP, sent live (%d)", ui_get(ui, UI_SET_DMA_DETAIL));
+        const char *tp = "build/ui_test_dmadet.conf";
+        int v[UI_SET_COUNT], back[UI_SET_COUNT];
+        memcpy(v, ui->val, sizeof v); set_defaults(back);
+        CHECK(set_save(tp, v, NULL) == 0 && set_load(tp, back, NULL) == 0 && back[UI_SET_DMA_DETAIL] == 2 && back[UI_SET_SAMPLE_PATH] == 1,
+              "dma_detail saved and read back");
+        FILE *f = fopen(tp, "w");   /* a version 6 file from before the setting: the default stays, the rest as it was */
+        if (f) { fputs("# AnalogAscention settings\nsettings_version: 6\nsharpness: 3\nsample_path: 1\n", f); fclose(f); }
+        set_defaults(back);
+        CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_DMA_DETAIL] == 0 && back[UI_SET_SHARPNESS] == 3 && back[UI_SET_SAMPLE_PATH] == 1,
+              "a file without dma_detail: STANDARD");
+        f = fopen(tp, "w");
+        if (f) { fputs("settings_version: 6\ndma_detail: 5\n", f); fclose(f); }
+        set_defaults(back);
+        CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_DMA_DETAIL] == 0, "dma_detail 5 (the line comb) not taken from a file");
+        remove(tp);
+        menu_goto(ui, 1, ROW_ACTION, ACT_RESET); clear_calls();
+        key(ui, UI_KEY_OK);
+        CHECK(ui_get(ui, UI_SET_DMA_DETAIL) == 0 && last_set(UI_SET_DMA_DETAIL) == 0 && ui_get(ui, UI_SET_SAMPLE_PATH) == 1,
+              "Reset picture: DMA detail back to STANDARD, sample path kept");
         ui_free(ui);
     }
     /* the Antenna row only when the radio can hold an antenna (st.can_force_antenna) */

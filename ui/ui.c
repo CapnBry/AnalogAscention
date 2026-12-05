@@ -34,6 +34,7 @@ static const ui_row_t rows_picture[] = {
     { ROW_SET,    UI_SET_TINT,            "Tint",            "White balance: - greener, + more magenta." },
     { ROW_SET,    UI_SET_LEVEL_FIX,       "Level colour fix", "ON corrects the colour shift the radio gives bright parts (pink walls). NTSC only." },
     { ROW_SET,    UI_SET_SHARPNESS,       "Sharpness",       "Sharpens edges; PEAK 1 to 4 boost them further and show more noise." },
+    { ROW_SET,    UI_SET_DMA_DETAIL,      "DMA detail",      "DMA only. FINE: less dot crawl on colour edges. CRISP: sharper as well (FINE when the signal is weak)." },
     { ROW_SET,    UI_SET_NOISE_REDUCTION, "Noise reduction", "Smooths the grain of a weak picture at the cost of some detail." },
     { ROW_SET,    UI_SET_COLOUR,          "Colour",          "OFF shows black and white, which can look cleaner on a weak signal." },
     { ROW_HEADER, 0,                      "SCREEN",          NULL },
@@ -112,6 +113,7 @@ int ui_row_visible(const ui_t *ui, const ui_row_t *r)
     if (r->kind == ROW_SET && (r->id == UI_SET_HUE || r->id == UI_SET_LEVEL_FIX))
         return !(ui->st.pal && ui->st.locked);          /* PAL: no hue (phase errors cancel), no level table (NTSC's) */
     if (r->kind == ROW_ACTION && r->id == ACT_DIAG) return ui->st.can_diag;
+    if (r->kind == ROW_SET && r->id == UI_SET_DMA_DETAIL) return ui->val[UI_SET_SAMPLE_PATH] == 1;   /* DMA wide only */
     if (r->kind == ROW_RES || r->kind == ROW_RATE || (r->kind == ROW_HEADER && r->id == HDR_OUTPUT))
         return ui->ops.out_modes && ui->ops.out_apply;
     return 1;

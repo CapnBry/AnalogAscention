@@ -94,6 +94,9 @@ enum ui_setting_id {
        threshold; ARDSP_NCOLOUR / ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC for tests) */
     UI_SET_SAMPLE_PATH,     /* how the radio's samples are read: 0 standard (CPU), 1 DMA (experimental; the other radio image, the
                                receiver restarts: the application does that, see main.c)  0 */
+    UI_SET_DMA_DETAIL,      /* DMA wide's luma detail (PICTURE row, shown with Sample path DMA): 0 standard (as designed),
+                               1 fine (least-squares taps, less dot crawl), 2 crisp (as 1, the pixel interpolation's loss
+                               taken out; 1 while the signal is weak). The standard path and DMA narrow ignore it  0 */
     UI_SET_COUNT
 };
 
