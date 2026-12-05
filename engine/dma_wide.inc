@@ -251,7 +251,7 @@ static dtl_in_t dmaw_in(const ardsp_dmahdr_t *h, const uint16_t *s) {
 int ardsp_dma_evidence(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *e) {
     static dtl4_ev_t *ev;
     e->have = 0;
-    if (!dmaw_on() || getenv("ARDSP_DMAW_TRUTH") || (h->flags & 4) || h->k < 32 || h->k > 4096) return 0;
+    if (!dmaw_on() || getenv("ARDSP_DMAW_TRUTH") || (h->flags & 4) || h->k < 32 || h->k > 4096 || dma_frame_narrow(h, s)) return 0;
     if (!ev) { ev = dtl4_ev_new(); if (ev) dtl4_ev_angles(ev, 0); }   // (the wide stage's search has dtl4_angles(t, 0): no rotations)
     if (!ev) return 0;
     const dtl_in_t in = dmaw_in(h, s);
@@ -284,6 +284,7 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
 #ifdef DMAW_PROF_SPLIT
     DPROF(17, "plan dtl4 (all)");
 #endif
+    if (tb->w4_seed) W.have = 0;                                       // (after a narrow stint: a fresh start on its axis, frame_dma.inc)
     pl->w4c = 0; pl->Tn = W.have ? (float)W.Tn : V3_NATIVE_CYC;
     if (o.n == 0) return n0;
     // (the records' first read on the frame's own 64-bit count: the radio's 32-bit item index wraps every 2^32 reads, 261.6 s
@@ -336,7 +337,8 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
         if (!W.have || o.conf[q] == 0 || NAT(q) <= W.nat_last || NAT(q) - W.nat_last > 4096) {
             // (a fresh start, after lost frames or a restart: the mapping from the reads' own time; the grid fills between)
             if (edbg) fprintf(stderr, "dmaw restart: have %d conf %d nat %lld last %lld q %d\n", W.have, o.conf[q], (long long)NAT(q), (long long)W.nat_last, q);
-            W.nat0 = NAT(q); W.t0 = rd + (double)(o.src0 + q) * T; W.Tn = V3_NATIVE_CYC; W.have = 1; W.e = 0; St.have = 0; St.pend = 0;
+            W.nat0 = NAT(q); W.t0 = rd + (double)(o.src0 + q) * T - (tb->w4_seed ? tb->w4_seed_off : 0); W.Tn = V3_NATIVE_CYC; W.have = 1; W.e = 0; St.have = 0; St.pend = 0;
+            tb->w4_seed = 0;
             n = 0; pl->npre = 0;
         }
         // (the run: up to the next conf 0, the only place a step can be over 256 or the count restart)

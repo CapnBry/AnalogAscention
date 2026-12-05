@@ -103,6 +103,11 @@ typedef struct {
     double tcn, Th; int hc_have, hc_age, zrun, cn_skip; int64_t pre_i[64];        // narrow: the hold count's time of the next kept sample (cycles), hold period; the pre tail's reads
     ardsp_dblk_t bk; int narrow_blk, blk_sel;                       // narrow: the block-aware count's state (narrow_blk: its count last frame)
     struct dtl *tl; int tl_have; int64_t tl_nat0; double tl_t0;      // narrow: the sample timeline (engine/dma_tl.h): native index nat at tl_t0 + (nat - tl_nat0) 250/7 cycles
+    // narrow <-> wide on the wide timeline (frame_dma.inc, "one time axis"): n_off, the narrow axis's offset from the
+    // read-time model (cycles); tl_e, the narrow layer's last mean offset; w4_have / w4e_last, the frame before was on
+    // the wide timeline and its offset (pl->w4e); w4_seed / w4_seed_off, the wide timeline's next start on the narrow axis
+    double n_off, tl_e, w4e_last, w4_seed_off; int w4_have, w4_seed, nsw_n, rf_gen_seen, scan_left;
+    double tl_r; int tl_fr; int64_t tl_src_p, tl_nat_p;    // narrow: native samples not counted a frame (cycles, smoothed), the frame before's first output
 } ardsp_tbd_t;
 typedef struct {
     int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg;

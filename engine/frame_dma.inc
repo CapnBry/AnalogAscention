@@ -84,6 +84,7 @@ static void dpmu_mark(int k) { uint64_t v[5]; if (ardsp_pmu_read(v)) { if (k >= 
 #endif
 // ARDSP_DMATL=0: not the timeline layer (dma_tl.c; docs/DECODER_INTERFACE.md) for the narrow hold count, the counts below
 static int dma_tl_on(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMATL") || atoi(getenv("ARDSP_DMATL")) != 0; return v; }
+static int dmaw_on(void); static int dma_nsw_on(void);
 static FILE *dma_dumpf(void) { static int o = -1; static FILE *f; if (o < 0) { f = getenv("ARDSP_DMATLDUMP") ? fopen(getenv("ARDSP_DMATLDUMP"), "w") : NULL; o = f != NULL; } return f; }
 // four floats as one value (gcc's generic vectors: NEON on the box, the same operations everywhere)
 typedef float dma_v4 __attribute__((vector_size(16)));
@@ -487,7 +488,7 @@ static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_
     // (the native index the next sample out would have: the one after the last sample of the frame before)
     int64_t nat_next = tb->tl_nat0 + (int64_t)llround((tb->tcn - tb->tl_t0) / Th);
     if (!tb->tl_have || !tb->hc_have) {                                             // (a fresh start: the mapping from the reads' own time)
-        n = 0; pl->npre = 0; tb->tl_nat0 = o.nat[0]; tb->tl_t0 = rd + (double)o.src[0] * T; tb->tl_have = 1; nat_next = o.nat[0];
+        n = 0; pl->npre = 0; tb->tl_nat0 = o.nat[0]; tb->tl_t0 = rd + (double)o.src[0] * T + tb->n_off; tb->tl_have = 1; nat_next = o.nat[0]; tb->tl_fr = 0;
     }
     if (n0 == 0) pl->npre = 0;
     int64_t nat_first = nat_next;                                                   // (native index of buf[pl->npre])
@@ -521,8 +522,22 @@ static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_
     }
     const int64_t nat_last = nat_next - 1;
     // (follow the reads' own time very slowly: the mean offset of a few outputs)
+    // (DMA wide image (ARDSP_DMAW=1), narrow AUTO on: its frames are DMA blocks (mode 43, 4032 reads), whose changes the
+    // layer cannot count (no 1024 / 4094 block is found): 96 - 114 cycles there where a read takes ~24, ~1.7 native
+    // samples a frame not counted. The follower alone took them out only as its lag grew: after a fresh start (every
+    // narrow stint of AUTO) the picture ran ~600 ppm slow for some 0.1 s, enough to lose the line lock. So the time the
+    // frame's reads took less the native samples counted, a frame (tl_r, smoothed; kept across stints), goes in at
+    // each frame as well.)
+    if (dmaw_on() && dma_nsw_on()) {
+        if (tb->tl_fr && o.src[0] > tb->tl_src_p) {
+            const double df = (double)(o.src[0] - tb->tl_src_p) * T - (double)(o.nat[0] - tb->tl_nat_p) * Th;
+            if (fabs(df) < 1000.0) tb->tl_r += (df - tb->tl_r) / 16.0;
+        }
+        tb->tl_fr = 1; tb->tl_src_p = o.src[0]; tb->tl_nat_p = o.nat[0];
+        tb->tl_t0 += tb->tl_r;
+    }
     { double e = 0; int c = 0; for (int q = 0; q < o.n; q += 64) { e += rd + (double)o.src[q] * T - (tb->tl_t0 + (double)(o.nat[q] - tb->tl_nat0) * Th); c++; }
-      if (c) tb->tl_t0 += (e / c) / 256.0; }
+      if (c) { tb->tl_e = e / c; tb->tl_t0 += (e / c + tb->n_off) / 256.0; } }   // (n_off: on the wide axis after a switch, else 0)
     const double tc = tb->tl_t0 + (double)(nat_first - tb->tl_nat0) * Th;           // (time of the first new sample)
     const int nn0 = pl->npre ? n0 : 0;
     pl->unif = 1; pl->tu0 = (float)(tc - (double)t0 - (double)nn0 * Th);
@@ -879,6 +894,58 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
                              uint16_t *buf, float *tt, int n0, int cap, ardsp_dplan_t *pl);
 typedef struct dmaw_fir dmaw_fir_t;
 static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal);
+// ---- narrow filter AUTO on the wide timeline: one time axis across a switch (ARDSP_DMAW=1; ARDSP_DMANSW=0: off, as before)
+// The radio takes a filter change at its step restart, the sweep hole: the frame that holds it is the old filter's
+// reads, the hole, the new filter's. The wide timeline places its samples on its own native count (W, dma_wide.inc),
+// e cycles (pl->w4e) from the frame stamps' read-time model; the narrow layer places them on its hold count, which
+// follows that model (dma_narrow_tl). Started each on its own axis, the picture moved by e at every switch (zi43_w4:
+// ~1800 cycles, 38 grid samples) and the tracker acquired afresh (70 - 280 ms without a picture). So:
+//   - wide -> narrow: the narrow layer starts afresh with its axis on the wide one's (n_off = -e: the read-time model
+//     less e) and keeps that offset while it follows the model;
+//   - narrow -> wide: the wide timeline starts afresh on the narrow layer's axis (w4_seed: its offset from the model);
+//   - the frame that holds the switch: the reads after its hole are the new filter's; they are taken from there on by
+//     the new filter's layer, the reads before are left out (the sweep hole sits in the vertical blanking, field lines
+//     12.5 - 17.5: those are blanking lines) and the time between is filled as after a lost frame;
+//   - the radio's filter delays may differ: ARDSP_DMA_NDLY = narrow less wide, cycles (0; measured live).
+static int dma_nsw_on(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMANSW") || atoi(getenv("ARDSP_DMANSW")) != 0; return v; }
+static double dma_ndly(void) { static int o; static double v; if (!o) { v = getenv("ARDSP_DMA_NDLY") ? atof(getenv("ARDSP_DMA_NDLY")) : 0; o = 1; } return v; }
+static int dma_nsw_dbg(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMANSW_DBG") ? atoi(getenv("ARDSP_DMANSW_DBG")) : 0; return v; }
+// Where in the frame the new filter's reads start: each 32-read piece is narrow (5 or more of its receiver-on reads
+// repeat the one before: the narrow codes hold each sample for ~1.5 reads, also in the hole's noise) or wide (at most
+// one), or neither (fewer than 16 receiver-on reads: an empty hole); the split that agrees best with "the old class,
+// then the new" (a change point), if it beats "all old" by 3 pieces or more and 3 or more new pieces follow it: the read
+// it starts at (the old filter's reads are left before it, the hole's included where they are new), else -1
+static int dma_switch_at(const uint16_t *s, int k, int old_narrow) {
+    enum { P = 32, NP = 8192 / 32 }; int8_t c[NP]; int np = 0;
+    for (int b = 0; b + P <= k && np < NP; b += P) {
+        int nz = 0, rp = 0;
+        for (int i = b > 0 ? b : 1; i < b + P; i++) { const int z = s[i] != 0; nz += z; rp += z & (s[i] == s[i - 1]); }
+        const int nar = nz >= 16 && rp * 100 > nz * 15, wid = nz >= 16 && rp * 100 <= nz * 5;
+        c[np++] = (int8_t)(nar ? (old_narrow ? 1 : -1) : wid ? (old_narrow ? -1 : 1) : 0);   // (+1 the old class, -1 the new)
+    }
+    int tot = 0; for (int i = 0; i < np; i++) tot += c[i];
+    // score(split at q) = sum before q of c - sum from q of c = 2 pre(q) - tot; "all old" = tot
+    int pre = 0, best = tot, bq = np, nnew = 0;
+    for (int q = 0; q < np; q++) {
+        const int sc = 2 * pre - tot;
+        if (sc > best) { best = sc; bq = q; }
+        pre += c[q];
+    }
+    if (bq >= np || best - tot < 6) return -1;                      // (3 pieces: the score moves by 2 a piece)
+    for (int q = bq; q < np; q++) nnew += c[q] < 0;
+    return nnew >= 3 ? bq * P : -1;
+}
+// A narrow frame for the reader's evidence (ardsp_dma_evidence, dma_wide.inc), with narrow AUTO on: the plan's rule (a
+// repeated value in more than 15 % of the receiver-on reads) on every other read pair; the plan never takes evidence
+// for a narrow frame (its layer is dma_tl.c's), so the reader skips it (~65 us a frame on the A55), and the evidence's
+// running DC and level stay the wide filter's through a narrow stint (the narrow LO is 2 MHz away). A wide frame taken
+// for narrow here only loses its evidence: the plan then makes it itself.
+static int dma_frame_narrow(const ardsp_dmahdr_t *h, const uint16_t *s) {
+    if (!dma_nsw_on()) return 0;
+    const int k = (int)h->k; int non = 0, nrep = 0;
+    for (int i = 1; i < k; i += 2) { const int z = s[i] != 0; non += z; nrep += z & (s[i] == s[i - 1]); }
+    return non > 100 && nrep * 100 > non * 15;
+}
 static int dmaw_weak(const ardsp_t *d);
 static int dma_tb_slow(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMATB") || atoi(getenv("ARDSP_DMATB")) != 0; return v; }
 int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dplan_t *pl,
@@ -948,9 +1015,38 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     }
 #endif
     for (int i = i_; i < k; i++) { const int nz = s[i] != 0; non += nz; nrep += nz & (s[i] == s[i - 1]); }
-    const int narrow = non > 200 && nrep * 100 > non * 15;
+    int narrow = non > 200 && nrep * 100 > non * 15, ks = 0, ke = k;
+    const int nsw = dmaw_on() && dma_nsw_on();
+    if (nsw && tb->have) {
+        // (a filter change asked, or the class changed: for 300 frames from then (4.4 fields) each frame is looked at for the
+        // place the new filter's reads start; the layers take only one filter's reads)
+        const int gen = __atomic_load_n(&d->rf_gen, __ATOMIC_ACQUIRE);
+        if (gen != tb->rf_gen_seen || narrow != tb->narrow) { tb->rf_gen_seen = gen; tb->scan_left = 300; }
+        if (tb->scan_left > 0) {
+            tb->scan_left--;
+            const int q = dma_switch_at(s, k, tb->narrow);
+            if (q >= 0) {
+                if (k - q >= 256) { narrow = !tb->narrow; ks = q; }      // (the new filter's from q on: the reads before left out)
+                else { narrow = tb->narrow; ke = q; }                    // (too few new ones: the old filter's up to q, the new from the next frame)
+                tb->scan_left = 0;
+            } else if (narrow != tb->narrow) tb->scan_left = 0;          // (no place found: the whole frame is the new filter's)
+            if (dma_nsw_dbg() > 1) fprintf(stderr, "dma scan: frame at %lld class %d (was %d) split %d\n", (long long)s0, narrow, tb->narrow, q);
+        }
+    }
+    if (nsw && narrow != tb->narrow && tb->have) {
+        // one time axis across the switch (above dma_nsw_on)
+        if (narrow) {
+            tb->n_off = tb->w4_have ? -tb->w4e_last - dma_ndly() : 0;
+            tb->tl_have = 0; tb->hc_have = 0; if (tb->tl) dtl_reset(tb->tl);
+        } else if (tb->tl_have) { tb->w4_seed = 1; tb->w4_seed_off = tb->tl_e - dma_ndly(); }
+        tb->nsw_n++;
+        if (dma_nsw_dbg()) fprintf(stderr, "dma switch %d: %s, reads %d .. %d of the frame at %lld, offset %.1f cycles\n", tb->nsw_n, narrow ? "narrow" : "wide", ks, ke, (long long)s0,
+                                   narrow ? tb->n_off : -tb->w4_seed_off);
+    }
     if (narrow != tb->narrow) contig = 0, tb->npre = 0;
     tb->narrow = narrow; pl->wide = !narrow;
+    ardsp_dmahdr_t hk; const ardsp_dmahdr_t *hp = h; const uint16_t *sk = s;   // (the reads the layers take: from ks on)
+    if (ks || ke < k) { hk = *h; hk.first = h->first + (uint32_t)ks; hk.k = (uint32_t)(ke - ks); hp = &hk; sk = s + ks; }
     // ---- the frame's samples with their times (cycles from t0); first the kept tail of the frame before
     int64_t t0 = (int64_t)floor(tb->A + (double)(s0 - tb->S) * T);
     // (narrow, block-aware: the frame's times on the hold count's own axis, which runs from the frame stamps' by a few
@@ -963,8 +1059,9 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     } else tb->npre = 0;
     pl->npre = n;
     int nw4 = -1;
-    if (!narrow && dmaw_on()) { nw4 = dmaw_plan_samples(tb, h, s, ev, s0, t0, T, buf, tt, n, cap, pl); if (nw4 >= 0) { n = nw4; pl->w4 = 1; } }
+    if (!narrow && dmaw_on()) { nw4 = dmaw_plan_samples(tb, hp, sk, hp != h ? NULL : ev, s0 + ks, t0, T, buf, tt, n, cap, pl); if (nw4 >= 0) { n = nw4; pl->w4 = 1; } }
     d->w4live = nw4 >= 0;                                              // (the tracker's burst_kq: on the timeline only)
+    if (nsw) { tb->w4_have = nw4 >= 0; if (nw4 >= 0) tb->w4e_last = pl->w4e; }
     if (!narrow && nw4 >= 0) { tb->nt_have = 0; tb->narrow_blk = 0; }
     else if (!narrow) {
         for (int i = 0; i < k && n < cap; i++) { buf[n] = s[i]; tt[n] = (float)((double)(s0 + i - tb->S) * T + tb->A - (double)t0); n++; }
@@ -975,7 +1072,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         static double cn_on = -1, cn_off; if (cn_on < 0) { cn_on = getenv("ARDSP_DMABLKCN") ? atof(getenv("ARDSP_DMABLKCN")) : 13; cn_off = cn_on - 2; }
         if (!tb->blk_sel && cn >= cn_on) tb->blk_sel = 1; else if (tb->blk_sel && cn < cn_off) tb->blk_sel = 0;
     }
-    if (dma_tl_on()) n = dma_narrow_tl(tb, h, s, s0, t0, T, buf, tt, n, cap, pl);
+    if (dma_tl_on()) n = dma_narrow_tl(tb, hp, sk, s0 + ks, t0, T, buf, tt, n, cap, pl);
     else if (dma_blk_on() && tb->blk_sel) n = dma_narrow_blk(tb, s, k, s0, t0, T, contig, buf, tt, n, cap, pl, d->pal); else { tb->narrow_blk = 0; n = dma_narrow(tb, s, k, s0, t0, T, contig, buf, tt, n, cap, pl); } }
     pl->n = n; pl->t0 = t0; pl->Tn = narrow ? (float)tb->Tn : pl->w4 ? pl->Tn : V3_NATIVE_CYC;
     {   // the native clock's phase the frames before found (a starting point for this one's; written back by the work)
@@ -1010,7 +1107,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
             // Sweep hole: as v3's six sampled stream lines (22 us) of no signal; nine (31 us) inside the broad pulses' lines
             const int64_t tb_ = narrow || pl->w4 ? 0 : t0 + (int64_t)tt[pl->npre + b];
             if (weak == 3) {
-                if (d->hole_run++ == 0) d->hole_t0 = narrow || pl->w4 ? (int64_t)(tb->A + (double)(s0 + b - tb->S) * T - (pl->w4 ? pl->w4e : 0)) : tb_;
+                if (d->hole_run++ == 0) d->hole_t0 = narrow || pl->w4 ? (int64_t)(tb->A + (double)(s0 + b - tb->S) * T - (pl->w4 ? pl->w4e : nsw && tb->tl_have ? tb->tl_e : 0)) : tb_;
                 if (d->hole_run == 16 && d->hole_qk < 8) { d->hole_qt[d->hole_qk] = d->hole_t0; d->hole_qn[d->hole_qk++] = 9; }
             } else {
                 if (d->hole_run >= 11 && d->hole_run < 16 && d->hole_qk < 8) { d->hole_qt[d->hole_qk] = d->hole_t0; d->hole_qn[d->hole_qk++] = 6; }
@@ -1171,6 +1268,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         if (valid && pos >= 2.0f && pos < 7.0f && d->hole_qn[q] < 9) continue;
         d->hole_last = ht; d->hole_pos = e;
         d->hole_fl = pos; d->hole_valid = valid; d->hole_cnt++;
+        if (dmaw_on() && d->rf_hole_want > 0 && d->hole_cnt == d->rf_hole_want) d->rf_hole_at = (int64_t)e;   // (a filter / LO change taken there, as v3)
     }
     d->hole_qk = 0;
     if (d->state == ST_TRACK && d->line_len > 100) {
