@@ -207,11 +207,19 @@ int main(void) {
             printf("  %-26s margin %s %.2f ms (lateness p99.9 %.2f ms), missed %.2f %% of %ld fields\n", jn[jit_model], adapt_on ? "followed" : "fixed   ",
                    last_margin / 1e6, last_q / 1e6, miss[jit_model][adapt_on], n_fld);
         }
+    // the picture locking after 3 s of snow (a phase jump in the references): the margin 37 s later, as without it
+    const scen_t m2 = {"-margin after the snow", 148352, 2200, 1125, 1084, 1089, cam, 1, 0, 0, 0, 0, 3};
+    jit_model = 1; adapt_on = 1;
+    double after_snow = 0;
+    for (int k = 0; k < 10; k++) { run(&m2, 40); if (last_margin > after_snow) after_snow = last_margin; }
+    printf("  standard path's lateness, 3 s of snow first: margin 37 s after the picture at most %.2f ms (10 runs)\n", after_snow / 1e6);
+    if (after_snow > 1.85e6) bad = 1;
     adapt_on = 0; jit_model = 0;
     // (expected: the standard path's margin no larger than the fixed one, its misses as few; DMA wide's misses below
     // 0.2 % and a fifth of the fixed margin's or fewer, its margin within 6 ms)
     if (mm[1][1] > 1.85e6 || miss[1][1] > miss[1][0] + 0.1 || miss[2][1] > 0.2 || miss[2][1] > miss[2][0] / 5 || mm[2][1] > 6e6) {
-        bad = 1; printf("  FAIL: the margin does not follow the lateness\n");
+        bad = 1;
     }
+    if (bad) printf("  FAIL: the margin does not follow the lateness\n");
     return bad;
 }

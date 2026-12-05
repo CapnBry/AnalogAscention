@@ -26,8 +26,9 @@ typedef struct {
     double lead_ns;         // flip: the commit deadline before the vblank (AA_FLIP_LEAD_US)
     int maxl_env;           // AA_VSYNC_MAXLINES (0: by the mode)
     // the margin from the references' own lateness (vlock.c "the margin"): on unless a margin was given
-    int adapt; double adapt_q, adapt_guard_ns, adapt_min_ns[2], adapt_max_ns[2], adapt_step_ns;
+    int adapt; double adapt_q[2], adapt_guard_ns, adapt_min_ns[2], adapt_max_ns[2], adapt_step_ns;
     uint16_t lring[VLK_LW]; uint32_t lhist[VLK_LB]; unsigned lnum; double late_q;   // late_q: the quantile now (ns)
+    int want_prev, late_skip;                                                        // (a picture's start: its jump left out)
     // the mode (vlk_set_mode)
     vlk_mode_t m; double Lt, Pm; int dmax, dmin, have_mode;
     // references and the camera's period

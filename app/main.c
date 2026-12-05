@@ -203,7 +203,8 @@ static void vl_tick(uint32_t seq, int64_t v0) {
     if (!can_lock) return;
     if (vl_mode != mode_was) {
         if (!vl_mode) { vlk_release(&vk, 0); fprintf(stderr, "app: display lock off\n"); }
-        else fprintf(stderr, "app: display lock on (%s), margin %.0f us, at most +%d / -%d lines a frame\n", vl_mode == 2 ? "also on the snow" : "while a picture is locked", vk.margin_ns / 1e3, vk.dmax, vk.dmin);
+        else fprintf(stderr, "app: display lock on (%s), margins %.0f us (lowest delay) / %.0f us (flip)%s, at most +%d / -%d lines a frame\n", vl_mode == 2 ? "also on the snow" : "while a picture is locked",
+                     vk.margin_ns / 1e3, vk.margin_flip_ns / 1e3, vk.adapt ? " to start, then as late as the fields come" : "", vk.dmax, vk.dmin);
         mode_was = vl_mode;
     }
     aa_status_t st; aa_get_status(&st);
@@ -1374,9 +1375,9 @@ static void display_report(const char *what) {
     }
     if (finc.fields) fprintf(stderr, "; rows as they come: %lu fields, %lu done whole at the end, %lu rows again", finc.fields, finc.full, finc.rows_redone);
     if (vl_mode) fprintf(stderr, "; lock %s, error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes"
-                         "; margin %.2f ms (%s, fields late p99.9 %.2f ms)",
+                         "; margin %.2f ms (%s, fields late p%g %.2f ms)",
                          vlk_state_name(&vk), vk.e_med / 1e6, vk.d, vk.dmax, vk.dmin, vk.Fh / 1e3, vk.N, vk.N > 1 ? "es" : "", vk.p0 / 1e3, vk.writes,
-                         (vk.kind == 0 ? vk.margin_ns : vk.margin_flip_ns) / 1e6, vk.adapt ? "following" : "fixed", vk.late_q / 1e6);
+                         (vk.kind == 0 ? vk.margin_ns : vk.margin_flip_ns) / 1e6, vk.adapt ? "following" : "fixed", vk.adapt_q[vk.kind ? 1 : 0] * 100, vk.late_q / 1e6);
     fprintf(stderr, "\n");
 }
 static void app_poll(void *u) {
