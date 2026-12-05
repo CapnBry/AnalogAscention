@@ -302,13 +302,24 @@ int main(int argc, char **argv) {
                     static int nzoff_ = -1; if (nzoff_ < 0) nzoff_ = getenv("RX_DMANOISE_OFF") && atoi(getenv("RX_DMANOISE_OFF"));
                     // RX_DMAFADE=F0:R:H:DB[,...]: a hand over the antenna - from frame F0 the signal (not the off time, not the
                     // noise) falls by DB dB over R frames (linear in dB), stays H frames, comes back over R frames (4072
-                    // frames a second); with RX_DMANOISE as the receiver's own noise floor
+                    // frames a second); with RX_DMANOISE as the receiver's own noise floor. F0:R:H:DB:DIP: during the hold,
+                    // dips of DIP dB more, 4 - 32 frames long (1 - 8 ms), every 80 - 320 frames (the hand moving; as the
+                    // engine's AA_DMA_FADE)
                     double fg_ = 1.0;
                     if (getenv("RX_DMAFADE")) for (const char *q = getenv("RX_DMAFADE"); q && *q; ) {
-                        int f0 = 0, r_ = 1, h_ = 0; double db = 0;
-                        if (sscanf(q, "%d:%d:%d:%lf", &f0, &r_, &h_, &db) == 4 && r_ > 0) {
+                        int f0 = 0, r_ = 1, h_ = 0; double db = 0, dip = 0;
+                        if (sscanf(q, "%d:%d:%d:%lf:%lf", &f0, &r_, &h_, &db, &dip) >= 4 && r_ > 0) {
                             const int u = fno - f0; double a_ = 0;
                             if (u >= 0 && u < r_) a_ = db * u / r_; else if (u >= r_ && u < r_ + h_) a_ = db; else if (u >= r_ + h_ && u < 2 * r_ + h_) a_ = db * (2 * r_ + h_ - u) / r_;
+                            if (dip > 0 && u >= r_ && u < r_ + h_) {   // (dips: a fixed pseudo-random pattern from the fade's start)
+                                uint32_t rr = 7; int t_ = 0;
+                                while (t_ <= u - r_) {
+                                    rr = rr * 1664525u + 1013904223u; const int on = t_ + 80 + (int)((rr >> 8) % 241u);
+                                    rr = rr * 1664525u + 1013904223u; const int len = 4 + (int)((rr >> 8) % 29u);
+                                    if (u - r_ >= on && u - r_ < on + len) { a_ += dip; break; }
+                                    t_ = on + len;
+                                }
+                            }
                             if (a_ > 0) fg_ *= pow(10.0, -a_ / 20.0);
                         }
                         q = strchr(q, ','); if (q) q++;

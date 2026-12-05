@@ -122,7 +122,7 @@ struct ardsp {
     volatile int rf_gen, rf_narrow_req, rf_done, rf_seq; volatile double rf_dmhz; volatile int narrow;
     // (ardsp_set_rxfilter_at: the sweep hole the radio takes the change at, by its count; its place in the stream once
     // the plan has seen it, -1 before)
-    volatile int rf_hole_want; volatile int64_t rf_hole_at;
+    volatile int rf_hole_want, rf_at_rd; volatile int64_t rf_hole_at;   // (rf_at_rd: rf_hole_at is where the plan saw the new filter's reads start)
     int nprof, ncol, nosdc, nosde; float ncore, nsat, ncoh, nhue;               // (the narrow filter's chroma profile: see ardsp_new)
     int ncol_low; float ncol_rip_on, ncol_rip_off;                              // (the narrow filter's colour killed below ARDSP_NCOL_CN: see ardsp_new)
     int rf_seen, rf_cnt, rf_old, rf_lines, rf_pass, rf_need; int64_t rf_n0; uint64_t rf_moves; const char *rf_how;
@@ -4714,7 +4714,7 @@ void ardsp_ring_fill_empty(ardsp_t *d, int64_t start, int n) {
 void ardsp_retune(ardsp_t *d) { d->retune_req = 1; }
 void ardsp_set_rxfilter(ardsp_t *d, int narrow, double lo_shift_mhz) { ardsp_set_rxfilter_at(d, narrow, lo_shift_mhz, 0); }
 void ardsp_set_rxfilter_at(ardsp_t *d, int narrow, double lo_shift_mhz, int hole) {
-    d->rf_hole_at = -1; d->rf_hole_want = hole > 0 ? hole : 0;
+    d->rf_hole_at = -1; d->rf_hole_want = hole > 0 ? hole : 0; d->rf_at_rd = 0;
     d->rf_narrow_req = narrow != 0; d->rf_dmhz = lo_shift_mhz;
     __atomic_add_fetch(&d->rf_gen, 1, __ATOMIC_SEQ_CST);
 }
@@ -4742,12 +4742,15 @@ static void rf_step(ardsp_t *d) {
     d->rf_lines++;
     {   // the radio's step restarted with the new words at that hole: the line that starts after it has the new levels
         const int64_t h = d->rf_hole_at;
-        if (h >= 0 && d->next_sync >= (double)h) { d->rf_how = "at its sweep hole"; rf_apply(d); return; }
+        if (h >= 0 && d->next_sync >= (double)h) { d->rf_how = d->rf_at_rd ? "where the new filter's reads start" : "at its sweep hole"; rf_apply(d); return; }
     }
     const int big = fabs(d->rf_dmhz) >= 0.6;
     if (d->vlock && d->field_line == 19) { d->rf_pass++; d->rf_old = 0; }
     if (big && d->rf_cnt >= 2) { d->rf_how = "on the levels"; rf_apply(d); return; }
-    if (d->vlock && d->rf_need > 0 && d->rf_pass >= d->rf_need && (!big || (d->field_line >= 24 && d->rf_old < 2))) { d->rf_how = "at field line 19"; rf_apply(d); return; }
+    // (DMA wide with narrow AUTO: the plan finds the place in the reads themselves (frame_dma.inc, "A filter change's
+    // place"); field line 19 is only a guess, which at a weak signal was wrong by up to a field: not taken there)
+    const int rd_ = dmaw_on() && dma_nsw_on() && dma_swpos_on();
+    if (!rd_ && d->vlock && d->rf_need > 0 && d->rf_pass >= d->rf_need && (!big || (d->field_line >= 24 && d->rf_old < 2))) { d->rf_how = "at field line 19"; rf_apply(d); return; }
     if (d->rf_lines > (big ? 800 : 300)) { d->rf_how = "after the longest wait"; rf_apply(d); }   // (no vertical lock, or never seen: a field or three)
 }
 void ardsp_set_nosignal(ardsp_t *d, int mode) { d->nosig_mode = mode; }

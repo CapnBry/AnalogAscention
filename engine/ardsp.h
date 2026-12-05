@@ -127,6 +127,7 @@ typedef struct {
     int w4_lost;    // (frames were lost before this one: the wide timeline's restart keeps its offset, dma_wide.inc)
     double tl_r; int tl_fr; int64_t tl_src_p, tl_nat_p;    // narrow: native samples not counted a frame (cycles, smoothed), the frame before's first output
     int tl_nfr, cls_against;                               // narrow: frames out since the stint's start; frames whose class is against the filter asked
+    int sw_rf;                                             // a switch toward the filter asked in this frame: its place goes to the tracker (frame_dma.inc)
     int64_t ns_R[4]; double ns_mc[4]; int8_t ns_ga[4], ns_gb[4]; int ns_n, ns_have, ns_pend, ns_fix; double ns_ref, ns_d1;   // narrow: the exact frame stamps' check (dma_narrow_tl)
     int64_t wd_reads; int wd_pend;                         // the watchdog (ardsp_dma_plan_ev): reads since a frame kept a sample; a restart due
 } ardsp_tbd_t;
