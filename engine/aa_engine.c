@@ -386,11 +386,17 @@ static void dma_noise_init(void) {
     }
     fprintf(stderr, "aa: test noise AA_DMA_NOISE=%.1f LSB rms added to every DMA read\n", s);
 }
+// A read equal to the one before takes that one's noise: the narrow filter's codes hold each sample for ~1.5 reads (at
+// most two: the hold is 250/7 cycles, the reads 24 or more apart), and the plan tells narrow frames by those repeats;
+// independent noise on every read had made every narrow frame wide.
 static void dma_noise_add(uint16_t *s, int k) {
+    static uint16_t o_[8192];
     dma_nz_rng = dma_nz_rng * 1664525u + 1013904223u;
-    const int8_t *z = dma_nz + ((dma_nz_rng >> 8) % (DMA_NZN / 2)) * 2;
+    const int8_t *z = dma_nz + 2 + ((dma_nz_rng >> 8) % (DMA_NZN / 2)) * 2;   // (z[-2], z[-1]: read 0's "read before")
+    memcpy(o_, s, 2 * (size_t)k);
     for (int i = 0; i < k; i++) {                                   // (selects only: vectorised)
-        const uint16_t w = s[i]; int lo = (int8_t)(w & 0xff) + z[2 * i], hi = (int8_t)(w >> 8) + z[2 * i + 1];
+        const uint16_t w = o_[i]; const int r = i > 0 && w == o_[i > 0 ? i - 1 : 0], j = r ? 2 * i - 2 : 2 * i;
+        int lo = (int8_t)(w & 0xff) + z[j], hi = (int8_t)(w >> 8) + z[j + 1];
         lo = lo < -128 ? -128 : lo > 127 ? 127 : lo; hi = hi < -128 ? -128 : hi > 127 ? 127 : hi;
         const uint16_t o = (uint16_t)((uint8_t)lo | ((uint16_t)(uint8_t)hi << 8));
         s[i] = w ? o : 0;
@@ -916,7 +922,7 @@ static volatile int cur_khz = 5740000; static int lo_off_khz = -3000;
 // (rx_nref_tick), starting from the VRX Pro's (chain A 29, chain B 33).
 static volatile int narrow_want;                     // the menu's choice (kept across runs, as the other reception options)
 static int narrow_env = -1;                          // AA_NARROW (test switch; the prototype's numbers: 1 always, 2 adaptive)
-static int rx_narrow, narrow_code = 3, narrow_lo_khz = -1000, wide_code = 4;
+static int rx_narrow, narrow_code = 3, narrow_lo_khz = -1000, wide_code = 4, code_sent = -1;   // (code_sent: the step filter code last written to the radio by this process, -1 none; kept across restarts)
 static double narrow_dn_db = 4.0, narrow_up_db = 9.0, narrow_cn = 99;
 static double narrow_loss_s = 0.04, narrow_margin_db = 2.0, narrow_drop_db = 6.0, narrow_toggle_s; static int narrow_auto_old;   // (AUTO: see above)
 static double sw_t0; static int sw_to;
@@ -937,8 +943,14 @@ static int rx_tune_code(int khz) {
     const uint32_t t[9] = {0x908, ctrl << 16 | (ip & 255u) << 24, 0xffff0000u,
                            0x90c, ((fr >> 16) & 255u) | ((fr >> 8) & 255u) << 8 | (fr & 255u) << 16, 0x00ffffffu,
                            0x9f8, (uint32_t)(rx_narrow ? narrow_code : wide_code) << 8, 0x700u};
-    // (the filter code only in sweep mode with a choice: as before otherwise, two words)
-    return poke(2, sweep_ok && (narrow_want || narrow_env > 0 || rx_narrow || wide_code != 4) ? 3 : 2, t, NULL);
+    // (the filter code only in sweep mode with a choice: as before otherwise, two words. Also whenever the code last
+    // written is not the one wanted: ALWAYS, or AUTO while narrow, set to OFF had left the radio at code 3 with the LO at
+    // the wide place, because the choice was already OFF and rx_narrow 0 when the words went out)
+    const int code = rx_narrow ? narrow_code : wide_code;
+    const int three = sweep_ok && (narrow_want || narrow_env > 0 || rx_narrow || wide_code != 4 || (code_sent >= 0 && code_sent != code));
+    const int r = poke(2, three ? 3 : 2, t, NULL);
+    if (three && !r) code_sent = code;
+    return r;
 }
 // Wait (up to 40 ms) for the next sweep hole the demodulator reports, so that a change written now is taken at the
 // hole after it, a field later (ardsp_set_rxfilter counts on that); without holes seen (a weak signal hides them) at once.

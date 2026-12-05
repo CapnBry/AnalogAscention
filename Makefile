@@ -58,13 +58,15 @@ test:
 # display lock (app/vlock.c) against a model of the display in each mode (pull-in, steady-state error, faults), the
 # Field display modes (app/fieldout.c) on synthetic fields (how far a still edge, an OSD and a moving bar's comb move
 # between pictures; build/fieldout_test REC.bin OUTDIR: a recording's planes for tools/field_jitter.py), and the
-# engine started and stopped again and again (engine/tests/restart_test.c; REC=raw recording for real pictures)
+# engine started and stopped again and again (engine/tests/restart_test.c; REC=raw recording for real pictures), and the
+# narrow filter's words to the radio, OFF after ALWAYS / AUTO included (engine/tests/narrow_test.c)
 apptest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -o build/modepick_test app/tests/modepick_test.c app/modepick.c -lm && build/modepick_test
 	$(HOSTCC) -O2 -Wall -Wextra -o build/vlock_sim app/tests/vlock_sim.c -lm && build/vlock_sim
 	$(HOSTCC) -O2 -Wall -Wextra -o build/fieldout_test app/tests/fieldout_test.c app/fieldout.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/fieldout_test
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/restart_test engine/tests/restart_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/restart_test $(REC) 2>build/restart_test.log
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/narrow_test engine/tests/narrow_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/narrow_test 2>build/narrow_test.log
 
 # the colour decoder against the standard: synthetic 75 % colour bars (NTSC with and without setup, PAL; the camera's
 # subcarrier off by up to 300 Hz) through the tracker, measured against full-range BT.601 (engine/tests/colourbars.c)
