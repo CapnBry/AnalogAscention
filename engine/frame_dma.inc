@@ -457,6 +457,67 @@ static int dma_narrow_blk(ardsp_tbd_t *tb, const uint16_t *s, int k, int64_t s0,
     return n;
 }
 
+// ---- narrow layer (dma_narrow_tl, switches on): the count against the exact frame stamps. The layer's count of native
+// samples is the reads' own (mode 43 has no block it can find), and the read-time model it follows is smoothed over
+// ~100 frames. Where the radio's reads stall for long the count falls short: live (2026-12-05, narrow ALWAYS at 30 dB,
+// after the AFC had moved the LO by 600 kHz) at every sweep hole, 12 - 25 native samples, the picture 12 - 19 grid
+// samples early from there on and the line lock lost every ~0.25 s ("a sync pulse -19 samples from the flywheel's").
+// mcycle is exact for the read `items` - 1 (as the wide timeline's stamps, dma_wide.inc): its group's reads, 24 cycles
+// apart, against the count's times of their native samples give the count's offset r (the reads' place in their holds
+// averages out over the group). From stamp to stamp (a frame) r moves by tens of cycles as the count wanders (zi43_n3:
+// -25 a frame with steps of +150 now and then, the follower's business); a step of 286 cycles (8 native samples) or
+// more is a count that lost samples, and the axis is moved by it. ARDSP_DMANSTC=0: off, 2: measured only;
+// ARDSP_DMANSTC_TH: the step, cycles.
+static int dma_nstc_on(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMANSTC") ? atoi(getenv("ARDSP_DMANSTC")) : 1; return v; }
+static int dma_nsw_dbg(void);
+static void dma_narrow_stamps(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, int64_t s0, const int64_t *src, const int64_t *nat, int no, int gapped) {
+    if (!dma_nstc_on() || h->level < 3) return;
+    const double Th = DTL_TH;
+    int keep = 0;
+    for (int j = 0; j < tb->ns_n; j++) {
+        const int64_t R = tb->ns_R[j], a = R + tb->ns_ga[j], b = R + tb->ns_gb[j];
+        if (no <= 0 || b > src[no - 1]) { tb->ns_R[keep] = R; tb->ns_mc[keep] = tb->ns_mc[j]; tb->ns_ga[keep] = tb->ns_ga[j]; tb->ns_gb[keep] = tb->ns_gb[j]; keep++; continue; }   // (not yet out)
+        if (a < src[0] || gapped >= 0) { tb->ns_have = 0; continue; }            // (its group not all here, or lost reads: afresh)
+        // (each group read's native sample: the last output at or before it)
+        int lo = 0; while (lo + 1 < no && src[lo + 1] <= a) lo++;
+        double sr = 0; int cnt = 0;
+        for (int64_t i = a; i <= b; i++) {
+            while (lo + 1 < no && src[lo + 1] <= i) lo++;
+            sr += tb->ns_mc[j] - 24.0 * (double)(R - i) - (tb->tl_t0 + (double)(nat[lo] - tb->tl_nat0) * Th); cnt++;
+        }
+        if (!cnt) continue;
+        const double r = sr / cnt;
+        if (!tb->ns_have) { tb->ns_have = 1; tb->ns_ref = r; tb->ns_pend = 0; continue; }
+        static double th = -1; if (th < 0) th = getenv("ARDSP_DMANSTC_TH") ? atof(getenv("ARDSP_DMANSTC_TH")) : 8.0 * Th;
+        const double dv = r - tb->ns_ref;
+        if (dma_nsw_dbg() > 2) fprintf(stderr, "dma nst: R %lld r %.1f dv %.1f\n", (long long)R, r, dv);
+        // (one stamp alone can be off by ~300, the next one back in line: a step is taken when the next stamp shows it
+        // too. zi43_n3 still moves 25 times in 2 s, ~300 cycles each (two stamps off, then back), at no cost: |err| 1.5
+        // against 1.9 grid samples, lock 98.7 against 98.4 %; the live recording 11 times. Live, narrow ALWAYS at
+        // 30 dB 60 s: ~290 moves, 0 lock losses after the start's tune)
+        if (tb->ns_pend && fabs(dv - tb->ns_d1) < 0.5 * th) {
+            tb->ns_pend = 0;
+            if (dma_nstc_on() == 1) {
+                tb->tl_t0 += dv; tb->ns_ref = r - dv; tb->ns_fix++;
+                if (dma_nsw_dbg() > 1) fprintf(stderr, "dma narrow: stamp at read %lld: count %+.1f cycles off, moved\n", (long long)R, dv);
+            } else tb->ns_ref = r;
+        } else if (fabs(dv) >= th) { tb->ns_pend = 1; tb->ns_d1 = dv; }
+        else { tb->ns_pend = 0; tb->ns_ref = r; }
+    }
+    tb->ns_n = keep;
+    if (tb->ns_n == 4) { for (int j = 0; j < 3; j++) { tb->ns_R[j] = tb->ns_R[j + 1]; tb->ns_mc[j] = tb->ns_mc[j + 1]; tb->ns_ga[j] = tb->ns_ga[j + 1]; tb->ns_gb[j] = tb->ns_gb[j + 1]; } tb->ns_n = 3; }
+    {   // (this frame's: mcycle when `items` were written, i.e. read items - 1, as a rule 141 reads into the next block;
+        // its group there: reads 0 .. 31 of a block, then 30 at a time between the long spacings)
+        const uint32_t p_ = h->items - h->first - h->k - 1;
+        if (p_ < 4000) {
+            const int g0_ = p_ < 32 ? 0 : 32 + 30 * (int)((p_ - 32) / 30), g1_ = p_ < 32 ? 31 : g0_ + 29;
+            const int j = tb->ns_n++;
+            tb->ns_R[j] = s0 + (int64_t)(uint32_t)(h->items - h->first) - 1; tb->ns_mc[j] = (double)tb->mc_p;
+            tb->ns_ga[j] = (int8_t)(g0_ - (int)p_); tb->ns_gb[j] = (int8_t)(g1_ - (int)p_);
+        }
+    }
+}
+
 // ---- narrow codes on the sample timeline (engine/dma_tl.c; the default; ARDSP_DMATL=0: the counts above / below)
 // The layer gives each native sample read its native index (reloads decided from the reads' place in their holds, the
 // learnt gap, the FM across the reload and the stamps), 48 reads behind the stream. Here: the samples not read at a
@@ -488,7 +549,7 @@ static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_
     // (the native index the next sample out would have: the one after the last sample of the frame before)
     int64_t nat_next = tb->tl_nat0 + (int64_t)llround((tb->tcn - tb->tl_t0) / Th);
     if (!tb->tl_have || !tb->hc_have) {                                             // (a fresh start: the mapping from the reads' own time)
-        n = 0; pl->npre = 0; tb->tl_nat0 = o.nat[0]; tb->tl_t0 = rd + (double)o.src[0] * T + tb->n_off; tb->tl_have = 1; nat_next = o.nat[0]; tb->tl_fr = 0;
+        n = 0; pl->npre = 0; tb->tl_nat0 = o.nat[0]; tb->tl_t0 = rd + (double)o.src[0] * T + tb->n_off; tb->tl_have = 1; nat_next = o.nat[0]; tb->tl_fr = 0; tb->ns_have = 0; tb->ns_n = 0;
     }
     if (n0 == 0) pl->npre = 0;
     int64_t nat_first = nat_next;                                                   // (native index of buf[pl->npre])
@@ -553,6 +614,7 @@ static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_
         const int q0 = gapped > 0 ? gapped : 0;                                    // (not across lost reads)
         tb->tl_fr = 1; tb->tl_src_p = o.src[q0]; tb->tl_nat_p = o.nat[q0];
         tb->tl_t0 += tb->tl_r;
+        dma_narrow_stamps(tb, h, s0, o.src, o.nat, o.n, gapped);
     }
     { double e = 0; int c = 0; for (int q = 0; q < o.n; q += 64) { e += rd + (double)o.src[q] * T - (tb->tl_t0 + (double)(o.nat[q] - tb->tl_nat0) * Th); c++; }
       if (c) { tb->tl_e = e / c; tb->tl_t0 += (e / c + tb->n_off) / 256.0; } }   // (n_off: on the wide axis after a switch, else 0)

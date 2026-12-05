@@ -3,6 +3,7 @@
 // rxfile: run ardsp (v3, or the DMA stage 1 for 'AADR' recordings) over a raw stream recording (the receiver's /tmp/analogascention-rec hook, see aa_engine.c);
 // write fields as PGM (line-doubled; RX_COLOR: PPM, RX_RAW: the field's own luma and chroma) and print stats.
 //   rxfile REC.bin OUTPREFIX [max_fields_to_write] [skip_fields]
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -239,12 +240,6 @@ int main(int argc, char **argv) {
             if (h[1] > sizeof fr || fread(fr, 1, h[1], in) != h[1]) break;
             if (rxa_on) rxa_frame(fr, h[1], fno);
             if (!ardsp_dma_parse(fr, (int)h[1], &dh, &ds)) continue;
-            {   // RX_DMADROP=P: drop P % of the frames at random before the plan, as the engine's reader does when its queue
-                // is full (an overloaded decoder); RX_DMADROP_SEED
-                static int dp = -1; static uint32_t rs;
-                if (dp < 0) { dp = getenv("RX_DMADROP") ? atoi(getenv("RX_DMADROP")) : 0; rs = getenv("RX_DMADROP_SEED") ? (uint32_t)atoi(getenv("RX_DMADROP_SEED")) : 1; }
-                if (dp > 0) { rs = rs * 1664525u + 1013904223u; if ((int)((rs >> 8) % 100u) < dp) { fno++; continue; } }   // (counted: RX_SWITCH's frames stay the stream's)
-            }
             if (fno == retune_at) ardsp_retune(d);
             if (getenv("RX_SWITCH")) {                 // (as the v3 records: ardsp_set_rxfilter at those frames)
                 for (const char *q = getenv("RX_SWITCH"); q && *q; ) {
@@ -254,6 +249,40 @@ int main(int argc, char **argv) {
                         ardsp_set_rxfilter_at(d, n_, m_, hn_); printf("rxfilter narrow %d shift %+.3f MHz asked at frame %d (hole %d)\n", n_, m_, fno, hn_);
                     }
                     q = strchr(q, ','); if (q) q++;
+                }
+            }
+            {   // RX_DMADROP=P: drop P % of the frames at random before the plan, as the engine's reader does when its queue
+                // is full (an overloaded decoder); RX_DMADROP_SEED. After the asks: the host asks whether or not the
+                // reader keeps that frame
+                static int dp = -1; static uint32_t rs;
+                if (dp < 0) { dp = getenv("RX_DMADROP") ? atoi(getenv("RX_DMADROP")) : 0; rs = getenv("RX_DMADROP_SEED") ? (uint32_t)atoi(getenv("RX_DMADROP_SEED")) : 1; }
+                if (dp > 0) { rs = rs * 1664525u + 1013904223u; if ((int)((rs >> 8) % 100u) < dp) { fno++; continue; } }   // (counted: RX_SWITCH's frames stay the stream's)
+            }
+            {   // RX_DMANOISE=S: the engine's test noise (AA_DMA_NOISE, aa_engine.c dma_noise_add: S LSB rms a component, a
+                // read equal to the one before takes that one's noise, zero reads left alone), to replay a recording weaker
+                static int8_t *nz; static int ns = -1; static uint32_t nr = 1; enum { NZN = 65536 };
+                if (ns < 0) {
+                    const double s = getenv("RX_DMANOISE") ? atof(getenv("RX_DMANOISE")) : 0; ns = s > 0;
+                    if (ns && (nz = malloc(NZN + 2 * 8192 + 16))) {
+                        uint64_t r = 0x9e3779b97f4a7c15ull;
+                        for (int i = 0; i < NZN + 2 * 8192 + 16; i += 2) {
+                            double u[2]; for (int k = 0; k < 2; k++) { r ^= r << 13; r ^= r >> 7; r ^= r << 17; u[k] = ((double)(r >> 11) + 0.5) / 9007199254740992.0; }
+                            const double m = sqrt(-2.0 * log(u[0])) * s, a = 6.283185307179586 * u[1];
+                            for (int k = 0; k < 2; k++) { const double v = lrint(m * (k ? sin(a) : cos(a))); nz[i + k] = (int8_t)(v < -127 ? -127 : v > 127 ? 127 : v); }
+                        }
+                    } else ns = 0;
+                }
+                if (ns && dh.k <= 8192) {
+                    static uint16_t o_[8192]; uint16_t *s_ = (uint16_t *)ds; const int k_ = (int)dh.k;
+                    nr = nr * 1664525u + 1013904223u;
+                    const int8_t *z = nz + 2 + ((nr >> 8) % (NZN / 2)) * 2;
+                    memcpy(o_, s_, 2 * (size_t)k_);
+                    for (int i = 0; i < k_; i++) {
+                        const uint16_t w = o_[i]; const int rp = i > 0 && w == o_[i - 1], j = rp ? 2 * i - 2 : 2 * i;
+                        int lo = (int8_t)(w & 0xff) + z[j], hi = (int8_t)(w >> 8) + z[j + 1];
+                        lo = lo < -128 ? -128 : lo > 127 ? 127 : lo; hi = hi < -128 ? -128 : hi > 127 ? 127 : hi;
+                        s_[i] = w ? (uint16_t)((uint8_t)lo | ((uint16_t)(uint8_t)hi << 8)) : 0;
+                    }
                 }
             }
             if (getenv("RX_QLOG")) { static int qn_; if (!(qn_++ % 4)) { ardsp_stats_t s_; ardsp_stats(d, &s_);

@@ -109,6 +109,7 @@ typedef struct {
     double n_off, tl_e, w4e_last, w4_seed_off; int w4_have, w4_seed, nsw_n, rf_gen_seen, scan_left;
     double tl_r; int tl_fr; int64_t tl_src_p, tl_nat_p;    // narrow: native samples not counted a frame (cycles, smoothed), the frame before's first output
     int tl_nfr, cls_against;                               // narrow: frames out since the stint's start; frames whose class is against the filter asked
+    int64_t ns_R[4]; double ns_mc[4]; int8_t ns_ga[4], ns_gb[4]; int ns_n, ns_have, ns_pend, ns_fix; double ns_ref, ns_d1;   // narrow: the exact frame stamps' check (dma_narrow_tl)
 } ardsp_tbd_t;
 typedef struct {
     int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg;
