@@ -185,13 +185,20 @@ static int d53_pat(void) { return ant_want == 1 ? 4 : ant_want == 2 ? 5 : d53_gu
 // when B is 4 dB the stronger, back to A as soon as A is (default: 2 dB either way). On noise: B 5 % of the units and
 // 285 switches a second against 41 % and 1965. Older images ignore the bit)
 static int d53_apref(void) { static int v = -1; if (v < 0) v = getenv("AA_D53_APREF") && atoi(getenv("AA_D53_APREF")) == 1; return v; }
+// (AA_D53_BV=v, images dd5 and later: request bits [14:12], the B units' DMA variant; 1 = dd3's (level 5, what this host
+// reads). Unset: not sent (dd3 takes those bits as the frame size; dd5 / dd6 then default to the same-master variant,
+// level 6, which this host does not read))
+// (AA_D53_DS=d, image dd7: request bits [23:21], dense stamps every 1000 << (d - 1) radio cycles (frames of level 8);
+// AA_D53_DFER=1, dd7: bit 24, the radio compacts no frame while it reads a chain-B unit (unless 4 wait))
+static uint32_t d53_ds(void) { static int v = -1; if (v < 0) { const int d = getenv("AA_D53_DS") ? atoi(getenv("AA_D53_DS")) : 0, f = getenv("AA_D53_DFER") ? atoi(getenv("AA_D53_DFER")) : 0; v = (d >= 1 && d <= 4 ? d << 21 : 0) | (f == 1 ? 1 << 24 : 0); } return (uint32_t)v; }
+static uint32_t d53_bv(void) { static int v = -2; if (v == -2) v = getenv("AA_D53_BV") ? atoi(getenv("AA_D53_BV")) & 7 : -1; return v < 0 ? 0u : (uint32_t)v << 12; }
 static int dma_send(int mode, int chain) {
     uint8_t in[12] = {0}; in[0] = (uint8_t)mode;
     const uint32_t tap = chain ? 0x0a110e74u : 0x0a110e78u;
     in[4] = (uint8_t)tap; in[5] = (uint8_t)(tap >> 8); in[6] = (uint8_t)(tap >> 16); in[7] = (uint8_t)(tap >> 24);
     if (mode == 53) {
-        const int pat = d53_pat(); const uint32_t n = 4032u | (uint32_t)pat | (pat == 0 && d53_apref() ? 8u : 0u);
-        in[8] = (uint8_t)n; in[9] = (uint8_t)(n >> 8); dma_pat53 = pat;
+        const int pat = d53_pat(); const uint32_t n = 4032u | (uint32_t)pat | (pat == 0 && d53_apref() ? 8u : 0u) | d53_bv() | d53_ds();
+        in[8] = (uint8_t)n; in[9] = (uint8_t)(n >> 8); in[10] = (uint8_t)(n >> 16); in[11] = (uint8_t)(n >> 24); dma_pat53 = pat;
     }
     uint8_t o[16]; uint32_t got = 0;
     pthread_mutex_lock(&req_mu);

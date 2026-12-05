@@ -794,6 +794,34 @@ static void syn_dma53(FILE *o) {
             fs[f] = sw;
         }
     }
+    // RXB_D53_DS=P (with RXB_D53_L5=1): format level 8 (image dd7): dense stamps besides the unit stamps, about every P
+    // reads (P x 0.75 .. 1.25) from read 48 of a unit to 64 before its end, each at the read after a long spacing (the
+    // CPU's e90 read waits for the DMA's next hiccup), which becomes the CPU's slot (48 cycles if it was shorter); after
+    // the unit's own stamp. Per frame: its stamps' read index in the frame (dsi, from dsf[f], dsn[f] of them)
+    const int dsp = getenv("RXB_D53_DS") ? atoi(getenv("RXB_D53_DS")) : 0;
+    uint32_t *dsf = calloc(nf + 1, 4), *dsn = calloc(nf + 1, 4); uint16_t *dsi = malloc((nf + 1) * 48 * 2); size_t ndsi = 0;
+    if (l5 && dsp > 0) {
+        size_t r0 = 0; uint64_t rs_ = 0x51ED2705ull ^ (uint64_t)(getenv("RXB_DMA4_SEED") ? atol(getenv("RXB_DMA4_SEED")) : 1);
+        for (size_t f = 0; f < nf; r0 += fk[f], f++) {
+            dsf[f] = (uint32_t)ndsi;
+            if (fc[f] & 0x200u) continue;
+            const uint32_t cb = fc[f] & 3u, un0 = cb & 1 ? 1008u : 2016u;
+            for (int u = 0; u < 2; u++) {
+                const uint32_t a = u ? un0 : 0, n = u ? fk[f] - un0 : un0, ru = (fs[f] >> (16 * u)) & 0xffffu;
+                uint32_t pos = 48, nu_ = 0;   // (dd7: 20 a unit at most)
+                for (;;) {
+                    rs_ ^= rs_ << 13; rs_ ^= rs_ >> 7; rs_ ^= rs_ << 17;
+                    uint32_t i = pos; while (i + 64 < n && sd[r0 + a + i] <= 2 * 28) i++;
+                    if (i + 64 >= n) break;
+                    if (ru == 0xffff || i > ru + 8) {
+                        if (sd[r0 + a + i] < 2 * 48) sd[r0 + a + i] = 2 * 48;
+                        if (dsn[f] < 40 && nu_ < 20) { dsi[ndsi++] = (uint16_t)(a + i); dsn[f]++; nu_++; }
+                    }
+                    pos = i + (uint32_t)(dsp * (0.75 + 0.5 * (double)(rs_ >> 11) * (1.0 / 9007199254740992.0)));
+                }
+            }
+        }
+    }
     const int same = getenv("RXB_D53_BSAME") && atoi(getenv("RXB_D53_BSAME"));
     const double sjit = getenv("RXB_D53_SJIT") ? atof(getenv("RXB_D53_SJIT")) : 0;   // (dd2's stamps: +-20 cycles IQR)
     // RXB_D53_L3=1: a one-chain schedule (a zero-copy level-3 counter recording, e.g. dma16 zn_e90q: one unit of 4032
@@ -814,7 +842,7 @@ static void syn_dma53(FILE *o) {
     const double swk = getenv("RXB_D53_WALK") ? atof(getenv("RXB_D53_WALK")) : 0;
     for (size_t i = 0; i < nr; i++) { tb += 0.5 * sd[i]; w = w * (1.0 - 1.0 / 200.0) + swk * grand(); if (sd[i] > 2 * 60) w = 0; tr[i] = tb + w; }
     FILE *truth = getenv("RXB_TRUTH") ? fopen(getenv("RXB_TRUTH"), "wb") : NULL; int64_t tr_last = -1;
-    static uint8_t buf[78 + 2 * 4096]; uint32_t seq = 0; size_t r0 = 0; uint32_t nsw = 0; int lastb = 0; uint32_t R7 = 1000;
+    static uint8_t buf[78 + 2 * 4096 + 2 + 6 * 48]; uint32_t seq = 0; size_t r0 = 0; uint32_t nsw = 0; int lastb = 0; uint32_t R7 = 1000;
     const double c7off = getenv("RXB_D53_C7OFF") ? atof(getenv("RXB_D53_C7OFF")) : 1234567.0;
     for (size_t f = 0; f + 1 < nf && tr[r0 + fk[f] - 1] < t1; r0 += fk[f], f++) {
         const uint32_t cb = alla || l3 ? 0u : fc[f] & 3u, k = fk[f];
@@ -901,12 +929,22 @@ static void syn_dma53(FILE *o) {
             const uint32_t b = (uint32_t)f; memcpy(buf + 58, &b, 4);
             if (lev) { buf[72] = buf[74] = (uint8_t)lev; }
         }
-        const uint32_t len = 78 + 2 * k; const uint64_t ns = (uint64_t)(tr[r0 + k - 1] / 0.4);
+        uint32_t len = 78 + 2 * k;
+        if (l5 && dsp > 0) {   // (level 8: the dense stamps after the samples: u16 count, u16 read index in the frame, u32 mcycle)
+            buf[27] = 8; uint8_t *tb = buf + 78 + 2 * k; const uint32_t nd = dsn[f];
+            tb[0] = (uint8_t)nd; tb[1] = (uint8_t)(nd >> 8);
+            for (uint32_t i = 0; i < nd; i++) {
+                const uint32_t j = dsi[dsf[f] + i]; double e = 1.2 * grand(); e = e > 2 ? 2 : e < -2 ? -2 : e;
+                const uint32_t mc = (uint32_t)(int64_t)llround(tr[r0 + j] * (1.0 + drift) + 123456.0 + e);
+                tb[2 + 6 * i] = (uint8_t)j; tb[3 + 6 * i] = (uint8_t)(j >> 8); memcpy(tb + 4 + 6 * i, &mc, 4);
+            }
+            len += 2 + 6 * nd;
+        } const uint64_t ns = (uint64_t)(tr[r0 + k - 1] / 0.4);
         fwrite("AADR", 1, 4, o); fwrite(&len, 4, 1, o); fwrite(&ns, 8, 1, o); fwrite(buf, 1, len, o);
     }
     if (truth) fclose(truth);
     fprintf(stderr, "rxbench syn dma53: %zu schedule frames, %u chain changes\n", nf, nsw);
-    free(tr); free(fc); free(fk); free(fs); free(sd); rng_s = rng_keep;
+    free(tr); free(fc); free(fk); free(fs); free(sd); free(dsf); free(dsn); free(dsi); rng_s = rng_keep;
 }
 // DMA recordings (AADR records of AAD1 frames) for decode
 typedef struct { uint8_t *p; uint32_t len; } dfr_t;

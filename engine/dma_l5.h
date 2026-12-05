@@ -27,9 +27,10 @@ typedef struct {
     double p0, d;                      // P at mcycle t0 (1/7 cycle), rate excess (1 + d)
     int64_t t0;                        // (unwrapped mcycle)
     uint32_t mc_last; int64_t mc64; int mc_have;   // mcycle unwrap
+    int rig, out;                      // (level 8: dense stamps: a stiff line, residuals over 5 cycles left out; outliers in a row)
 } dl5_line_t;
 
-static inline void dl5_reset(dl5_line_t *l) { l->have = 0; l->n = 0; l->off = 0; l->d = 0; l->mc_have = 0; }
+static inline void dl5_reset(dl5_line_t *l) { l->have = 0; l->n = 0; l->off = 0; l->d = 0; l->mc_have = 0; l->out = 0; }
 // mcycle on 64 bits (wraps every 10.7 s; a step of over 2^30 cycles (2.7 s) between stamps: the line is dropped)
 static inline int64_t dl5_unwrap(dl5_line_t *l, uint32_t mc) {
     if (!l->mc_have) { l->mc64 = mc; l->mc_have = 1; }
@@ -47,7 +48,15 @@ static inline void dl5_update(dl5_line_t *l, int64_t t, double P) {
     const double dt = (double)(t - l->t0);
     if (dt <= 0) return;
     const double pr = dl5_pred(l, t), e = P - pr;
-    const double g1 = l->n < 8 ? 0.5 : l->n < 64 ? 0.25 : 0.125, g2 = g1 * g1 / 4;
+    double g1 = l->n < 8 ? 0.5 : l->n < 64 ? 0.25 : 0.125;
+    if (l->rig) {
+        // (level 8: ~20 stamps a unit, the clocks drift ~0.3 ppm (0.002 cycle a stamp): a stiff line, which the path
+        // must follow rather than lead; a residual over 5 cycles is the path's error (a native is 17.9), not the line's;
+        // 24 in a row: the line is wrong, start again)
+        if (l->n >= 16 && fabs(e) > 7.0 * 5) { if (++l->out >= 24) l->have = 0; return; }
+        l->out = 0; g1 = l->n < 8 ? 0.5 : l->n < 32 ? 0.25 : l->n < 128 ? 1.0 / 16 : 1.0 / 64;
+    }
+    const double g2 = g1 * g1 / 4;
     l->p0 = pr + g1 * e; l->t0 = t;
     const double nd = l->d + g2 * e / (7.0 * dt);
     if (fabs(nd) < 50e-6) l->d = nd;                   // (the clocks' drift is ~0.3 ppm: anything near 50 is a bad stamp run)

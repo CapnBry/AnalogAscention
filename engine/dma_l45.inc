@@ -6,7 +6,7 @@
 // level 5 (image dd3): R at 12 is the read index of the frame's first read; r0 (u16 at 44) / t0 (u32 at 46) and r1 (54)
 // / t1 (50): unit u's stamped read (index in the unit, 0xffff none) and its mcycle. Called by ardsp_dma_parse once the
 // units are known (nu, u0n).
-static void dma_parse_l5(const uint8_t *p, ardsp_dmahdr_t *h) {
+static void dma_parse_l5(const uint8_t *p, int len, ardsp_dmahdr_t *h) {
     const int r[2] = {p[44] | p[45] << 8, p[54] | p[55] << 8};
     const uint32_t t[2] = {(uint32_t)p[46] | (uint32_t)p[47] << 8 | (uint32_t)p[48] << 16 | (uint32_t)p[49] << 24,
                            (uint32_t)p[50] | (uint32_t)p[51] << 8 | (uint32_t)p[52] << 16 | (uint32_t)p[53] << 24};
@@ -14,6 +14,19 @@ static void dma_parse_l5(const uint8_t *p, ardsp_dmahdr_t *h) {
     h->nst = 0;
     for (int u = 0; u < 2; u++)
         if (r[u] != 0xffff && r[u] >= 1 && r[u] < un[u]) { h->st_j[h->nst] = (u ? h->u0n : 0) + r[u]; h->st_mc[h->nst] = t[u]; h->nst++; }
+    if (h->level >= 8) {
+        // (level 8, image dd7: the dense stamps after the samples: u16 count, then u16 read index in the frame, u32 mcycle;
+        // merged with the unit stamps in read order)
+        const uint8_t *tb = p + 78 + 2 * (int)h->k;
+        const int ns = len >= 78 + 2 * (int)h->k + 2 ? tb[0] | tb[1] << 8 : 0;
+        for (int i = 0; i < ns && 78 + 2 * (int)h->k + 2 + 6 * (i + 1) <= len && h->nst < DTL_NST; i++) {
+            const uint8_t *e = tb + 2 + 6 * i; const int j = e[0] | e[1] << 8;
+            if (j < 1 || j >= (int)h->k) continue;
+            int q = h->nst; while (q > 0 && h->st_j[q - 1] > j) { h->st_j[q] = h->st_j[q - 1]; h->st_mc[q] = h->st_mc[q - 1]; q--; }
+            if (q > 0 && h->st_j[q - 1] == j) { for (; q < h->nst; q++) { h->st_j[q] = h->st_j[q + 1]; h->st_mc[q] = h->st_mc[q + 1]; } continue; }
+            h->st_j[q] = j; h->st_mc[q] = dma_u32(e + 2); h->nst++;
+        }
+    }
 }
 
 // level 7 (image dd6, sessions/2026-12-04/dualdma NOTES 11): each unit is MA (chain A, byte 62) or MB (B, byte 63)

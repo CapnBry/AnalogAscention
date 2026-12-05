@@ -121,8 +121,8 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
         h->nu = 2; h->ub[0] = (uint8_t)b0; h->ub[1] = (uint8_t)b1; h->u0n = b0 ? n0 / 4 : n0 / 2;
         if (h->u0n + (b1 ? n0 / 4 : n0 / 2) != (int)h->k) return 0;
         h->stamp = 0;
-        if (h->level >= 7 && !dma_parse_l7(p, h)) return 0;           // (dma_l45.inc: the counters out of the samples)
-        if (h->level >= 5) dma_parse_l5(p, h);                         // (dma_l45.inc: the unit stamps)
+        if (h->level == 7 && !dma_parse_l7(p, h)) return 0;           // (dma_l45.inc: the counters out of the samples)
+        if (h->level >= 5) dma_parse_l5(p, len, h);                         // (dma_l45.inc: the unit stamps)
     }
     *smp = (const uint16_t *)(const void *)(p + hl);                 // (little-endian hosts; 2-aligned when p is)
     return 1;

@@ -76,7 +76,7 @@ typedef struct {
     uint32_t first, k; int flags, level, chain, mode, guard; // as the frame's (k = 0: nothing to push)
     uint32_t mcycle, items;                                 // the frame's stamp (level 3: mcycle at read items - 1)
     int nu, u0n, probes; uint8_t ub[2];                     // (format level 4) units, unit 0's reads, chain B each; the radio probes (auto)
-    int nst; int32_t st_j[2]; uint32_t st_mc[2];            // (format level 5) the exact unit stamps: read st_j of the frame at mcycle st_mc
+    int nst; int32_t st_j[DTL_NST]; uint32_t st_mc[DTL_NST]; // (format level 5) the exact unit stamps: read st_j of the frame at mcycle st_mc
     dtl_seg_t sg;                                           // (format level 7) the counter segments (sg.n 0: none)
     double sig;                                             // the rotation noise after this frame (1/65536 turn)
     const uint16_t *x;                                      // the reads: the caller's (dtl_in_t.s), kept until dtl4_push_ev has returned

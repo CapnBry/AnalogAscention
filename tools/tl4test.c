@@ -54,10 +54,20 @@ int main(int argc, char **argv) {
             if (in.level >= 5) {                       // (level 5: first is the read count R; the unit stamps as ardsp_dma_parse)
                 const int r[2] = {a[44] | a[45] << 8, a[54] | a[55] << 8}, un[2] = {in.u0n, (int)in.k - in.u0n};
                 for (int u = 0; u < 2; u++) if (r[u] != 0xffff && r[u] >= 1 && r[u] < un[u]) { in.st_j[in.nst] = (u ? in.u0n : 0) + r[u]; memcpy(&in.st_mc[in.nst], a + (u ? 50 : 46), 4); in.nst++; }
+                if (in.level >= 8) {                   // (level 8: the dense stamps after the samples, merged in read order, as ardsp_dma_parse)
+                    const unsigned char *tb = a + 78 + 2 * in.k; const int ns = (int)ln >= 78 + 2 * (int)in.k + 2 ? tb[0] | tb[1] << 8 : 0;
+                    for (int i = 0; i < ns && 78 + 2 * (int)in.k + 2 + 6 * (i + 1) <= (int)ln && in.nst < DTL_NST; i++) {
+                        const unsigned char *e = tb + 2 + 6 * i; const int j = e[0] | e[1] << 8; uint32_t mc; memcpy(&mc, e + 2, 4);
+                        if (j < 1 || j >= (int)in.k) continue;
+                        int q = in.nst; while (q > 0 && in.st_j[q - 1] > j) { in.st_j[q] = in.st_j[q - 1]; in.st_mc[q] = in.st_mc[q - 1]; q--; }
+                        if (q > 0 && in.st_j[q - 1] == j) { for (; q < in.nst; q++) { in.st_j[q] = in.st_j[q + 1]; in.st_mc[q] = in.st_mc[q + 1]; } continue; }
+                        in.st_j[q] = j; in.st_mc[q] = mc; in.nst++;
+                    }
+                }
                 if (getenv("TL4_NOST")) in.nst = 0;
             } else { const uint32_t raw = in.first; in.first = hv && raw - lastraw == 4032 ? Rn : Rn + 1000000; Rn = in.first + in.k; lastraw = raw; hv = 1; }
             in.items = 0;
-            if (in.level >= 7) {                       // (level 7: the counters out of the samples, as ardsp_dma_parse)
+            if (in.level == 7) {                       // (level 7: the counters out of the samples, as ardsp_dma_parse)
                 static dtl_seg_t sg7; const int ma = a[62], mb = a[63];
                 if (!(ma == 1 || ma == 2 || ma == 4 || ma == 8) || !(mb == 4 || mb == 6 || mb == 8 || mb == 12)) continue;
                 const int na = 2016 / ma - 2, nb = 1008 / mb - 2, done = (a[25] & 0x40) != 0; const unsigned char *s = a + hl; int wi = 0, ri = 0, ns = 0;
