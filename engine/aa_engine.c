@@ -1298,10 +1298,14 @@ static double narrow_q = 0.3, narrow_q_ms = 20, narrow_fade_floor = 0.0, narrow_
 // 0.6 % against 21.0 / 3.2 % at 7 dB (the narrow filter's LO notch sits on the levels just above black: white specks in
 // every dark area). So narrow up to ~4.5 dB, wide from ~5 dB. The level near there: the envelope C/N floors at 7 dB and is compressed below ~10 (wide 7.1 /
 // 7.3 / 7.8 / 9.1 at 3 / 4 / 5 / 7 dB; narrow, behind its filter, 8.0 / 8.7 / 9.4 / 10.8), so narrow reads 1.5 dB less
-// for the wide filter's (not 2.5), back to wide above max(7.5 dB, the level wide failed at + 0.6). The way into narrow
-// stays the standard one (sync edges under 0.3 for 20 ms: on these clips 5 a second at 3 dB, none at 4, 6 - 12 dB).
+// for the wide filter's (not 2.5), back to wide above max(8.6 dB, the level wide failed at + 0.6). Live (box, test
+// noise, capture grabs, RESUME 27): wide at envelope 7 dB (the floor) is broken lines and rainbow noise where narrow
+// is a clean grey picture (narrow then reads 8.0 here); at 8 - 9 dB wide is light speckle in colour with the OSD
+// readable, narrow a smeared grey one (narrow reads 9.0 - 9.5): 8.6 lies between (7.5 had taken the wide filter back
+// at 8.0, onto the broken picture). The way into narrow stays the standard one (sync edges under 0.3 for 20 ms, or
+// the lock lost: live at envelope ~7.5 dB; on the clips 5 a second at 3 dB, none at 4, 6 - 12 dB).
 // AA_NARROW_DMA=0: the standard path's numbers on DMA too; AA_NARROW_NOFF_DMA / _UP_DMA / _MARGIN_DMA: these.
-static int narrow_dma_on = 1; static double narrow_noff_dma = 1.5, narrow_up_dma = 7.5, narrow_margin_dma = 0.6;
+static int narrow_dma_on = 1; static double narrow_noff_dma = 1.5, narrow_up_dma = 8.6, narrow_margin_dma = 0.6;
 static double nsw_t[64]; static int nsw_n;                           // (the last switches' times: the count per minute)
 static int rx_switches_minute(double now) {
     int n = 0; for (int i = 0; i < 64 && i < nsw_n; i++) n += now - nsw_t[i] < 60.0;
