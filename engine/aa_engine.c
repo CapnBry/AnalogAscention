@@ -326,7 +326,7 @@ static void *dmadiv(void *arg) {
             const double now = now_s();
             if (now - g_t0 >= 0.5) {                                    // (the CPU guard, above)
                 const uint64_t dr = r_drop_pq - g_dr, fr = r_frames - g_fr; g_dr = r_drop_pq; g_fr = r_frames; g_t0 = now;
-                if (gon && !d53_guard && ant_want == 0 && fr > 200 && dr * 20 > fr) {
+                if (gon && !d53_guard && ant_want == 0 && now - t_probe > 5.0 && fr > 200 && dr * 20 > fr) {   // (not in the first 5 s: on the box a re-request 1 s after the start lost the radio once)
                     if (now - g_last > 30) g_hold = 3; else if ((g_hold *= 2) > 60) g_hold = 60;
                     d53_guard = 1; d53_guards++; g_until = now + g_hold; g_last = now;
                     fprintf(stderr, "aa: mode 53 CPU guard: %llu of %llu frames dropped at the plan queue in 0.5 s: chain A (pattern 4) for %.0f s\n",
