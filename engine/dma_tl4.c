@@ -302,6 +302,8 @@ static inline int look_b(const dtl4_t *t, int64_t j0, int span, int s) {
 // nodes a frame went negative after 2^31 nodes, 3293 s live at 16.42 MS/s (2026-12-05): from then on every best path
 // ended at once, the timeline gave out no records (16.42 MS/s read, 0 kept, picture 0.00 MS/s) and never came back.
 // NPOOL divides 2^31, so the pool's slots run on across the wrap.)
+// (node id's slot taken by a newer node: the distance from the count mod 2^31 (a plain t->pn - id went wrong at the wrap))
+static inline int nd_gone(const dtl4_t *t, int32_t id) { return ((uint32_t)(t->pn - id) & (uint32_t)INT32_MAX) >= NPOOL; }
 static inline int32_t new_node(dtl4_t *t, int32_t parent, int64_t nat, int ph, int64_t j0, int L, int ev, int sh, int bc) {
     const int32_t id = t->pn; t->pn = (t->pn + 1) & INT32_MAX; node_t *n = &t->pool[id & (NPOOL - 1)];
     if (__builtin_expect(t->pn == 0, 0)) fprintf(stderr, "dtl4: the node ids wrapped (2^31 nodes, ~55 minutes at 16.4 MS/s)\n");   // (once in a long while: for the log)
@@ -722,7 +724,7 @@ static int emit(dtl4_t *t, int64_t jend, dtl4_out_t *o, uint16_t *xo, int xcap) 
     static _Thread_local int32_t chain[1024]; int nc = 0;
     for (int32_t id = t->h[bi].node; id >= 0 && nc < 1024; ) {
         const node_t *nd = &t->pool[id & (NPOOL - 1)];
-        if (((uint32_t)(t->pn - id) & (uint32_t)INT32_MAX) >= NPOOL) break;   // (the slot taken by a newer node; ids mod 2^31)
+        if (nd_gone(t, id)) break;   // (the slot taken by a newer node; ids mod 2^31)
         chain[nc++] = id; if (nd->j0 <= t->ej) break;
         id = nd->parent;
     }
@@ -826,16 +828,16 @@ static inline void c7_update(dl5_line_t *l, int64_t t, double P) {
 // more (less) costs least by the data takes it, if that is cheaper than at the slot (the reads are still held back)
 static void l8_retro(dtl4_t *t, const hyp_t *b, int64_t pJ) {
     const node_t *bn = &t->pool[b->node & (NPOOL - 1)]; const int k = b->kf;
-    if (bn->parent < 0 || t->pn - bn->parent >= NPOOL) return;
+    if (bn->parent < 0 || nd_gone(t, bn->parent)) return;
     const node_t *pn = &t->pool[bn->parent & (NPOOL - 1)];
     int64_t nl = pn->nat; int pl = pn->ph; ADV(nl, pl, (uint32_t)(S24 * (bn->j0 - 1 - pn->j0)));
     const int kJ = (int)(bn->nat - nl);                 // (the slot's natives with the count put right)
     if (kJ - k < 1) return;
     const int base = ev_cost(t, bn->j0, kJ - k) - ev_cost(t, bn->j0, kJ);   // (the slot without it: the change there)
     int32_t best = -1; int bc = 0, nn = 0;
-    for (int32_t id = bn->parent; id >= 0 && t->pn - id < NPOOL && nn < 64; nn++) {
+    for (int32_t id = bn->parent; id >= 0 && !nd_gone(t, id) && nn < 64; nn++) {
         const node_t *nd = &t->pool[id & (NPOOL - 1)];
-        if (nd->j0 <= pJ || nd->j0 < t->ej || nd->j0 < t->b0 || nd->bc || nd->parent < 0 || t->pn - nd->parent >= NPOOL) break;
+        if (nd->j0 <= pJ || nd->j0 < t->ej || nd->j0 < t->b0 || nd->bc || nd->parent < 0 || nd_gone(t, nd->parent)) break;
         const node_t *pa = &t->pool[nd->parent & (NPOOL - 1)];
         int64_t n2 = pa->nat; int p2 = pa->ph; ADV(n2, p2, (uint32_t)(S24 * (nd->j0 - 1 - pa->j0)));
         const int kk = (int)(nd->nat - n2);
@@ -1437,7 +1439,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
         const hyp_t *b = &t->h[bi];
         if (b->sh == 99 && b->kf) {
             int nn = 0;
-            for (int32_t id = b->par; id >= 0 && t->pn - id < NPOOL && nn < 2048; nn++) {
+            for (int32_t id = b->par; id >= 0 && !nd_gone(t, id) && nn < 2048; nn++) {
                 node_t *nd = &t->pool[id & (NPOOL - 1)];
                 if (nd->j0 < t->l5_us || nd->j0 < t->ej) break;
                 nd->nat += b->kf; id = nd->parent;
