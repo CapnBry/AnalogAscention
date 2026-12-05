@@ -103,7 +103,7 @@ struct dtl4 {
     int64_t f64; uint32_t f32; int have_f64;       // the frames' first read on 64 bits (the radio's 32-bit count wraps every 261.6 s)
     double sig;                                    // the rotation noise (1/65536 turn)
     dtl4_ev_t *ev; dtl4_evf_t *evf;                // the evidence stage of dtl4_push
-    int M, Mb, dbg, thr, widen, timing, fit, busy, bthr, bpr;
+    int M, Mb, dbg, thr, widen, timing, fit, busy, bthr, bpr; int thb, mbu, bsz, bcoast;   // (thb, mbu, bsz: B units' threshold, beam, sizes; 0 as A; bcoast: B coast margin)
     uint32_t st_it, st_mc; int st_have, st_n; double st_e[9];   // the frame stamps before (busy windows: busy_gate)
     uint32_t bw0[2], bw1[2];                       // reads (32-bit item index) where the radio's CPU took slots: [bw0, bw1)
     int blate, bmarg, bhard;
@@ -166,6 +166,8 @@ dtl4_t *dtl4_new(void) {
     e = getenv("DTL4_QUIET"); t->qthr = e ? atof(e) : 2.5;  // stamp spacings within this of the median are quiet (quiet_in); 0: off
     e = getenv("DTL4_QUIETM"); t->qmarg = e ? atoi(e) : 32; // reads at a quiet spacing's start that need the one before quiet too
     e = getenv("DTL4_L5"); t->l5on = e ? atoi(e) : 1;
+    e = getenv("DTL4_THB"); t->thb = e ? atoi(e) : 0; e = getenv("DTL4_MBU"); t->mbu = e ? atoi(e) : 0; e = getenv("TL4_BSZ"); t->bsz = e ? atoi(e) : 1;
+    e = getenv("TL4_BCOAST"); t->bcoast = (e ? atoi(e) : 0) * QC;
     e = getenv("DTL4_L5LAG"); t->l5lag = e ? atoi(e) : 4096; if (t->l5lag < LAG) t->l5lag = LAG; if (t->l5lag > XH - HB) t->l5lag = XH - HB;
     e = getenv("DTL4_L5K"); t->l5k = (e ? atoi(e) : 4) * QC;
     t->xhn = HB; t->l5_us = -1; e = getenv("DTL4_L5RETRO"); t->l5_retro = e ? atoi(e) : 1;
@@ -866,10 +868,11 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
     const int all = t->coldn > 0; if (all) t->coldn--;
     // the beam: wider in noise (rotation noise over 0.045 turn: under about 12 dB C/N), where 8 lose the path
     const int noisy = t->sig > 0.045 * 65536.0;
-    const int M = t->M ? t->M : noisy ? 24 : 8, Mb = t->Mb ? t->Mb : noisy ? 96 : 48;
+    const int M0 = t->M ? t->M : noisy ? 24 : 8, Mb = t->Mb ? t->Mb : noisy ? 96 : 48, thr0 = t->thr;
     int wide = t->widen;
     for (int sg = 0; sg < nseg; sg++) {
     const int64_t jb = segb[sg], se = segb[sg + 1]; const int isB = segB[sg], gl = isB ? GLB : GL, gf = isB ? GFIRSTB : GFIRST;
+    const int M = isB && t->mbu ? t->mbu : M0; t->thr = isB && t->thb ? t->thb : thr0;
     const int afterB = sg ? segB[0] : t->prev_b, lab = isB ? GFIRSTB - 1 : LA;   // (the look-ahead stays inside the first group)
     const int64_t sS = l5S[sg], sT = l5T[sg]; int spend = sS >= 0;   // (level 5: this unit's stamped read, its mcycle; pending)
     const int anch = spend && t->l5.have;          // (the unit's start from the stamp)
@@ -1047,6 +1050,12 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
             wide -= gl;
             continue;
         }
+        if (isB && t->bcoast && nh > 1 && !all && !noisy) {
+            // (B units, level 5: the best path leads every other by bcoast: it alone goes on (the stamps put a count right))
+            int bi = 0; for (int i = 1; i < nh; i++) if (t->h[i].cj < t->h[bi].cj) bi = i;
+            int lead = 1; for (int i = 0; i < nh && lead; i++) if (i != bi && t->h[i].cj < t->h[bi].cj + t->bcoast) lead = 0;
+            if (lead) { if (bi) t->h[0] = t->h[bi]; nh = 1; t->st.bcoast++; }
+        }
         const int nfloor = neg_sum(t, J, lx + 1);        // no path costs less than this over reads J .. J + la
         // one hypothesis left and the usual spacing fits: no search. In a quiet stamp spacing (qz) also in noise and
         // whether it fits or not: the search would try the usual spacing and the 28-read group only (nothing else is
@@ -1114,7 +1123,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
             int64_t nl = p->nat; int pl = ph; ADV(nl, pl, (uint32_t)(S24 * cnt));
             int nz = 1, rare = 0;
             for (int z = 0; z < nz && n2 + nv + 2 < MAXH; z++) {
-                if (z >= 1 && z <= 3 && !rare) continue;      // (in a window: the other of 34 / 48 only, unless as below)
+                if (z >= 1 && z <= 3 && (!rare || (isB && t->bsz))) continue;      // (in a window: the other of 34 / 48 only, unless as below)
                 const int sz = sz_cy(z, u0); const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)sz; const int k = (int)(qn / T), phn = (int)(qn % T);
                 if (SPENT(p) && (sz == 48 || sz == 50)) continue;   // (a window's budget spent: no more 48s there)
                 const int e0 = ev_cost(t, J, k), look = LOOK(J, lx, phn);
@@ -1170,6 +1179,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
     }
     t->nh = nh;                                          // (the next unit's block change branches from these)
     }
+    t->thr = thr0;
     t->prev_b = segB[nseg - 1];
     if (t->dbg == 5) { fprintf(stderr, "end:"); for (int i = 0; i < nh; i++) fprintf(stderr, " [c %d ph %d nx %d ev %d sh %d]", t->h[i].cost, ph_after(t->h[i].ph, gend - 1 - t->h[i].j0), (int)(t->h[i].j0 + t->h[i].L - gend), t->h[i].ev, t->h[i].sh); fputc(10, stderr); }
     if (t->have_f64) t->f64 += (int32_t)(in->first - t->f32); else { t->f64 = in->first; t->have_f64 = 1; }

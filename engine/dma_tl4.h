@@ -45,6 +45,7 @@ typedef struct {
                                        // did not fit, a group of 28 was possible (coast + these = groups seen by the search)
     uint64_t bwins, bwin;              // windows the frame stamps opened for the radio CPU's bursts; long spacings searched in them
     uint64_t qsp;                      // long spacings in quiet stamp spacings (the usual spacing only there)
+    uint64_t bcoast;                   // (B units) collapses to the leading path (TL4_BCOAST)
     uint64_t l5_retro;                 // (level 5) units without a stamp whose count the next unit's stamp put right
     uint64_t l5_st, l5_fix, l5_odd, l5_anc, l5_lost, l5_bc;   // (format level 5) unit stamps used; of them with the count put right;
                                        // with a CPU slot not 48 / 50; line anchored; dropped (a run of odd slots, a time jump); units started from a stamp

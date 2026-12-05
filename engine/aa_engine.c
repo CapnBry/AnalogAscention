@@ -175,12 +175,18 @@ static int dma_narrow_only(void) { return sample_dma && (!dma_wide_ok || dma_b_n
 static volatile int dma_pat53;                      // (mode 53: the pattern in the last request)
 static ardsp_dmal4_t dma_l4st;                      // (modes 51 / 53: ardsp_dma_l4's state, every frame in order)
 static uint64_t d53_units, d53_unitsb, d53_sw, d53_st; static int d53_swlast = -1; static volatile int d53_lv[2];
+// (mode 53, antenna AUTO: the CPU guard. The wide timeline's plan costs grow with the chain-B share (B units: twice
+// the long spacings a second, irregular groups; all-B ~7x all-A on x86): where the plan thread falls behind (over
+// 5 % of the frames dropped at the plan queue in half a second) the request goes to pattern 4 (chain A) for a hold
+// (3 s, doubled each time it comes back within 30 s, up to 60 s), then AUTO again. AA_D53_GUARD=0: off)
+static volatile int d53_guard; static uint64_t d53_guards;
+static int d53_pat(void) { return ant_want == 1 ? 4 : ant_want == 2 ? 5 : d53_guard ? 4 : 0; }
 static int dma_send(int mode, int chain) {
     uint8_t in[12] = {0}; in[0] = (uint8_t)mode;
     const uint32_t tap = chain ? 0x0a110e74u : 0x0a110e78u;
     in[4] = (uint8_t)tap; in[5] = (uint8_t)(tap >> 8); in[6] = (uint8_t)(tap >> 16); in[7] = (uint8_t)(tap >> 24);
     if (mode == 53) {
-        const int pat = ant_want == 1 ? 4 : ant_want == 2 ? 5 : 0; const uint32_t n = 4032u | (uint32_t)pat;
+        const int pat = d53_pat(); const uint32_t n = 4032u | (uint32_t)pat;
         in[8] = (uint8_t)n; in[9] = (uint8_t)(n >> 8); dma_pat53 = pat;
     }
     uint8_t o[16]; uint32_t got = 0;
@@ -315,10 +321,23 @@ static void *dmadiv(void *arg) {
     while (running) {
         usleep(2000);
         if (dma_base == 53) {                                           // (the radio switches; a changed antenna setting is sent)
-            const int pat = ant_want == 1 ? 4 : ant_want == 2 ? 5 : 0; const double now = now_s();
+            static int gon = -1; static double g_t0, g_until, g_hold = 3, g_last; static uint64_t g_dr, g_fr;
+            if (gon < 0) gon = !getenv("AA_D53_GUARD") || atoi(getenv("AA_D53_GUARD")) != 0;
+            const double now = now_s();
+            if (now - g_t0 >= 0.5) {                                    // (the CPU guard, above)
+                const uint64_t dr = r_drop_pq - g_dr, fr = r_frames - g_fr; g_dr = r_drop_pq; g_fr = r_frames; g_t0 = now;
+                if (gon && !d53_guard && ant_want == 0 && fr > 200 && dr * 20 > fr) {
+                    if (now - g_last > 30) g_hold = 3; else if ((g_hold *= 2) > 60) g_hold = 60;
+                    d53_guard = 1; d53_guards++; g_until = now + g_hold; g_last = now;
+                    fprintf(stderr, "aa: mode 53 CPU guard: %llu of %llu frames dropped at the plan queue in 0.5 s: chain A (pattern 4) for %.0f s\n",
+                            (unsigned long long)dr, (unsigned long long)fr, g_hold);
+                }
+            }
+            if (d53_guard && (now >= g_until || ant_want != 0)) { d53_guard = 0; if (ant_want == 0) fprintf(stderr, "aa: mode 53 CPU guard: AUTO again\n"); }
+            const int pat = d53_pat();
             if (pat != dma_pat53 && now - t_sw > 0.05) {
                 const int r = dma_request(0); t_sw = now;
-                fprintf(stderr, "aa: antenna %s: DMA STREAM mode 53 pattern %d -> %d\n", ant_want == 1 ? "A" : ant_want == 2 ? "B" : "AUTO", pat, r);
+                fprintf(stderr, "aa: antenna %s: DMA STREAM mode 53 pattern %d -> %d\n", ant_want == 1 ? "A" : ant_want == 2 ? "B" : d53_guard ? "AUTO (CPU guard: A)" : "AUTO", pat, r);
             }
             continue;
         }
@@ -1652,8 +1671,8 @@ static void *tracker(void *arg) {
                 if (dma_mode == 53) {                               // (mode 53: the radio's chain choice)
                     static uint64_t p_u, p_ub, p_sw, p_st;
                     const uint64_t du = d53_units - p_u;
-                    fprintf(stderr, "%6.1fs d53 | pattern %d | units %llu, chain B %.1f %% | radio switches %.0f/s | level A %d B %d | stamped %.1f %%\n",
-                            now - t0, dma_pat53, (unsigned long long)du, du ? 100.0 * (double)(d53_unitsb - p_ub) / (double)du : 0.0,
+                    fprintf(stderr, "%6.1fs d53 | pattern %d%s | units %llu, chain B %.1f %% | radio switches %.0f/s | level A %d B %d | stamped %.1f %%\n",
+                            now - t0, dma_pat53, d53_guard ? " (CPU guard)" : "", (unsigned long long)du, du ? 100.0 * (double)(d53_unitsb - p_ub) / (double)du : 0.0,
                             (double)(d53_sw - p_sw) / dt, d53_lv[0], d53_lv[1], du ? 100.0 * (double)(d53_st - p_st) / (double)du : 0.0);
                     p_u = d53_units; p_ub = d53_unitsb; p_sw = d53_sw; p_st = d53_st;
                 }
@@ -1701,7 +1720,7 @@ static void start_fresh(void) {
     d_flagged = d_badw = d_errs = d_switch = d_lost_radio = d_kept = d_reads = d_narrowf = 0;   // (sample path DMA)
     dma_wd_req = 0; dma_wdt_on = 0; dma_wd_n = dma_wd_streams = 0;                        // (its watchdog: dma_watch)
     { const char *e = getenv("AA_DMA_WDTEST"); dma_wdt_s = -1; dma_wdt_l = 1; if (e) { dma_wdt_s = atof(e); const char *c = strchr(e, ':'); if (c) dma_wdt_l = atoi(c + 1); } }
-    memset(&dma_l4st, 0, sizeof dma_l4st); d53_units = d53_unitsb = d53_sw = d53_st = 0; d53_swlast = -1; d53_lv[0] = d53_lv[1] = 0;
+    memset(&dma_l4st, 0, sizeof dma_l4st); d53_units = d53_unitsb = d53_sw = d53_st = 0; d53_swlast = -1; d53_lv[0] = d53_lv[1] = 0; d53_guard = 0; d53_guards = 0;
     dv_amp[0] = dv_amp[1] = 0; dv_seen[0] = dv_seen[1] = 0; dv_active = -1; dv_off = 0; dv_have_off = 0; dv_mc_hi = 0; dv_mc_last = 0;
     dv_sw_new = 0; dv_switches = dv_probes = dv_backs = 0; dv_lead_us = 400; dv_land_err = 0; dv_pa = dv_pb = 0; dv_pn = 0;
     memset((void *)&scan, 0, sizeof scan);         // a search cut short by aa_stop is gone, and so are its results
