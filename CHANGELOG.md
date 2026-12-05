@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **No display mode change after lock on NTSC, and the DMA picture bridges a stall** (sessions/2026-12-04/dma16/NOTES.md,
+  RESUME 29).
+  - The menu's stored mode (rate automatic), applied ~1 s after the start, picked 60.000 Hz from an early camera-rate
+    fit (30 - 60 fields, reading ~0.05 - 0.1 % fast) and changed the 59.94 display to 60: a modeset of ~220 - 245 ms
+    while receiving. The camera's rate is now taken only from a fit over 100 fields or more (AA_CAM_FIT_MIN), and a
+    display rate in the camera's class within 45 mHz of it is kept (AA_CAM_KEEP_MHZ).
+  - A modeset no longer runs on the DMA plan thread's core: the display thread moves to core 2 only (AA_MODESET_CPUS,
+    was "12"). Receiver frames lost per 59.94 <-> 60 modeset: ~240 on core 0, 38 - 96 on core 2.
+  - DMA: after lost frames the tracker coasts the hole at its measured line spacing (ARDSP_GAPLL) and the wide
+    timeline keeps its offset (ARDSP_DMAW_GAPKEEP); narrow came back ~52 samples off after 400 lost frames and
+    re-acquired. The app logs each modeset with its time, the camera's rate and the frames the receiver dropped.
 - **Sample path DMA from the menu is the 16 MHz wide stream** (sessions/2026-12-04/dma16/NOTES.md, RESUME 14).
   - SIGNAL > Sample path DMA makes `analogascention-ctl` load `analogascention-dmawide.img` (new:
     `firmware/open8030-analog-dmawide.patch`, image `3a295a1c...`, the development image "zi"; reproducible with

@@ -30,6 +30,7 @@ typedef struct {
     double vw[VLK_NE]; int nvw, vw_w;                  // the wanted vblank instants of the last references
     double Fh;                                         // the camera's field period (ns; nominal until measured)
     int fit_far;                                       // references far off the last fit (a phase jump: not taken)
+    int fit_n;                                         // references in the fit Fh was last taken from (0: nominal)
     int64_t far_since;                                 // the rate difference out of the limits since (debounce), 0 = not
     int N;                                             // display refreshes per camera field (1; 2 at 119.88 / 120 Hz)
     // control

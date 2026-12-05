@@ -105,7 +105,7 @@ static void est_period(vlock_t *v, double Fnom) {
         if (fabs((double)(t0 - t) - (b + F * (double)x)) > 1.5e6) far++;
     }
     v->fit_far = far;
-    if (far * 10 <= cnt && fabs(F / Fnom - 1) < 0.01) v->Fh = F;
+    if (far * 10 <= cnt && fabs(F / Fnom - 1) < 0.01) { v->Fh = F; v->fit_n = cnt; }
 }
 static int cmp_d(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 void vlk_step(vlock_t *v, const vlk_in_t *in) {
@@ -133,7 +133,7 @@ void vlk_step(vlock_t *v, const vlk_in_t *in) {
         v->vw[v->vw_w] = v->kind == 0 ? (double)t + v->margin_ns - A : (double)t + v->margin_flip_ns + v->lead_ns;
         v->vw_w = (v->vw_w + 1) % VLK_NE; if (v->nvw < VLK_NE) v->nvw++;
     }
-    if (v->Fh <= 0 || fabs(v->Fh / Fnom - 1) >= 0.01) v->Fh = Fnom;
+    if (v->Fh <= 0 || fabs(v->Fh / Fnom - 1) >= 0.01) { v->Fh = Fnom; v->fit_n = 0; }
     if (in->nrefs) est_period(v, Fnom);
     // something to follow?
     if (!in->want || in->v0 < v->backoff_until) {

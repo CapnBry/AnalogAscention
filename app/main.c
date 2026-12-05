@@ -207,14 +207,21 @@ static void vl_tick(uint32_t seq, int64_t v0) {
     }
 }
 // the camera's field rate for choosing a mode: as measured while a picture is locked (within 0.3 % of the standard's),
-// else the standard's (59.94 / 50 Hz)
+// else the standard's (59.94 / 50 Hz). Measured = a fit over at least 100 fields (~1.7 s). Live (2026-12-05, 21 of ~240
+// logged runs since 2026-12-04) the menu's stored mode (1920x1080, rate automatic), applied ~1 s after the start, came
+// while the estimate was a fit over the first 30 - 60 fields (vlock.c takes one from 30), whose field times jitter by
+// the decoder's delays (the box: a fit over 101 fields read 59.985 Hz for a 59.94 camera): nearer 60.000 than 59.940
+// Hz, so the display went to 60.000 Hz (a modeset of ~245 ms, the receiver losing 200 - 400 DMA frames behind it) for
+// a camera measured at 59.944 Hz later in the same run. With the rate kept within mode_ctx's band as well, the
+// stored mode's pick is the mode already up. AA_CAM_FIT_MIN: the fields (0: any fit, as before).
 static volatile int rxlog_mode = 1;               // SIGNAL tests > Reception log: 0 off, 1 with recordings, 2 always (rxlog_poll)
 static volatile int engine_up;                     // aa_start() has run (aa_get_status() needs the engine)
 static int cam_mhz(void) {
     const int nom = field_pal ? 50000 : 59940;
     if (!engine_up) return nom;
     aa_status_t st; aa_get_status(&st);
-    if (st.locked && vk.Fh > 0) { const int m = (int)lround(1e12 / vk.Fh); if (abs(m - nom) * 333 < nom) return m; }
+    static int fit_min = -1; if (fit_min < 0) fit_min = getenv("AA_CAM_FIT_MIN") ? atoi(getenv("AA_CAM_FIT_MIN")) : 100;
+    if (st.locked && vk.Fh > 0 && vk.fit_n >= fit_min) { const int m = (int)lround(1e12 / vk.Fh); if (abs(m - nom) * 333 < nom) return m; }
     return nom;
 }
 
@@ -223,7 +230,17 @@ static void show_buffer(int b, int vis, int w) {   // (display thread) b on scre
     const int r = w ? drmout_plane_show_src(&out, b, w, vis) : drmout_plane_show(&out, b, vis);
     if (r == 0) { pthread_mutex_lock(&disp_m); if (b != scr) prev_scr = scr; scr = b; pthread_mutex_unlock(&disp_m); plane_vis = vis; plane_w = w ? w : AA_COLS; }
 }
-static mp_ctx_t mode_ctx(void) { const mp_ctx_t c = {cam_mhz(), lowlat, mode_by_std, max_clock_khz, auto_max_w, auto_max_h}; return c; }
+// The camera's rate for a pick, kept at the display's rate when that is in the camera's class and within 45 mHz of
+// the camera's: 59.94 and 60 Hz are both NTSC's, and a modeset to the other one costs the receiver a stall (apply_mode)
+// for a slower beat at best. A camera measured at 60.000 still gets 60 from 59.94; one at 59.94 keeps 59.94 through an
+// estimate up to 0.075 % off (box 2026-12-05: a fit over 101 fields read 59.985 Hz, the camera 59.94). AA_CAM_KEEP_MHZ:
+// the band (0 = none).
+static mp_ctx_t mode_ctx(void) {
+    int cam = cam_mhz();
+    static int keep = -1; if (keep < 0) keep = getenv("AA_CAM_KEEP_MHZ") ? atoi(getenv("AA_CAM_KEEP_MHZ")) : 45;
+    if (have_out && cur_mhz > 0 && mp_in_class(cur_mhz, field_pal ? 50000 : 59940, 1) && abs(cur_mhz - cam) <= keep) cam = cur_mhz;
+    const mp_ctx_t c = {cam, lowlat, mode_by_std, max_clock_khz, auto_max_w, auto_max_h}; return c;
+}
 static int pick_mode(const mp_sel_t *sel, struct drm_mode_modeinfo *m) {
     const mp_ctx_t c = mode_ctx();
     pthread_mutex_lock(&modes_m);
@@ -248,12 +265,19 @@ static void log_screen(const char *what) {
 // The modeset away from core 0. The display thread runs on core 0 at real-time priority above the tracking thread;
 // a modeset that changes the HDMI pixel clock much (1440p <-> 1080p, 60 <-> 120 Hz) keeps its caller busy in the
 // kernel for 60 .. 140 ms (measured on the box: 150 .. 360 blocks dropped by the receiver per such change, none for a
-// change of 0.1 %), and on core 0 that starves the tracker. So for the modeset the thread moves to cores 1..3 at normal
-// priority, and back after it. AA_MODESET_CPUS: the cores for it as digits (default "12": not core 3 either, the USB
-// reader's); "0": as before (for comparing).
+// change of 0.1 %), and on core 0 that starves the tracker. So for the modeset the thread moves to core 2 at normal
+// priority, and back after it. AA_MODESET_CPUS: the cores for it as digits (default "2"); "0": as before (for comparing).
+// The kernel (PREEMPT_VOLUNTARY) does not give the core back inside the modeset: whichever core it is on loses tens of
+// milliseconds that not even a real-time thread can take. The receiver does not wait on the display thread (no lock is
+// shared over the modeset); it only loses that core's time. Box 2026-12-05, 59.94 <-> 60 Hz at 1080p (a 0.1 % change,
+// 200 - 260 ms each), DMA wide, receiver frames dropped per modeset: core 0 (the tracker's) 238 - 252 (59 ms of
+// stream), cores 1 + 2 (the old default; core 1 is the DMA plan thread's, real-time, which then drops at the plan
+// queue: 200 - 400 seen live) 38 - 91, core 2 alone (worker 2, not real-time) 38 - 96 and none at the plan queue,
+// core 3 (the USB reader's) 123 - 131 and the radio's own stream lost. The 10 - 25 ms hole is bridged by the tracker
+// (gap_coast, engine/ardsp.c) in DMA wide and narrow.
 static void modeset_away(int away) {
     static cpu_set_t aff; static int pol, saved; static struct sched_param sp;
-    const char *cpus = getenv("AA_MODESET_CPUS") ? getenv("AA_MODESET_CPUS") : "12";
+    const char *cpus = getenv("AA_MODESET_CPUS") ? getenv("AA_MODESET_CPUS") : "2";
     if (!strcmp(cpus, "0")) return;
     if (away) {
         if (pthread_getaffinity_np(pthread_self(), sizeof aff, &aff) || pthread_getschedparam(pthread_self(), &pol, &sp)) return;
@@ -276,6 +300,7 @@ static int apply_mode(const struct drm_mode_modeinfo *m) {
     if (out.mode_set && drmout_same_timing(m, &out.mode)) return 0;
     if (!use_plane && out.mode_set && (m->hdisplay != out.w || m->vdisplay != out.h)) { fprintf(stderr, "app: display: no size change without the planes (AR_NOPLANE)\n"); return -1; }
     const int64_t t0 = now_ns();
+    aa_status_t s0; memset(&s0, 0, sizeof s0); if (engine_up) aa_get_status(&s0);
     vlk_release(&vk, 1);
     modeset_away(1);
     pthread_mutex_lock(&osd_m);                       // (the menu thread copies into the menu buffers under it)
@@ -289,7 +314,9 @@ static int apply_mode(const struct drm_mode_modeinfo *m) {
     fg.have = 0; fg.late = 0;
     mode_snapshot();
     if (vl_ready) vl_mode_to_lock();
-    fprintf(stderr, "app: display: %s (%.0f ms)\n", r ? "that mode was refused; the one before is kept" : "mode changed", (double)(now_ns() - t0) / 1e6);
+    aa_status_t s1; memset(&s1, 0, sizeof s1); if (engine_up) aa_get_status(&s1);
+    fprintf(stderr, "app: display: %s (%.0f ms; camera %.3f Hz, %d fields fit; the receiver dropped %llu frames meanwhile)\n", r ? "that mode was refused; the one before is kept" : "mode changed",
+            (double)(now_ns() - t0) / 1e6, cam_mhz() / 1000.0, vk.fit_n, (unsigned long long)(s1.blocks_dropped - s0.blocks_dropped));
     return r;
 }
 // the mode picked again for the wish in force (or automatically, when the screen lacks it), set if it differs

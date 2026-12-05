@@ -74,6 +74,10 @@ struct ardsp {
     struct { double Sc, g, line_len, toff, tedge, tip_avg, ldc; float S, B, cref; int TL, TPRE, ok; float T[TMAX]; } fsnap;   // the boot's circular mean; stale-window check (acquire())
     int64_t hole_qt[8]; int hole_qn[8], hole_qk;   // sweep-hole candidates of the frame being planned: start, sampled lines
     int ll_ok; double tmpl_e;                       // line length learnt on the sync edge (since the last lock loss); template error, averaged
+    // (a hole in the stream, the DMA plan: grid samples [gap_ps, gap_pe) filled empty after lost frames, published by
+    // gap_gen; the tracker coasts it at ll_slow, the lines' spacing averaged over ~16384 lines: see gap_coast)
+    volatile unsigned gap_gen; volatile int64_t gap_ps, gap_pe; unsigned gap_seen; int64_t gap_s, gap_e; int gap_have, gapll;
+    double ll_slow, ll_prev; uint64_t ll_slow_n, s_gapll;
     uint64_t s_fallback; const char *lost_why;      // (for the log: fall-backs to the template, reason of the last lock loss)
     int linedbg, blankstale; int hd_mid, mp_quiet, mp_age, mp_mis, mp_prevclear, mp_ever, mp_run, mp_prevp, wd_lines, wd_found; int64_t mp_last, mp_last2, mp_hist[2][2]; int pll_fast, pll_big, pll_age, pll_noedge, tfix, useedge, hd_scan; double toff, hd_c0, hd_h0, hd_terr; uint64_t s_edge; double ls_exact, le_exact, tedge, tedge_sum; int tedge_ok, tedge_n; double edge_cur, edge_rel, edge_sum, edge_sq; int edge_cur_ok, edge_rel_ok, edge_n; int vdbg, bad_run, fzA_blank, vrun, vrun_blank, vrun_len, vrun_p, inv_age; int64_t fzA_start, last_fz, fz_fire_line;
     uint8_t field[ARDSP_MAX_FIELD_LINES][ARDSP_COLS];
@@ -484,6 +488,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->linedbg = getenv("ARDSP_LINEDBG") != NULL;
     d->rf_pull = getenv("ARDSP_RFPULL") ? atoi(getenv("ARDSP_RFPULL")) : 2; d->rf_at_n = -1000000000;
     d->fd_pull = getenv("ARDSP_FADEPULL") ? atoi(getenv("ARDSP_FADEPULL")) : 2; d->fd_conf = getenv("ARDSP_FADECONF") ? atoi(getenv("ARDSP_FADECONF")) : 2;
+    d->gapll = getenv("ARDSP_GAPLL") ? atoi(getenv("ARDSP_GAPLL")) : 1;
     d->blankstale = getenv("ARDSP_BLANKSTALE") != NULL;
     // Highlights of the LEGACY look: straight up to 160, then a soft knee (white, 250, comes out near 222; 150 IRE
     // near 232), as the reference receiver showed them. ARDSP_KNEE=0: straight, clipped at 255. (The curve itself is
@@ -3803,8 +3808,8 @@ static void lose_lock(ardsp_t *d, const char *why) {
     d->s_hlost++; d->lost_n = d->n; d->hold_fields = 0; d->lost_why = why; ev_mark(d, why);
     if (d->dbg) fprintf(stderr, "dbg: lock lost (%s) at line %llu\n", why, (unsigned long long)d->s_lines);
     d->state = ST_BOOT; d->bc = d->bs = 0; d->bn = 0; d->boot_try++;
-    d->lev_init = 0; d->lev_good = d->lev_bad = 0; d->cref = 0; d->ll_ok = 0;
-    d->vlock = 0; d->mp_mis = 0;                                 // the line count is broken: take the next vertical anchor at once
+    d->lev_init = 0; d->lev_good = d->lev_bad = 0; d->cref = 0; d->ll_ok = 0; d->ll_slow_n = 0;
+    d->vlock = 0; d->mp_mis = 0;                                // the line count is broken: take the next vertical anchor at once
     d->vprov = 0;
     d->wd_lines = d->wd_found = 0;
     d->bootchk_done = 0;
@@ -3893,6 +3898,31 @@ static double edge_w(const ardsp_t *d, int64_t q0, double B, double T, double W,
 static void rf_step(ardsp_t *d);
 static void track_fade(ardsp_t *d);
 static void fade_vote(ardsp_t *d, int v);
+// A hole in the stream (lost DMA frames: the decoder stalled, e.g. 98 ms behind a display mode change; the plan fills
+// their time with empty samples and notes where, ardsp_dma_plan_ev) is coasted at the slow line length: the line loop's
+// own learns from the edges it reads, and in DMA narrow those come on the narrow layer's axis, which wanders against
+// the stamps' time by ~2e-5 over a few hundred lines (and the loop falls back to its template every few hundred lines
+// there) while the hole is filled at the stamps' time. Over a 400-frame hole (1545 lines; zi43_n3) the loop's line
+// length put the pulse up to 61 samples (7 us) off the flywheel, past the fade's 6 us: "another signal", a lock lost
+// (wide's loop: 0.4 at most). The slow line length: the lines' own spacing as the loop placed them, start to start
+// (its jumps back onto the edge too: in narrow the loop's own line length runs ~0.005 sample long between them), not
+// in a fade, averaged over ~16384 lines (a second). Only on the lines whose start is in the hole (the loop learns
+// nothing there anyway), and only with 4096 lines in the mean and it within 0.1 % of the loop's. Called at every line, tracked or coasted, just before the next line is placed.
+// ARDSP_GAPLL=0: off.
+static void gap_coast(ardsp_t *d, double start) {
+    const double dper = start - d->ll_prev; d->ll_prev = start;
+    const unsigned g = __atomic_load_n(&d->gap_gen, __ATOMIC_ACQUIRE);
+    if (g != d->gap_seen) { d->gap_seen = g; d->gap_s = d->gap_ps; d->gap_e = d->gap_pe; d->gap_have = 1; }
+    if (d->gap_have && start >= (double)d->gap_e) d->gap_have = 0;
+    if (!d->gap_have || start < (double)d->gap_s) {
+        if (!d->fade && fabs(dper - d->line_len) < 0.1 * d->line_len) { const uint64_t n = ++d->ll_slow_n; d->ll_slow += (dper - d->ll_slow) / (double)(n < 16384 ? n : 16384); }
+        return;
+    }
+    if (d->gapll && d->ll_slow_n >= 4096 && fabs(d->ll_slow - d->line_len) < 0.001 * d->line_len) {
+        if (d->gap_have == 1) { d->s_gapll++; if (d->dbg) fprintf(stderr, "dbg: a hole of %lld samples in the stream: coasted at %.4f (the loop's %.4f)\n", (long long)(d->gap_e - d->gap_s), d->ll_slow, d->line_len); }
+        d->gap_have = 2; d->line_len = d->ll_slow;
+    }
+}
 static void track(ardsp_t *d) {
     if (d->rf_seen) rf_step(d);
     if (d->fade) { track_fade(d); return; }
@@ -4264,6 +4294,7 @@ static void track(ardsp_t *d) {
         d->wd_lines = d->wd_found = 0;
         if (weak || novert) { d->mp_ever = 0; d->mp_age = 1000000; lose_lock(d, weak ? "few sync pulses" : "no vertical pulses"); return; }
     }
+    gap_coast(d, start);
     d->next_sync = start + d->line_len;
     d->track_at = (int64_t)(d->next_sync + 0.03 * d->line_len) + (d->TL - d->TPRE) + 4;
     if (vote >= 0) fade_vote(d, vote);
@@ -4347,6 +4378,7 @@ static void track_fade(ardsp_t *d) {
     emit_line(d, d->line_start, (int64_t)start, 0);
     d->line_start = (int64_t)start; d->ls_exact = start;
     d->pub_ls = start; d->pub_fl = d->field_line; d->pub_tg = d->lexp_toggle;
+    gap_coast(d, start);
     d->next_sync = start + d->line_len;
     d->track_at = (int64_t)(d->next_sync + 0.03 * d->line_len) + (d->TL - d->TPRE) + 4;
     if (v >= 0) { d->fd_hist = d->fd_hist << 1 | (uint32_t)v; d->sq += ((float)v - d->sq) * (1.0f / 64.0f); d->sq_n++; }

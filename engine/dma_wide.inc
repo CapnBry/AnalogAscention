@@ -482,7 +482,14 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
         if (!W.have || o.conf[q] == 0 || NAT(q) <= W.nat_last || NAT(q) - W.nat_last > 4096) {
             // (a fresh start, after lost frames or a restart: the mapping from the reads' own time; the grid fills between)
             if (edbg) fprintf(stderr, "dmaw restart: have %d conf %d nat %lld last %lld q %d\n", W.have, o.conf[q], (long long)NAT(q), (long long)W.nat_last, q);
+            // (after lost frames - a block gap: the decoder stalled behind a display mode change, 2026-12-05 - the axis
+            // goes on at its offset from the model (W.e) and its period: from the model's own place it came back 1700 -
+            // 1760 cycles (36 - 37 grid samples) off over a 400-frame gap (zi43_w4), the pulse past the fade's 2 us and
+            // looked at again. ARDSP_DMAW_GAPKEEP=0: as before)
+            static int gk = -1; if (gk < 0) gk = getenv("ARDSP_DMAW_GAPKEEP") ? atoi(getenv("ARDSP_DMAW_GAPKEEP")) : 1;
+            const int keep = gk && W.have && tb->w4_lost && !tb->w4_seed; const double Tk = W.Tn, ek = W.e;
             W.nat0 = NAT(q); W.t0 = rd + (double)(o.src0 + q) * T - (tb->w4_seed ? tb->w4_seed_off : 0); W.Tn = V3_NATIVE_CYC; W.have = 1; W.e = 0; ST_RESET(St);
+            if (keep) { W.t0 -= ek; W.Tn = Tk; W.e = ek; }
             tb->w4_seed = 0;
             n = 0; pl->npre = 0;
         }

@@ -632,7 +632,8 @@ static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_
     }
     { double e = 0; int c = 0; for (int q = 0; q < o.n; q += 64) { e += rd + (double)o.src[q] * T - (tb->tl_t0 + (double)(o.nat[q] - tb->tl_nat0) * Th); c++; }
       if (c) { tb->tl_e = e / c; tb->tl_t0 += (e / c + tb->n_off) / 256.0; } }   // (n_off: on the wide axis after a switch, else 0)
-    if (dma_nsw_dbg() > 2) fprintf(stderr, "dma ntl: frame at %lld e %.1f n_off %.1f r %.1f n %d gapped %d src0 %lld\n", (long long)s0, tb->tl_e, tb->n_off, tb->tl_r, o.n, gapped, (long long)o.src[0]);
+    if (dma_nsw_dbg() > 2) fprintf(stderr, "dma ntl: frame at %lld e %.1f n_off %.1f r %.1f n %d gapped %d src0 %lld t %.1f model %.1f stamp %.1f\n", (long long)s0, tb->tl_e, tb->n_off, tb->tl_r, o.n, gapped, (long long)o.src[0],
+                                   tb->tl_t0 + (double)(o.nat[0] - tb->tl_nat0) * Th, rd + (double)o.src[0] * T, (double)tb->mc_p - 0.5 * T + (double)(o.src[0] - (s0 + (int64_t)(uint32_t)(h->items - h->first))) * T);
     // (the axis's offset from the model goes back to 0 as the wide timeline's does, g1 = 1/16384 a frame: a narrow stint
     // then hands the wide timeline the offset it would have had, and the switches cannot pile it up)
     if (dmaw_on() && dma_nsw_on()) { tb->n_off -= tb->n_off / 16384.0; tb->tl_nfr++; }
@@ -1078,6 +1079,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     const int64_t it = s0 + (int64_t)(uint32_t)(h->items - h->first);      // (items written, on the same 64-bit count)
     int contig = tb->have && s0 == tb->s_next && !(h->flags & 8) && (h->nu || h->chain == tb->chain);   // (level 4: a chain change is no break)
     if (h->nu) for (int u = 0; u < h->nu; u++) { const int q = tb->ub_n++ & 7; tb->ub_r[q] = s0 + (u ? h->u0n : 0); tb->ub_c[q] = h->ub[u]; }
+    tb->w4_lost = tb->have && s0 > tb->s_next && s0 - tb->s_next < 4000000 && (h->nu || h->chain == tb->chain);   // (frames lost before this one: dma_wide.inc)
     // (the stamps: mcycle is when `items` samples were written; the rate from consecutive stamps, smoothed; the anchor
     // follows each stamp a quarter of the way: the stamps jitter by the packing's delay, the reads themselves wander)
     if (!tb->have || tb->T < 15 || tb->T > 40) {
@@ -1392,6 +1394,10 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         else if (need > 1024.0) { pl->fill = (int)need - 32; tg += (double)pl->fill * step; }
     }
     int m_pre = (int)ceil(((double)t0 + tfirst - tg) / step); if (m_pre < 0) m_pre = 0; if (m_pre > 8192) m_pre = 8192;
+    if (pl->fill > 0 && dmaw_on()) {                                   // (the hole's place for the tracker, gap_coast; on the DMA wide image's path, where the axis keeps the stamps' time across it)
+        d->gap_ps = d->w_n; d->gap_pe = d->w_n + pl->fill + m_pre;
+        __atomic_add_fetch(&d->gap_gen, 1, __ATOMIC_RELEASE);
+    }
     const double tr0 = tg + m_pre * step - (double)t0;
     int m_main = (int)floor((tend - tr0) / step) + 1; if (m_main < 0) m_main = 0; if (m_main > 8192 - m_pre) m_main = 8192 - m_pre;
     pl->m_pre = m_pre; pl->m_main = m_main; pl->tr0 = (float)tr0; pl->fstep = (float)step;
