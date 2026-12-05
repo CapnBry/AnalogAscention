@@ -54,6 +54,8 @@ int main(int argc, char **argv) {
             if (in.level >= 5) {                       // (level 5: first is the read count R; the unit stamps as ardsp_dma_parse)
                 const int r[2] = {a[44] | a[45] << 8, a[54] | a[55] << 8}, un[2] = {in.u0n, (int)in.k - in.u0n};
                 for (int u = 0; u < 2; u++) if (r[u] != 0xffff && r[u] >= 1 && r[u] < un[u]) { in.st_j[in.nst] = (u ? in.u0n : 0) + r[u]; memcpy(&in.st_mc[in.nst], a + (u ? 50 : 46), 4); in.nst++; }
+                in.nx_ok = 0;
+                if (in.chain & 0x80) { const int rn = a[62] | a[63] << 8; if ((rn & 0x7fff) >= 1 && (rn & 0x7fff) < 2016) { in.nx_ok = 1; in.nx_b = (unsigned char)(rn >> 15); in.nx_j = (int)in.k + (rn & 0x7fff); memcpy(&in.nx_mc, a + 68, 4); } }   // (image dd8: the next frame's unit-0 stamp, as ardsp_dma_parse)
                 if (in.level >= 8) {                   // (level 8: the dense stamps after the samples, merged in read order, as ardsp_dma_parse)
                     const unsigned char *tb = a + 78 + 2 * in.k; const int ns = (int)ln >= 78 + 2 * (int)in.k + 2 ? tb[0] | tb[1] << 8 : 0;
                     for (int i = 0; i < ns && 78 + 2 * (int)in.k + 2 + 6 * (i + 1) <= (int)ln && in.nst < DTL_NST; i++) {

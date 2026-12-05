@@ -113,7 +113,7 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
     h->guard = hl == 78 && len >= 78 ? p[66] | p[67] << 8 : 0xffff;
     h->b_level = hl == 78 && len >= 78 ? p[72] | p[73] << 8 : 0; h->a_level = hl == 78 && len >= 78 ? p[74] | p[75] << 8 : 0;
     if (h->k > 8192 || hl + 2 * (int)h->k > len) return 0;
-    h->nu = 0; h->u0n = 0; h->ub[0] = h->ub[1] = 0; h->raw_first = h->first; h->raw_items = h->items; h->raw_mcycle = h->mcycle; h->stamp = 1; h->nst = 0; h->sg.n = 0;
+    h->nu = 0; h->u0n = 0; h->ub[0] = h->ub[1] = 0; h->raw_first = h->first; h->raw_items = h->items; h->raw_mcycle = h->mcycle; h->stamp = 1; h->nst = 0; h->sg.n = 0; h->nx_ok = 0;
     if (h->level >= 4 && h->mode == 53) {
         // (two units a frame: chain A n0 / 2 samples, chain B n0 / 4; B compacted to 16-bit samples (bit 2) by the radio)
         const int n0 = DMA_L4N0, b0 = h->chain & 1, b1 = (h->chain >> 1) & 1;

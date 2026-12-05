@@ -362,7 +362,7 @@ static dtl_in_t dmaw_in(const ardsp_dmahdr_t *h, const uint16_t *s) {
     dtl_in_t in = {.first = h->first, .k = h->k, .s = s, .level = h->level, .chain = h->chain, .flags = h->flags, .st_idx = h->st_idx,
                    .st_e90 = h->st_e90, .mode = h->mode, .guard = h->guard, .mcycle = h->mcycle, .items = h->items,
                    .nu = h->nu, .u0n = h->u0n, .probes = h->nu && (h->a_level || h->b_level), .ub = {h->ub[0], h->ub[1]},
-                   .nst = h->nst, .sg = &h->sg};
+                   .nst = h->nst, .sg = &h->sg, .nx_ok = h->nx_ok, .nx_b = h->nx_b, .nx_j = h->nx_j, .nx_mc = h->nx_mc};
     for (int i = 0; i < h->nst && i < DTL_NST; i++) { in.st_j[i] = h->st_j[i]; in.st_mc[i] = h->st_mc[i]; }
     return in;
 }

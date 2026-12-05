@@ -27,6 +27,12 @@ static void dma_parse_l5(const uint8_t *p, int len, ardsp_dmahdr_t *h) {
             h->st_j[q] = j; h->st_mc[q] = dma_u32(e + 2); h->nst++;
         }
     }
+    // (image dd8, byte 25 bit 7: the next frame's unit-0 stamp, 62 u16 r (bit 15: its unit is chain B), 68 u32 mcycle;
+    // the change after this frame's last read is guarded before the frame is written. For dtl4's quiet spacings only)
+    if (h->chain & 0x80) {
+        const int rn = p[62] | p[63] << 8;
+        if ((rn & 0x7fff) >= 1 && (rn & 0x7fff) < 2016) { h->nx_ok = 1; h->nx_b = (uint8_t)(rn >> 15); h->nx_j = (int32_t)h->k + (rn & 0x7fff); h->nx_mc = dma_u32(p + 68); }
+    }
 }
 
 // level 7 (image dd6, sessions/2026-12-04/dualdma NOTES 11): each unit is MA (chain A, byte 62) or MB (B, byte 63)

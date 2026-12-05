@@ -39,6 +39,7 @@ typedef struct {                       // one AAD1 frame's fields the layer uses
     int mode, guard;                   // wide layer (dma_tl4): header byte 24 (STREAM mode) and, level 3, the u16 at byte 66
     uint32_t mcycle, items;            // wide layer: the frame's stamp (mcycle when the radio wrote items; 0: none)
     int nu, u0n, probes; uint8_t ub[2]; // wide layer, format level 4 (mode 53): units (0: one, chain A), unit 0's reads, chain B each; auto (probes)
+    uint8_t nx_ok, nx_b; int32_t nx_j; uint32_t nx_mc;  // wide layer, format level 5 with byte 25 bit 7 (image dd8): the next frame's unit-0 stamp (read k + r)
     int nst; int32_t st_j[DTL_NST]; uint32_t st_mc[DTL_NST];   // wide layer, format level 5: exact unit stamps (read st_j of the frame at mcycle st_mc; level 8: and the dense ones, in read order)
     const dtl_seg_t *sg;               // wide layer, format level 7: the counter segments (NULL or n 0: none)
 } dtl_in_t;

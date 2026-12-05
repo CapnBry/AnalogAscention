@@ -684,6 +684,7 @@ void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f) {
     f->mcycle = in->mcycle; f->items = in->items;
     f->first = in->first; f->k = in->k; f->flags = in->flags; f->level = in->level; f->chain = in->chain; f->mode = in->mode; f->guard = in->guard;
     f->nu = in->nu; f->u0n = in->u0n; f->ub[0] = in->ub[0]; f->ub[1] = in->ub[1]; f->probes = in->probes;
+    f->nx_ok = in->nx_ok; f->nx_b = in->nx_b; f->nx_j = in->nx_j; f->nx_mc = in->nx_mc;
     f->nst = in->nst < DTL_NST ? in->nst : DTL_NST; for (int i = 0; i < f->nst; i++) { f->st_j[i] = in->st_j[i]; f->st_mc[i] = in->st_mc[i]; }
     if (in->sg && in->sg->n > 0) f->sg = *in->sg; else f->sg.n = 0;
     const int n = (int)in->k;
@@ -1231,6 +1232,9 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
             while (sg + 1 < nseg && S >= segb[sg + 1]) sg++;
             l5_quiet_add(t, in->first + (uint32_t)in->st_j[i], in->st_mc[i], segB[sg], p53);
         }
+        // (image dd8: the next frame's unit-0 stamp, taken at the change after this frame's last read: this frame's last
+        // unit can be judged too; the next frame's own copy of it then makes no spacing)
+        if (in->nx_ok) l5_quiet_add(t, in->first + (uint32_t)in->nx_j, in->nx_mc, in->nx_b, p53);
     }
     if (cold) t->coldn = COLDF;
     const int all = t->coldn > 0; if (all) t->coldn--;

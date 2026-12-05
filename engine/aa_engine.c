@@ -190,7 +190,10 @@ static int d53_apref(void) { static int v = -1; if (v < 0) v = getenv("AA_D53_AP
 // level 6, which this host does not read))
 // (AA_D53_DS=d, image dd7: request bits [23:21], dense stamps every 1000 << (d - 1) radio cycles (frames of level 8);
 // AA_D53_DFER=1, dd7: bit 24, the radio compacts no frame while it reads a chain-B unit (unless 4 wait))
-static uint32_t d53_ds(void) { static int v = -1; if (v < 0) { const int d = getenv("AA_D53_DS") ? atoi(getenv("AA_D53_DS")) : 0, f = getenv("AA_D53_DFER") ? atoi(getenv("AA_D53_DFER")) : 0; v = (d >= 1 && d <= 4 ? d << 21 : 0) | (f == 1 ? 1 << 24 : 0); } return (uint32_t)v; }
+// (AA_D53_TRL=1, image dd8: bit 25, each frame also carries the next frame's unit-0 stamp (header byte 25 bit 7): dtl4
+// judges the frame's last unit quiet or not as it comes, not only unit 0. Older images refuse the request (dd7) or
+// take the bit as something else: unset, not sent)
+static uint32_t d53_ds(void) { static int v = -1; if (v < 0) { const int d = getenv("AA_D53_DS") ? atoi(getenv("AA_D53_DS")) : 0, f = getenv("AA_D53_DFER") ? atoi(getenv("AA_D53_DFER")) : 0, x = getenv("AA_D53_TRL") ? atoi(getenv("AA_D53_TRL")) : 0; v = (d >= 1 && d <= 4 ? d << 21 : 0) | (f == 1 ? 1 << 24 : 0) | (x == 1 ? 1 << 25 : 0); } return (uint32_t)v; }
 static uint32_t d53_bv(void) { static int v = -2; if (v == -2) v = getenv("AA_D53_BV") ? atoi(getenv("AA_D53_BV")) & 7 : -1; return v < 0 ? 0u : (uint32_t)v << 12; }
 static int dma_send(int mode, int chain) {
     uint8_t in[12] = {0}; in[0] = (uint8_t)mode;
