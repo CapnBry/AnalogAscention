@@ -27,6 +27,9 @@
 #include "ardsp.h"
 #include "aa_latdbg.h"
 #include "aa_rxlog.h"
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #define QN 40                      // block slots made; qn of them used: 18 (18 x BLK = ARDSP_RING_AHEAD), rides out ~10 ms hiccups;
                                    // sample path DMA: 26, AA_QN=2 .. 40 (past 18 the ring's room is checked a block: dma_room)
@@ -424,7 +427,7 @@ static void *planner(void *arg) {
 }
 // (test only, AA_DMA_NOISE=S: complex Gaussian noise of S LSB rms a component added to every read (a zero read, none,
 // is left alone), saturating, from a table at a random place a frame: a weak signal on a strong one, to time the
-// receiver at a C/N the day does not give (the status line's C/N shows the result). ~2 us a frame on the reader.)
+// receiver at a C/N the day does not give (the status line's C/N shows the result). ~3 us a frame on the reader.)
 static int8_t *dma_nz; static uint32_t dma_nz_rng = 1;
 #define DMA_NZN 65536
 static void dma_noise_init(void) {
@@ -442,12 +445,24 @@ static void dma_noise_init(void) {
 // most two: the hold is 250/7 cycles, the reads 24 or more apart), and the plan tells narrow frames by those repeats;
 // independent noise on every read had made every narrow frame wide.
 static void dma_noise_add(uint16_t *s, int k) {
-    static uint16_t o_[8192];
+    // (In place from the end down: read i's "read before" is still the radio's when i is done. The noise is a signed
+    // saturating byte add, I and Q as the table's byte pairs: on NEON 8 reads a step, ~3 us a frame on the A55; the
+    // scalar loop of before, with its copy and per-read select, cost the reader ~50 us a frame, a fifth of its core,
+    // and so took that from the third worker: the test made the receiver slower than a real weak signal does.)
     dma_nz_rng = dma_nz_rng * 1664525u + 1013904223u;
     const int8_t *z = dma_nz + 2 + ((dma_nz_rng >> 8) % (DMA_NZN / 2)) * 2;   // (z[-2], z[-1]: read 0's "read before")
-    memcpy(o_, s, 2 * (size_t)k);
-    for (int i = 0; i < k; i++) {                                   // (selects only: vectorised)
-        const uint16_t w = o_[i]; const int r = i > 0 && w == o_[i > 0 ? i - 1 : 0], j = r ? 2 * i - 2 : 2 * i;
+    int i = k;
+#ifdef __ARM_NEON
+    for (; i >= 9; i -= 8) {                                          // reads i-8 .. i-1, their reads before i-9 .. i-2
+        const uint16x8_t w = vld1q_u16(s + i - 8), p = vld1q_u16(s + i - 9);
+        const int8x16_t za = vld1q_s8(z + 2 * (i - 8)), zb = vld1q_s8(z + 2 * (i - 8) - 2);
+        const int8x16_t n = vbslq_s8(vreinterpretq_u8_u16(vceqq_u16(w, p)), zb, za);
+        const uint16x8_t o = vreinterpretq_u16_s8(vqaddq_s8(vreinterpretq_s8_u16(w), n));
+        vst1q_u16(s + i - 8, vandq_u16(o, vtstq_u16(w, w)));
+    }
+#endif
+    while (--i >= 0) {
+        const uint16_t w = s[i]; const int j = i > 0 && w == s[i > 0 ? i - 1 : 0] ? 2 * i - 2 : 2 * i;
         int lo = (int8_t)(w & 0xff) + z[j], hi = (int8_t)(w >> 8) + z[j + 1];
         lo = lo < -128 ? -128 : lo > 127 ? 127 : lo; hi = hi < -128 ? -128 : hi > 127 ? 127 : hi;
         const uint16_t o = (uint16_t)((uint8_t)lo | ((uint16_t)(uint8_t)hi << 8));
