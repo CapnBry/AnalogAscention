@@ -257,6 +257,11 @@ int main(int argc, char **argv) {
                 static int dp = -1; static uint32_t rs;
                 if (dp < 0) { dp = getenv("RX_DMADROP") ? atoi(getenv("RX_DMADROP")) : 0; rs = getenv("RX_DMADROP_SEED") ? (uint32_t)atoi(getenv("RX_DMADROP_SEED")) : 1; }
                 if (dp > 0) { rs = rs * 1664525u + 1013904223u; if ((int)((rs >> 8) % 100u) < dp) { fno++; continue; } }   // (counted: RX_SWITCH's frames stay the stream's)
+                // RX_DMAGAP=FRAME:N[,FRAME:N...]: N frames in a row from FRAME dropped the same way (a stall of the decoder: the
+                // display's mode change, 2026-12-05: 4072 frames a second, so 33 = 8 ms)
+                if (getenv("RX_DMAGAP")) { int hit = 0;
+                    for (const char *q = getenv("RX_DMAGAP"); q && *q; ) { int f_ = 0, n_ = 0; if (sscanf(q, "%d:%d", &f_, &n_) == 2 && fno >= f_ && fno < f_ + n_) hit = 1; q = strchr(q, ','); if (q) q++; }
+                    if (hit) { fno++; continue; } }
             }
             {   // RX_DMANOISE=S: the engine's test noise (AA_DMA_NOISE, aa_engine.c dma_noise_add: S LSB rms a component, a
                 // read equal to the one before takes that one's noise - a run of them its first read's -, the receiver's
