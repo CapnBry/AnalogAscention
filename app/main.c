@@ -1223,11 +1223,16 @@ static void cmd_if_asked(void) {
 // the menu plane beyond (2560x1440, 3840x2160: the draw and the copy then cost what they cost at 1080p, x86 proxy:
 // the channel panel 1.4 ms at 1080p against 2.5 at 1440p and 6.7 at 2160p, the copy 14.7 MB at 1440p). After a mode
 // change the buffers may be new (osd_gen): the shadow follows and the menu is drawn again.
+// Sample path DMA: nice 10 instead, on any core (AA_UIPRIO=N: nice N on either path). There the workers (nice -20) leave
+// cores 1..3 next to no idle time (no signal, 2026-12-05: worker2 ~80-100 % of core 2, 13-16 % idle in all), and in the
+// idle class this thread ran 18 ticks in 110 s: the menu and the debug hooks did not answer for over 30 s; at nice 10 on
+// cores 1..3 a redraw (12 ms of CPU) took 8-10 s. Core 0's display and tracker threads are real-time (FIFO): the menu
+// there takes only what they leave.
 static const char *conf_path;
 static void *uithread(void *arg) {
     (void)arg;
-    { cpu_set_t set; CPU_ZERO(&set); CPU_SET(1, &set); CPU_SET(2, &set); CPU_SET(3, &set); pthread_setaffinity_np(pthread_self(), sizeof set, &set); }
-    { struct sched_param sp; memset(&sp, 0, sizeof sp); if (getenv("AA_UIPRIO") || pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp)) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), getenv("AA_UIPRIO") ? atoi(getenv("AA_UIPRIO")) : 10); }
+    { cpu_set_t set; CPU_ZERO(&set); if (sp_run) CPU_SET(0, &set); CPU_SET(1, &set); CPU_SET(2, &set); CPU_SET(3, &set); pthread_setaffinity_np(pthread_self(), sizeof set, &set); }
+    { struct sched_param sp; memset(&sp, 0, sizeof sp); if (getenv("AA_UIPRIO") || sp_run || pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp)) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), getenv("AA_UIPRIO") ? atoi(getenv("AA_UIPRIO")) : 10); }
     static const ui_key_t km[AA_KEY_COUNT] = {UI_KEY_UP, UI_KEY_DOWN, UI_KEY_LEFT, UI_KEY_RIGHT, UI_KEY_OK, UI_KEY_ESC, UI_KEY_REC};
     const int uidbg = getenv("AA_UIDBG") != NULL;
     const int uistress = getenv("AA_UISTRESS") ? atoi(getenv("AA_UISTRESS")) : 0;   // test: 1 = redraw 10 times a second, 4 = keys made here
