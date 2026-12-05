@@ -455,32 +455,50 @@ static void dma_noise_init(void) {
 }
 // A read equal to the one before takes that one's noise: the narrow filter's codes hold each sample for ~1.5 reads (at
 // most two: the hold is 250/7 cycles, the reads 24 or more apart), and the plan tells narrow frames by those repeats;
-// independent noise on every read had made every narrow frame wide.
+// independent noise on every read had made every narrow frame wide. A run of three or more equal reads (the tap frozen
+// at a sweep hole or while the receiver re-arms; rarely two native samples of the same value) takes its first read's
+// noise throughout, as on the air: the radio repeats the noisy value it holds. (Until 2026-12-05 read i took read i-1's
+// table entry, so from the third read on a frozen run became a new value at every read: the narrow layer counted ~0.31
+// extra native samples a read there, 12 - 36 at a sweep hole, the picture stepped by ~1 us at every hole and the
+// stamps put it back: at AA_DMA_NOISE=22 the tracker re-acquired ~6.5 times a second in narrow (live, nw2 N22; the
+// live recording replayed: 13 in 2 s), against 0 with the noise as it is now. It was the test, not the receiver.)
 static void dma_noise_add(uint16_t *s, int k) {
     // (In place from the end down: read i's "read before" is still the radio's when i is done. The noise is a signed
     // saturating byte add, I and Q as the table's byte pairs: on NEON 8 reads a step (box, receiver running: 15 us a
     // frame against 109). The scalar loop of before, with its copy and per-read select, cost the reader ~50 us a frame,
     // a fifth of its core, and so took that from the third worker: the test made the receiver slower than a real weak
-    // signal does.)
+    // signal does. The runs of three: marked on the way down (r3), then each takes the read before's result, upwards.)
     dma_nz_rng = dma_nz_rng * 1664525u + 1013904223u;
     const int8_t *z = dma_nz + 2 + ((dma_nz_rng >> 8) % (DMA_NZN / 2)) * 2;   // (z[-2], z[-1]: read 0's "read before")
+    static uint8_t r3[8192 + 16];                                     // read i equal to the two before it
     int i = k;
 #ifdef __ARM_NEON
-    for (; i >= 9; i -= 8) {                                          // reads i-8 .. i-1, their reads before i-9 .. i-2
-        const uint16x8_t w = vld1q_u16(s + i - 8), p = vld1q_u16(s + i - 9);
+    for (; i >= 10; i -= 8) {                                         // reads i-8 .. i-1, their reads before i-9 .. i-2
+        const uint16x8_t w = vld1q_u16(s + i - 8), p = vld1q_u16(s + i - 9), pp = vld1q_u16(s + i - 10);
         const int8x16_t za = vld1q_s8(z + 2 * (i - 8)), zb = vld1q_s8(z + 2 * (i - 8) - 2);
-        const int8x16_t n = vbslq_s8(vreinterpretq_u8_u16(vceqq_u16(w, p)), zb, za);
+        const uint16x8_t e1 = vceqq_u16(w, p);
+        const int8x16_t n = vbslq_s8(vreinterpretq_u8_u16(e1), zb, za);
         const uint16x8_t o = vreinterpretq_u16_s8(vqaddq_s8(vreinterpretq_s8_u16(w), n));
+        vst1_u8(r3 + i - 8, vmovn_u16(vandq_u16(e1, vceqq_u16(p, pp))));
         vst1q_u16(s + i - 8, vandq_u16(o, vtstq_u16(w, w)));
     }
 #endif
     while (--i >= 0) {
-        const uint16_t w = s[i]; const int j = i > 0 && w == s[i > 0 ? i - 1 : 0] ? 2 * i - 2 : 2 * i;
+        const uint16_t w = s[i]; const int e1 = i > 0 && w == s[i > 0 ? i - 1 : 0], j = e1 ? 2 * i - 2 : 2 * i;
+        r3[i] = (uint8_t)(e1 && i > 1 && s[i - 1] == s[i > 1 ? i - 2 : 0]);
         int lo = (int8_t)(w & 0xff) + z[j], hi = (int8_t)(w >> 8) + z[j + 1];
         lo = lo < -128 ? -128 : lo > 127 ? 127 : lo; hi = hi < -128 ? -128 : hi > 127 ? 127 : hi;
         const uint16_t o = (uint16_t)((uint8_t)lo | ((uint16_t)(uint8_t)hi << 8));
         s[i] = w ? o : 0;
     }
+    int q = 2;
+#ifdef __ARM_NEON
+    for (; q + 16 <= k; q += 16) {                                    // (16 at a time where there is none)
+        if (!vmaxvq_u8(vld1q_u8(r3 + q))) continue;
+        for (int u = q; u < q + 16; u++) if (r3[u]) s[u] = s[u - 1];
+    }
+#endif
+    for (; q < k; q++) if (r3[q]) s[q] = s[q - 1];
 }
 static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *last_seq, int *have) {
     ardsp_dmahdr_t h; const uint16_t *smp;
