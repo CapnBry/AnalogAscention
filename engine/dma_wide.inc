@@ -892,8 +892,18 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
                 // (level 4: no steering from the read-count model: its one period a read is wrong by 1.4 % in B units and by
                 //  the long gaps after them, and the native count is exact on its own (the reads' clock is the radio's);
                 //  measured: the oracle's edges 43 ns sd with it, 2.3 without. A unit-aware stamp check is the full fix)
+                // (the stamp's residual at its own gain, 1/256 a frame: at g1 the axis drifted from the stamps by ~0.3
+                //  cycles a field (live36_fix: -1 -> -10 cycles over 12000 frames), so the residual reached half a native
+                //  sample every ~50 fields, and the count fix at the next sweep step rounded to the wrong whole native
+                //  (true -3.02 taken as -4 from a residual of -9.3): the picture moved a native sample (0.6 px, 1.2 px on
+                //  the screen) for 1 - 4 fields once or twice a second, the owner's "nudge" (2026-12-05). The stamps are good
+                //  to a few cycles: 1/256 holds the residual within ~1.5 cycles and moves the axis by a thousandth of a
+                //  cycle a frame; the period follows at the same loop's rate, so a steadier drift leaves no lag. ARDSP_DMAW_STG=N: 1/N;
+                //  0: g1 as before)
+                static double gs = -1; if (gs < 0) { const char *v_ = getenv("ARDSP_DMAW_STG"); gs = v_ ? (atof(v_) > 0 ? 1.0 / atof(v_) : 0) : 1.0 / 256; }
                 const double es = St.got ? St.dl : h->nu ? 0.0 : e;
-                W.t0 += g1 * es; W.Tn += 0.25 * g1 * g1 * es / span;
+                const double gt = St.got && gs > 0 ? gs : g1;                // (critically damped as before: the period too)
+                W.t0 += gt * es; W.Tn += 0.25 * gt * gt * es / span;
                 if (W.Tn < 0.999 * dmaw_tnf) W.Tn = 0.999 * dmaw_tnf;
                 if (W.Tn > 1.001 * dmaw_tnf) W.Tn = 1.001 * dmaw_tnf;
             }
