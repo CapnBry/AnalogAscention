@@ -198,7 +198,12 @@ static volatile int d53_guard; static uint64_t d53_guards;
 // B, 3 pseudo-random, 0 the radio's choice), as if the radio had chosen so (a cover of one antenna, emulated); the
 // guards still take precedence)
 static volatile int d53_tpat;
-static int d53_pat(void) { return ant_want == 1 ? 4 : ant_want == 2 ? 5 : d53_guard ? 4 : d53_tpat; }
+// (d53_guard 3, the watchdog fallback (AA_D53_FB=0: off): in AUTO a DMA watchdog fire (no picture for 0.75 s while the
+// stream is read) holds the chain the last second's units mostly were NOT on (pattern 4 or 5: d53_fbpat) for 3 s
+// (doubling within 30 s, up to 30 s); a fire while held, or no picture on it for 1.5 s: AUTO again (never held on a dead
+// chain); the hold's end: AUTO)
+static volatile int d53_fbpat = 4;
+static int d53_pat(void) { return ant_want == 1 ? 4 : ant_want == 2 ? 5 : d53_guard == 3 ? d53_fbpat : d53_guard ? 4 : d53_tpat; }
 static uint64_t d53_bns;                                // (B-narrow (d53_bn, above dma_narrow_only): the times it went on)
 static volatile int d53_pic = 1;                        // (the picture flag, from the tracker's once-a-second check)
 static int sweep_ok; static uint64_t dma_wd_n;          // (defined below)
@@ -457,10 +462,25 @@ static void *dmadiv(void *arg) {
                     }
                 }
             }
+            {   // (the watchdog fallback, d53_guard 3 above d53_pat)
+                static int fon = -1; static uint64_t f_wd, f_u[2], f_ub[2]; static double f_t, f_hold = 3, f_last = -99;
+                if (fon < 0) { fon = !getenv("AA_D53_FB") || atoi(getenv("AA_D53_FB")) != 0; f_wd = dma_wd_n; }
+                if (now - f_t >= 0.5) { f_u[1] = f_u[0]; f_ub[1] = f_ub[0]; f_u[0] = d53_units; f_ub[0] = d53_unitsb; f_t = now; }
+                if (dma_wd_n != f_wd) {
+                    f_wd = dma_wd_n;
+                    const uint64_t du = d53_units - f_u[1], dub = d53_unitsb - f_ub[1];
+                    if (fon && ant_want == 0 && !d53_guard && du > 0) {
+                        if (now - f_last < 30) { if ((f_hold *= 2) > 30) f_hold = 30; } else f_hold = 3;
+                        d53_fbpat = dub * 2 > du ? 4 : 5; d53_guard = 3; d53_guards++; g_until = now + f_hold; f_last = now; g_wd = dma_wd_n;
+                        fprintf(stderr, "aa: mode 53 watchdog fallback: no picture with chain B in %.0f %% of the units: chain %c (pattern %d) for %.0f s\n",
+                                100.0 * (double)dub / (double)du, d53_fbpat == 4 ? 'A' : 'B', d53_fbpat, f_hold);
+                    }
+                }
+            }
             static double np_t = -1;                                     // (since when a held guard has had no picture)
             if (!d53_guard || d53_pic) np_t = -1; else if (np_t < 0) np_t = now;
             if (d53_guard && (dma_wd_n != g_wd || (np_t >= 0 && now - np_t >= 1.5))) {   // (never held on a dead antenna: no picture for 1.5 s, or the stream)
-                fprintf(stderr, "aa: mode 53 %s guard: %s: AUTO again\n", d53_guard == 2 ? "B-runaway" : "CPU", dma_wd_n != g_wd ? "the DMA watchdog fired" : "no picture on chain A for 1.5 s");
+                fprintf(stderr, "aa: mode 53 %s guard: %s: AUTO again\n", d53_guard == 3 ? "watchdog-fallback" : d53_guard == 2 ? "B-runaway" : "CPU", dma_wd_n != g_wd ? "the DMA watchdog fired" : "no picture on the held chain for 1.5 s");
                 d53_guard = 0; np_t = -1;
             }
             g_wd = dma_wd_n;
@@ -482,7 +502,7 @@ static void *dmadiv(void *arg) {
                     }
                 }
             }
-            if (d53_guard && (now >= g_until || ant_want != 0)) { const int w = d53_guard; d53_guard = 0; if (ant_want == 0) fprintf(stderr, "aa: mode 53 %s guard: AUTO again\n", w == 2 ? "B-runaway" : "CPU"); }
+            if (d53_guard && (now >= g_until || ant_want != 0)) { const int w = d53_guard; d53_guard = 0; if (ant_want == 0) fprintf(stderr, "aa: mode 53 %s guard: AUTO again\n", w == 3 ? "watchdog-fallback" : w == 2 ? "B-runaway" : "CPU"); }
             {   // (AA_D53_TSEQ, above)
                 static int ns = -1; static double ts[16]; static int tp[16];
                 if (ns < 0) { ns = 0; const char *e = getenv("AA_D53_TSEQ"); while (e && *e && ns < 16) { double a; int b, k = 0; if (sscanf(e, "%lf:%d%n", &a, &b, &k) != 2) break; ts[ns] = a; tp[ns] = b & 7; ns++; e += k; if (*e == ',') e++; } }
@@ -492,7 +512,7 @@ static void *dmadiv(void *arg) {
             const int pat = d53_pat();
             if (pat != dma_pat53 && now - t_sw > 0.05) {
                 const int r = dma_request(0); t_sw = now;
-                fprintf(stderr, "aa: antenna %s: DMA STREAM mode 53 pattern %d -> %d\n", ant_want == 1 ? "A" : ant_want == 2 ? "B" : d53_guard == 2 ? "AUTO (B-runaway guard: A)" : d53_guard ? "AUTO (CPU guard: A)" : "AUTO", pat, r);
+                fprintf(stderr, "aa: antenna %s: DMA STREAM mode 53 pattern %d -> %d\n", ant_want == 1 ? "A" : ant_want == 2 ? "B" : d53_guard == 3 ? (d53_fbpat == 4 ? "AUTO (watchdog fallback: A)" : "AUTO (watchdog fallback: B)") : d53_guard == 2 ? "AUTO (B-runaway guard: A)" : d53_guard ? "AUTO (CPU guard: A)" : "AUTO", pat, r);
             }
             continue;
         }
@@ -1785,26 +1805,32 @@ static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, t
 static int have_reader, have_worker[4], have_agc, have_sweep_th, have_lsync_th, have_scan, have_track, have_dmadiv, have_plan;
 static int connected, streaming, set_env_sweep, set_env_debug, set_env_dmaw;
 static void dma_watch(double now, double t_run, int first) {   // (above dma_plan_queue; first: the tracker's first call of a run)
-    static uint64_t r0, s0, rb, sb; static double t_ok, t_p; static int fires;
+    static uint64_t r0, s0, rb, sb; static double t_ok, t_p, w_s = 0.75; static int fires, rq_row, bo = -1;
+    // (the back-off, AA_DMA_WD_BACKOFF=1 / 0; on by default on mode 53 / 55: a dead or undecodable chain there re-requested
+    // the stream every 0.75 s for good, and once the radio went off USB (dma16 NOTES RESUME 32). With it the wait after
+    // each fire doubles (0.75 s .. 30 s), at most 4 stream requests in a row; the picture back: as before)
+    if (bo < 0) bo = getenv("AA_DMA_WD_BACKOFF") ? atoi(getenv("AA_DMA_WD_BACKOFF")) != 0 : dma_base == 53;
     ardsp_stats_t st; ardsp_stats(dsp, &st);
-    if (first) { r0 = rb = d_reads; s0 = sb = st.samples; t_ok = t_p = now; fires = 0; return; }
+    if (first) { r0 = rb = d_reads; s0 = sb = st.samples; t_ok = t_p = now; fires = 0; w_s = 0.75; rq_row = 0; return; }
     if (dma_wdt_s >= 0 && t_run >= dma_wdt_s && !dma_wdt_on) { dma_wdt_on = 1; fprintf(stderr, "aa: AA_DMA_WDTEST: the plan's samples dropped from %.1fs\n", t_run); }
     const uint64_t dr = d_reads - r0, ds = st.samples - s0; r0 = d_reads; s0 = st.samples;
     const double dt = now - t_p; t_p = now;
     if (dr < (uint64_t)(4e6 * dt) || ds * 100 >= dr || scanning()) {    // (the stream not read on, the picture moving, a search)
-        t_ok = now; rb = d_reads; sb = st.samples; if (ds * 100 >= dr) fires = 0; return;
+        t_ok = now; rb = d_reads; sb = st.samples; if (ds * 100 >= dr) { fires = 0; w_s = 0.75; rq_row = 0; } return;
     }
-    if (now - t_ok < 0.75) return;
+    if (now - t_ok < (bo ? w_s : 0.75)) return;
     fires++; dma_wd_n++;
     __atomic_store_n(&dma_wd_req, 1, __ATOMIC_RELEASE);
     ardsp_retune(dsp);
-    int r = 1; const int again = fires >= 3;
-    if (again) { r = dma_request(dma_chain); dma_wd_streams++; }
+    int r = 1; const int again = fires >= 3 && (!bo || rq_row < 4);
+    if (again) { r = dma_request(dma_chain); dma_wd_streams++; rq_row++; }
+    if (bo) { w_s *= 2; if (w_s > 30) w_s = 30; }
     if (dma_wdt_on == 1 && (dma_wdt_l < 2 || again)) dma_wdt_on = 2;
     const double span = now - t_ok;
     fprintf(stderr, "aa: DMA watchdog at %.1fs: %.2f MS/s read, picture %.2f MS/s for %.2f s: the plan's timelines and acquisition afresh%s (%llu)\n", t_run,
             (double)(d_reads - rb) / span / 1e6, (double)(st.samples - sb) / span / 1e6, span,
-            again ? (r ? ", the stream requested again: refused" : ", the stream requested again") : "", (unsigned long long)dma_wd_n);
+            again ? (r ? ", the stream requested again: refused" : ", the stream requested again") : bo && fires >= 3 ? " (stream requests: 4 in a row done)" : "", (unsigned long long)dma_wd_n);
+    if (bo && fires >= 2) fprintf(stderr, "aa: DMA watchdog: next look in %.1f s\n", w_s);
     t_ok = now; rb = d_reads; sb = st.samples;
 }
 static void *tracker(void *arg) {
@@ -1881,7 +1907,7 @@ static void *tracker(void *arg) {
                     char lv[48];   // (patterns 4 / 5: the radio does not probe, its levels read 0)
                     if (d53_lv[0] || d53_lv[1]) snprintf(lv, sizeof lv, "level A %d B %d", d53_lv[0], d53_lv[1]); else snprintf(lv, sizeof lv, "levels n/a (pattern %d)", dma_pat53);
                     fprintf(stderr, "%6.1fs d53 | pattern %d%s%s | units %llu, chain B %.1f %% | radio switches %.0f/s | %s | stamped %.1f %%\n",
-                            now - t0, dma_pat53, d53_guard == 2 ? " (B-runaway guard)" : d53_guard ? " (CPU guard)" : "", d53_bn ? " B-narrow" : "", (unsigned long long)du, du ? 100.0 * (double)(d53_unitsb - p_ub) / (double)du : 0.0,
+                            now - t0, dma_pat53, d53_guard == 3 ? " (watchdog fallback)" : d53_guard == 2 ? " (B-runaway guard)" : d53_guard ? " (CPU guard)" : "", d53_bn ? " B-narrow" : "", (unsigned long long)du, du ? 100.0 * (double)(d53_unitsb - p_ub) / (double)du : 0.0,
                             (double)(d53_sw - p_sw) / dt, lv, du ? 100.0 * (double)(d53_st - p_st) / (double)du : 0.0);
                     p_u = d53_units; p_ub = d53_unitsb; p_sw = d53_sw; p_st = d53_st;
                 }

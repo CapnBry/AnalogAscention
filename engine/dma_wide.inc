@@ -577,6 +577,7 @@ typedef struct {
     uint64_t frames, units, restarts, fits, nofit, refit, chance, twice, xsum[24], xbad, xopen;
 } dmaw_gt_t;
 static dmaw_gt_t dmaw_G;
+enum { DMAW_GW = 600 };   // (the reads a phase is fitted on: ~8 pairs; a CPU read inside a unit splits its lattice)
 static int dmaw_gdbg(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW_GDBG") ? atoi(getenv("ARDSP_DMAW_GDBG")) : 0; return v; }
 // (the phase at read a of s[a .. b) from its equal pairs: 1 and [*lo, *hi] (cycles), or 0 (fewer than two agree))
 static int dmaw_gfit(const uint16_t *s, int a, int b, double P, double d, double *lo, double *hi) {
@@ -617,7 +618,7 @@ static int dmaw_grec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, 
         const int a = u ? h->u0n : 0, b = u ? k : h->u0n;
         if (b - a < 8) continue;
         G->units++;
-        double flo, fhi; const int fit = dmaw_gfit(s, a, b, P, d, &flo, &fhi);
+        double flo, fhi; const int fit = dmaw_gfit(s, a, b - a > DMAW_GW ? a + DMAW_GW : b, P, d, &flo, &fhi);
         if (fit) G->fits++; else G->nofit++;
         // (the native samples from the last read to read a: 1 + the extra time's, from the phases either side)
         int N = 1;
@@ -627,7 +628,7 @@ static int dmaw_grec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, 
                 double bd = 1e9; int bn = -1, bx = 0;
                 for (int n = 1; n <= 6; n++) {                         // (extra = n P + ua - ub - 24: nearest 24 m + 2 i, i 0 .. 8)
                     const double x = n * P + ua - ub - 24.0; if (x < -1.0 || x > 120.0) continue;
-                    const int m = (int)floor((x + 1.0) / 24.0); const double r = x - 24.0 * m, ri = r - 2.0 * lrint(r / 2.0);
+                    const int m = (int)floor((x + 1.0) / 24.0); const double r = x - 24.0 * m, ri = r - 4.0 * lrint(r / 4.0);
                     if (r > 17.0) continue;
                     if (fabs(ri) < bd) { bd = fabs(ri); bn = n; bx = (int)lrint(x); }
                 }
@@ -654,18 +655,24 @@ static int dmaw_grec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, 
             if (j + 1 >= b) break;
             const int eq = s[j + 1] == s[j];
             int tw;                                                    // (read j + 1 the same native sample)
-            if (uhi < d) {                                             // (sure: read twice)
-                if (!eq) {                                             // (not equal: a CPU read took a slot before here: the phase afresh)
-                    G->refit++;
-                    double l2, h2;
-                    if (dmaw_gfit(s, j + 1, b, P, d, &l2, &h2)) {
+            const int contra = uhi < d ? !eq : (ulo >= d && uhi <= P && eq);   // (the phase sure and the pair says otherwise)
+            if (contra && !(uhi < d)) G->chance++;
+            if (contra) {                                              // (a CPU read took a slot before here, or a pair equal by chance: the phase afresh)
+                G->refit++; tw = 0;
+                double l2, h2;
+                const int f2 = dmaw_gfit(s, j + 1, b - j - 1 > DMAW_GW ? j + 1 + DMAW_GW : b, P, d, &l2, &h2);   // (read j + 1's phase)
+                if (uhi < d) {                                         // (a pair missing where the phase was sure: slots taken, counted from the phases)
+                    if (f2) {
                         const double ub = 0.5 * (ulo + uhi), ua = 0.5 * (l2 + h2); double bd = 1e9; int bn = 1;
                         for (int n = 1; n <= 6; n++) { const double x = n * P + ua - ub - 24.0; if (x < -1.0) continue; const double r = x - 24.0 * floor((x + 1.0) / 24.0); if (fabs(r) < bd) { bd = fabs(r); bn = n; } }
                         nat += bn - 1; ulo = l2 + d; uhi = h2 + d;     // (read j + 1's phase less the step below)
                     } else { ulo = d; uhi = P + d; }
-                    tw = 0;
-                } else tw = 1;
-            } else if (ulo >= d && uhi <= P) { tw = 0; G->chance += eq; }   // (sure: the next native sample; equal by chance)
+                } else if (f2 && l2 >= 24.0 - 0.05) {                  // (equal where the phase said not, and read twice by the new phase: it was wrong)
+                    tw = 1; ulo = l2 - 24.0; uhi = h2 - 24.0; if (ulo < 0) ulo = 0;
+                } else if (f2) { ulo = l2 + d; uhi = h2 + d; }         // (equal by chance)
+                else { ulo = d; uhi = P + d; }
+            } else if (uhi < d) tw = 1;                                // (sure: read twice)
+            else if (ulo >= d && uhi <= P) tw = 0;                     // (sure: the next native sample)
             else if (eq) {                                             // (open: the pair tells)
                 tw = 1;
                 if (uhi > P) { ulo = 0; uhi = uhi - P < d ? uhi - P : d; } else uhi = d;
@@ -680,6 +687,20 @@ static int dmaw_grec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, 
     }
     G->have = have; G->nat = nat; G->ulo = ulo; G->uhi = uhi;
     o->n = nr;
+    {   // (ARDSP_DMAW_GTRUTH=1, synthetic recordings (grid/py/synth.py): each sample is 40503 x its native index (16 bits):
+        // the native steps checked against it)
+        static int tv = -1; static uint16_t last; static int have_last; static uint64_t ok_, bad_, n_;
+        if (tv < 0) tv = getenv("ARDSP_DMAW_GTRUTH") ? atoi(getenv("ARDSP_DMAW_GTRUTH")) : 0;
+        if (tv) {
+            if (fresh || (nr && o->conf[0] == 0)) have_last = 0;
+            for (int i = 0; i < nr; i++) {
+                const uint16_t tn = (uint16_t)(xo[i] * 30599u);   // (40503^-1 mod 65536 = 30599)
+                if (have_last && o->conf[i]) { const int want = (uint16_t)(tn - last), got = (int)o->gap[i] + 1; if (want == got) ok_++; else { bad_++; if (bad_ <= 20) fprintf(stderr, "gtruth: frame %llu rec %d (src %d): step %d, timeline %d\n", (unsigned long long)G->frames, i, dmaw_mrq[i], want, got); } }
+                last = tn; have_last = 1; n_++;
+            }
+            if (G->frames % 1000 == 0) fprintf(stderr, "gtruth: %llu records, steps right %llu wrong %llu\n", (unsigned long long)n_, (unsigned long long)ok_, (unsigned long long)bad_);
+        }
+    }
     if (dmaw_gdbg() > 0 && G->frames % (uint64_t)dmaw_gdbg() == 0) {
         fprintf(stderr, "dmaw grid: frames %llu restarts %llu units %llu fit %llu none %llu refits %llu twice %llu chance %llu; change counts open %llu off-grid %llu; extra (4-cycle bins)",
                 (unsigned long long)G->frames, (unsigned long long)G->restarts, (unsigned long long)G->units, (unsigned long long)G->fits, (unsigned long long)G->nofit,
