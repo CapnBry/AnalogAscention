@@ -81,7 +81,8 @@ struct dtl4 {
     const uint16_t *xf; const int16_t *af;         // the same from xg0 on (the frame being pushed; NULL: none)
     int64_t b0, xg0;
     hyp_t *h, *h2; int nh;
-    node_t *pool; int32_t pn;                      // next node (monotonic counter; index & (NPOOL-1))
+    node_t *pool; int32_t pn;                      // next node: a counter mod 2^31 (index & (NPOOL-1)); ids are >= 0, -1 / -2 mean none
+                                                   // (it ran on into the negative ids after 2^31 nodes, ~55 minutes at 16.4 MS/s: see new_node)
     uint8_t mb[T][32], cb[33][32];                 // bytes 0xff where mask bit i is set; the first cnt bytes
     uint8_t E[T][48], G[T][48];                    // reads k steps into a group from phase s: native samples after its first, the last step's 2-sample flag
     uint32_t mask[T];                              // bit i-1: step i of a group from phase s spans 2 native samples
@@ -142,6 +143,7 @@ dtl4_t *dtl4_new(void) {
     e = getenv("DTL4_QUIET"); t->qthr = e ? atof(e) : 2.5;  // stamp spacings within this of the median are quiet (quiet_in); 0: off
     e = getenv("DTL4_QUIETM"); t->qmarg = e ? atoi(e) : 32; // reads at a quiet spacing's start that need the one before quiet too
     t->b0 = -HB; t->angles = 1;
+    e = getenv("DTL4_PN0"); t->pn = e ? (int32_t)(strtoll(e, NULL, 0) & INT32_MAX) : 0;   // (test: the node count's start; 2^31 - 39e6: its wrap after ~60 s live)
     dtl4_reset(t); return t;
 }
 void dtl4_free(dtl4_t *t) { if (t) { free(t->h); free(t->h2); free(t->pool); free(t->ev); free(t->evf); free(t); } }
@@ -197,8 +199,13 @@ static inline int neg_sum(const dtl4_t *t, int64_t j, int cnt) { return sumneg(t
 // cost of read j spanning k native samples (1 .. 3: a long spacing is at most 50 cycles), less its cost at k = 1
 static inline int ev_cost(const dtl4_t *t, int64_t j, int k) { const int64_t i = j - t->b0; return k <= 1 ? 0 : k == 2 ? t->dcb[i] : t->dc3b[i]; }
 
+// (the ids wrap at 2^31, not into the negative ones: those end a hypothesis' past (emit). A plain int32 count of ~160
+// nodes a frame went negative after 2^31 nodes, 3293 s live at 16.42 MS/s (2026-12-05): from then on every best path
+// ended at once, the timeline gave out no records (16.42 MS/s read, 0 kept, picture 0.00 MS/s) and never came back.
+// NPOOL divides 2^31, so the pool's slots run on across the wrap.)
 static inline int32_t new_node(dtl4_t *t, int32_t parent, int64_t nat, int ph, int64_t j0, int L, int ev, int sh) {
-    const int32_t id = t->pn++; node_t *n = &t->pool[id & (NPOOL - 1)];
+    const int32_t id = t->pn; t->pn = (t->pn + 1) & INT32_MAX; node_t *n = &t->pool[id & (NPOOL - 1)];
+    if (__builtin_expect(t->pn == 0, 0)) fprintf(stderr, "dtl4: the node ids wrapped (2^31 nodes, ~55 minutes at 16.4 MS/s)\n");   // (once in a long while: for the log)
     n->parent = parent; n->nat = nat; n->ph = (int16_t)ph; n->j0 = j0; n->L = (int16_t)L; n->ev = (int16_t)ev; n->sh = (int16_t)sh; return id;
 }
 
@@ -608,7 +615,7 @@ static int emit(dtl4_t *t, int64_t jend, dtl4_out_t *o, uint16_t *xo, int xcap) 
     static _Thread_local int32_t chain[1024]; int nc = 0;
     for (int32_t id = t->h[bi].node; id >= 0 && nc < 1024; ) {
         const node_t *nd = &t->pool[id & (NPOOL - 1)];
-        if (t->pn - id >= NPOOL) break;
+        if (((uint32_t)(t->pn - id) & (uint32_t)INT32_MAX) >= NPOOL) break;   // (the slot taken by a newer node; ids mod 2^31)
         chain[nc++] = id; if (nd->j0 <= t->ej) break;
         id = nd->parent;
     }

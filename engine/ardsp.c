@@ -89,6 +89,7 @@ struct ardsp {
     // DMA wide on the timeline (dma_wide.inc; w4live: set by the plan): the native samples a line is miscounted by, from
     // its burst (burst_kq): on (ARDSP_BKQ), this line's (bkq, for line bkq_line), the line before's, the bursts' rest
     // a line against the loop (mean square, rad^2)
+    volatile uint64_t s_dmawd;                   // the DMA plan's watchdog: restarts (ardsp_dma_plan_ev; ardsp_stats_t.dma_restarts)
     volatile int w4live, w4cg; int bkq_on, bkq, bkq_prev, bkq_run, bkq_l; uint64_t bkq_line; float bkq_v;
     // stats / options
     uint64_t s_samples, s_lines, s_hsync, s_coast, s_broad, s_hlost, s_vresync, s_vshift; int last_field_lines;
@@ -4853,5 +4854,6 @@ void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st) {
     st->narrow = d->narrow; st->rf_pending = ardsp_rxfilter_pending(d); st->rf_moves = d->rf_moves;
     st->stage = d->state; st->vlock = d->vlock; st->fade = d->fade; st->fades = d->s_fades;
     st->syncq = d->state == ST_TRACK ? d->sq : 0; st->edgeq = d->state == ST_TRACK ? d->eq : 0; st->syncq_n = d->sq_n; st->sync32 = d->state == ST_TRACK ? popc32(d->fd_hist) : 0;
+    st->dma_restarts = d->s_dmawd;
     if (d->fade) st->locked = st->solid = 0;                                // (coasting through a fade: no lock to report)
 }

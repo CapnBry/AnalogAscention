@@ -1036,6 +1036,17 @@ static int dmaw_weak(const ardsp_t *d);
 static int dma_tb_slow(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMATB") || atoi(getenv("ARDSP_DMATB")) != 0; return v; }
 int ardsp_dma_plan(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dplan_t *pl,
                    uint16_t *buf, float *tt, int cap) { return ardsp_dma_plan_ev(d, tb, h, s, NULL, pl, buf, tt, cap); }
+static void dmaw_restart(void);
+void ardsp_dma_restart(ardsp_tbd_t *tb) {
+    struct dtl *tl = tb->tl;                                           // (the narrow layer's memory: kept, its state reset)
+    memset(tb, 0, sizeof *tb); tb->tl = tl; if (tl) dtl_reset(tl);
+    dmaw_restart();                                                    // (the wide timeline: a new one, its mapping afresh)
+}
+// The plan's watchdog: a stream that is read while the plan keeps no sample from it for this many reads (0.5 s at 16.42
+// MS/s) has a time base or timeline stuck, and nothing else would ever bring the picture back: 2026-12-05 live, the wide
+// timeline's node count (dma_tl4.c new_node) ran into its negative ids after 3293 s, 16.42 MS/s read, 0 kept, picture
+// 0.00 MS/s for 30 minutes with the lock flag still up. ARDSP_DMA_WD=reads (0: off).
+static int64_t dma_wd_lim(void) { static int64_t v = -1; if (v < 0) v = getenv("ARDSP_DMA_WD") ? atoll(getenv("ARDSP_DMA_WD")) : 8200000; return v; }
 int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *ev,
                       ardsp_dplan_t *pl, uint16_t *buf, float *tt, int cap) {
     DPROF0();
@@ -1046,6 +1057,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     pl->n = 0; pl->m_pre = pl->m_main = 0; pl->fill = 0; pl->hold = 0; pl->unif = 0; pl->tu0 = 0; pl->ngap = 0; pl->w4 = 0; pl->w4c = 0; pl->w4e = 0;
     if (h->flags & 4) { tb->have = 0; tb->npre = 0; return 0; }     // (error frame: the stream is over)
     if (k < 32 || k > 4096) return 0;
+    if (tb->wd_pend) ardsp_dma_restart(tb);                            // (the watchdog's, below: from this frame on)
     // ---- time base: absolute sample index and radio time; t(s) = A + (s - S) T, A a smoothed anchor on the frame stamps
     const int64_t s0 = dma_unwrap(&tb->s_hi, &tb->s_last, &tb->s_have, h->first);
     const int64_t mc = dma_unwrap(&tb->mc_hi, &tb->mc_last, &tb->mc_have, h->mcycle);
@@ -1180,6 +1192,13 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     if (dma_tl_on()) n = dma_narrow_tl(tb, hp, sk, s0 + ks, t0, T, buf, tt, n, cap, pl);
     else if (dma_blk_on() && tb->blk_sel) n = dma_narrow_blk(tb, s, k, s0, t0, T, contig, buf, tt, n, cap, pl, d->pal); else { tb->narrow_blk = 0; n = dma_narrow(tb, s, k, s0, t0, T, contig, buf, tt, n, cap, pl); } }
     pl->n = n; pl->t0 = t0; pl->Tn = narrow ? (float)tb->Tn : pl->w4 ? pl->Tn : V3_NATIVE_CYC;
+    if (n > pl->npre) tb->wd_reads = 0;                                // the watchdog (above dma_wd_lim): a restart at the next frame
+    else if (dma_wd_lim() > 0 && (tb->wd_reads += k) >= dma_wd_lim()) {
+        const uint64_t c = ++d->s_dmawd;
+        if (c <= 5 || c % 100 == 0) fprintf(stderr, "ardsp: DMA watchdog: %lld reads and no sample kept (%s): the plan's time base and timelines start afresh (restart %llu)\n",
+                                            (long long)tb->wd_reads, narrow ? "narrow" : nw4 >= 0 ? "wide timeline" : "wide", (unsigned long long)c);
+        tb->wd_reads = 0; tb->wd_pend = 1;
+    }
     {   // the native clock's phase the frames before found (a starting point for this one's; written back by the work)
         const double cr = (double)tb->c_abs + (double)t0 * (7.0 / 125.0);
         pl->c_prev = tb->c_abs >= 0 ? (float)(cr - floor(cr)) : 0.5f; pl->c_ok = 0; pl->c_out = &tb->c_abs;

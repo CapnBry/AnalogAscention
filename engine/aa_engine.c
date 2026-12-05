@@ -356,17 +356,29 @@ static void dma_drop(int at_pq) {                  // (a frame dropped: at the p
     if (__atomic_load_n(&r_frames, __ATOMIC_RELAXED) <= warm_frames) { __atomic_add_fetch(&r_warm, 1, __ATOMIC_RELAXED); return; }
     r_dropped++; r_drop_pq += at_pq != 0;
 }
+// The engine's DMA watchdog (dma_watch, the tracker thread, every 0.25 s): the stream read on, and the picture (the
+// tracker's samples) at under 1 % of the reads for 0.75 s or more. The plan's own (ardsp_dma_plan_ev: reads and no sample
+// kept) acts first, at 0.5 s; this one catches the rest. Each time: the plan's time base and timelines afresh
+// (ardsp_dma_restart, on the plan's thread: dma_wd_req) and acquisition afresh (ardsp_retune); from the third in a row
+// without the picture back, the stream requested again too. A stuck picture must not last: 2026-12-05 live, 16.42 MS/s
+// read, 0 kept, picture 0.00 MS/s for 30 minutes after 3293 s (the wide timeline's node count, dma_tl4.c new_node).
+// AA_DMA_WDTEST=S[:L] (test): from S s after the start the plan's samples are dropped before the tracker (a picture of
+// 0.00 MS/s) until the watchdog's first action (L 1) or its stream request (L 2).
+static volatile int dma_wd_req, dma_wdt_on; static uint64_t dma_wd_n, dma_wd_streams; static double dma_wdt_s = -1; static int dma_wdt_l = 1;
 static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, ardsp_dmaev_t *ev, int64_t t_rd, int fresh) {
     static ardsp_tbd_t tbd; static uint64_t lat_hi; static uint32_t lat_last;
     if (fresh) { memset(&tbd, 0, sizeof tbd); lat_hi = 0; lat_last = 0; }
+    if (__atomic_exchange_n(&dma_wd_req, 0, __ATOMIC_ACQ_REL)) ardsp_dma_restart(&tbd);   // (the engine's watchdog, above)
     const ardsp_dmahdr_t h = *hp;
     uint64_t hs = head_seq;
     if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= (uint64_t)qn - 1 || !dma_room(hs, BLK)) { dma_drop(0); return; }
     block_t *b = &q[hs % QN];
     ardsp_dplan_t pl;
-    const int bn = ev ? ardsp_dma_plan_ev(dsp, &tbd, &h, smp, ev, &pl, b->dbuf, b->dtt, 4096 + 72)
-                      : ardsp_dma_plan(dsp, &tbd, &h, smp, &pl, b->dbuf, b->dtt, 4096 + 72);
+    const int bn_ = ev ? ardsp_dma_plan_ev(dsp, &tbd, &h, smp, ev, &pl, b->dbuf, b->dtt, 4096 + 72)
+                       : ardsp_dma_plan(dsp, &tbd, &h, smp, &pl, b->dbuf, b->dtt, 4096 + 72);
     d_kept += pl.n > pl.npre ? (uint64_t)(pl.n - pl.npre) : 0; d_narrowf += !pl.wide;
+    const int wdt = __atomic_load_n(&dma_wdt_on, __ATOMIC_RELAXED) == 1;   // (AA_DMA_WDTEST: the samples dropped here)
+    const int bn = wdt ? 0 : bn_; if (wdt) pl.fill = 0;
     for (int left = pl.fill; left > 0 && running; ) {               // empty blocks for a hole in the stream
         if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= (uint64_t)qn - 1 || !dma_room(hs, BLK)) { usleep(200); continue; }
         block_t *g = &q[hs % QN];
@@ -476,7 +488,8 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
     // (another stream mode: a new stream, restarted by a request (antenna B on a 43 run: mode 29). Its frame count and
     // read index start again: the plan starts afresh, and no frames are counted lost for the restart)
     static int last_mode;
-    const int restarted = *have && h.mode != last_mode, fresh = !*have || restarted;
+    // (a frame count that went back: the stream requested again (the engine's watchdog, dma_watch): the same)
+    const int restarted = *have && (h.mode != last_mode || (int32_t)(h.seq - *last_seq) < 0), fresh = !*have || restarted;
     last_mode = h.mode;
     if (dma_nz && h.k <= 8192) dma_noise_add((uint16_t *)smp, (int)h.k);
     r_frames++; r_bytes += len;
@@ -1441,10 +1454,33 @@ static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, t
 // which of them run (each joined once, by aa_stop), and how far aa_start got with the radio
 static int have_reader, have_worker[4], have_agc, have_sweep_th, have_lsync_th, have_scan, have_track, have_dmadiv, have_plan;
 static int connected, streaming, set_env_sweep, set_env_debug, set_env_dmaw;
+static void dma_watch(double now, double t_run, int first) {   // (above dma_plan_queue; first: the tracker's first call of a run)
+    static uint64_t r0, s0, rb, sb; static double t_ok, t_p; static int fires;
+    ardsp_stats_t st; ardsp_stats(dsp, &st);
+    if (first) { r0 = rb = d_reads; s0 = sb = st.samples; t_ok = t_p = now; fires = 0; return; }
+    if (dma_wdt_s >= 0 && t_run >= dma_wdt_s && !dma_wdt_on) { dma_wdt_on = 1; fprintf(stderr, "aa: AA_DMA_WDTEST: the plan's samples dropped from %.1fs\n", t_run); }
+    const uint64_t dr = d_reads - r0, ds = st.samples - s0; r0 = d_reads; s0 = st.samples;
+    const double dt = now - t_p; t_p = now;
+    if (dr < (uint64_t)(4e6 * dt) || ds * 100 >= dr || scanning()) {    // (the stream not read on, the picture moving, a search)
+        t_ok = now; rb = d_reads; sb = st.samples; if (ds * 100 >= dr) fires = 0; return;
+    }
+    if (now - t_ok < 0.75) return;
+    fires++; dma_wd_n++;
+    __atomic_store_n(&dma_wd_req, 1, __ATOMIC_RELEASE);
+    ardsp_retune(dsp);
+    int r = 1; const int again = fires >= 3;
+    if (again) { r = dma_request(dma_chain); dma_wd_streams++; }
+    if (dma_wdt_on == 1 && (dma_wdt_l < 2 || again)) dma_wdt_on = 2;
+    const double span = now - t_ok;
+    fprintf(stderr, "aa: DMA watchdog at %.1fs: %.2f MS/s read, picture %.2f MS/s for %.2f s: the plan's timelines and acquisition afresh%s (%llu)\n", t_run,
+            (double)(d_reads - rb) / span / 1e6, (double)(st.samples - sb) / span / 1e6, span,
+            again ? (r ? ", the stream requested again: refused" : ", the stream requested again") : "", (unsigned long long)dma_wd_n);
+    t_ok = now; rb = d_reads; sb = st.samples;
+}
 static void *tracker(void *arg) {
     (void)arg; pin(0); rt_prio(9);
     const unsigned nap_us = getenv("AA_NAP") ? (unsigned)atoi(getenv("AA_NAP")) : 600;
-    double t0 = now_s(), tl = t0, tk = t0; int was_pic = 0; uint64_t k_hlost = 0, k_fb = 0;
+    double t0 = now_s(), tl = t0, tk = t0, twd = t0; int was_pic = 0; uint64_t k_hlost = 0, k_fb = 0;
     ardsp_stats_t prev = {0};
     uint64_t pv_lines = 0, pv_linesb = 0;          // (chain B's share of the stream lines since the last status line)
     while (running) {
@@ -1466,6 +1502,7 @@ static void *tracker(void *arg) {
             __atomic_store_n(&tail_seq, t + 1, __ATOMIC_RELEASE);
         }
         double now = now_s();
+        if (sample_dma && (now - twd >= 0.25 || twd == t0)) { dma_watch(now, now - t0, twd == t0); twd = now; }   // (the engine's DMA watchdog)
         if (now - tk >= 1.0) {                    // the picture lock, checked once a second; its changes always go out
             tk = now;
             ardsp_stats_t st; ardsp_stats(dsp, &st);
@@ -1513,9 +1550,12 @@ static void *tracker(void *arg) {
                 const double ms = (st.samples - prev.samples) / dt / 1e6;
                 char bl[48] = "";
                 if (dv_pn > 0 && dv_pa > 0 && dv_pb > 0) snprintf(bl, sizeof bl, " | chain B %+.1f dB against A (probes)", 10.0 * log10(dv_pb / dv_pa));
-                fprintf(stderr, "%6.1fs dma | stream mode %d, antenna %c%s | picture %.2f MS/s = %.1f %% of the %.2f MS/s grid%s\n", now - t0, dma_mode,
+                char wd[96] = "";                                       // (the watchdogs, once one has acted: dma_watch)
+                if (st.dma_restarts || dma_wd_n) snprintf(wd, sizeof wd, " | watchdog: plan %llu, engine %llu (stream %llu)", (unsigned long long)st.dma_restarts,
+                                                          (unsigned long long)dma_wd_n, (unsigned long long)dma_wd_streams);
+                fprintf(stderr, "%6.1fs dma | stream mode %d, antenna %c%s | picture %.2f MS/s = %.1f %% of the %.2f MS/s grid%s%s\n", now - t0, dma_mode,
                         dma_chain ? 'B' : 'A', dma_base != 29 && ant_want == 0 ? " (AUTO: A on this stream)" : dma_b_narrow ? " (narrow filter)" : "",
-                        ms, 100.0 * ms / (FS_OUT / 1e6), FS_OUT / 1e6, bl);
+                        ms, 100.0 * ms / (FS_OUT / 1e6), FS_OUT / 1e6, bl, wd);
                 dv_pa = dv_pb = 0; dv_pn = 0;
             }
             prev = st; tl = now; pv_lines = r_lines; pv_linesb = r_linesb;
@@ -1546,6 +1586,8 @@ static void start_fresh(void) {
     sweep_ok = 0; sweep_err = 0; sweep_pokes = sweep_holes = sweep_cur = 0;
     lsync_sent = 0;
     d_flagged = d_badw = d_errs = d_switch = d_lost_radio = d_kept = d_reads = d_narrowf = 0;   // (sample path DMA)
+    dma_wd_req = 0; dma_wdt_on = 0; dma_wd_n = dma_wd_streams = 0;                        // (its watchdog: dma_watch)
+    { const char *e = getenv("AA_DMA_WDTEST"); dma_wdt_s = -1; dma_wdt_l = 1; if (e) { dma_wdt_s = atof(e); const char *c = strchr(e, ':'); if (c) dma_wdt_l = atoi(c + 1); } }
     dv_amp[0] = dv_amp[1] = 0; dv_seen[0] = dv_seen[1] = 0; dv_active = -1; dv_off = 0; dv_have_off = 0; dv_mc_hi = 0; dv_mc_last = 0;
     dv_sw_new = 0; dv_switches = dv_probes = dv_backs = 0; dv_lead_us = 400; dv_land_err = 0; dv_pa = dv_pb = 0; dv_pn = 0;
     memset((void *)&scan, 0, sizeof scan);         // a search cut short by aa_stop is gone, and so are its results

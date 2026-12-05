@@ -370,12 +370,21 @@ int ardsp_dma_evidence(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t
     dtl4_evidence(ev, &in, &e->f); e->have = 1;
     return 1;
 }
-static int dmaw_records(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *ev, int64_t s0, dtl4_out_t *o, uint16_t *xo, int xcap) {
+// (ardsp_dma_restart, the plan's watchdog: the timeline and its mapping start afresh at the next frame; the plan thread's)
+static int dmaw_rst;
+static void dmaw_restart(void) { dmaw_rst = 1; }
+static int dmaw_records(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *ev, int64_t s0, dtl4_out_t *o, uint16_t *xo, int xcap, int fresh) {
     static int src = -1; static dtl4_t *t4;
     if (src < 0) src = getenv("ARDSP_DMAW_TRUTH") ? 1 : 0;
     if (src) { const int r = dmaw_oracle(h, s, s0, o); o->xp = o->x; return r; }
+    // (test, ARDSP_DMA_WDTEST=F: from the F-th frame here on the timeline gives out nothing, as the node count's wrap did
+    // (dma_tl4.c new_node), until the watchdog's restart: ardsp_dma_plan_ev's watchdog)
+    static int wdt = -2, wdt_f;
+    if (wdt == -2) wdt = getenv("ARDSP_DMA_WDTEST") ? atoi(getenv("ARDSP_DMA_WDTEST")) : -1;
+    if (fresh) { if (t4) dtl4_free(t4); t4 = NULL; if (wdt >= 0 && wdt_f >= wdt) wdt = -1; }   // (a new timeline: nothing of the old one kept)
     if (!t4) { t4 = dtl4_new(); if (t4) dtl4_angles(t4, 0); }        // (the stage takes the reads, not their rotations)
     if (!t4) return -1;
+    if (wdt >= 0 && ++wdt_f >= wdt) { o->n = 0; o->xp = o->x; return 0; }
     dtl4_out_to(t4, xo, xcap);                                         // (the reads straight into the caller's buf)
     if (ev && ev->have) return dtl4_push_ev(t4, &ev->f, o);
     const dtl_in_t in = dmaw_in(h, s);
@@ -392,7 +401,9 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
                              uint16_t *buf, float *tt, int n0, int cap, ardsp_dplan_t *pl) {
     static dtl4_out_t o; static dmaw_tb_t W; static dmaw_st_t St;
     static int edbg = -1, ecnt; if (edbg < 0) edbg = getenv("ARDSP_DMAW_EDBG") != NULL;
-    if (dmaw_records(h, s, ev, s0, &o, buf + n0, cap - n0) < 0) return -1;   // (no timeline: the caller takes the old path)
+    const int fresh = dmaw_rst; dmaw_rst = 0;
+    if (fresh) { memset(&W, 0, sizeof W); memset(&St, 0, sizeof St); }   // (ardsp_dma_restart)
+    if (dmaw_records(h, s, ev, s0, &o, buf + n0, cap - n0, fresh) < 0) return -1;   // (no timeline: the caller takes the old path)
 #ifdef DMAW_PROF_SPLIT
     DPROF(17, "plan dtl4 (all)");
 #endif

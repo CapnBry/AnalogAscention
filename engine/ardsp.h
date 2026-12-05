@@ -110,7 +110,11 @@ typedef struct {
     double tl_r; int tl_fr; int64_t tl_src_p, tl_nat_p;    // narrow: native samples not counted a frame (cycles, smoothed), the frame before's first output
     int tl_nfr, cls_against;                               // narrow: frames out since the stint's start; frames whose class is against the filter asked
     int64_t ns_R[4]; double ns_mc[4]; int8_t ns_ga[4], ns_gb[4]; int ns_n, ns_have, ns_pend, ns_fix; double ns_ref, ns_d1;   // narrow: the exact frame stamps' check (dma_narrow_tl)
+    int64_t wd_reads; int wd_pend;                         // the watchdog (ardsp_dma_plan_ev): reads since a frame kept a sample; a restart due
 } ardsp_tbd_t;
+// The plan's time base and timelines (the wide one, its mapping, the narrow layer) start afresh at the next frame, as at
+// a stream's start: what the plan's watchdog does (reads and no sample kept for ~0.5 s); the engine's too.
+void ardsp_dma_restart(ardsp_tbd_t *tb);
 typedef struct {
     int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg;
     int64_t t0; float T, Tn, tr0, fstep, g, qa, qb, dI, dQ, wtop, a2rec, c_prev; double sc0, fsc; float fir[9];
@@ -188,6 +192,7 @@ typedef struct {
     // edgeq = the share of the last ~64 picture lines (outside the vertical interval, the loop on the edge) whose sync
     // edge was measured within 2.5 samples of the loop (0 when not tracking): what the loop lives on
     float syncq, edgeq; int sync32; uint64_t syncq_n;
+    uint64_t dma_restarts;                       // sample path DMA: the plan's watchdog restarts (reads and no sample kept for ~0.5 s)
 } ardsp_stats_t;
 void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st);
 // Sweep mode: number of receiver-off holes seen so far (one per restart of the radio's measurement step); for the
