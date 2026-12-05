@@ -751,13 +751,13 @@ static int dmaw_grec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, 
 // each read's native sample is the one its time falls in, the phase carried from frame to frame (a fresh stream: mid
 // sample). At code 3 / 0x10000000 the native period is exactly 24 cycles: one native sample a read, one left out a burst,
 // the unit change's own. No search: a B unit costs an A unit.
-static struct { int have; uint32_t next; double t; int64_t nat; uint64_t frames, restarts, units; } dmaw_G1;
+static struct { int have, lastb; uint32_t next; double t; int64_t nat; uint64_t frames, restarts, units; } dmaw_G1;
 static int dmaw_g1rec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, uint16_t *xo, int xcap, int fresh) {
     const double P = dmaw_tnd; const int k = (int)h->k, B = h->mode == 59 ? 8 : 16;
-    // (the unit change's extra cycles over the burst gap, means measured on the box (grid s7, counter): mode 59 a change
-    // 100.4 cycles from the last read, 57 105.4; and the burst gaps' 48.006 / 48.004 folded in)
+    // (the unit change's extra cycles over the burst gap, means measured on the box (grid s7, counter, mode 59): after an
+    // A unit 98.0 cycles from its last read, after a B unit 102.7, with the burst gaps' 48.005 / 48.007 folded in; mode 57
+    // (MSIZE 16) 105.4 on average)
     static double ex1 = -1; if (ex1 < 0) ex1 = getenv("ARDSP_DMAW_G1E") ? atof(getenv("ARDSP_DMAW_G1E")) : 0.0;
-    const double ex = ex1 > 0 ? ex1 : h->mode == 59 ? 53.5 : 58.0;
     o->n = 0; o->xp = xo; o->src0 = h->first; o->nat0 = 0;
     if (fresh) dmaw_G1.have = 0;
     if (k < 16 || k > 4096 || xcap < k || h->nu != 2 || !(P > 15.0 && P < 40.0)) return 0;
@@ -769,7 +769,9 @@ static int dmaw_g1rec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o,
         const int a = u ? h->u0n : 0, b = u ? k : h->u0n;
         if (b <= a) continue;
         dmaw_G1.units++;
+        const double ex = ex1 > 0 ? ex1 : h->mode == 59 ? (dmaw_G1.lastb ? 55.6 : 51.2) : 58.0;
         const double t0 = have ? t + 48.0 + ex : 0.5 * P;              // (read a's time; a fresh stream: mid native sample)
+        dmaw_G1.lastb = h->ub[u];
         for (int j = a; j < b && nr < xcap; j++) {
             const int q = j - a; const double tj = t0 + 24.0 * (double)(q + q / B);
             const int64_t nj = (int64_t)floor(tj / P);
