@@ -792,7 +792,36 @@ static int dmaw_g1rec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o,
     return nr;
 }
 // (the two-call form: the evidence made in another thread, in frame order)
-struct ardsp_dmaev { int have; dtl4_evf_t f; };
+// ---- the one-channel grid at code 4's own rate (STREAM mode 57 / 59 with BB+0x20c left at its default: native samples
+// of 125/7 cycles, 22.4 MS/s; gridw, 2026-12-05, sessions/2026-12-05/gridw py/vit4.py, marg.py). The radio's read clock
+// and the native sample clock are locked: read j of a unit is at 24 (j + j / B) cycles from the unit's first read
+// (bursts of B = 8 / 16 reads, one 24-cycle slot between bursts), so on a phase v (1/7 cycle, mod 125) every read's
+// native sample is floor((v + 168 m) / 125), m its slot. The radio moves that phase only (a) at a burst gap inside a
+// unit, by 2 - 8 cycles (+14 c, c = 1 .. 4: the radio CPU's service, A ~read 128, B ~512 - 900; ~0.4 / ~1 a unit) and
+// (b) at a unit change, 96 + 2 c cycles from the last read (c = 0 in 97 % (A) / 87 % (B); else up to ~150 cycles).
+// Here: per segment of G4_SEG reads (bursts aligned) the evidence's cost (dtl4_evidence: 2 / 3 native samples against
+// 1 a step) for each of the 125 phases, from per-residue sums (O(1) a read, O(125) a segment); a Viterbi over the
+// frame's segments, phase kept but for (a) at LAM and (b) at MU (c from the phase step: 14 c = dv mod 125); the frame's
+// best path, its end carried as the next frame's start. That (dmaw_g4an) runs in the reader thread with the evidence
+// (ardsp_dma_evidence: its result in the frame's ardsp_dmaev_t), so a plan that falls behind does not break it; the plan
+// (dmaw_g4out) only writes the records from it: one native sample a read (P < 24), conf 255, no search, so a B unit
+// costs an A unit. ARDSP_DMAW_G4=0: off (mode 57 / 59 at code 4 then fall to the dtl4 search, as before);
+// ARDSP_DMAW_G4LAM / G4MU: the costs (evidence units, Q4^2 / 32); ARDSP_DMAW_G4DBG=N: stats every N frames (< 0: each
+// unit change and jump).
+enum { G4_SEG = 256, G4_NV = 125, G4_MAXS = 4096 / 16 + 8, G4_K = 4, G4_CN = 8, G4_CX = 100, G4_CI = 5 };   // (G4_CI: the forward's in-unit step is written out for 5)
+typedef struct {                                       // (one frame's timeline, dmaw_g4an -> dmaw_g4out)
+    int ok, cont, k, u0n; uint32_t first;              // (cont: on from the frame before, without a gap)
+    int v0;                                            // (the frame's first unit's phase at its first read, its own jumps not yet in)
+    int16_t uc[2];                                     // (unit u's change from the unit before: 14 c bins more than 96 cycles)
+    int16_t nj[2], jq[2][G4_MAXS + 2], jd[2][G4_MAXS + 2];   // (unit u's jumps: at its read jq, jd bins)
+} dmaw_g4r_t;
+typedef struct {
+    int have, lastm, vl; uint32_t next;                // (the last unit's phase (its reference) and last slot; the next frame's first read)
+    uint64_t frames, restarts, units, ijump[G4_CI + 1], ujump, uc[8], ucneg, noev;
+    int32_t D[G4_NV], Dn[G4_NV], H[G4_MAXS][2 * G4_NV + 2]; uint8_t bp[G4_MAXS][G4_NV]; int16_t sa[G4_MAXS], sd[G4_MAXS]; uint8_t su[G4_MAXS], sv[G4_MAXS];   // (H: D before an in-unit segment, for the way back)
+    int16_t sc[G4_MAXS], jp[G4_MAXS], ja[G4_MAXS]; int8_t jj[G4_MAXS];
+} dmaw_g4a_t;   // (H[i]: the costs after segment i, doubled: H[i][v + 125] = H[i][v])
+struct ardsp_dmaev { int have; dtl4_evf_t f; int g4; dmaw_g4r_t r4; };
 ardsp_dmaev_t *ardsp_dmaev_new(void) { return calloc(1, sizeof(ardsp_dmaev_t)); }
 void ardsp_dmaev_free(ardsp_dmaev_t *e) { free(e); }
 static dtl_in_t dmaw_in(const ardsp_dmahdr_t *h, const uint16_t *s) {
@@ -803,15 +832,341 @@ static dtl_in_t dmaw_in(const ardsp_dmahdr_t *h, const uint16_t *s) {
     for (int i = 0; i < h->nst && i < DTL_NST; i++) { in.st_j[i] = h->st_j[i]; in.st_mc[i] = h->st_mc[i]; }
     return in;
 }
+static int dmaw_g4_on(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW_G4") ? atoi(getenv("ARDSP_DMAW_G4")) != 0 : 1; return v; }
+static int dmaw_g4_frame(const ardsp_dmahdr_t *h) { return (h->mode == 57 || h->mode == 59) && h->nu == 2 && h->k >= 16 && h->k <= 4096 && dmaw_g4_on(); }
+static dmaw_g4a_t *dmaw_G4r;                          // (the reader's; the plan's own when a frame comes without, dmaw_g4rec)
+static void dmaw_g4an(dmaw_g4a_t *G, const ardsp_dmahdr_t *h, const int8_t *dc, const int8_t *dc3, dmaw_g4r_t *R);
 int ardsp_dma_evidence(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *e) {
     static dtl4_ev_t *ev;
-    e->have = 0;
+    e->have = 0; e->g4 = 0;
     if (!dmaw_on() || dmaw_mt || getenv("ARDSP_DMAW_TRUTH") || (h->flags & 4) || h->k < 32 || h->k > 4096 || dma_frame_narrow(h, s)) return 0;   // (the matched rate: its timeline needs none)
     if (!ev) { ev = dtl4_ev_new(); if (ev) dtl4_ev_angles(ev, 0); }   // (the wide stage's search has dtl4_angles(t, 0): no rotations)
     if (!ev) return 0;
     const dtl_in_t in = dmaw_in(h, s);
     dtl4_evidence(ev, &in, &e->f); e->have = 1;
+    if (dmaw_g4_frame(h)) {                                            // (the code-4 grid: its timeline here too, the plan only writes it out)
+        if (!dmaw_G4r) dmaw_G4r = calloc(1, sizeof *dmaw_G4r);
+        if (dmaw_G4r) { const int ok = e->f.k == h->k; dmaw_g4an(dmaw_G4r, h, ok ? e->f.dc + DTL4_HB : NULL, ok ? e->f.dc3 + DTL4_HB : NULL, &e->r4); e->g4 = e->r4.ok; }
+    }
     return 1;
+}
+static int g4_lam = -1, g4_mu, g4_dbg, g4_seg, g4_segb, g4_jmax, g4_cin; static uint8_t g4_rt[2][4097], g4_gt[2][4097];   // (step into read q of a unit: (168 m(q - 1)) mod 125; a burst gap before it)
+static uint8_t g4_tbg[G4_NV][8], g4_tbr[G4_NV], g4_tbn[G4_NV]; static int8_t g4_c9[3 * G4_NV];   // (B 8: a burst from remainder r: its reads' gaps, the remainder after, native samples on)
+static void dmaw_g4_init(void) {
+    if (g4_lam >= 0) return;
+    // (a unit change's extra at 1024 (was 256): fewer torn rows offline on every clip, B 18 -> 12, random A / B 26 -> 9 with
+    // in-unit c to 8, gridw out/f *_mu1k*)
+    g4_mu = getenv("ARDSP_DMAW_G4MU") ? atoi(getenv("ARDSP_DMAW_G4MU")) : 1024;
+    g4_dbg = getenv("ARDSP_DMAW_G4DBG") ? atoi(getenv("ARDSP_DMAW_G4DBG")) : 0;
+    // (in-unit jumps c = 1 .. G4CIN, 14 c bins: up to 8 (16 cycles; AUTO's level reads stretch a burst gap by up to 24
+    // cycles, gridw e4u; c 9 .. 12 would be 1 bin of phase from c - 9 and are left out)
+    g4_cin = getenv("ARDSP_DMAW_G4CIN") ? atoi(getenv("ARDSP_DMAW_G4CIN")) : 8; if (g4_cin < 1 || g4_cin > 8) g4_cin = 8;
+    g4_jmax = getenv("ARDSP_DMAW_G4JMAX") ? atoi(getenv("ARDSP_DMAW_G4JMAX")) : 8; if (g4_jmax < 1 || g4_jmax > 8) g4_jmax = 8;   // (a unit's own jump: up to 14 x 8 bins)
+    // (segments: chain A's units 512 reads (its jumps ~0.6 a unit, most near read 128), B's 256 (~1 a unit, read 512 - 900:
+    // two in one 512-read segment cost B 2x the torn rows offline, gridw out/f g4b_s512); ARDSP_DMAW_G4SEG / G4SEGB)
+    g4_seg = getenv("ARDSP_DMAW_G4SEG") ? atoi(getenv("ARDSP_DMAW_G4SEG")) : 2 * G4_SEG; if (g4_seg < 16 || (g4_seg & 7)) g4_seg = 2 * G4_SEG;
+    g4_segb = getenv("ARDSP_DMAW_G4SEGB") ? atoi(getenv("ARDSP_DMAW_G4SEGB")) : G4_SEG; if (g4_segb < 16 || (g4_segb & 7)) g4_segb = G4_SEG;
+    for (int d = 0; d < 3 * G4_NV; d++) { int c = (9 * (d % G4_NV)) % G4_NV; if (c > G4_NV - 1 - G4_CN) c -= G4_NV; g4_c9[d] = (int8_t)c; }
+    for (int t = 0; t < 2; t++) { const int B = t ? 16 : 8; for (int q = 1; q <= 4096; q++) { const int m = (q - 1) + (q - 1) / B; g4_rt[t][q] = (uint8_t)((168 * m) % 125); g4_gt[t][q] = q % B == 0; } }
+    for (int r = 0; r < G4_NV; r++) {
+        int x = r, n = 0;
+        for (int i = 0; i < 8; i++) { x += i ? 168 : 336; const int a = x / G4_NV; x -= a * G4_NV; g4_tbg[r][i] = (uint8_t)(a - 1); n += a; }
+        g4_tbr[r] = (uint8_t)x; g4_tbn[r] = (uint8_t)n;
+    }
+    __atomic_store_n(&g4_lam, getenv("ARDSP_DMAW_G4LAM") ? atoi(getenv("ARDSP_DMAW_G4LAM")) : 256, __ATOMIC_RELEASE);
+}
+#if defined(__aarch64__)
+static inline uint64_t g4_tk(void) { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }   // (ARDSP_DMAW_G4PROF's parts: the generic timer, 24 MHz on the RK3568)
+static double g4_tkus(void) { uint64_t f; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); return f ? 1e6 / (double)f : 0; }
+#else
+static inline uint64_t g4_tk(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
+static double g4_tkus(void) { return 1e-3; }
+#endif
+static uint64_t g4_pk[4];                                // (the forward's parts: sums, cost vector, in-unit step, unit change)
+static double g4_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e6 + (double)t.tv_nsec * 1e-3; }
+static void dmaw_g4an(dmaw_g4a_t *G, const ardsp_dmahdr_t *h, const int8_t *dc, const int8_t *dc3, dmaw_g4r_t *R) {
+    dmaw_g4_init();
+    static int prof = -1; static double pt[4]; static uint64_t pn; if (prof < 0) prof = getenv("ARDSP_DMAW_G4PROF") ? atoi(getenv("ARDSP_DMAW_G4PROF")) : 0;   // (ARDSP_DMAW_G4PROF=N: the parts' times every N frames, us a frame)
+    double t0 = prof ? g4_now() : 0, t1 = 0, t2 = 0;
+    const int lam = g4_lam, mu = g4_mu;
+    const int k = (int)h->k, B = h->mode == 57 ? 16 : 8, tb = B == 16;
+    R->ok = 0; R->k = k; R->u0n = h->u0n; R->first = h->first; R->nj[0] = R->nj[1] = 0; R->uc[0] = R->uc[1] = 0;
+    if (!dmaw_g4_frame(h) || h->u0n < 0 || h->u0n > k) { G->have = 0; return; }
+    G->frames++;
+    const int cont = G->have && h->first == G->next;
+    if (!cont) G->restarts++;
+    G->next = h->first + (uint32_t)k;
+    if (!dc) G->noev++;
+    // ---- segments and their costs; the Viterbi forward
+    int32_t *Dn = G->Dn; uint8_t (*bp)[G4_NV] = G->bp; int16_t *sa = G->sa, *sd = G->sd; uint8_t *su = G->su;
+    int ns = 0, ua[2], un[2], sg[2];
+    const int vprev = cont ? G->vl : -1;
+    for (int u = 0; u < 2; u++) {
+        const int a = u ? (int)h->u0n : 0, b = u ? k : (int)h->u0n, n = b - a; ua[u] = a; un[u] = n;
+        const int seg = h->ub[u] ? g4_segb : g4_seg; sg[u] = seg;
+        if (n < 1) continue;
+        for (int g0 = 0; g0 < n && ns < G4_MAXS; g0 += seg) {
+            const int g1 = g0 + seg < n ? g0 + seg : n;
+            int32_t S1[G4_NV], S3[G4_NV], C[G4_NV + 3], P1[G4_NV + 1], P3[G4_NV + 1];
+            uint64_t k0 = prof ? g4_tk() : 0, k1 = 0, k2 = 0;
+            memset(S1, 0, sizeof S1); memset(S3, 0, sizeof S3);
+            if (dc) for (int b0 = g0; b0 < g1; b0 += B) {               // (a burst: its first read's step over the gap, then B - 1 in it)
+                if (b0 > g0) S3[g4_rt[tb][b0]] += dc3[a + b0] - dc[a + b0];
+                const int e = b0 + B < g1 ? b0 + B : g1; const uint8_t *rt = g4_rt[tb]; const int8_t *x = dc + a;
+                if (B == 8 && e == b0 + 8) {
+                    // (B 8: the burst's 7 residues are r + 43 j, all different (and from the next burst's): loaded, added
+                    // and stored as a group, so the in-order A55 does not wait on each sum's store before the next load)
+                    const int r1 = rt[b0 + 1], r2 = rt[b0 + 2], r3 = rt[b0 + 3], r4 = rt[b0 + 4], r5 = rt[b0 + 5], r6 = rt[b0 + 6], r7 = rt[b0 + 7];
+                    const int32_t s1 = S1[r1] + x[b0 + 1], s2 = S1[r2] + x[b0 + 2], s3 = S1[r3] + x[b0 + 3], s4 = S1[r4] + x[b0 + 4], s5 = S1[r5] + x[b0 + 5], s6 = S1[r6] + x[b0 + 6], s7 = S1[r7] + x[b0 + 7];
+                    S1[r1] = s1; S1[r2] = s2; S1[r3] = s3; S1[r4] = s4; S1[r5] = s5; S1[r6] = s6; S1[r7] = s7;
+                } else for (int q = b0 + 1; q < e; q++) S1[rt[q]] += x[q];
+            }
+            if (prof) k1 = g4_tk();
+            P1[0] = P3[0] = 0;
+            for (int i = 0; i < G4_NV; i++) { P1[i + 1] = P1[i] + S1[i]; P3[i + 1] = P3[i] + S3[i]; }
+            // (in a burst 2 natives where (v + r) mod 125 >= 82, r in [82 - v, 125 - v); at a burst gap 3 where >= 39:
+            // W1[l] the sum of S1 over [l, l + 43), W3 of S3 over [l, l + 86); C[v] = W1[(82 - v) mod 125] + W3[(39 - v) mod 125].
+            // On u = -v mod 125 both are runs in the prefix sums doubled (P[125 + i] = P[125] + P[i]): Cu[u] = P1[125 + u] -
+            // P1[82 + u] + P3[125 + u] - P3[39 + u], in three runs of u without the doubling (vectorised), then
+            // C[v] = Cu[(125 - v) mod 125])
+            int32_t Cu[G4_NV]; const int32_t t1 = P1[G4_NV], t3 = P3[G4_NV];
+            for (int u = 0; u <= 43; u++) Cu[u] = (t1 + P1[u] - P1[82 + u]) + (t3 + P3[u] - P3[39 + u]);
+            for (int u = 44; u <= 86; u++) Cu[u] = (P1[u] - P1[u - 43]) + (t3 + P3[u] - P3[39 + u]);
+            for (int u = 87; u < G4_NV; u++) Cu[u] = (P1[u] - P1[u - 43]) + (P3[u] - P3[u - 86]);
+            C[0] = Cu[0]; for (int v = 1; v < G4_NV; v++) C[v] = Cu[G4_NV - v];
+            // (the step from the segment before: kept, or (a) / (b); none at a fresh start)
+            const int us = g0 == 0;
+            if (prof) k2 = g4_tk();
+            sa[ns] = (int16_t)(a + g0); su[ns] = (uint8_t)(us | u << 1);
+            int32_t *Dc = G->H[ns];                                        // (this segment's costs)
+            if (ns == 0 && !cont) {
+                int32_t mn = INT32_MAX; for (int v = 0; v < G4_NV; v++) mn = C[v] < mn ? C[v] : mn;
+                for (int v = 0; v < G4_NV; v++) Dc[v] = Dc[v + G4_NV] = C[v] - mn;
+                sd[ns] = 0; ns++; continue;
+            }
+            const int32_t *D = ns ? G->H[ns - 1] : G->D;                // (the costs before: the segment before's, or the frame before's end)
+            if (us) {
+                // (unit change: from the unit before's last slot 4 slots on, then 14 c more; c = 0 free, else MU)
+                int lm; if (ns == 0) lm = G->lastm; else { const int pn = un[u - 1]; lm = (pn - 1) + (pn - 1) / B; }
+                const int dl = (168 * (lm + 4)) % G4_NV; sd[ns] = (int16_t)dl;
+                if (ns == 0) { for (int v = 0; v < G4_NV; v++) G->D[v] = 1 << 28; G->D[vprev] = 0; }
+                // (from the K best phases before: c = 9 (v - dl - w) mod 125 taken as -G4_CN .. 124 - G4_CN; c outside
+                // [-G4_CN, G4_CX] (an extra over ~200 cycles: never seen) not allowed: a phase one bin off would else read
+                // as 18 cycles more or less, and 2 cycles early (the radio's 94-cycle change) as 248 late)
+                int kw[G4_K], nk = 0;
+                for (int w = 0; w < G4_NV; w++) {
+                    if (nk == G4_K && D[w] >= D[kw[G4_K - 1]]) continue;
+                    int p_ = nk < G4_K ? nk++ : G4_K - 1;
+                    while (p_ > 0 && D[kw[p_ - 1]] > D[w]) { kw[p_] = kw[p_ - 1]; p_--; }
+                    kw[p_] = w;
+                }
+                for (int v = 0; v < G4_NV; v++) {
+                    int w0 = v - dl; if (w0 < 0) w0 += G4_NV; int bv = D[w0], bw = w0;
+                    for (int i = 0; i < nk; i++) {
+                        const int w = kw[i]; if (w == w0) continue;
+                        const int c = g4_c9[v - dl - w + 2 * G4_NV];         // (9 (v - dl - w) mod 125 as -G4_CN .. 124 - G4_CN)
+                        if (c > G4_CX) continue;
+                        if (D[w] + mu < bv) { bv = D[w] + mu; bw = w; }
+                        break;                                          // (the best allowed one of the K)
+                    }
+                    Dn[v] = bv; bp[ns][v] = (uint8_t)bw;
+                }
+                int32_t mn = INT32_MAX; for (int v = 0; v < G4_NV; v++) { const int32_t x = Dn[v] + C[v]; Dc[v] = x; mn = x < mn ? x : mn; }
+                for (int v = 0; v < G4_NV; v++) Dc[v] = Dc[v + G4_NV] = Dc[v] - mn;
+            } else {
+                sd[ns] = 0;
+                // (the costs before doubled: D[(v - 14 c) mod 125] = D[v - 14 c + 125]; c = 1 .. G4_CI, 14 G4_CI <= 125.
+                // Only the minimum here (int32, vectorised, in one pass with the costs and their minimum); the way back
+                // finds the c again from H)
+                int32_t mn = INT32_MAX;
+                if (g4_cin == 5) {
+                    const int32_t *d1 = D + G4_NV - 14, *d2 = D + G4_NV - 28, *d3 = D + G4_NV - 42, *d4 = D + G4_NV - 56, *d5 = D + G4_NV - 70;
+                    for (int v = 0; v < G4_NV; v++) {
+                        int32_t m = d1[v]; m = d2[v] < m ? d2[v] : m; m = d3[v] < m ? d3[v] : m; m = d4[v] < m ? d4[v] : m; m = d5[v] < m ? d5[v] : m;
+                        m += lam; m = m < D[v] ? m : D[v]; m += C[v]; Dc[v] = m; mn = m < mn ? m : mn;
+                    }
+                } else if (g4_cin == 8) {   // (the default: c = 1 .. 8 fused as c = 1 .. 5 above, one pass)
+                    const int32_t *d1 = D + G4_NV - 14, *d2 = D + G4_NV - 28, *d3 = D + G4_NV - 42, *d4 = D + G4_NV - 56, *d5 = D + G4_NV - 70,
+                                  *d6 = D + G4_NV - 84, *d7 = D + G4_NV - 98, *d8 = D + G4_NV - 112;
+                    for (int v = 0; v < G4_NV; v++) {
+                        int32_t m = d1[v]; m = d2[v] < m ? d2[v] : m; m = d3[v] < m ? d3[v] : m; m = d4[v] < m ? d4[v] : m; m = d5[v] < m ? d5[v] : m;
+                        m = d6[v] < m ? d6[v] : m; m = d7[v] < m ? d7[v] : m; m = d8[v] < m ? d8[v] : m;
+                        m += lam; m = m < D[v] ? m : D[v]; m += C[v]; Dc[v] = m; mn = m < mn ? m : mn;
+                    }
+                } else {
+                    int32_t M[G4_NV]; for (int v = 0; v < G4_NV; v++) M[v] = INT32_MAX - lam;
+                    for (int c = 1; c <= g4_cin; c++) { const int32_t *dc_ = D + G4_NV - 14 * c; for (int v = 0; v < G4_NV; v++) M[v] = dc_[v] < M[v] ? dc_[v] : M[v]; }
+                    for (int v = 0; v < G4_NV; v++) { int32_t m = M[v] + lam; m = m < D[v] ? m : D[v]; m += C[v]; Dc[v] = m; mn = m < mn ? m : mn; }
+                }
+                for (int v = 0; v < G4_NV; v++) Dc[v] = Dc[v + G4_NV] = Dc[v] - mn;
+            }
+            if (prof) { g4_pk[0] += k1 - k0; g4_pk[1] += k2 - k1; g4_pk[us ? 3 : 2] += g4_tk() - k2; }
+            ns++;
+        }
+    }
+    if (ns == 0) { G->have = 0; return; }
+    if (prof) t1 = g4_now();
+    // ---- the way back: each segment's phase, and each unit change's c
+    uint8_t *sv = G->sv; int16_t *sc = G->sc;
+    { const int32_t *D = G->H[ns - 1]; int v = 0; for (int w = 1; w < G4_NV; w++) if (D[w] < D[v]) v = w; sv[ns - 1] = (uint8_t)v; }
+    for (int i = ns - 1; i >= 0; i--) {
+        const int v = sv[i];
+        if (i == 0 && !cont) { sc[i] = 0; break; }
+        if (su[i] & 1) { const int w = bp[i][v]; int c = (9 * ((v - sd[i] - w) % G4_NV + 2 * G4_NV)) % G4_NV; if (c > G4_NV - 1 - G4_CN) c -= G4_NV; sc[i] = (int16_t)c; if (i) sv[i - 1] = (uint8_t)w; }
+        else {   // (the c the forward took: the first smallest of D before + LAM for a jump, c = 1 .. G4_CI, against D kept)
+            const int32_t *Hp = G->H[i - 1]; int c = 0; int32_t bv = Hp[v];
+            for (int c_ = 1; c_ <= g4_cin; c_++) { const int32_t x = Hp[(v - 14 * c_ + 2 * G4_NV) % G4_NV] + lam; if (x < bv) { bv = x; c = c_; } }
+            sc[i] = (int16_t)c; sv[i - 1] = (uint8_t)((v - 14 * c + 4 * G4_NV) % G4_NV);
+        }
+    }
+    // ---- where each jump falls: the coarse path puts an in-unit jump at a segment's start; it is put at the burst start
+    // of the two segments around it that fits the evidence best. A unit's first segment may hold a jump of its own (AUTO:
+    // the radio's level reads ~64 reads into a unit): tried at every burst start in it, c = 1 .. G4_CI, at LAM.
+    int16_t *jp = G->jp, *ja = G->ja; int8_t *jj = G->jj;              // (in-unit jump i: its read in the unit; a unit's first segment: its own jump j, at ja's read)
+    if (dc) {
+        for (int i = 0; i < ns; i++) {
+            const int u = su[i] >> 1, a = ua[u], g0 = sa[i] - a, g1 = g0 + sg[u] < un[u] ? g0 + sg[u] : un[u];
+            jp[i] = (int16_t)g0; jj[i] = 0; ja[i] = 0;
+            if (su[i] & 1) {
+                // (only where the change shows an extra (sc > 0), j up to it: with none a jump of its own would make the
+                // change shorter than the radio's 96 cycles; a jump into the next segment is placed below, maybe in this one)
+                if (sc[i] > 0 && (i == 0 ? cont : 1) && (i == ns - 1 || (su[i + 1] & 1) || sc[i + 1] == 0)) {
+                    // (all j in one pass over the reads, the phase after the jump's cost once a read; the jump's read a burst
+                    // start in the unit's first 264 reads: the level reads' stretches (AUTO, ~32 - 96) and the service's
+                    // (~160) are there; one later in a 512-read segment leaves the phase before it to the coarse path)
+                    const int vb = sv[i], J = sc[i] < g4_jmax ? sc[i] : g4_jmax, qe = g1 < 264 ? g1 : 264; int best = 0, bj = 0, bp_ = 0;
+                    int e[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}, va[9];
+                    for (int j = 1; j <= J; j++) va[j] = (vb - 14 * j + 2 * G4_NV) % G4_NV;
+                    for (int q = 1; q < qe; q++) {
+                        if (!(q & 7)) for (int j = 1; j <= J; j++) if (e[j] + lam < best) { best = e[j] + lam; bj = j; bp_ = q; }
+                        const int r = g4_rt[tb][q], x = dc[a + q], gq = g4_gt[tb][q], th = gq ? 39 : 82, w = gq ? dc3[a + q] - x : x;
+                        int tb_ = vb + r; if (tb_ >= G4_NV) tb_ -= G4_NV; const int fb = tb_ >= th ? w : 0;
+                        for (int j = 1; j <= J; j++) { int ta = va[j] + r; if (ta >= G4_NV) ta -= G4_NV; e[j] += (ta >= th ? w : 0) - fb; }
+                    }
+                    if (bj) { jj[i] = (int8_t)bj; ja[i] = (int16_t)bp_; }
+                }
+            } else if (sc[i]) {
+                // (between segment i - 1 and i: the reads (unit's) lo .. g1 - 1; the jump's read p a burst start in (lo, g1))
+                const int pg0 = sa[i - 1] - a; int lo = pg0;
+                if (i - 1 >= 0 && (su[i - 1] & 1) && jj[i - 1]) lo = ja[i - 1] > lo ? ja[i - 1] : lo;
+                else if (i - 1 > 0 && !(su[i - 1] & 1) && sc[i - 1]) lo = jp[i - 1] > lo ? jp[i - 1] : lo;
+                const int va = sv[i - 1], vb = sv[i]; int e = 0, best = 0, bq = g0;
+                // (suffix sums from the end: E(p) = sum over q > p of cost(vb) - cost(va); p from g1 - 8 down to lo + 8)
+                for (int q = g1 - 1; q > lo; q--) {
+                    const int r = g4_rt[tb][q], x = dc[a + q], x3 = dc3[a + q]; int ta = va + r, tb_ = vb + r; if (ta >= G4_NV) ta -= G4_NV; if (tb_ >= G4_NV) tb_ -= G4_NV;
+                    if (q % 8 == 0 && q <= g1 - 8 && q >= lo + 8) { if (q == g0 || e < best) { if (q != g0 || e < best) { best = e; bq = q; } } }
+                    e += g4_gt[tb][q] ? (tb_ >= 39 ? x3 - x : 0) - (ta >= 39 ? x3 - x : 0) : (tb_ >= 82 ? x : 0) - (ta >= 82 ? x : 0);
+                }
+                jp[i] = (int16_t)bq;
+            }
+        }
+    } else for (int i = 0; i < ns; i++) { jp[i] = (int16_t)(sa[i] - ua[su[i] >> 1]); jj[i] = 0; ja[i] = 0; }
+    if (prof) t2 = g4_now();
+    // ---- the result: per unit its change (c) and jumps in read order; the first unit's phase
+    int lm = G->lastm, first = 1;
+    for (int i0 = 0; i0 < ns; ) {
+        const int u = su[i0] >> 1, n = un[u]; int i1 = i0 + 1; while (i1 < ns && !(su[i1] & 1)) i1++;
+        const int aj = jj[i0];
+        if (first) R->v0 = (sv[i0] - 14 * aj + 2 * G4_NV) % G4_NV;
+        if (!(first && !cont)) {
+            const int c = sc[i0] - aj; R->uc[u] = (int16_t)c; G->units++;
+            if (c) { G->ujump++; if (c < 0) G->ucneg++; else G->uc[c < 8 ? c : 7]++; }
+            if (g4_dbg < 0) fprintf(stderr, "g4u c %d j %d@%d u %d f %llu\n", c, aj, ja[i0], u, (unsigned long long)G->frames);
+        }
+        int np = 0;
+        if (aj) { R->jq[u][np] = ja[i0]; R->jd[u][np] = (int16_t)(14 * aj); np++; G->ijump[aj < G4_CI ? aj : G4_CI]++; }
+        for (int i = i0 + 1; i < i1; i++) if (sc[i]) { R->jq[u][np] = jp[i]; R->jd[u][np] = (int16_t)(14 * sc[i]); np++; G->ijump[sc[i] < G4_CI ? sc[i] : G4_CI]++; if (g4_dbg < 0) fprintf(stderr, "g4i c %d @%d u %d\n", sc[i], jp[i], u); }
+        R->nj[u] = (int16_t)np;
+        lm = (n - 1) + (n - 1) / B; first = 0;
+        i0 = i1;
+    }
+    G->have = 1; G->vl = sv[ns - 1]; G->lastm = lm;
+    R->cont = cont; R->ok = 1;
+    if (prof) {
+        const double t3 = g4_now(); pt[0] += t1 - t0; pt[1] += t2 - t1; pt[2] += t3 - t2; pn++;
+        if (pn % (uint64_t)prof == 0) {
+            const double f = g4_tkus() / (double)pn;
+            fprintf(stderr, "g4 prof: forward %.1f (sums %.1f, costs %.1f, in-unit step %.1f, unit change %.1f) refine %.1f result %.1f us a frame (%llu)\n", pt[0] / pn,
+                    (double)g4_pk[0] * f, (double)g4_pk[1] * f, (double)g4_pk[2] * f, (double)g4_pk[3] * f, pt[1] / pn, pt[2] / pn, (unsigned long long)pn);
+        }
+    }
+    if (g4_dbg > 0 && G->frames % (uint64_t)g4_dbg == 0)
+        fprintf(stderr, "dmaw g4: frames %llu restarts %llu noev %llu units %llu: unit changes with c > 0 %llu (c 1..6, 7+: %llu %llu %llu %llu %llu %llu %llu, < 0 %llu); in-unit jumps c 1..4 %llu %llu %llu %llu\n",
+                (unsigned long long)G->frames, (unsigned long long)G->restarts, (unsigned long long)G->noev, (unsigned long long)G->units, (unsigned long long)G->ujump,
+                (unsigned long long)G->uc[1], (unsigned long long)G->uc[2], (unsigned long long)G->uc[3], (unsigned long long)G->uc[4], (unsigned long long)G->uc[5], (unsigned long long)G->uc[6], (unsigned long long)G->uc[7], (unsigned long long)G->ucneg,
+                (unsigned long long)G->ijump[1], (unsigned long long)G->ijump[2], (unsigned long long)G->ijump[3], (unsigned long long)G->ijump[4]);
+}
+// (the plan's side: the records from a frame's timeline; the native count and its remainder kept from frame to frame)
+typedef struct { int have, lastm; uint32_t next; int64_t pref, natl; uint64_t restarts; } dmaw_g4e_t;
+static dmaw_g4e_t dmaw_G4e;
+static int dmaw_g4out(const ardsp_dmahdr_t *h, const uint16_t *s, const dmaw_g4r_t *R, dtl4_out_t *o, uint16_t *xo, int fresh) {
+    dmaw_g4e_t *E = &dmaw_G4e;
+    const int k = R->k, B = h->mode == 57 ? 16 : 8;
+    const int cont = !fresh && E->have && R->cont && h->first == E->next;
+    if (!cont) E->restarts++;
+    int64_t pref = E->pref, nl = E->natl; int nr = 0, lm = E->lastm, first = 1;
+    for (int u = 0; u < 2; u++) {
+        const int a = u ? R->u0n : 0, n = u ? k - R->u0n : R->u0n;
+        if (n < 1) continue;
+        if (first && !cont) {
+            // (a fresh start: the native count on from the last one, roughly by the reads missed; conf 0 there)
+            const int64_t miss = E->have ? (int64_t)(int32_t)(h->first - E->next) : 0;
+            const int64_t nb = (E->have ? nl : 0) + 1 + (miss > 0 && miss < (1 << 24) ? miss * 3 / 2 : 0);
+            pref = G4_NV * nb + R->v0;
+        } else pref += 168 * (int64_t)(lm + 4) + 14 * (int64_t)R->uc[u];
+        const int nj = R->nj[u]; const int16_t *jq = R->jq[u], *jd = R->jd[u];
+        // (the position as native + remainder (bins), stepped: 168 a slot, 336 over a burst gap, the jumps' 14 c)
+        int64_t nat = pref / G4_NV; int rem = (int)(pref - nat * G4_NV), nx = 0;
+        memcpy(xo + nr, s + a, sizeof(uint16_t) * (size_t)n); memset(o->conf + nr, 255, (size_t)n);
+        {   // (read 0: its gap from the last native)
+            while (nx < nj && jq[nx] <= 0) { rem += jd[nx++]; }
+            while (rem >= G4_NV) { rem -= G4_NV; nat++; }
+            const int64_t g = nat - nl - 1; o->gap[nr] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+            if (nr == 0) { o->nat0 = nat; if (!cont) { o->gap[0] = 0; o->conf[0] = 0; } }
+            nl = nat; nr++;
+        }
+        for (int q = 1; q < n; ) {
+            if (B == 8 && !(q & 7) && q + 8 <= n && (nx >= nj || jq[nx] >= q + 8 || jq[nx] == q)) {   // (a whole burst, a jump at most at its start)
+                int r = rem; if (nx < nj && jq[nx] == q) r += jd[nx++];
+                int ex = 0; while (r >= G4_NV) { r -= G4_NV; ex++; }
+                memcpy(o->gap + nr, g4_tbg[r], 8); o->gap[nr] = (uint8_t)(o->gap[nr] + ex);
+                nat += ex + g4_tbn[r]; rem = g4_tbr[r]; nr += 8; q += 8;
+            } else {
+                rem += q % B ? 168 : 336;
+                while (nx < nj && jq[nx] == q) { rem += jd[nx++]; }
+                int ad = 0; while (rem >= G4_NV) { rem -= G4_NV; ad++; }
+                o->gap[nr] = (uint8_t)(ad > 0 ? (ad - 1 > 255 ? 255 : ad - 1) : 0); nat += ad; nr++; q++;
+            }
+        }
+        nl = nat;
+        lm = (n - 1) + (n - 1) / B;
+        pref = nat * G4_NV + rem - 168 * (int64_t)lm;                  // (the unit's reference again: its first read's position with the jumps)
+        first = 0;
+    }
+    E->have = 1; E->pref = pref; E->natl = nl; E->lastm = lm; E->next = h->first + (uint32_t)k;
+    o->n = nr;
+    return nr;
+}
+static int dmaw_g4rec(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *ev, dtl4_out_t *o, uint16_t *xo, int xcap, int fresh) {
+    const int k = (int)h->k;
+    o->n = 0; o->xp = xo; o->src0 = h->first; o->nat0 = 0;
+    if (fresh) dmaw_G4e.have = 0;
+    if (k < 16 || k > 4096 || xcap < k || h->nu != 2) return 0;
+    if (ev && ev->g4 && ev->r4.first == h->first && ev->r4.k == k) return dmaw_g4out(h, s, &ev->r4, o, xo, fresh);   // (the reader's timeline)
+    // (none from the reader (a single-call plan: rxfile, dmaperf): evidence and timeline made here)
+    static dmaw_g4a_t *Gp; static dmaw_g4r_t Rp;
+    if (!Gp) Gp = calloc(1, sizeof *Gp);
+    if (!Gp) return 0;
+    const int8_t *dc = NULL, *dc3 = NULL;
+    if (ev && ev->have && ev->f.k == (uint32_t)k) { dc = ev->f.dc + DTL4_HB; dc3 = ev->f.dc3 + DTL4_HB; }
+    else {
+        static dtl4_ev_t *e4; static dtl4_evf_t F4;
+        if (!e4) { e4 = dtl4_ev_new(); if (e4) dtl4_ev_angles(e4, 0); }
+        if (e4) { const dtl_in_t in = dmaw_in(h, s); dtl4_evidence(e4, &in, &F4); if (F4.k == (uint32_t)k) { dc = F4.dc + DTL4_HB; dc3 = F4.dc3 + DTL4_HB; } }
+    }
+    dmaw_g4an(Gp, h, dc, dc3, &Rp);
+    if (!Rp.ok) return 0;
+    return dmaw_g4out(h, s, &Rp, o, xo, fresh);
 }
 // (ardsp_dma_restart, the plan's watchdog: the timeline and its mapping start afresh at the next frame; the plan thread's)
 static int dmaw_rst;
@@ -822,6 +1177,7 @@ static int dmaw_records(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_
     if (src) { const int r = dmaw_oracle(h, s, s0, o); o->xp = o->x; return r; }
     if (dmaw_mt && h->mode == 55) return dmaw_grec(h, s, o, xo, xcap, fresh);   // (the handshake grid's, mode 55)
     if (dmaw_mt && (h->mode == 57 || h->mode == 59)) return fabs(dmaw_tnd - 24.0) < 0.05 ? dmaw_g1rec(h, s, o, xo, xcap, fresh) : dmaw_grec(h, s, o, xo, xcap, fresh);   // (the one-channel grid's)
+    if (!dmaw_mt && (h->mode == 57 || h->mode == 59) && dmaw_g4_on()) return dmaw_g4rec(h, s, ev, o, xo, xcap, fresh);   // (the one-channel grid at code 4's own rate)
     if (dmaw_mt) return dmaw_mrec(h, s, o, xo, xcap, fresh);        // (the matched rate's own timeline)
     // (test, ARDSP_DMA_WDTEST=F: from the F-th frame here on the timeline gives out nothing, as the node count's wrap did
     // (dma_tl4.c new_node), until the watchdog's restart: ardsp_dma_plan_ev's watchdog)
