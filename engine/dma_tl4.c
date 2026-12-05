@@ -1097,7 +1097,8 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                     int64_t nl = p->nat; int pl = ph; ADV(nl, pl, (uint32_t)(S24 * (p->L - 1))); int bz = INT32_MAX;
                     const int pwx = p53 && nx >= se - 170 && nx < se - 45;
                     const int ux = busy_u0(p, (probes && nx - g0 < 126) || pwx ? 48 : 34, BUSY(p)), spent = SPENT(p) && ux == 34;
-                    for (int z = 0; z < (qz ? 1 : NSZ); z++) {
+                    static int nxz = -1; if (nxz < 0) { const char *e_ = getenv("TL4_NXZ"); nxz = e_ ? atoi(e_) : 1; }   // (B units: a hypothesis whose own spacing comes later is weighed with the usual spacing there only; TL4_NXZ=5 all: 28 % of the B search, k wrong 2.88 -> 2.80 % on mr100)
+                    for (int z = 0; z < (qz ? 1 : isB && nxz < NSZ ? nxz : NSZ); z++) {
                         const int sx = sz_cy(z, ux); if (spent && (sx == 48 || sx == 50)) continue;
                         const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)sx; const int k = (int)(qn / T);
                         const int cz = PZ(z, ux, p) + ev_cost(t, nx, k) + LOOK(nx, (int)(e - nx), (int)(qn % T));
