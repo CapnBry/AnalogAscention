@@ -32,7 +32,7 @@
 #endif
 
 #define QN 40                      // block slots made; qn of them used: 18 (18 x BLK = ARDSP_RING_AHEAD), rides out ~10 ms hiccups;
-                                   // sample path DMA: 26, AA_QN=2 .. 40 (past 18 the ring's room is checked a block: dma_room)
+                                   // sample path DMA: 40, AA_QN=2 .. 40 (past 18 the ring's room is checked a block: dma_room)
 #define BLK 8192                   // grid samples per block (a frame gives ~4600, plus up to ~2000 for a long gap before it)
 #define FS_OUT 8.4e6
 typedef struct {
@@ -427,7 +427,7 @@ static void *planner(void *arg) {
 }
 // (test only, AA_DMA_NOISE=S: complex Gaussian noise of S LSB rms a component added to every read (a zero read, none,
 // is left alone), saturating, from a table at a random place a frame: a weak signal on a strong one, to time the
-// receiver at a C/N the day does not give (the status line's C/N shows the result). ~3 us a frame on the reader.)
+// receiver at a C/N the day does not give (the status line's C/N shows the result). ~15 us a frame on the reader.)
 static int8_t *dma_nz; static uint32_t dma_nz_rng = 1;
 #define DMA_NZN 65536
 static void dma_noise_init(void) {
@@ -446,9 +446,10 @@ static void dma_noise_init(void) {
 // independent noise on every read had made every narrow frame wide.
 static void dma_noise_add(uint16_t *s, int k) {
     // (In place from the end down: read i's "read before" is still the radio's when i is done. The noise is a signed
-    // saturating byte add, I and Q as the table's byte pairs: on NEON 8 reads a step, ~3 us a frame on the A55; the
-    // scalar loop of before, with its copy and per-read select, cost the reader ~50 us a frame, a fifth of its core,
-    // and so took that from the third worker: the test made the receiver slower than a real weak signal does.)
+    // saturating byte add, I and Q as the table's byte pairs: on NEON 8 reads a step (box, receiver running: 15 us a
+    // frame against 109). The scalar loop of before, with its copy and per-read select, cost the reader ~50 us a frame,
+    // a fifth of its core, and so took that from the third worker: the test made the receiver slower than a real weak
+    // signal does.)
     dma_nz_rng = dma_nz_rng * 1664525u + 1013904223u;
     const int8_t *z = dma_nz + 2 + ((dma_nz_rng >> 8) % (DMA_NZN / 2)) * 2;   // (z[-2], z[-1]: read 0's "read before")
     int i = k;
@@ -1707,9 +1708,14 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         if (stream(1)) { fprintf(stderr, "aa: stream start failed\n"); return start_failed(); }
         streaming = 1;
     }
-    // (sample path DMA: 26 blocks may wait (6.4 ms), 8 more than the other paths: at 16 MHz the queue stood at ~9 and
-    // bursts past 17 dropped ~15 blocks a second although no core was full; 26 dropped none in 2 minutes. AA_QN=2 .. 40)
-    { const char *e = getenv("AA_QN"); const int v = !sample_dma ? 18 : e ? atoi(e) : 26; qn = v < 2 ? 2 : v > QN ? QN : v; }
+    // (sample path DMA: 40 blocks may wait (9.8 ms), 22 more than the other paths: at 16 MHz the queue stood at ~9 and
+    // bursts past 17 dropped ~15 blocks a second although no core was full; 26 dropped none in 2 minutes at 35 dB. On a
+    // weak signal (11 dB) the bursts are longer (all four cores busy; the plan, real-time, takes ~80 % of core 1 from
+    // the worker there, and the tracker takes the blocks in order), and a drop costs work after it (a gap in the timeline,
+    // a hole to fill): with 26, live, 2.9 drops a second at 11 dB and at 7 dB a runaway (300 -> 970 a second within a
+    // minute); with 40, 0.2 a second and a steady ~100. The standing queue does not change (median 9 -> 11 at 11 dB); a burst may now
+    // wait 14 blocks (3.4 ms) longer before a drop. AA_QN=2 .. 40)
+    { const char *e = getenv("AA_QN"); const int v = !sample_dma ? 18 : e ? atoi(e) : 40; qn = v < 2 ? 2 : v > QN ? QN : v; }
     // (the plan in its own thread: the timeline modes, or AA_DMA_PLANTHREAD=1 / 0)
     plan_thread = sample_dma && (getenv("AA_DMA_PLANTHREAD") ? atoi(getenv("AA_DMA_PLANTHREAD")) != 0 : dma_base != 29);
     if (plan_thread) {
