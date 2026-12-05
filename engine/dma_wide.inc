@@ -850,7 +850,7 @@ int ardsp_dma_evidence(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t
     }
     return 1;
 }
-static int g4_lam = -1, g4_mu, g4_dbg, g4_seg, g4_segb, g4_jmax, g4_cin; static uint8_t g4_rt[2][4097], g4_gt[2][4097];   // (step into read q of a unit: (168 m(q - 1)) mod 125; a burst gap before it)
+static int g4_lam = -1, g4_mu, g4_dbg, g4_seg, g4_segb, g4_jmax, g4_cin, g4_vec = 1; static uint8_t g4_rt[2][4097], g4_gt[2][4097];   // (step into read q of a unit: (168 m(q - 1)) mod 125; a burst gap before it)
 static uint8_t g4_tbg[G4_NV][8], g4_tbr[G4_NV], g4_tbn[G4_NV]; static int8_t g4_c9[3 * G4_NV];   // (B 8: a burst from remainder r: its reads' gaps, the remainder after, native samples on)
 static void dmaw_g4_init(void) {
     if (g4_lam >= 0) return;
@@ -858,6 +858,7 @@ static void dmaw_g4_init(void) {
     // in-unit c to 8, gridw out/f *_mu1k*)
     g4_mu = getenv("ARDSP_DMAW_G4MU") ? atoi(getenv("ARDSP_DMAW_G4MU")) : 1024;
     g4_dbg = getenv("ARDSP_DMAW_G4DBG") ? atoi(getenv("ARDSP_DMAW_G4DBG")) : 0;
+    g4_vec = getenv("ARDSP_DMAW_G4VEC") ? atoi(getenv("ARDSP_DMAW_G4VEC")) != 0 : 1;
     // (in-unit jumps c = 1 .. G4CIN, 14 c bins: up to 8 (16 cycles; AUTO's level reads stretch a burst gap by up to 24
     // cycles, gridw e4u; c 9 .. 12 would be 1 bin of phase from c - 9 and are left out)
     g4_cin = getenv("ARDSP_DMAW_G4CIN") ? atoi(getenv("ARDSP_DMAW_G4CIN")) : 8; if (g4_cin < 1 || g4_cin > 8) g4_cin = 8;
@@ -1037,6 +1038,28 @@ static void dmaw_g4an(dmaw_g4a_t *G, const ardsp_dmahdr_t *h, const int8_t *dc, 
                     const int vb = sv[i], J = sc[i] < g4_jmax ? sc[i] : g4_jmax, qe = g1 < 264 ? g1 : 264; int best = 0, bj = 0, bp_ = 0;
                     int e[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}, va[9];
                     for (int j = 1; j <= J; j++) va[j] = (vb - 14 * j + 2 * G4_NV) % G4_NV;
+#ifdef V3_NEON
+                    if (g4_vec) {
+                        // (the J phases as lanes: a read's cost difference for all of them at once, summed in 16 bits over
+                        // the reads between two tests (at most 8 x 508), then into the 32-bit sums the test reads; the
+                        // same integers and the same order of the tests as the loop below)
+                        uint8_t va8[8]; for (int j = 1; j <= 8; j++) va8[j - 1] = (uint8_t)(j <= J ? va[j] : 0);
+                        const uint8x8_t vav = vld1_u8(va8), c125 = vdup_n_u8(G4_NV);
+                        int32x4_t e0 = vdupq_n_s32(0), e1 = vdupq_n_s32(0); int16x8_t acc = vdupq_n_s16(0);
+                        for (int q = 1; q < qe; q++) {
+                            if (!(q & 7)) {
+                                e0 = vaddw_s16(e0, vget_low_s16(acc)); e1 = vaddw_high_s16(e1, acc); acc = vdupq_n_s16(0);
+                                int32_t ev_[8]; vst1q_s32(ev_, e0); vst1q_s32(ev_ + 4, e1);
+                                for (int j = 1; j <= J; j++) if (ev_[j - 1] + lam < best) { best = ev_[j - 1] + lam; bj = j; bp_ = q; }
+                            }
+                            const int r = g4_rt[tb][q], x = dc[a + q], gq = g4_gt[tb][q], th = gq ? 39 : 82, w = gq ? dc3[a + q] - x : x;
+                            int tb_ = vb + r; if (tb_ >= G4_NV) tb_ -= G4_NV; const int fb = tb_ >= th ? w : 0;
+                            uint8x8_t ta = vadd_u8(vav, vdup_n_u8((uint8_t)r)); ta = vbsl_u8(vcge_u8(ta, c125), vsub_u8(ta, c125), ta);
+                            const int16x8_t m = vmovl_s8(vreinterpret_s8_u8(vcge_u8(ta, vdup_n_u8((uint8_t)th))));   // (0 / -1)
+                            acc = vaddq_s16(acc, vsubq_s16(vandq_s16(vdupq_n_s16((int16_t)w), m), vdupq_n_s16((int16_t)fb)));
+                        }
+                    } else
+#endif
                     for (int q = 1; q < qe; q++) {
                         if (!(q & 7)) for (int j = 1; j <= J; j++) if (e[j] + lam < best) { best = e[j] + lam; bj = j; bp_ = q; }
                         const int r = g4_rt[tb][q], x = dc[a + q], gq = g4_gt[tb][q], th = gq ? 39 : 82, w = gq ? dc3[a + q] - x : x;
@@ -1052,6 +1075,28 @@ static void dmaw_g4an(dmaw_g4a_t *G, const ardsp_dmahdr_t *h, const int8_t *dc, 
                 else if (i - 1 > 0 && !(su[i - 1] & 1) && sc[i - 1]) lo = jp[i - 1] > lo ? jp[i - 1] : lo;
                 const int va = sv[i - 1], vb = sv[i]; int e = 0, best = 0, bq = g0;
                 // (suffix sums from the end: E(p) = sum over q > p of cost(vb) - cost(va); p from g1 - 8 down to lo + 8)
+#ifdef V3_NEON
+                if (g4_vec && B == 8 && !(lo & 7) && !(g1 & 7) && lo >= 0 && g1 > lo) {
+                    // (bursts of 8 whole: a burst's reads at once, its first (the read over the gap: 3 natives against 1,
+                    // from 39) apart from the seven in it (2 against 1, from 82); the sums and the tests as the loop below:
+                    // downwards, burst j's seven, the test at its first read 8 j, then that read's own term)
+                    static const uint8_t th8_[8] = {39, 82, 82, 82, 82, 82, 82, 82};
+                    const uint8x8_t th8 = vld1_u8(th8_), c125 = vdup_n_u8(G4_NV), vav = vdup_n_u8((uint8_t)va), vbv = vdup_n_u8((uint8_t)vb);
+                    const uint8_t *rt = g4_rt[tb]; const int L_ = lo >> 3;
+                    for (int j = (g1 >> 3) - 1; j >= L_; j--) {
+                        const int q0 = 8 * j;
+                        const uint8x8_t r8 = vld1_u8(rt + q0); const int8x8_t x8 = vld1_s8(dc + a + q0), y8 = vld1_s8(dc3 + a + q0);
+                        int16x8_t w = vmovl_s8(x8); w = vsetq_lane_s16((int16_t)(vget_lane_s8(y8, 0) - vget_lane_s8(x8, 0)), w, 0);
+                        uint8x8_t ta = vadd_u8(vav, r8), tb8 = vadd_u8(vbv, r8);
+                        ta = vbsl_u8(vcge_u8(ta, c125), vsub_u8(ta, c125), ta); tb8 = vbsl_u8(vcge_u8(tb8, c125), vsub_u8(tb8, c125), tb8);
+                        const int16x8_t ma = vmovl_s8(vreinterpret_s8_u8(vcge_u8(ta, th8))), mb = vmovl_s8(vreinterpret_s8_u8(vcge_u8(tb8, th8)));   // (0 / -1)
+                        const int16x8_t dl = vsubq_s16(vandq_s16(w, mb), vandq_s16(w, ma));
+                        const int G_ = vgetq_lane_s16(dl, 0), T_ = vaddvq_s16(dl);
+                        e += T_ - G_;                                   // (reads 8 j + 7 .. 8 j + 1; read 8 j == g1 never: j < g1 / 8)
+                        if (j > L_) { if (e < best) { best = e; bq = q0; } e += G_; }
+                    }
+                } else
+#endif
                 for (int q = g1 - 1; q > lo; q--) {
                     const int r = g4_rt[tb][q], x = dc[a + q], x3 = dc3[a + q]; int ta = va + r, tb_ = vb + r; if (ta >= G4_NV) ta -= G4_NV; if (tb_ >= G4_NV) tb_ -= G4_NV;
                     if (q % 8 == 0 && q <= g1 - 8 && q >= lo + 8) { if (q == g0 || e < best) { if (q != g0 || e < best) { best = e; bq = q; } } }
