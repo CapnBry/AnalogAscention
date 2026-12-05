@@ -1294,14 +1294,14 @@ static double narrow_q = 0.3, narrow_q_ms = 20, narrow_fade_floor = 0.0, narrow_
 // On the DMA wide path (2026-12-05, RESUME 27) the narrow filter is the better picture only at a lower level than on the
 // standard path, and the rule above kept it far too long. Real clip zi43_w4 / zi43_n3 (same scene) with noise per read at
 // equal RF C/N (narrow 2.5 dB less noise), luma PSNR / sparkle against the clean decode: wide 16.3 / 7.7 % against narrow
-// 18.8 / 4.7 % at 3 dB; 20.6 / 2.6 % against 18.4 / 5.0 % at 5 dB; 25.7 / 0.6 % against 21.0 / 3.2 % at 7 dB (the
-// narrow filter's LO notch sits on the levels just above black: white specks in every dark area). So narrow below ~4 dB,
-// wide again from ~5 dB. The level near there: the envelope C/N floors at 7 dB and is compressed below ~10 (wide 7.1 /
+// 18.8 / 4.7 % at 3 dB; 18.4 / 4.5 % against 19.5 / 4.1 % at 4 dB; 23.4 / 1.2 % against 20.7 / 3.3 % at 6 dB; 25.7 /
+// 0.6 % against 21.0 / 3.2 % at 7 dB (the narrow filter's LO notch sits on the levels just above black: white specks in
+// every dark area). So narrow up to ~4.5 dB, wide from ~5 dB. The level near there: the envelope C/N floors at 7 dB and is compressed below ~10 (wide 7.1 /
 // 7.3 / 7.8 / 9.1 at 3 / 4 / 5 / 7 dB; narrow, behind its filter, 8.0 / 8.7 / 9.4 / 10.8), so narrow reads 1.5 dB less
-// for the wide filter's (not 2.5), back to wide above max(7.5 dB, the level wide failed at + 0.6); and "sync edges
-// failing" means edgeq < 0.25 for 60 ms (wide's median 0.28 / 0.37 / 0.57 at 3 / 4 / 6 dB). AA_NARROW_DMA=0: the
-// standard path's numbers on DMA too; AA_NARROW_NOFF_DMA / _UP_DMA / _MARGIN_DMA / _Q_DMA / _Q_MS_DMA: these.
-static int narrow_dma_on = 1; static double narrow_noff_dma = 1.5, narrow_up_dma = 7.5, narrow_margin_dma = 0.6, narrow_q_dma = 0.25, narrow_q_ms_dma = 60;
+// for the wide filter's (not 2.5), back to wide above max(7.5 dB, the level wide failed at + 0.6). The way into narrow
+// stays the standard one (sync edges under 0.3 for 20 ms: on these clips 5 a second at 3 dB, none at 4, 6 - 12 dB).
+// AA_NARROW_DMA=0: the standard path's numbers on DMA too; AA_NARROW_NOFF_DMA / _UP_DMA / _MARGIN_DMA: these.
+static int narrow_dma_on = 1; static double narrow_noff_dma = 1.5, narrow_up_dma = 7.5, narrow_margin_dma = 0.6;
 static double nsw_t[64]; static int nsw_n;                           // (the last switches' times: the count per minute)
 static int rx_switches_minute(double now) {
     int n = 0; for (int i = 0; i < 64 && i < nsw_n; i++) n += now - nsw_t[i] < 60.0;
@@ -1328,7 +1328,6 @@ static void rx_fast(const ardsp_stats_t *st) {
     // narrow filter the envelope is measured behind it: 2.5 dB less noise, taken back to the wide filter's 20 MHz.
     const int dmaw = narrow_dma_on && sample_dma && !dma_narrow_only();
     const double n_off = dmaw ? narrow_noff_dma : 2.5, n_up = dmaw ? narrow_up_dma : narrow_up_db, n_mg = dmaw ? narrow_margin_dma : narrow_margin_db;
-    const double n_q = dmaw ? narrow_q_dma : narrow_q, n_qms = dmaw ? narrow_q_ms_dma : narrow_q_ms;
     const double cn_rip = st->cn_db > 0 ? st->cn_db - (rx_narrow ? n_off : 0.0) : 99, cl = rx_cn(st), cn = cl < cn_rip ? cl : cn_rip;
     cnf += 0.35 * (cn - cnf);                                         // (~25 ms)
     const double ago = hist[hi]; hist[hi] = cnf; hi = (hi + 1) % 25;   // (0.25 s ago)
@@ -1342,11 +1341,11 @@ static void rx_fast(const ardsp_stats_t *st) {
     if (now - t_sw < 0.1) { t_bad0 = t_up0 = t_dn0 = -1; return; }
     if (!rx_narrow) {
         const int tracking = st->stage == 3, recent = now - t_pic < 5.0;
-        int bad; const char *why; double need_s = n_qms * 1e-3;
+        int bad; const char *why; double need_s = narrow_q_ms * 1e-3;
         if (st->fade) { bad = cnf > narrow_fade_floor; why = "coasts through a fade with a carrier there"; }
         else if (!tracking) { bad = 1; why = "lost the lock"; }
         else if (!pic) { bad = 1; why = "lost the picture"; need_s = narrow_loss_s; }
-        else { bad = st->edgeq < n_q; why = "sync edges failing"; }
+        else { bad = st->edgeq < narrow_q; why = "sync edges failing"; }
         if (!recent) need_s = 1.0;                                    // (no picture in the last 5 s: a slow first acquisition
                                                                       // on a moderate signal is not the wide filter's failure)
         if (!bad) t_bad0 = -1; else if (t_bad0 < 0) t_bad0 = now;
@@ -1778,8 +1777,6 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_NARROW_NOFF_DMA")) narrow_noff_dma = atof(getenv("AA_NARROW_NOFF_DMA"));
     if (getenv("AA_NARROW_UP_DMA")) narrow_up_dma = atof(getenv("AA_NARROW_UP_DMA"));
     if (getenv("AA_NARROW_MARGIN_DMA")) narrow_margin_dma = atof(getenv("AA_NARROW_MARGIN_DMA"));
-    if (getenv("AA_NARROW_Q_DMA")) narrow_q_dma = atof(getenv("AA_NARROW_Q_DMA"));
-    if (getenv("AA_NARROW_Q_MS_DMA")) narrow_q_ms_dma = atof(getenv("AA_NARROW_Q_MS_DMA"));
     sw_t0 = 0;
     if (getenv("AA_NARROW_NREF")) nref[0] = nref[1] = atof(getenv("AA_NARROW_NREF"));
     nref_cal = !getenv("AA_NREF_CAL") || atoi(getenv("AA_NREF_CAL")) != 0;
