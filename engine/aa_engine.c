@@ -237,7 +237,7 @@ static int dma_grid;
 // "@file": the same pairs from a file (whitespace or commas between them).
 static uint32_t dma_taps[2 * 48], dma_taps_old[48]; static int dma_ntaps, dma_taps_have_old;
 static int dma_send(int mode, int chain) {
-    uint8_t in[12] = {0}; in[0] = (uint8_t)(mode == 53 && dma_grid ? 55 : mode);
+    uint8_t in[12] = {0}; in[0] = (uint8_t)(mode == 53 && dma_grid ? dma_grid : mode);
     const uint32_t tap = chain ? 0x0a110e74u : 0x0a110e78u;
     in[4] = (uint8_t)tap; in[5] = (uint8_t)(tap >> 8); in[6] = (uint8_t)(tap >> 16); in[7] = (uint8_t)(tap >> 24);
     if (mode == 53) {
@@ -2004,7 +2004,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     int dma_fixed = 0;                                                // (AA_DMA_MODE: that mode only, test)
     dma_base = 43;
     dma_grid = 0;
-    if (getenv("AA_DMA_MODE")) { const int m = atoi(getenv("AA_DMA_MODE")); if (m == 29 || m == 37 || m == 41 || m == 43 || m == 53) { dma_base = m; dma_fixed = 1; } else if (m == 55) { dma_base = 53; dma_grid = 1; dma_fixed = 1; } }
+    if (getenv("AA_DMA_MODE")) { const int m = atoi(getenv("AA_DMA_MODE")); if (m == 29 || m == 37 || m == 41 || m == 43 || m == 53) { dma_base = m; dma_fixed = 1; } else if (m == 55 || m == 57 || m == 59) { dma_base = 53; dma_grid = m; dma_fixed = 1; } }
     dma_mode = dma_base; dma_b_narrow = 0; dma_b_fail = 0;
     dma_chain = dma_base == 29 && ant_want == 2; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;
     n_workers = cfg.workers < 1 ? 1 : cfg.workers > 4 ? 4 : cfg.workers; fixed_gain = cfg.fixed_gain; lo_off_khz = cfg.lo_offset_khz;

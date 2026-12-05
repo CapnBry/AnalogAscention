@@ -577,16 +577,21 @@ typedef struct {
     uint64_t frames, units, restarts, fits, nofit, refit, chance, twice, xsum[24], xbad, xopen;
 } dmaw_gt_t;
 static dmaw_gt_t dmaw_G;
-enum { DMAW_GW = 600 };   // (the reads a phase is fitted on: ~8 pairs; a CPU read inside a unit splits its lattice)
+enum { DMAW_GW = 320 };   // (the reads a phase is fitted on: ~8 pairs; a CPU read inside a unit splits its lattice)
 static int dmaw_gdbg(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW_GDBG") ? atoi(getenv("ARDSP_DMAW_GDBG")) : 0; return v; }
 // (the phase at read a of s[a .. b) from its equal pairs: 1 and [*lo, *hi] (cycles), or 0 (fewer than two agree))
+// (one-channel grid, modes 57 / 59: bursts of dmaw_ggb reads, 48 cycles between them, counted from the unit's read dmaw_gu0;
+// 0: none)
+static int dmaw_ggb, dmaw_gu0;
+static inline int dmaw_gtq(int a, int j) { return dmaw_ggb ? (j - dmaw_gu0) / dmaw_ggb - (a - dmaw_gu0) / dmaw_ggb : 0; }   // (burst gaps from read a to read j)
 static int dmaw_gfit(const uint16_t *s, int a, int b, double P, double d, double *lo, double *hi) {
     enum { NE = 64 }; double c[NE]; int m = 0;
     for (int j = a; j + 1 < b && m < NE; j++) {
         if (s[j + 1] != s[j]) continue;
+        if (dmaw_ggb && (j + 1 - dmaw_gu0) % dmaw_ggb == 0) continue;  // (a burst gap between: never the same native sample)
         if ((j + 2 < b && s[j + 2] == s[j]) || (j > a && s[j - 1] == s[j])) continue;   // (frozen: says nothing)
         const int I = (int8_t)(s[j] & 0xff), Q = (int8_t)(s[j] >> 8); if (abs(I) + abs(Q) < 6) continue;
-        double x = fmod(-24.0 * (double)(j - a), P); if (x < 0) x += P;
+        double x = fmod(-24.0 * (double)(j - a + dmaw_gtq(a, j)), P); if (x < 0) x += P;
         c[m++] = x;
     }
     if (m < 2) return 0;
@@ -614,33 +619,50 @@ static int dmaw_grec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, 
     if (!(G->have && h->first == G->next)) { G->restarts++; G->have = 0; }
     G->next = h->first + (uint32_t)k;
     int64_t nat = G->nat; double ulo = G->ulo, uhi = G->uhi; int nr = 0, have = G->have;
+    // (the segments: each unit, and in it the radio's LLI blocks (image g6: ARDSP_DMAW_GBLK reads a channel, 168; 0 none):
+    // a block change, channel 0's at read 2 B k of the unit (in time order) and channel 1's 4 reads later, may add 0 - 12
+    // cycles and a CPU slot; a segment starts at channel 1's first read of the block)
+    static int gblk0 = -1; if (gblk0 < 0) gblk0 = getenv("ARDSP_DMAW_GBLK") ? atoi(getenv("ARDSP_DMAW_GBLK")) : 168;
+    const int GB = h->mode == 59 ? 8 : h->mode == 57 ? 16 : 0, gblk = GB ? 0 : gblk0;   // (one channel: a unit is one block)
+    int xs = 0;                                                        // (native samples a burst gap skipped, for the next record)
+    dmaw_ggb = GB;
     for (int u = 0; u < 2; u++) {
-        const int a = u ? h->u0n : 0, b = u ? k : h->u0n;
-        if (b - a < 8) continue;
-        G->units++;
+      const int ua0 = u ? h->u0n : 0, ub0 = u ? k : h->u0n;
+      dmaw_gu0 = ua0;
+      if (ub0 - ua0 < 8) continue;
+      G->units++;
+      for (int a = ua0, b; a < ub0; a = b) {
+        b = gblk > 0 ? ua0 + (2 * gblk) * ((a - ua0) / (2 * gblk) + 1) + 4 : ub0;
+        if (b > ub0 - 8) b = ub0;
         double flo, fhi; const int fit = dmaw_gfit(s, a, b - a > DMAW_GW ? a + DMAW_GW : b, P, d, &flo, &fhi);
         if (fit) G->fits++; else G->nofit++;
-        // (the native samples from the last read to read a: 1 + the extra time's, from the phases either side)
+        // (the native samples from the last read to read a: the extra time's (0 - 12 cycles, CPU slots of 24), from the
+        // phases either side; 0: read a is the last one's native sample again)
         int N = 1;
         if (have) {
-            if (fit && uhi - ulo < 0.12 && fhi - flo < 0.12) {
+            if (fit && uhi - ulo < 0.3 && fhi - flo < 0.3) {
                 const double ub = 0.5 * (ulo + uhi), ua = 0.5 * (flo + fhi);
                 double bd = 1e9; int bn = -1, bx = 0;
-                for (int n = 1; n <= 6; n++) {                         // (extra = n P + ua - ub - 24: nearest 24 m + 2 i, i 0 .. 8)
+                for (int n = 0; n <= 6; n++) {                         // (extra = n P + ua - ub - 24: nearest 24 m + 4 i, i 0 .. 3)
                     const double x = n * P + ua - ub - 24.0; if (x < -1.0 || x > 120.0) continue;
                     const int m = (int)floor((x + 1.0) / 24.0); const double r = x - 24.0 * m, ri = r - 4.0 * lrint(r / 4.0);
                     if (r > 17.0) continue;
                     if (fabs(ri) < bd) { bd = fabs(ri); bn = n; bx = (int)lrint(x); }
                 }
-                if (bn > 0) { N = bn; if (bx >= 0 && bx < 24 * 4) G->xsum[bx / 4 < 24 ? bx / 4 : 23]++; if (bd > 0.25) G->xbad++; }
-                else { G->xopen++; N = (int)lrint((ub + 24.0 - ua) / P); if (N < 1) N = 1; }
+                if (dmaw_gdbg() < 0) fprintf(stderr, "gseg: f %llu a %d N %d bd %.3f x %d\n", (unsigned long long)G->frames, a, bn, bd, bx);
+                if (bn >= 0) { N = bn; if (bx >= 0) G->xsum[bx / 4 < 24 ? bx / 4 : 23]++; if (bd > 0.25) G->xbad++; }
+                else { G->xopen++; N = (int)lrint((ub + 24.0 - ua) / P); if (N < 0) N = 0; }
             } else {                                                   // (a phase open: the least count, the change's 0 .. 16 cycles)
                 G->xopen++;
                 const double ub = 0.5 * (ulo + uhi), ua = fit ? 0.5 * (flo + fhi) : ub + 24.0 - P;
                 N = (int)ceil((ub + 24.0 - ua) / P - 1e-9); if (N < 1) N = 1;
             }
         }
-        if (fit) { ulo = flo; uhi = fhi; } else if (have) { ulo = 0; uhi = P; } else { ulo = 0; uhi = P; }
+        if (fit) { ulo = flo; uhi = fhi; } else { ulo = 0; uhi = P; }
+        if (have && N == 0) {                                          // (read a: the last read's native sample again)
+            G->twice++; if (a + 1 >= b) continue;
+            a++; ulo -= d; uhi -= d; if (ulo < 0) { ulo += P; uhi += P; } N = 1;
+        }
         // (the unit's reads: a read twice left out; a pair missing where the phase is sure: the phase afresh from there.
         // The interval [ulo, uhi] is read j's phase, ulo in [0, P); "twice" where it is in [0, d) or [P, P + d))
         int first = 1;
@@ -650,9 +672,15 @@ static int dmaw_grec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, 
                 if (!have) { o->nat0 = nat = 0; o->conf[nr] = 0; o->gap[nr] = 0; }
                 else { nat += N; if (nr == 0) o->nat0 = nat; o->gap[nr] = (uint8_t)(N - 1 > 255 ? 255 : N - 1); o->conf[nr] = 255; }
                 first = 0; have = 1;
-            } else { nat += 1; o->gap[nr] = 0; o->conf[nr] = 255; }
+            } else { nat += 1 + xs; o->gap[nr] = (uint8_t)xs; o->conf[nr] = 255; }
+            xs = 0;
             xo[nr] = s[j]; dmaw_mrq[nr] = (int16_t)j; dmaw_mru[nr] = (float)(0.5 * (ulo + uhi)); nr++;
             if (j + 1 >= b) break;
+            if (GB && (j + 1 - ua0) % GB == 0) {                      // (a burst gap: 48 cycles to read j + 1, one or two native samples on)
+                const int n = (int)floor((0.5 * (ulo + uhi) + 48.0) / P);
+                ulo += 48.0 - n * P; uhi += 48.0 - n * P; if (ulo < 0) ulo = 0;
+                xs = n - 1; continue;
+            }
             const int eq = s[j + 1] == s[j];
             int tw;                                                    // (read j + 1 the same native sample)
             const int contra = uhi < d ? !eq : (ulo >= d && uhi <= P && eq);   // (the phase sure and the pair says otherwise)
@@ -678,12 +706,19 @@ static int dmaw_grec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, 
                 if (uhi > P) { ulo = 0; uhi = uhi - P < d ? uhi - P : d; } else uhi = d;
             } else { tw = 0; if (ulo < d) ulo = d; if (uhi > P) uhi = P; }
             if (tw) {                                                  // (read j + 1 left out; its phase u + 24, then the next read's)
-                j++; G->twice++; ulo += 24.0 - d; uhi += 24.0 - d;
-                if (j + 1 >= b) { ulo += d; uhi += d; break; }        // (the unit's last read was the one left out: its phase)
+                j++; G->twice++; ulo += 24.0; uhi += 24.0;
+                if (j + 1 >= b) break;                                 // (the unit's last read was the one left out: its phase)
+                if (GB && (j + 1 - ua0) % GB == 0) {                  // (a burst gap after it)
+                    const int n = (int)floor((0.5 * (ulo + uhi) + 48.0) / P);
+                    ulo += 48.0 - n * P; uhi += 48.0 - n * P; if (ulo < 0) ulo = 0;
+                    xs = n - 1; continue;
+                }
+                ulo -= d; uhi -= d;
             } else { ulo -= d; uhi -= d; }
             if (ulo < 0) { ulo += P; uhi += P; }
         }
-        // (the phase at the unit's last read: as the loop left it, before its step)
+        // (the phase at the segment's last read: as the loop left it, before its step)
+      }
     }
     G->have = have; G->nat = nat; G->ulo = ulo; G->uhi = uhi;
     o->n = nr;
@@ -708,6 +743,50 @@ static int dmaw_grec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, 
         for (int i = 0; i < 24; i++) if (G->xsum[i]) fprintf(stderr, " %d:%llu", 4 * i, (unsigned long long)G->xsum[i]);
         fprintf(stderr, "\n");
     }
+    return nr;
+}
+// ---- the one-channel grid (STREAM modes 57 / 59, radio image g7: sessions/2026-12-05/grid tools/p_g7.py): one DMA
+// channel on the handshake reads a unit in bursts of B reads (57: 16, 59: 8), 24 cycles a read, 48 between bursts; a unit
+// is one LLI block, its change adds ~52 cycles more (ARDSP_DMAW_G1E; default the measured mean). Read j of a unit is at 24 (j + j / B) cycles;
+// each read's native sample is the one its time falls in, the phase carried from frame to frame (a fresh stream: mid
+// sample). At code 3 / 0x10000000 the native period is exactly 24 cycles: one native sample a read, one left out a burst,
+// the unit change's own. No search: a B unit costs an A unit.
+static struct { int have; uint32_t next; double t; int64_t nat; uint64_t frames, restarts, units; } dmaw_G1;
+static int dmaw_g1rec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, uint16_t *xo, int xcap, int fresh) {
+    const double P = dmaw_tnd; const int k = (int)h->k, B = h->mode == 59 ? 8 : 16;
+    // (the unit change's extra cycles over the burst gap, means measured on the box (grid s7, counter): mode 59 a change
+    // 100.4 cycles from the last read, 57 105.4; and the burst gaps' 48.006 / 48.004 folded in)
+    static double ex1 = -1; if (ex1 < 0) ex1 = getenv("ARDSP_DMAW_G1E") ? atof(getenv("ARDSP_DMAW_G1E")) : 0.0;
+    const double ex = ex1 > 0 ? ex1 : h->mode == 59 ? 53.5 : 58.0;
+    o->n = 0; o->xp = xo; o->src0 = h->first; o->nat0 = 0;
+    if (fresh) dmaw_G1.have = 0;
+    if (k < 16 || k > 4096 || xcap < k || h->nu != 2 || !(P > 15.0 && P < 40.0)) return 0;
+    dmaw_G1.frames++;
+    if (!(dmaw_G1.have && h->first == dmaw_G1.next)) { dmaw_G1.restarts++; dmaw_G1.have = 0; }
+    dmaw_G1.next = h->first + (uint32_t)k;
+    int have = dmaw_G1.have, nr = 0; double t = dmaw_G1.t; int64_t nat = dmaw_G1.nat;
+    for (int u = 0; u < 2; u++) {
+        const int a = u ? h->u0n : 0, b = u ? k : h->u0n;
+        if (b <= a) continue;
+        dmaw_G1.units++;
+        const double t0 = have ? t + 48.0 + ex : 0.5 * P;              // (read a's time; a fresh stream: mid native sample)
+        for (int j = a; j < b && nr < xcap; j++) {
+            const int q = j - a; const double tj = t0 + 24.0 * (double)(q + q / B);
+            const int64_t nj = (int64_t)floor(tj / P);
+            t = tj;
+            if (!have) { o->nat0 = nj; o->conf[nr] = 0; o->gap[nr] = 0; have = 1; }
+            else {
+                const int64_t st = nj - nat;
+                if (st < 1) continue;                                  // (the same native sample again: P > 24)
+                if (nr == 0) o->nat0 = nj;
+                o->gap[nr] = (uint8_t)(st - 1 > 255 ? 255 : st - 1); o->conf[nr] = 255;
+            }
+            nat = nj; xo[nr] = s[j]; dmaw_mrq[nr] = (int16_t)j; dmaw_mru[nr] = (float)(tj - P * (double)nj); nr++;
+        }
+    }
+    if (t > 1e12) { const double w = P * floor(t / P); t -= w; nat -= (int64_t)lrint(w / P); }   // (kept small; never reached in practice)
+    dmaw_G1.have = have; dmaw_G1.t = t; dmaw_G1.nat = nat;
+    o->n = nr;
     return nr;
 }
 // (the two-call form: the evidence made in another thread, in frame order)
@@ -740,6 +819,7 @@ static int dmaw_records(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_
     if (src < 0) src = getenv("ARDSP_DMAW_TRUTH") ? 1 : 0;
     if (src) { const int r = dmaw_oracle(h, s, s0, o); o->xp = o->x; return r; }
     if (dmaw_mt && h->mode == 55) return dmaw_grec(h, s, o, xo, xcap, fresh);   // (the handshake grid's, mode 55)
+    if (dmaw_mt && (h->mode == 57 || h->mode == 59)) return fabs(dmaw_tnd - 24.0) < 0.05 ? dmaw_g1rec(h, s, o, xo, xcap, fresh) : dmaw_grec(h, s, o, xo, xcap, fresh);   // (the one-channel grid's)
     if (dmaw_mt) return dmaw_mrec(h, s, o, xo, xcap, fresh);        // (the matched rate's own timeline)
     // (test, ARDSP_DMA_WDTEST=F: from the F-th frame here on the timeline gives out nothing, as the node count's wrap did
     // (dma_tl4.c new_node), until the watchdog's restart: ardsp_dma_plan_ev's watchdog)

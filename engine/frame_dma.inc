@@ -101,6 +101,7 @@ static inline dma_v4 dma_scan4(dma_v4 x) {                              // runni
 }
 static inline uint32_t dma_u32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 #include "dma_l45.inc"                            // (format levels 4 / 5, mode 53: unit stamps, the read count)
+// (modes 57 / 59, image g7: the grid on one channel, the reads already in time order.)
 // Mode 55 (radio image g1, sessions/2026-12-05/grid): mode 53 on the handshake grid. Two DMA channels read the tap in
 // strict turns of four reads, 24 cycles a read; each unit's first half of samples is channel 0's, the second channel
 // 1's. Here, in place (the caller's frame buffer, once: byte 25 bit 6 says it is done, so a frame parsed again or recorded
@@ -130,7 +131,7 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
     h->b_level = hl == 78 && len >= 78 ? p[72] | p[73] << 8 : 0; h->a_level = hl == 78 && len >= 78 ? p[74] | p[75] << 8 : 0;
     if (h->k > 8192 || hl + 2 * (int)h->k > len) return 0;
     h->nu = 0; h->u0n = 0; h->ub[0] = h->ub[1] = 0; h->raw_first = h->first; h->raw_items = h->items; h->raw_mcycle = h->mcycle; h->stamp = 1; h->nst = 0; h->sg.n = 0; h->nx_ok = 0;
-    if (h->level >= 4 && (h->mode == 53 || (h->mode == 55 && h->level == 5))) {
+    if (h->level >= 4 && (h->mode == 53 || ((h->mode == 55 || h->mode == 57 || h->mode == 59) && h->level == 5))) {
         // (two units a frame: chain A n0 / 2 samples, chain B n0 / 4; B compacted to 16-bit samples (bit 2) by the radio)
         const int n0 = DMA_L4N0, b0 = h->chain & 1, b1 = (h->chain >> 1) & 1;
         if ((b0 || b1) && !(h->chain & 4)) return 0;                  // (uncompacted B words: not taken)
