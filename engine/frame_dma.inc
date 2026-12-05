@@ -466,7 +466,7 @@ static int dma_narrow_blk(ardsp_tbd_t *tb, const uint16_t *s, int k, int64_t s0,
 // ARDSP_DMATLDUMP=file: one line per reload, "src n conf" (the first read after it, native samples across, margin).
 static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, int64_t s0, int64_t t0, double T,
                          uint16_t *buf, float *tt, int n0, int cap, ardsp_dplan_t *pl) {
-    static dtl_out_t o;
+    static dtl_out_t o; (void)s0;
     if (!tb->tl) { tb->tl = dtl_new(); tb->tl_have = 0; }
     if (!tb->tl) return n0;
     const dtl_in_t in = {h->first, h->k, s, h->level, h->chain, h->flags, h->st_idx, h->st_e90, h->mode, h->guard, h->mcycle, h->items};
