@@ -181,17 +181,17 @@ static volatile uint64_t d53_lsum[2], d53_ln;   // (the radio's A / B levels sum
 // dd8 B recordings: B units carry half the reads, so twice the unit changes and stamps a second, and their reads come in
 // irregular groups (11 - 15) that must be searched at every long spacing, where 93 % of A's long spacings need no
 // search; dma16 NOTES RESUME 32). The box's plan thread has no room for that: a few % of B share sustained, or a B stint
-// of a few ms, overflows the plan queue. So chain B is decoded in the NARROW filter (code 3: the reads see each native
-// sample once or twice, the narrow layer counts them; no search), the "B-narrow" switch below (d53_bn), and the CPU
-// guard no longer forces chain A (2026-12-05 owner test: A covered, the guard forced the covered A, the picture went):
-// - B-narrow on: chain B in over AA_D53_BN_IN % (20) of the units of 25 ms, or the plan queue dropping (over 5 % of 0.5
-//   s) with any B; off again once chain B was under 3 % of the units for 1 s and the plan queue kept up, after a hold
-//   of 1.5 s (doubled each time it comes back within 15 s, up to 12 s). Needs the sweep (the filter is set at its holes).
-//   AA_D53_BN=0: off (the CPU guard as before: chain A, but only where the radio's levels say A is not the weaker).
-// - the CPU guard (AA_D53_GUARD=0: off): plan-queue drops with no B share, or B-narrow not possible: B-narrow where it
-//   can, else chain A (pattern 4) for a hold only while the radio's last AUTO levels say A is at least as strong as B.
-// - the B-runaway guard (below) as before; both holds end at once when the picture is lost or the DMA watchdog fires
-//   (never held on a dead antenna). In pattern 4 / 5 the radio does not probe: its levels read 0 (status: "n/a").)
+// of a few ms, overflows the plan queue. The CPU guard no longer forces chain A blindly (2026-12-05 owner test: A
+// covered, the guard forced the covered A, the picture went):
+// - the CPU guard (AA_D53_GUARD=0: off): plan-queue drops over 5 % of 0.5 s: chain A (pattern 4) for a hold only while
+//   the radio's last AUTO levels say A is at least as strong as B; else nothing (B stays, the drops are the cost).
+// - the B-runaway guard (below) as before; both holds end when the picture has been gone 1.5 s or the DMA watchdog
+//   fires (never held on a dead antenna). In pattern 4 / 5 the radio does not probe: its levels read 0 (status "n/a").
+// - "B-narrow" (AA_D53_BN=1; off by default): the NARROW filter (code 3, the narrow layer, no search) while chain B is
+//   in over AA_D53_BN_IN % (20) of the units of 25 ms or the plan queue drops; wide again once B was under 3 % for 1 s,
+//   after a hold of 1.5 s (doubling within 15 s, up to 12 s). Live 2026-12-05 (RESUME 32) it is no fix: each filter
+//   change lost the picture ~1 s, the narrow layer starts afresh at every chain change (no lock with mixed units), and
+//   chain B held narrow ran at ~8 plan drops a second.)
 static volatile int d53_guard; static uint64_t d53_guards;
 // (d53_guard: 1 the CPU guard, 2 the B-runaway guard: both hold chain A (pattern 4) for a while, then AUTO again)
 // (AA_D53_TSEQ="s:p,s:p,..." (test only): in AUTO from second s of the run the request's pattern p (4 always A, 5 always
@@ -362,7 +362,7 @@ static void *dmadiv(void *arg) {
         if (dma_base == 53) {                                           // (the radio switches; a changed antenna setting is sent)
             static int gon = -1, bon = -1, bn_in = 20; static double g_t0, g_until, g_hold = 3, g_last; static uint64_t g_dr, g_fr, g_u, g_ub, g_wd;
             static double b_t0, bn_t, bn_hold = 1.5, bn_low_t, bn_last = -99; static uint64_t b_u, b_ub, l_u, l_ub, l_dr;
-            if (gon < 0) { gon = !getenv("AA_D53_GUARD") || atoi(getenv("AA_D53_GUARD")) != 0; bon = !getenv("AA_D53_BN") || atoi(getenv("AA_D53_BN")) != 0;
+            if (gon < 0) { gon = !getenv("AA_D53_GUARD") || atoi(getenv("AA_D53_GUARD")) != 0; bon = getenv("AA_D53_BN") && atoi(getenv("AA_D53_BN")) == 1;
                            if (getenv("AA_D53_BN_IN")) bn_in = atoi(getenv("AA_D53_BN_IN")); }
             const double now = now_s();
             const int can_bn = bon && sweep_ok && dma_wide_ok && ant_want == 0;   // (B-narrow: AUTO, with the sweep there to set the filter)
@@ -406,9 +406,11 @@ static void *dmadiv(void *arg) {
                     }
                 }
             }
-            if (d53_guard && (dma_wd_n != g_wd || !d53_pic)) {          // (never held on a dead antenna: the picture or the stream gone)
-                fprintf(stderr, "aa: mode 53 %s guard: %s: AUTO again\n", d53_guard == 2 ? "B-runaway" : "CPU", !d53_pic ? "the picture lost" : "the DMA watchdog fired");
-                d53_guard = 0;
+            static double np_t = -1;                                     // (since when a held guard has had no picture)
+            if (!d53_guard || d53_pic) np_t = -1; else if (np_t < 0) np_t = now;
+            if (d53_guard && (dma_wd_n != g_wd || (np_t >= 0 && now - np_t >= 1.5))) {   // (never held on a dead antenna: no picture for 1.5 s, or the stream)
+                fprintf(stderr, "aa: mode 53 %s guard: %s: AUTO again\n", d53_guard == 2 ? "B-runaway" : "CPU", dma_wd_n != g_wd ? "the DMA watchdog fired" : "no picture on chain A for 1.5 s");
+                d53_guard = 0; np_t = -1;
             }
             g_wd = dma_wd_n;
             {   // (the B-runaway guard: in AUTO the radio's rule took chain B for over half the units of 0.5 s while its own
