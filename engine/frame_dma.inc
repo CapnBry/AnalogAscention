@@ -118,6 +118,7 @@ static void dma_grid_order(const uint8_t *pc, const ardsp_dmahdr_t *h) {
     }
     p[25] |= 0x40;
 }
+unsigned long ardsp_rdiv_offn; double ardsp_rdiv_off; int ardsp_rdiv_offj;   // (radiodiv: the radio's clock minus the wide timeline's axis, cycles; dma_wide.inc)
 int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t **smp) {
     if (len < 46 || memcmp(p, "AAD1", 4)) return 0;
     h->seq = dma_u32(p + 4); h->k = dma_u32(p + 8); h->first = dma_u32(p + 12); h->mcycle = dma_u32(p + 16); h->items = dma_u32(p + 20);

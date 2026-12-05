@@ -414,6 +414,29 @@ static void dmadiv_frame(int chain, float amp, uint32_t mc, int64_t host_ns) {
     dv_seen[chain] = now_s();
 }
 static void dmadiv_held(double *t_sw);                 // (a 43 run: antenna A / B held, AUTO = A; with the receive filter)
+// ---- radiodiv (image r6 = g9 + the line-timed antenna change; AA_RDIV=1, swap mode AA_D53_GST bit 2): the tracker's
+// line timing goes to the radio 10 times a second (LSYNC 0x0c5a004b {t, period, frac, opt}); the radio then issues its
+// BB+0x208 write at t + k lines, so the antenna change (1.8 us after the write at code 4) falls in the sync tip, not in
+// the picture. t = the tracked line start + AA_RDIV_AT us (default +0.4: the change at ~+2.3 us, mid tip), moved from
+// the wide timeline's axis to the radio's clock by ardsp_rdiv_off (the unit stamps). AA_RDIV_PE=1: the radio probes the
+// other antenna at every unit (g9: every 8th). No LSYNC (AA_RDIV unset): g9's behaviour.
+static int rdiv_mode(void) { static int v = -1; if (v < 0) v = getenv("AA_RDIV") ? atoi(getenv("AA_RDIV")) != 0 : 0; return v; }
+static void rdiv_tick(void) {
+    static double t_last, t_log, at_us = 1e9; static int last_n, sent, pe = -1, use_off;
+    if (!rdiv_mode() || !(dma_grid == 57 || dma_grid == 59)) return;
+    if (at_us > 1e8) { at_us = getenv("AA_RDIV_AT") ? atof(getenv("AA_RDIV_AT")) : 0.4; pe = getenv("AA_RDIV_PE") ? atoi(getenv("AA_RDIV_PE")) != 0 : 0; use_off = !getenv("AA_RDIV_OFF") || atoi(getenv("AA_RDIV_OFF")) != 0; }
+    const double now = now_s(); if (now - t_last < 0.1) return;
+    double t, per; int fl, pal; const int n = ardsp_line_timing(dsp, &t, &per, &fl, &pal);
+    if (!n || n == last_n || per < 20000 || per > 32000) return;
+    extern double ardsp_rdiv_off; extern unsigned long ardsp_rdiv_offn;
+    if (use_off && ardsp_rdiv_offn < 16) return;                        // (not before the clocks' offset is known)
+    last_n = n; t_last = now;
+    const double off = use_off ? ardsp_rdiv_off : 0.0, tl = t + off + at_us * 400.0;
+    uint32_t w[4] = {(uint32_t)(uint64_t)llround(tl), (uint32_t)floor(per), (uint32_t)((per - floor(per)) * 65536.0), 4u | (pe ? 0x100u : 0x200u)};
+    pthread_mutex_lock(&req_mu); arlink_post(0x0c5a004b, w, 16); pthread_mutex_unlock(&req_mu);
+    sent++;
+    if (now - t_log > 5.0) { t_log = now; fprintf(stderr, "rdiv | line timing sent %d, period %.3f cycles (%.4f us), write at %+.2f us, radio clock - timeline %+.1f cycles (%lu stamps)\n", sent, per, per / 400.0, at_us, off, ardsp_rdiv_offn); }
+}
 static void *dmadiv(void *arg) {
     (void)arg; pin(3);
     double t_sw = 0, t_probe = now_s(), ref_t = 0; float ref_amp = 0; int probing = 0, last_n = 0;
@@ -422,6 +445,7 @@ static void *dmadiv(void *arg) {
     while (running) {
         usleep(2000);
         if (dma_base == 53) {                                           // (the radio switches; a changed antenna setting is sent)
+            rdiv_tick();
             static int gon = -1, bon = -1, bn_in = 20; static double g_t0, g_until, g_hold = 3, g_last; static uint64_t g_dr, g_fr, g_u, g_ub, g_wd;
             static double b_t0, bn_t, bn_hold = 1.5, bn_low_t, bn_last = -99; static uint64_t b_u, b_ub, l_u, l_ub, l_dr;
             if (gon < 0) { gon = !getenv("AA_D53_GUARD") || atoi(getenv("AA_D53_GUARD")) != 0; bon = getenv("AA_D53_BN") && atoi(getenv("AA_D53_BN")) == 1;

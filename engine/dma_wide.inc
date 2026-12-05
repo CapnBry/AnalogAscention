@@ -1273,6 +1273,22 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
     int32_t rq = 0;
 #define NAT(q_) (o.nat0 + rq)                                              // (of record q only: rq is its)
     const double rd = tb->A - (double)tb->S * T;                       // (read r at about rd + r T)
+    // (radiodiv: the radio's clock against this timeline's axis, from the unit stamps (read, mcycle) at their reads' time
+    // here. The line timing the engine sends to the radio (LSYNC, for the line-timed antenna change of image r6) is
+    // taken on this axis; the radio needs it on its own clock. A constant of the run to a few cycles)
+    if (h->level == 5 && h->nst && (h->mode == 57 || h->mode == 59) && W.have && o.n > 2) {
+        for (int j = 0; j < h->nst; j++) {
+            const int32_t q = (int32_t)((uint32_t)s0 + (uint32_t)h->st_j[j] - (uint32_t)o.src0);
+            int a = q; if (dmaw_mt) a = dmaw_mrec_of(&o, q);
+            if (q < 1 || a < 1 || a >= o.n) continue;
+            const int64_t na = o.nat0 + a + dmaw_bsum(o.gap + 1, a);
+            const double tm = W.t0 + (double)(na - W.nat0) * W.Tn + (dmaw_mt ? (double)dmaw_mru[a] - 24.0 * (double)(dmaw_mrq[a] - q) : 0.0);
+            const double fl = floor(tm), r = (double)(int32_t)(h->st_mc[j] - (uint32_t)(int64_t)fl) - (tm - fl);
+            if (!ardsp_rdiv_offn || fabs(r - ardsp_rdiv_off) > 4000.0) { if (++ardsp_rdiv_offj > 8 || !ardsp_rdiv_offn) { ardsp_rdiv_off = r; ardsp_rdiv_offj = 0; ardsp_rdiv_offn++; } }
+            else { ardsp_rdiv_off += (r - ardsp_rdiv_off) / 64.0; ardsp_rdiv_offj = 0; ardsp_rdiv_offn++; }
+            { static int dbg = -1; if (dbg < 0) dbg = getenv("ARDSP_RDIV_DBG") != NULL; if (dbg && ardsp_rdiv_offn % 400 == 1) fprintf(stderr, "rdiv off %.1f (this %.1f) n %lu\n", ardsp_rdiv_off, r, ardsp_rdiv_offn); }
+        }
+    }
     static int stc4 = -1; if (stc4 < 0) stc4 = getenv("ARDSP_DMAW_STC4") ? atoi(getenv("ARDSP_DMAW_STC4")) != 0 : 0;
     // (level 4: off by default: dd2's frame stamps jitter by +-20 cycles (IQR) against the reads' own counter, w53r;
     //  the check wants a few cycles. ARDSP_DMAW_STC4=1 on: the synthetic streams' stamps are exact)
