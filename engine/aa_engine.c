@@ -1673,6 +1673,13 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (narrow_env >= 0 || narrow_want) fprintf(stderr, "aa: narrow filter %s (code %d, LO %d kHz from the channel, AUTO%s: narrow below %.1f dB%s, wide above %.1f dB)\n",
         narrow_env >= 0 ? (narrow_env == 1 ? "ALWAYS (AA_NARROW)" : narrow_env == 2 ? "AUTO (AA_NARROW)" : "off (AA_NARROW)") : narrow_want == 2 ? "ALWAYS" : "AUTO",
         narrow_code, narrow_lo_khz, narrow_auto_old ? " (the earlier rule)" : "", narrow_dn_db, narrow_auto_old ? "" : " or with the picture lost", narrow_up_db);
+    // (sample path DMA, the wide stage's timeline: set before ardsp_new and the prewarm: ardsp reads ARDSP_DMAW once for
+    // the process (dmaw_on), and ardsp_new already asks it (the comb's ring); set later, the menu's DMA start (no test
+    // variables) ran without the wide stage. On mode 29, where the fallback below may land, it changes nothing: that
+    // stream is decoded narrow only)
+    if (sample_dma && (getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : 1) && dma_base != 29 && !getenv("ARDSP_DMAW")) {
+        setenv("ARDSP_DMAW", "1", 0); set_env_dmaw = 1;
+    }
     dsp = ardsp_new(FS_OUT, aa_eng_field, (ardsp_line_cb)sink.line, sink.user);
     if (!dsp) return start_failed();
     if (weak_want) ardsp_set_weak_assist(dsp, 1);                    // (reception options set before the start: kept)
@@ -1680,11 +1687,6 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     ardsp_set_weak_decoder(dsp, ws_rlev, ws_cr, ws_lowsync); ardsp_set_narrow_colour(dsp, ncol_want);
     if (getenv("AA_DIVERSITY")) div_want = atoi(getenv("AA_DIVERSITY"));   // (test switch: 0 / 1 / 2, as aa_set_diversity)
     if (sample_dma) {
-        // (the wide stage's timeline: set before the prewarm, which reads ARDSP_DMAW once for the process; on mode 29,
-        // where the fallback below may land, it changes nothing: that stream is decoded narrow only)
-        if ((getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : 1) && dma_base != 29 && !getenv("ARDSP_DMAW")) {
-            setenv("ARDSP_DMAW", "1", 0); set_env_dmaw = 1;
-        }
         ardsp_dma_prewarm(dsp);                                      // (the wide stage's filters, before any frame comes)
         int r = stream(1);
         if (!r) r = dma_probe();
