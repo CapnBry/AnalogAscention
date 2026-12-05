@@ -1193,6 +1193,10 @@ static void cmd_if_asked(void) {
         }
     }
     else if (sscanf(ln, "sharp %d", &a) == 1) { aa_set_sharpness(a); fprintf(stderr, "app: sharpness %d\n", a); }
+    // (picture tests on DMA wide: "dmadetail N" the luma taps' detail mode (ardsp_set_dma_detail), "dmagate LO HI" the
+    // colour gate's thresholds in hundredths; not in the menu: they hold until the next start)
+    else if (sscanf(ln, "dmadetail %d", &a) == 1) { aa_set_dma_detail(a); fprintf(stderr, "app: DMA detail %d\n", a); }
+    else if (sscanf(ln, "dmagate %d %d", &a, &b) == 2) { aa_set_dma_chroma_gate(a, b); fprintf(stderr, "app: DMA colour gate %d %d\n", a, b); }
     else if (sscanf(ln, "colour %d", &a) == 1) { aa_set_colour(a); fprintf(stderr, "app: colour %d\n", a); }
     else if (sscanf(ln, "prop %63s %d", name, &b) == 2) { const int r = drmout_conn_prop(&out, name, (uint64_t)b); fprintf(stderr, "app: %s = %d -> %d\n", name, b, r); }
     else if (!strncmp(ln, "osddump", 7)) osd_dump();

@@ -1768,6 +1768,8 @@ void aa_set_narrow(int mode) { narrow_want = mode < 0 ? 0 : mode > 2 ? 2 : mode;
 void aa_set_lo_offset(int khz) { if (khz != lo_off_khz) { lo_off_khz = khz; rx_tune(cur_khz); } }
 void aa_set_gain(int gain) { fixed_gain = gain; if (scan.active) scan.old_gain = gain; }
 void aa_set_sharpness(int level) { ardsp_set_sharpness(dsp, level); }
+void aa_set_dma_detail(int mode) { ardsp_set_dma_detail(dsp, mode); }
+void aa_set_dma_chroma_gate(int lo, int hi) { ardsp_set_dma_chroma_gate(dsp, lo, hi); }
 // (the setters below do nothing while the engine is stopped: the demodulator they set is made by aa_start; the
 // application sets them after it, and not while aa_stop runs)
 void aa_set_noise_reduction(int on) { if (dsp) ardsp_set_noise_reduction(dsp, on); }

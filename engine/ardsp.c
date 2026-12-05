@@ -72,7 +72,7 @@ struct ardsp {
     // DMA wide on the timeline (dma_wide.inc; w4live: set by the plan): the native samples a line is miscounted by, from
     // its burst (burst_kq): on (ARDSP_BKQ), this line's (bkq, for line bkq_line), the line before's, the bursts' rest
     // a line against the loop (mean square, rad^2)
-    volatile int w4live; int bkq_on, bkq, bkq_prev, bkq_run, bkq_l; uint64_t bkq_line; float bkq_v;
+    volatile int w4live, w4cg; int bkq_on, bkq, bkq_prev, bkq_run, bkq_l; uint64_t bkq_line; float bkq_v;
     // stats / options
     uint64_t s_samples, s_lines, s_hsync, s_coast, s_broad, s_hlost, s_vresync, s_vshift; int last_field_lines;
     int rlev; float rlev_x, rlev_rip;            // low-C/N level estimation (rlev_mean, rlev_on)
@@ -4333,10 +4333,22 @@ void ardsp_set_sharpness(ardsp_t *d, int level) {
     // (DMA wide: the new taps' FIR is designed here, on the caller's thread, before the plan sees them: the plan thread
     // designing it at its next frame stalled it ~15 ms, ~60 frames dropped. Again after the switch, in case the taps
     // came out other than v3_calc_l5's: then it is found, or designed here and not by the plan.)
-    if (dmaw_on()) { float o[3]; v3_calc_l5(G, o); dmaw_fir_get(o[0], o[1], o[2], 0, 0); }
+    if (dmaw_on()) { float o[3]; v3_calc_l5(G, o); dmaw_fir_get(o[0], o[1], o[2], 0, dmaw_lmode(), 0); if (dmaw_lmode() == 2) dmaw_fir_get(o[0], o[1], o[2], 0, 1, 0); }
     (void)d; v3_set_l5(G);
-    if (dmaw_on()) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 0);
+    if (dmaw_on()) { dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, dmaw_lmode(), 0); if (dmaw_lmode() == 2) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0); }
 }
+// Picture detail on DMA wide (dma_wide.inc dmaw_lshape): 0 the Sharpness setting's response as designed (the default),
+// 1 least-squares taps with an exact subcarrier null (less dot crawl, a little more detail), 2 as 1 with the tracker's
+// pixel-interpolation loss taken out (the Sharpness setting's response on the screen; mode 1 while the signal is weak);
+// zero CPU (taps only). The new taps are designed here, on the
+// caller's thread, as for the sharpness. The standard path and DMA narrow do not use it.
+void ardsp_set_dma_detail(ardsp_t *d, int mode) {
+    (void)d; mode = mode < 0 || mode > 4 ? 0 : mode;
+    if (dmaw_on() && v3_l5c != 0) { dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, mode, 0); if (mode == 2) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0); }
+    (void)dmaw_lmode(); __atomic_store_n(&dmaw_lmode_v, mode, __ATOMIC_RELEASE);
+}
+// The colour gate's thresholds on DMA wide (dma_wide.inc dmaw_gate_set; lo / hi in hundredths, default 20 / 35)
+void ardsp_set_dma_chroma_gate(ardsp_t *d, int lo, int hi) { (void)d; dmaw_gate_init(); dmaw_gate_set((float)lo / 100.0f, (float)hi / 100.0f); }
 void ardsp_set_noise_reduction(ardsp_t *d, int on) { d->tnr_on = on != 0; }
 void ardsp_set_weak_assist(ardsp_t *d, int mode) { d->weak_assist = mode != 0; }
 // The weak-signal decoder's parts from the menu (each -1: the built-in default; an ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC
@@ -4362,7 +4374,11 @@ void ardsp_colour_info(const ardsp_t *d, ardsp_colour_t *ci) {
     ci->sc_hz = d->legacy ? 0 : d->bl_om / (2 * M_PI * lus * 1e-6);
     // burst amplitude in the colour path against half the sync height: the workers' high-pass has a gain of 1.234 at
     // 3.58 MHz and the product with the subcarrier halves a tone (PAL: 1.33 at 4.43 MHz is not exact; NTSC figure)
-    ci->chroma_gain = d->g > 0.3 ? (d->legacy ? d->bur_amp : d->bl_A) / (1.234 * d->g / 4) : 0;
+    // (DMA wide (w4cg: the last frame decoded was wide on the timeline): its colour band's gain at the subcarrier is 1.072, not 1.234 (the test pattern's 20 IRE burst
+    // reads 0.509 MHz there against 0.589 on the CPU path, the colour bars' saturation the same on both: the burst
+    // normalises the picture). With 1.234 the status line's cg read 0.88 on DMA wide against 0.96 on the standard
+    // path for the same signal, a gap only in this figure.)
+    ci->chroma_gain = d->g > 0.3 ? (d->legacy ? d->bur_amp : d->bl_A) / ((d->w4cg ? 1.072 : 1.234) * d->g / 4) : 0;
     ci->win0_us = d->legacy ? d->burst_us : d->bw0; ci->win1_us = d->legacy ? d->burst_us + 1.8 : d->bw1;
 }
 // Without a lock there are no line starts, so no picture lines come out and the screen would keep its last picture.

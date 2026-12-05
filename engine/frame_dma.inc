@@ -977,7 +977,8 @@ static int dmaw_on(void);
 static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *ev, int64_t s0, int64_t t0, double T,
                              uint16_t *buf, float *tt, int n0, int cap, ardsp_dplan_t *pl);
 typedef struct dmaw_fir dmaw_fir_t;
-static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal);
+static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal, int lm);
+static int dmaw_lmode(void);
 // ---- narrow filter AUTO on the wide timeline: one time axis across a switch (ARDSP_DMAW=1; ARDSP_DMANSW=0: off, as before)
 // The radio takes a filter change at its step restart, the sweep hole: the frame that holds it is the old filter's
 // reads, the hole, the new filter's. The wide timeline places its samples on its own native count (W, dma_wide.inc),
@@ -1162,6 +1163,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     int nw4 = -1;
     if (!narrow && dmaw_on()) { nw4 = dmaw_plan_samples(tb, hp, sk, hp != h ? NULL : ev, s0 + ks, t0, T, buf, tt, n, cap, pl); if (nw4 >= 0) { n = nw4; pl->w4 = 1; } }
     d->w4live = nw4 >= 0;                                              // (the tracker's burst_kq: on the timeline only)
+    if (nw4 >= 0) d->w4cg = 1; else if (narrow) d->w4cg = 0;             // (the status's colour gain figure, ardsp_colour_info)
     if (nsw) { tb->w4_have = nw4 >= 0; if (nw4 >= 0) tb->w4e_last = pl->w4e; }
     if (!narrow && nw4 >= 0) { tb->nt_have = 0; tb->narrow_blk = 0; }
     else if (!narrow) {
@@ -1327,7 +1329,10 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         const float a5 = l5x ? v3_l5low[0] : v3_l5a, b5 = l5x ? v3_l5low[1] : v3_l5b, c5 = l5x ? v3_l5low[2] : v3_l5c;
         if (key[l5x][0] != a5 || key[l5x][1] != b5 || key[l5x][2] != c5) { dma_design(a5, b5, c5, tab[l5x]); key[l5x][0] = a5; key[l5x][1] = b5; key[l5x][2] = c5; }
         memcpy(pl->fir, tab[l5x], sizeof pl->fir);
-        if (pl->w4) pl->w4fir = dmaw_fir(a5, b5, c5, d->pal && !l5x && !dmaw_weak(d));   // (PAL weak: NTSC's band, as the CPU path's)
+        // (the detail mode, dma_wide.inc: not on the low-C/N taps; mode 2's interpolation-loss lift (+2 dB of luma noise)
+        // only while the signal is not weak (v3_rx_weak: video SNR below ARDSP_RXCN, 15 dB): mode 1 there)
+        int lm_ = l5x ? 0 : dmaw_lmode(); if (lm_ == 2 && weak) lm_ = 1;
+        if (pl->w4) pl->w4fir = dmaw_fir(a5, b5, c5, d->pal && !l5x && !dmaw_weak(d), lm_);   // (PAL weak: NTSC's band, as the CPU path's)
     }
     { float t = d->recgate * d->amp; pl->a2rec = t * t; }
     pl->chroma = d->colour;
@@ -1874,6 +1879,7 @@ void ardsp_dma_prewarm(ardsp_t *d) {
     v3_rx_init();
     if (v3_l5c == 0) { const char *e = getenv("ARDSP_L5"); v3_set_l5(e ? atof(e) : 0.85); v3_l5g = (float)(e ? atof(e) : 0.85); }
     if (!dmaw_on()) return;
-    dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 0);
-    dmaw_fir_get(v3_l5low[0], v3_l5low[1], v3_l5low[2], 0, 0);
+    dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, dmaw_lmode(), 0);
+    if (dmaw_lmode() == 2) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0);   // (mode 2 takes mode 1's taps on a weak signal)
+    dmaw_fir_get(v3_l5low[0], v3_l5low[1], v3_l5low[2], 0, 0, 0);
 }

@@ -113,6 +113,8 @@ void aa_rxlog_display(uint64_t dropped, uint64_t repeated);   /* the display's c
 
 /* Picture settings that live in the demodulator. */
 void aa_set_sharpness(int level);         /* 0 soft .. 3 flat .. 7 strong peaking (2) */
+void aa_set_dma_detail(int mode);         /* DMA wide: 0 as designed, 1 exact notch, 2 + interpolation loss compensated (0) */
+void aa_set_dma_chroma_gate(int lo, int hi); /* DMA wide: colour gate thresholds, hundredths (20, 35) */
 void aa_set_noise_reduction(int on);
 void aa_set_colour(int on);
 /* The picture (docs/COLOUR.md; the fields and their ranges as ardsp_picture_t in ardsp.h): mode 0 = STANDARD (decoded

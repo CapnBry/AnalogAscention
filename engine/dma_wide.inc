@@ -60,7 +60,7 @@ static int dmaw_fuse(void) { static int v = -1; if (v < 0) v = (!getenv("ARDSP_D
 // +-L native samples, each phase scaled to 1 at DC. The per-native-sample value is the mean frequency over its 44.6 ns,
 // so T is divided by that box's response.
 // The work uses the taps in Q14 (hq), each phase's sum exactly 16384 (the rounding's rest on its largest tap).
-struct dmaw_fir { float a5, b5, c5; int pal; float h[DMAW_NP][2 * DMAW_L]; int16_t hq[DMAW_NP][2 * DMAW_L] __attribute__((aligned(16))); };
+struct dmaw_fir { float a5, b5, c5; int pal, lm; float h[DMAW_NP][2 * DMAW_L]; int16_t hq[DMAW_NP][2 * DMAW_L] __attribute__((aligned(16))); };
 // (The inner sum's cosine: tn = K / 32 with K = 32 (j - L + 1) - p an integer, so the angle is 2 pi q K / 131072 and
 // every cosine is an entry of one quarter-wave table, made once: no trigonometry a tap. The taps are bit-identical to
 // the cos() a term of before (tools/firdes_test.c: hq and h for sharpness 0.5 .. 1.2, NTSC and PAL), 8x faster on x86,
@@ -79,22 +79,86 @@ static inline double dmaw_cos_i(int64_t i) {               // cos(2 pi i / 13107
     if (i <= 3 * DMAW_CN / 4) return -dmaw_cq[i - DMAW_CN / 2];
     return dmaw_cq[DMAW_CN - i];
 }
+// ---- picture detail on DMA wide (ardsp_set_dma_detail, first value ARDSP_DMAW_LCOMP; 0 = the design above, unchanged).
+// Two limits of mode 0, measured on rxbench's test pattern (sessions/2026-12-05/plans/picture-quality.md):
+// - the Hann window of +-12 natives smooths the target by +-1.9 MHz: the subcarrier's null comes out at 0.107 (chroma
+//   left in the luma: dot crawl on flat colour), and the band below it falls early;
+// - the tracker draws its 720 pixels from the 8.4 MS/s grid by linear interpolation, which loses sinc^2(f / 8.4) on
+//   average (0.83 at 2 MHz, 0.64 at 3 MHz): the screen shows less than the Sharpness setting's response.
+// Modes (taps only: the same work and CPU):
+//   1  least-squares taps (dmaw_design) for the same target, with an exact null at the subcarrier: dot crawl -38 %,
+//      2 MHz +8 %, luma noise +0.6 dB;
+//   2  as 1, the target divided by sinc^2(f / 8.4) below the null (gain capped at 2) and 0 above it (the five-tap
+//      response's inverted lobe at 3.6 - 4.9 MHz, luma detail with its sign turned, left out): the Sharpness setting's
+//      response on the screen; 2 MHz +38 %, edge 10-90 % 225 -> 189 ns, luma noise +2 dB; on a weak signal (the
+//      plan's v3_rx_weak) mode 1's taps;
+//   3  (test) proto-pix's LCOMP: the window design, the target divided by sinc^2 up to 4 MHz, the lobe kept;
+//   4  (test) as 2 with the band held at the 2 MHz gain up to ARDSP_DMAW_NF1 (2.3 MHz) before a raised-cosine fall
+//      to the null.
+// The low-C/N taps (the weak-signal filter) always take mode 0. PAL: frequencies x 4.434 / 3.580.
+static double dmaw_l5t(double a5, double b5, double c5, double f) { const double x = 2 * M_PI * f / (400.0 / V3_READ_CYC); return c5 + 2 * b5 * cos(x) + 2 * a5 * cos(2 * x); }
+static double dmaw_lshape(int lm, double t, double f, double sc, double fnull, double a5, double b5, double c5) {
+    const double fx = f / sc, fg = 8.4;                     // (fg: the tracker's grid, MS/s: FS_OUT, rxfile's 8.4e6)
+    if (lm == 3) { const double gx = M_PI * (f < 4.0 ? f : 4.0) / fg, sg = f > 0 ? sin(gx) / gx : 1; return t / (sg * sg); }
+    if (fx >= fnull) return 0;
+    if (lm == 2) {
+        static double f1 = -1; if (f1 < 0) f1 = getenv("ARDSP_DMAW_NF1") ? atof(getenv("ARDSP_DMAW_NF1")) : 2.3;
+        const double bx = M_PI * f / 22.4, box = f > 0 ? sin(bx) / bx : 1;   // (t carries 1 / box: keep it)
+        const double g2 = dmaw_l5t(a5, b5, c5, 2.0), tl = t * box;
+        const double n = fx <= f1 ? 1 : 0.5 * (1 + cos(M_PI * (fx - f1) / (fnull - f1)));
+        const double hold = fx >= 2.0 ? g2 * n : tl;
+        t = (tl > hold ? tl : hold) / box;
+    }
+    const double gx = M_PI * f / fg, sg = f > 0 ? sin(gx) / gx : 1, k = 1 / (sg * sg);
+    return t * (k < 2 ? k : 2);
+}
+// (detail modes 1, 2, 4: least squares instead of the window (above). Per phase the taps minimise sum W(f) |box(f) (H(f) - T(f))|^2 over the 2049 points (W 4 in the
+// notch region 3.2 - 4.4 MHz x sc) with H(0) = 1 and H(fsc) = 0 exactly (cos and sin parts): a 27 x 27 system, the
+// normal matrix Toeplitz in the tap distance, the same for all phases (taps at integer native steps).)
+static int dmaw_ls_solve(double *A, double *b, int n) {     // A n x n row-major, b n: A x = b in place (b <- x); partial pivoting
+    for (int c = 0; c < n; c++) {
+        int pr = c; for (int r = c + 1; r < n; r++) if (fabs(A[r * n + c]) > fabs(A[pr * n + c])) pr = r;
+        if (fabs(A[pr * n + c]) < 1e-300) return -1;
+        if (pr != c) { for (int k = 0; k < n; k++) { const double t = A[c * n + k]; A[c * n + k] = A[pr * n + k]; A[pr * n + k] = t; } const double t = b[c]; b[c] = b[pr]; b[pr] = t; }
+        for (int r = c + 1; r < n; r++) { const double m = A[r * n + c] / A[c * n + c]; if (m == 0) continue; for (int k = c; k < n; k++) A[r * n + k] -= m * A[c * n + k]; b[r] -= m * b[c]; }
+    }
+    for (int c = n - 1; c >= 0; c--) { double t = b[c]; for (int k = c + 1; k < n; k++) t -= A[c * n + k] * b[k]; b[c] = t / A[c * n + c]; }
+    return 0;
+}
 static void dmaw_design(dmaw_fir_t *F) {
     dmaw_cos_init();
     const double fsr = 400.0 / V3_READ_CYC, sc = F->pal ? 4.43361875 / 3.579545 : 1.0, fnull = 3.579545;
     // (the v3 response is symmetric about fsr / 2 = 4.348; up to 4.0 as the old DMA design, then a taper to 4.9 MHz)
     const double fa = 4.0 * sc, fb = 4.9 * sc;
-    enum { NFq = 2048 }; static double T[NFq + 1];
+    const int ls = F->lm == 1 || F->lm == 2 || F->lm == 4, tg = F->lm == 2 ? 1 : F->lm == 3 ? 3 : F->lm == 4 ? 2 : 0;
+    enum { NFq = 2048, N2 = 2 * DMAW_L, NS = 2 * DMAW_L + 3 }; double T[NFq + 1], Wq[NFq + 1];   // (on the stack: two threads may design at once)
     for (int q = 0; q <= NFq; q++) {
         const double f = 11.2 * q / NFq, fx = f / sc, x = 2 * M_PI * fx / fsr;
         double t = F->c5 + 2 * F->b5 * cos(x) + 2 * F->a5 * cos(2 * x);
         if (f > fa) t *= f >= fb ? 0 : 0.5 * (1 + cos(M_PI * (f - fa) / (fb - fa)));
-        const double bx = M_PI * f / 22.4; t /= f > 0 ? sin(bx) / bx : 1;
+        const double bx = M_PI * f / 22.4, box = f > 0 ? sin(bx) / bx : 1; t /= box;
+        if (tg) t = dmaw_lshape(tg, t, f, sc, fnull, F->a5, F->b5, F->c5);
         T[q] = (q == 0 || q == NFq ? 0.5 : 1.0) * t;           // (the trapezoid's end weights in T)
+        Wq[q] = (q == 0 || q == NFq ? 0.5 : 1.0) * box * box * (fx >= 3.2 && fx <= 4.4 ? 4.0 : 1.0);
     }
-    (void)fnull;
+    double R[N2]; if (ls) for (int d_ = 0; d_ < N2; d_++) { double a = 0; int64_t idx = 0; for (int q = 0; q <= NFq; q++, idx += 32 * d_) a += Wq[q] * dmaw_cos_i(idx); R[d_] = a; }
     for (int p = 0; p < DMAW_NP; p++) {
         double s = 0, hh[2 * DMAW_L];
+        if (ls) {
+            double A[NS * NS], b[NS]; const double wn = 2 * M_PI * fnull * sc / 22.4;
+            for (int j = 0; j < N2; j++) {
+                const int64_t K = 32 * (j - DMAW_L + 1) - p; const double tn = (double)K / 32;
+                double a = 0; int64_t idx = 0;
+                for (int q = 0; q <= NFq; q++, idx += K) a += Wq[q] * (q == 0 || q == NFq ? 2.0 : 1.0) * T[q] * dmaw_cos_i(idx);
+                b[j] = a;
+                for (int k = 0; k < N2; k++) A[j * NS + k] = R[j > k ? j - k : k - j] + (j == k ? 1e-9 * R[0] : 0);
+                A[j * NS + N2] = A[N2 * NS + j] = 1; A[j * NS + N2 + 1] = A[(N2 + 1) * NS + j] = cos(wn * tn); A[j * NS + N2 + 2] = A[(N2 + 2) * NS + j] = sin(wn * tn);
+            }
+            for (int r = N2; r < NS; r++) for (int k = N2; k < NS; k++) A[r * NS + k] = 0;
+            b[N2] = 1; b[N2 + 1] = b[N2 + 2] = 0;
+            if (dmaw_ls_solve(A, b, NS) == 0) { for (int j = 0; j < N2; j++) { hh[j] = b[j]; s += hh[j]; } }
+            else { for (int j = 0; j < N2; j++) hh[j] = j == DMAW_L - 1; s = 1; }
+        } else
         for (int j = 0; j < 2 * DMAW_L; j++) {
             const double tn = (double)(j - DMAW_L + 1) - (double)p / DMAW_NP;      // (native samples from the grid point)
             const int64_t K = 32 * (j - DMAW_L + 1) - p;
@@ -125,32 +189,32 @@ static int dmaw_weak(const ardsp_t *d) {
 // take 18); past that a design is kept in dmaw_fir_x, the last one only.
 enum { DMAW_FT = 48 };
 static dmaw_fir_t *dmaw_fir_p[DMAW_FT], *dmaw_fir_x; static int dmaw_fir_n;
-static const dmaw_fir_t *dmaw_fir_find(float a5, float b5, float c5, int pal) {
+static const dmaw_fir_t *dmaw_fir_find(float a5, float b5, float c5, int pal, int lm) {
     const int n = __atomic_load_n(&dmaw_fir_n, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n && i < DMAW_FT; i++) {
         const dmaw_fir_t *F = __atomic_load_n(&dmaw_fir_p[i], __ATOMIC_ACQUIRE);
-        if (F && F->a5 == a5 && F->b5 == b5 && F->c5 == c5 && F->pal == pal) return F;
+        if (F && F->a5 == a5 && F->b5 == b5 && F->c5 == c5 && F->pal == pal && F->lm == lm) return F;
     }
     const dmaw_fir_t *X = __atomic_load_n(&dmaw_fir_x, __ATOMIC_ACQUIRE);
-    return X && X->a5 == a5 && X->b5 == b5 && X->c5 == c5 && X->pal == pal ? X : NULL;
+    return X && X->a5 == a5 && X->b5 == b5 && X->c5 == c5 && X->pal == pal && X->lm == lm ? X : NULL;
 }
-static dmaw_fir_t *dmaw_fir_new(float a5, float b5, float c5, int pal) {
+static dmaw_fir_t *dmaw_fir_new(float a5, float b5, float c5, int pal, int lm) {
     static dmaw_fir_t oom; dmaw_fir_t *F = aligned_alloc(16, sizeof *F);
-    if (!F) { oom.a5 = a5; oom.b5 = b5; oom.c5 = c5; oom.pal = pal; dmaw_design(&oom); return &oom; }   // (no memory: as before 2026-12-05, one static filter)
-    F->a5 = a5; F->b5 = b5; F->c5 = c5; F->pal = pal; dmaw_design(F);
+    if (!F) { oom.a5 = a5; oom.b5 = b5; oom.c5 = c5; oom.pal = pal; oom.lm = lm; dmaw_design(&oom); return &oom; }   // (no memory: as before 2026-12-05, one static filter)
+    F->a5 = a5; F->b5 = b5; F->c5 = c5; F->pal = pal; F->lm = lm; dmaw_design(F);
     const int i = __atomic_fetch_add(&dmaw_fir_n, 1, __ATOMIC_ACQ_REL);
     if (i < DMAW_FT) __atomic_store_n(&dmaw_fir_p[i], F, __ATOMIC_RELEASE);
     else { __atomic_store_n(&dmaw_fir_n, DMAW_FT, __ATOMIC_RELEASE); __atomic_store_n(&dmaw_fir_x, F, __ATOMIC_RELEASE); }   // (the one before stays allocated: a worker may still use it)
     return F;
 }
-static const dmaw_fir_t *dmaw_fir_get(float a5, float b5, float c5, int pal, int prof) {
-    const dmaw_fir_t *F = dmaw_fir_find(a5, b5, c5, pal); if (F) return F;
+static const dmaw_fir_t *dmaw_fir_get(float a5, float b5, float c5, int pal, int lm, int prof) {
+    const dmaw_fir_t *F = dmaw_fir_find(a5, b5, c5, pal, lm); if (F) return F;
     // (a miss designs both bands: PAL's switch to the narrow one on a weak signal then costs nothing in the plan)
 #ifdef ARDSP_DMA_PROF
     const double td0 = dprof_now();
 #endif
-    F = dmaw_fir_new(a5, b5, c5, pal);
-    if (!dmaw_fir_find(a5, b5, c5, !pal)) dmaw_fir_new(a5, b5, c5, !pal);
+    F = dmaw_fir_new(a5, b5, c5, pal, lm);
+    if (!dmaw_fir_find(a5, b5, c5, !pal, lm)) dmaw_fir_new(a5, b5, c5, !pal, lm);
 #ifdef ARDSP_DMA_PROF
     // (one-off: its own slot, 31, and out of the plan's slots; dmaperf takes it out of the plan's time)
     if (prof) { const double dt_ = dprof_now() - td0; ardsp_dma_prof[31] += dt_; ardsp_dma_prof_name[31] = "w4 FIR design"; dprof_t += dt_; }
@@ -158,7 +222,14 @@ static const dmaw_fir_t *dmaw_fir_get(float a5, float b5, float c5, int pal, int
     (void)prof;
     return F;
 }
-static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal) { return dmaw_fir_get(a5, b5, c5, pal, 1); }
+static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal, int lm) { return dmaw_fir_get(a5, b5, c5, pal, lm, 1); }
+// the detail mode in force (ardsp_set_dma_detail; its first value ARDSP_DMAW_LCOMP, default 0)
+static int dmaw_lmode_v = -1;
+static int dmaw_lmode(void) {
+    int v = __atomic_load_n(&dmaw_lmode_v, __ATOMIC_ACQUIRE);
+    if (v < 0) { v = getenv("ARDSP_DMAW_LCOMP") ? atoi(getenv("ARDSP_DMAW_LCOMP")) : 0; v = v < 0 || v > 4 ? 0 : v; int e = -1; __atomic_compare_exchange_n(&dmaw_lmode_v, &e, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); v = __atomic_load_n(&dmaw_lmode_v, __ATOMIC_ACQUIRE); }
+    return v;
+}
 
 // ---- records: the timeline of this frame's reads (native index, confidence)
 // ARDSP_DMAW_TRUTH=file (rxbench syn ... dma4 with RXB_TRUTH): the oracle, each read's native step from the synthetic
@@ -522,6 +593,25 @@ static inline int32x4_t dmaw_luma4(const int16_t *h, const int16_t *x) {
 // the units (kc) in the one division. Floats, gcc's generic vectors for NEON and ARDSP_SCALAR alike (the same code, the
 // same bits). BP must hold nb + 9 entries.
 typedef float dmaw_f4 __attribute__((vector_size(16)));
+// The gate's thresholds on the coherence ratio (a lone subcarrier tone gives 0.5): closed below lo, open from hi; default
+// 0.2, 0.35. It holds back the colour where the band's energy is not one tone: noise, and luma detail in the band. It
+// also takes colour from textured coloured surfaces (live36 chair: 21 % less than with 0.1, 0.25) and, on a weak
+// signal, from the burst before the picture (the burst's gain control then lifts the colour: 1.04 - 1.07 x at 6 - 8 dB).
+// ardsp_set_dma_chroma_gate / ARDSP_DMAW_GTH=lo,hi (hi <= lo: no gate). Read once a chunk by the workers (two floats,
+// relaxed: a change lands within a frame).
+static uint32_t dmaw_gka_u = 0x40d570a4u, dmaw_gkb_u = 0x3faac083u;   // (6.67f, 1.334f as bits: atomics on uint32)
+static void dmaw_gate_set(float lo, float hi) {
+    float a = 6.67f, b = 1.334f; uint32_t ua, ub;
+    if (!(lo == 0.2f && hi == 0.35f)) { if (hi > lo) { a = 1.0f / (hi - lo); b = lo / (hi - lo); } else { a = 1e9f; b = 0; } }   // (the default: the old constants, bit for bit)
+    memcpy(&ua, &a, 4); memcpy(&ub, &b, 4);
+    __atomic_store_n(&dmaw_gkb_u, ub, __ATOMIC_RELAXED); __atomic_store_n(&dmaw_gka_u, ua, __ATOMIC_RELAXED);
+}
+static void dmaw_gate_init(void) {
+    static int done; if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return;
+    const char *e = getenv("ARDSP_DMAW_GTH"); float lo, hi;
+    if (e && sscanf(e, "%f,%f", &lo, &hi) == 2) dmaw_gate_set(lo, hi);
+    __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+}
 static inline void dmaw_gate(const dmaw_q4 *BP, int nb, float kg, float kc, float *CU, float *CV) {
     typedef int32_t i4_ __attribute__((vector_size(16)));
     const dmaw_f4 one = {1, 1, 1, 1};
@@ -535,6 +625,29 @@ static inline void dmaw_gate(const dmaw_q4 *BP, int nb, float kg, float kc, floa
         const dmaw_f4 fw = -__builtin_convertvector((i4_)__builtin_shufflevector(t1, t3, 2, 3, 6, 7), dmaw_f4);
         const dmaw_f4 A = fr * fr + fi * fi, B = kg * fw * fe, den = B * fw;
         dmaw_f4 num = 6.67f * A - 1.334f * B;
+        num = (dmaw_f4)((i4_)num & (num > 0.0f));
+        const i4_ mb = num > B; num = (dmaw_f4)(((i4_)B & mb) | ((i4_)num & ~mb));
+        const i4_ ok = (fw >= 12.0f) & (den > 0.0f);                 // (twelve of the 24 read at least)
+        const dmaw_f4 s_ = (dmaw_f4)((i4_)(num * kc / (dmaw_f4)(((i4_)den & ok) | ((i4_)one & ~ok))) & ok);
+        const dmaw_f4 cu = fr * s_, cv = fi * s_;
+        __builtin_memcpy(CU + b, &cu, sizeof cu); __builtin_memcpy(CV + b, &cv, sizeof cv);   // (not memcpy: _FORTIFY_SOURCE made it two library calls a step)
+    }
+}
+// (other thresholds (ardsp_set_dma_chroma_gate): the same with ga A - gb B, a function of its own so that the default's
+// code above, with its literals, is compiled as before (the A55's contraction of the two products depends on them))
+static __attribute__((noinline)) void dmaw_gate_v(const dmaw_q4 *BP, int nb, float kg, float kc, float ga, float gb, float *CU, float *CV) {
+    typedef int32_t i4_ __attribute__((vector_size(16)));
+    const dmaw_f4 one = {1, 1, 1, 1};
+    for (int b = 0; b < nb; b += 4) {
+        const dmaw_q4 d0 = BP[b + 6] - BP[b], d1 = BP[b + 7] - BP[b + 1], d2 = BP[b + 8] - BP[b + 2], d3 = BP[b + 9] - BP[b + 3];
+        const dmaw_q4 t0 = __builtin_shufflevector(d0, d1, 0, 4, 1, 5), t1 = __builtin_shufflevector(d0, d1, 2, 6, 3, 7);
+        const dmaw_q4 t2 = __builtin_shufflevector(d2, d3, 0, 4, 1, 5), t3 = __builtin_shufflevector(d2, d3, 2, 6, 3, 7);
+        const dmaw_f4 fr = __builtin_convertvector((i4_)__builtin_shufflevector(t0, t2, 0, 1, 4, 5), dmaw_f4);
+        const dmaw_f4 fi = __builtin_convertvector((i4_)__builtin_shufflevector(t0, t2, 2, 3, 6, 7), dmaw_f4);
+        const dmaw_f4 fe = __builtin_convertvector(__builtin_shufflevector(t1, t3, 0, 1, 4, 5), dmaw_f4);
+        const dmaw_f4 fw = -__builtin_convertvector((i4_)__builtin_shufflevector(t1, t3, 2, 3, 6, 7), dmaw_f4);
+        const dmaw_f4 A = fr * fr + fi * fi, B = kg * fw * fe, den = B * fw;
+        dmaw_f4 num = ga * A - gb * B;
         num = (dmaw_f4)((i4_)num & (num > 0.0f));
         const i4_ mb = num > B; num = (dmaw_f4)(((i4_)B & mb) | ((i4_)num & ~mb));
         const i4_ ok = (fw >= 12.0f) & (den > 0.0f);                 // (twelve of the 24 read at least)
@@ -612,6 +725,7 @@ static inline void dmaw_slide(dmaw_fill_t *s, struct dmaw_scratch *sc, int lo, i
 
 // ---- work
 static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const uint16_t *buf, const float *tt, ardsp_smp_t *restrict out) {
+    dmaw_gate_init();
     static const ardsp_smp_t none = {0};
     const int n = pl->n, M = pl->m_pre + pl->m_main;
     for (int m = 0; m < pl->m_pre; m++) out[m] = none;
@@ -931,6 +1045,8 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
     // (units: luma a Q14 sum of g; the tracking value 32 vt + p (vt' - vt), less the half unit; chroma: y in 2 U, R and
     // I in y x 32000 / 32768, E in y^2 / 16, so the gate's ratio (R^2 + I^2) / (W E) takes 16 (32000 / 32768)^2)
     const float kvv = U / 16384.0f, kvt = U / 32.0f, aq = 32000.0f / 32768.0f, KG = 16.0f * aq * aq, Kc = 2.0f * U * gcomp / aq;
+    float ga_, gb_; { const uint32_t a_ = __atomic_load_n(&dmaw_gka_u, __ATOMIC_RELAXED), b_ = __atomic_load_n(&dmaw_gkb_u, __ATOMIC_RELAXED); memcpy(&ga_, &a_, 4); memcpy(&gb_, &b_, 4); }
+    const int gdef_ = ga_ == 6.67f && gb_ == 1.334f;
     double cl[8], sl[8]; for (int l = 0; l < 8; l++) { cl[l] = cos(2 * M_PI * kf * l); sl[l] = sin(2 * M_PI * kf * l); }
     const int16_t rr = (int16_t)lrint(32767.0 * cos(16 * M_PI * kf)), ri = (int16_t)lrint(-32767.0 * sin(16 * M_PI * kf));
     enum { CH = DMAW_CH, MG = DMAW_MG, LN = DMAW_CH + 2 * DMAW_MG + 16 };
@@ -970,7 +1086,7 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             DPROF(11, "w4 p chromapass");
 #endif
             for (int q = nl / 4 + 1; q < nl / 4 + 10; q++) BP[q] = BP[nl / 4];   // (the windows past the end: read, not used)
-            dmaw_gate(BP, nl / 4 - 5, KG, Kc, CU, CV);
+            if (gdef_) dmaw_gate(BP, nl / 4 - 5, KG, Kc, CU, CV); else dmaw_gate_v(BP, nl / 4 - 5, KG, Kc, ga_, gb_, CU, CV);
             const int nq = (nl / 4 - 5 + 3) & ~3;                     // (what the gate wrote)
             smp_q16n(CU, ARDSP_KC, CUq, nq); smp_q16n(CV, ARDSP_KC, CVq, nq);
         }

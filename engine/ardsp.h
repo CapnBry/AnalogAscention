@@ -225,6 +225,8 @@ void ardsp_set_standard(ardsp_t *d, int mode);
 // temporal noise reduction on / off, colour on / off (off = black and white).
 #define ARDSP_SHARP_LEVELS 8
 void ardsp_set_sharpness(ardsp_t *d, int level);
+void ardsp_set_dma_detail(ardsp_t *d, int mode);              // DMA wide only: the luma taps (dma_wide.inc dmaw_lshape): 0 as designed (default)
+void ardsp_set_dma_chroma_gate(ardsp_t *d, int lo, int hi);   // DMA wide only: the colour gate's thresholds in hundredths (20, 35)
 void ardsp_set_noise_reduction(ardsp_t *d, int on);
 void ardsp_set_colour(ardsp_t *d, int on);
 // Reception options (research/reception). Weak-signal assist: 0 = off, 1 = automatic (below about 15 dB of video SNR,
