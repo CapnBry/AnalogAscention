@@ -1304,7 +1304,7 @@ static void *uithread(void *arg) {
                     static int osd_fail;             // (a refused plane change: not tried again, the plane stays as it is)
                     if (out.oplane && seen_osd == osd_gen && out.ovis != drawn_some && !osd_fail) {
                         const int r = drawn_some ? drmout_osd_show(&out, 0) : drmout_osd_hide(&out);
-                        if (uidbg || r) fprintf(stderr, "ui: menu plane %s%s\n", drawn_some ? "on" : "off (nothing on it)", r ? ": failed" : "");
+                        fprintf(stderr, "ui: menu plane %s%s\n", drawn_some ? "on" : "off (nothing on it)", r ? ": failed" : "");
                         osd_fail = r != 0;
                     }
                     pthread_mutex_unlock(&osd_m);
