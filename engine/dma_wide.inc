@@ -125,9 +125,9 @@ static int dmaw_ls_solve(double *A, double *b, int n) {     // A n x n row-major
     for (int c = n - 1; c >= 0; c--) { double t = b[c]; for (int k = c + 1; k < n; k++) t -= A[c * n + k] * b[k]; b[c] = t / A[c * n + c]; }
     return 0;
 }
-// ---- detail mode 5: the line comb (ardsp.c trk_luma_comb). Besides the luma, the work puts on the grid (in the comb's
-// ring, dmaw_work) the subcarrier band's complex envelope D: the chroma pass's products summed over two blocks
-// (8 natives, 357 ns), between the windows linearly; the tracker takes, per pixel, the half difference of D on this
+// ---- detail mode 5: the line comb (ardsp.c cmb_line). Besides the luma, the work puts on the grid (in the comb's
+// ring, dmaw_work) the subcarrier band's complex envelope D: the chroma pass's products through a 3-native and an
+// 8-native box, between the natives linearly (dmaw_cmbk); the tracker takes, per pixel, the half difference of D on this
 // line and on the comb line before it (NTSC one line, PAL two), where the chroma (the same colour gives the same D against
 // the absolute-time reference) cancels and the luma detail around the subcarrier (whose D turns by w H = pi a line,
 // 2 pi x 283.75 x 2 for PAL's two) remains, and puts it back on the subcarrier: luma at 2.4 - 5 MHz that the notch
@@ -582,8 +582,10 @@ static inline void dmaw_boxpass(const int16_t *g, const uint16_t *rl, int nt, in
 }
 // chroma: y = [1 2 1] / 4 of the band where three are read; its products with the subcarrier (Q15, amplitude 32000,
 // conjugate: (cos, -sin); turned by eight natives a step) R, I, its energy E = ((y + 2) >> 2)^2, the read count W (as
-// -1 each), summed by blocks of four natives, running sums mod 2^32: BP[b] = blocks 0 .. b - 1
-static inline void dmaw_chromapass(const int16_t *hr, const int16_t *ok, int nl, const int16_t *zr0, const int16_t *zi0, int16_t rr, int16_t ri, dmaw_q4 *BP) {
+// -1 each), summed by blocks of four natives, running sums mod 2^32: BP[b] = blocks 0 .. b - 1. CRo, CIo (detail mode 5's
+// comb, else NULL): the products R, I per native as well
+static inline void dmaw_chromapass(const int16_t *hr, const int16_t *ok, int nl, const int16_t *zr0, const int16_t *zi0, int16_t rr, int16_t ri, dmaw_q4 *BP,
+                                   int16_t *restrict CRo, int16_t *restrict CIo) {
     const dmaw_q4 z4 = {0, 0, 0, 0}; BP[0] = z4;
 #ifdef V3_NEON
     int16x8_t zr = vld1q_s16(zr0), zi = vld1q_s16(zi0); const int16x8_t vr = vdupq_n_s16(rr), vi = vdupq_n_s16(ri);
@@ -592,6 +594,7 @@ static inline void dmaw_chromapass(const int16_t *hr, const int16_t *ok, int nl,
         const int16x8_t k3 = vandq_s16(vandq_s16(vld1q_s16(ok + t - 1), vld1q_s16(ok + t)), vld1q_s16(ok + t + 1));
         const int16x8_t y = vandq_s16(vhaddq_s16(vhaddq_s16(vld1q_s16(hr + t - 1), vld1q_s16(hr + t + 1)), vld1q_s16(hr + t)), k3);
         const int16x8_t R = vqrdmulhq_s16(y, zr), I = vqrdmulhq_s16(y, zi), y2 = vrshrq_n_s16(y, 2);
+        if (CRo) { vst1q_s16(CRo + t, R); vst1q_s16(CIo + t, I); }
         const int32x4_t RI = vpaddq_s32(vpaddlq_s16(R), vpaddlq_s16(I));
         const int32x4_t EW = vpaddq_s32(vpaddq_s32(vmull_s16(vget_low_s16(y2), vget_low_s16(y2)), vmull_high_s16(y2, y2)), vpaddlq_s16(k3));
         acc = vaddq_u32(acc, vreinterpretq_u32_s32(vuzp1q_s32(RI, EW))); vst1q_u32((uint32_t *)&BP[(t >> 2) + 1], acc);
@@ -606,6 +609,7 @@ static inline void dmaw_chromapass(const int16_t *hr, const int16_t *ok, int nl,
         const dmaw_s8 k3 = dmaw_ld8(ok + t - 1) & dmaw_ld8(ok + t) & dmaw_ld8(ok + t + 1);
         const dmaw_s8 y = dmaw_hadd(dmaw_hadd(dmaw_ld8(hr + t - 1), dmaw_ld8(hr + t + 1)), dmaw_ld8(hr + t)) & k3;
         const dmaw_s8 R = dmaw_qrdmulh(y, zr), I = dmaw_qrdmulh(y, zi), y2 = (y >> 2) + ((y >> 1) & 1);
+        if (CRo) { dmaw_st8(CRo + t, R); dmaw_st8(CIo + t, I); }
         const dmaw_i4 RI = dmaw_padd(dmaw_paddl(R), dmaw_paddl(I)), EW = dmaw_padd(dmaw_psq(y2), dmaw_paddl(k3));
         acc += (dmaw_q4)__builtin_shufflevector(RI, EW, 0, 2, 4, 6); BP[(t >> 2) + 1] = acc;
         acc += (dmaw_q4)__builtin_shufflevector(RI, EW, 1, 3, 5, 7); BP[(t >> 2) + 2] = acc;
@@ -773,43 +777,132 @@ static inline void dmaw_slide(dmaw_fill_t *s, struct dmaw_scratch *sc, int lo, i
 }
 
 // ---- work
-// (detail mode 5) the comb's envelope at a grid sample, local native position P (hr's index): the products of the
-// chroma pass's y with the subcarrier, per native, through a 3-native box and an 8-native box (the pair's nulls at
-// 7.5 and 8.4 MHz hold the products' twice-subcarrier term, 7.16 MHz, under 2 %: it would otherwise alias onto the
-// grid differently on each line, and the comb would not cancel it), as prefix sums (Pr, Pi, Pw: natives below k),
-// normalised by the read natives' weight in the same window (at least 10 of its 24), between the integer centres
-// linearly; turned by (cr, ci) to the ring's reference (ardsp.c trk_luma_comb), in the chroma's units (kc); -32768 without
-static const float dmaw_rcp24[25] = {0, 1.0f, 1.0f / 2, 1.0f / 3, 1.0f / 4, 1.0f / 5, 1.0f / 6, 1.0f / 7, 1.0f / 8, 1.0f / 9, 1.0f / 10, 1.0f / 11, 1.0f / 12,
-    1.0f / 13, 1.0f / 14, 1.0f / 15, 1.0f / 16, 1.0f / 17, 1.0f / 18, 1.0f / 19, 1.0f / 20, 1.0f / 21, 1.0f / 22, 1.0f / 23, 1.0f / 24};
-static inline void dmaw_cmb_put(int16_t *restrict x2, const float *Pr, const float *Pi, const float *Pw, int np, float P, float kc, float cr, float ci) {
-    const float u = P - 0.5f; const int i = (int)floorf(u); const float a = u - (float)i;
-    if (i < 3 || i + 6 > np - 1) { x2[0] = -32768; x2[1] = 0; return; }
-    const float w0 = Pw[i + 5] - Pw[i - 3], w1 = Pw[i + 6] - Pw[i - 2];   // (whole numbers 0 .. 24: the box3 x box8 kernel's read natives)
-    if (!(w0 + a * (w1 - w0) >= 10.0f)) { x2[0] = -32768; x2[1] = 0; return; }   // (under 10 of the 24 natives read: none)
-    const float r0 = Pr[i + 5] - Pr[i - 3], r1 = Pr[i + 6] - Pr[i - 2], i0 = Pi[i + 5] - Pi[i - 3], i1 = Pi[i + 6] - Pi[i - 2];
-    const float q0 = dmaw_rcp24[(int)w0], q1 = dmaw_rcp24[(int)w1];   // (1 / w by the table, between the two: no division)
-    const float k = kc * (q0 + a * (q1 - q0)), dr = (r0 + a * (r1 - r0)) * k, di = (i0 + a * (i1 - i0)) * k;
-    const float er = (dr * cr - di * ci) * ARDSP_KC, ei = (dr * ci + di * cr) * ARDSP_KC;
-    const long qr = lrintf(er), qi = lrintf(ei);
-    x2[0] = (int16_t)(qr < -32767 ? -32767 : qr > 32767 ? 32767 : qr); x2[1] = (int16_t)(qi < -32767 ? -32767 : qi > 32767 ? 32767 : qi);
+// (detail mode 5) the comb's envelope at a grid sample: the chroma pass's products R, I (y x the subcarrier's conjugate,
+// int16 per native, dmaw_chromapass) through a 3-native box and an 8-native box (the pair's nulls at 7.5 and 8.4 MHz hold
+// the products' twice-subcarrier term, 7.16 MHz, under 2 %: it would otherwise alias onto the grid differently on each
+// line, and the comb would not cancel it), between the integer centres linearly: one 12-tap integer kernel a grid
+// phase p (dmaw_cmbk, 1/32 native weights, sum 768, from native t - 5 for the sample at native t), the sums exact in
+// int32 (NEON and plain alike), normalised by the read natives' weight in the same kernel (W; at least 10 natives' worth,
+// 320), turned to the ring's reference (ardsp.c cmb_line) and quantised in dmaw_cmb_q. (Before 2026-12-05 comb: float
+// products a native, prefix sums and a scalar chain a sample: 35 cycles a native + 146 an output on the A55.)
+static const int16_t dmaw_cmbk[DMAW_NP][16] __attribute__((aligned(16))) = {
+    {16,48,80,96,96,96,96,96,80,48,16,0,0,0,0,0},{15,47,79,96,96,96,96,96,81,49,17,0,0,0,0,0},{14,46,78,96,96,96,96,96,82,50,18,0,0,0,0,0},
+    {13,45,77,96,96,96,96,96,83,51,19,0,0,0,0,0},{12,44,76,96,96,96,96,96,84,52,20,0,0,0,0,0},{11,43,75,96,96,96,96,96,85,53,21,0,0,0,0,0},
+    {10,42,74,96,96,96,96,96,86,54,22,0,0,0,0,0},{9,41,73,96,96,96,96,96,87,55,23,0,0,0,0,0},{8,40,72,96,96,96,96,96,88,56,24,0,0,0,0,0},
+    {7,39,71,96,96,96,96,96,89,57,25,0,0,0,0,0},{6,38,70,96,96,96,96,96,90,58,26,0,0,0,0,0},{5,37,69,96,96,96,96,96,91,59,27,0,0,0,0,0},
+    {4,36,68,96,96,96,96,96,92,60,28,0,0,0,0,0},{3,35,67,96,96,96,96,96,93,61,29,0,0,0,0,0},{2,34,66,96,96,96,96,96,94,62,30,0,0,0,0,0},
+    {1,33,65,96,96,96,96,96,95,63,31,0,0,0,0,0},{0,32,64,96,96,96,96,96,96,64,32,0,0,0,0,0},{0,31,63,95,96,96,96,96,96,65,33,1,0,0,0,0},
+    {0,30,62,94,96,96,96,96,96,66,34,2,0,0,0,0},{0,29,61,93,96,96,96,96,96,67,35,3,0,0,0,0},{0,28,60,92,96,96,96,96,96,68,36,4,0,0,0,0},
+    {0,27,59,91,96,96,96,96,96,69,37,5,0,0,0,0},{0,26,58,90,96,96,96,96,96,70,38,6,0,0,0,0},{0,25,57,89,96,96,96,96,96,71,39,7,0,0,0,0},
+    {0,24,56,88,96,96,96,96,96,72,40,8,0,0,0,0},{0,23,55,87,96,96,96,96,96,73,41,9,0,0,0,0},{0,22,54,86,96,96,96,96,96,74,42,10,0,0,0,0},
+    {0,21,53,85,96,96,96,96,96,75,43,11,0,0,0,0},{0,20,52,84,96,96,96,96,96,76,44,12,0,0,0,0},{0,19,51,83,96,96,96,96,96,77,45,13,0,0,0,0},
+    {0,18,50,82,96,96,96,96,96,78,46,14,0,0,0,0},{0,17,49,81,96,96,96,96,96,79,47,15,0,0,0,0}};
+static inline void dmaw_cmb_dot(const int16_t *CR, const int16_t *CI, int t, int p, int32_t *dr, int32_t *di) {
+    const int16_t *k = dmaw_cmbk[p], *r = CR + t - 5, *i = CI + t - 5; int32_t a = 0, b = 0;
+    for (int j = 0; j < 12; j++) { a += (int32_t)k[j] * r[j]; b += (int32_t)k[j] * i[j]; }
+    *dr = a; *di = b;
+}
+static inline int32_t dmaw_cmb_w(const int16_t *ok, int t, int p) {   // (the read weight: y is the chroma pass's where three are read)
+    const int16_t *k = dmaw_cmbk[p]; int32_t w = 0;
+    for (int j = 0; j < 12; j++) { const int n_ = t - 5 + j; w += k[j] & (ok[n_ - 1] & ok[n_] & ok[n_ + 1]); }
+    return w;
+}
+// the whole cache lines within [a0, a1) allocated without reading them (DC ZVA: the caller overwrites every byte of them).
+// The comb ring (2.2 MB) is never in a cache: each line written cost a read from DRAM first (the A55's write-allocate),
+// ~40 cycles a grid sample. aarch64 with a 64-byte ZVA block allowed at EL0 (DCZID_EL0); elsewhere nothing.
+#if defined(__aarch64__)
+static int dmaw_zva_bs(void) {
+    static int v = -1;
+    if (v < 0) { uint64_t r; __asm__ volatile("mrs %0, dczid_el0" : "=r"(r)); v = (r >> 4) & 1 ? 0 : 4 << (r & 15); }
+    return v;
+}
+static inline void dmaw_zva(void *a0, void *a1) {
+    if (dmaw_zva_bs() != 64) return;
+    for (uintptr_t q = ((uintptr_t)a0 + 63) & ~(uintptr_t)63, e = (uintptr_t)a1 & ~(uintptr_t)63; q < e; q += 64) __asm__ volatile("dc zva, %0" : : "r"(q) : "memory");
+}
+#else
+static inline void dmaw_zva(void *a0, void *a1) { (void)a0; (void)a1; }
+#endif
+// "none" (-32768, 0) into the comb ring's pairs m0 .. m1 - 1
+static inline void dmaw_cmb_none(int16_t *x2, int m0, int m1) { const uint32_t nn_ = 0x8000u; for (int m = m0; m < m1; m++) memcpy(x2 + 2 * m, &nn_, 4); }
+// a chunk's comb sums: for each of its n grid samples at local native t (CT; -1: none) and phase p (CP) the 12-tap sums
+// of R and I (CR, CI) and the read weight: 768 where the 22 natives the kernel and its [1 2 1] reach are all read (rl,
+// the read run's length at each native), else counted (dmaw_cmb_w); 0 for none. NEON: four samples' sums at once.
+static __attribute__((noinline)) void dmaw_cmb_sums(const int16_t *CR, const int16_t *CI, const int16_t *ok, const uint16_t *rl, const int16_t *CT, const uint8_t *CP, int n,
+                                 int32_t *restrict Dr, int32_t *restrict Di, int32_t *restrict W) {
+    for (int k = 0; k < n; k += 4) {
+        int tq[4], pq[4];
+        const int t0 = CT[k], t3 = CT[k + 3];
+        if (t0 >= 0 && CT[k + 1] >= 0 && CT[k + 2] >= 0 && t3 >= 0 && rl[t3 + 11] >= 22 + t3 - t0) {   // (the usual case: all four read)
+            for (int u = 0; u < 4; u++) { tq[u] = CT[k + u]; pq[u] = CP[k + u]; W[k + u] = 768; }
+        } else
+            for (int u = 0; u < 4; u++) {
+                const int t = CT[k + u]; tq[u] = t < 0 ? 16 : t; pq[u] = t < 0 ? 0 : CP[k + u];   // (none: a harmless place, weight 0)
+                W[k + u] = t < 0 ? 0 : rl[t + 11] >= 22 ? 768 : dmaw_cmb_w(ok, t, pq[u]);
+            }
+#ifdef V3_NEON
+        int32x4_t sr[4], si[4];
+        for (int u = 0; u < 4; u++) {
+            const int16x8_t k0 = vld1q_s16(dmaw_cmbk[pq[u]]); const int16x4_t k1 = vld1_s16(dmaw_cmbk[pq[u]] + 8);
+            const int16_t *const xr = CR + tq[u] - 5, *const xi = CI + tq[u] - 5;
+            const int16x8_t r0 = vld1q_s16(xr), i0_ = vld1q_s16(xi);
+            int32x4_t a_ = vmull_s16(vget_low_s16(k0), vget_low_s16(r0)), b_ = vmull_high_s16(k0, r0);
+            int32x4_t c_ = vmull_s16(vget_low_s16(k0), vget_low_s16(i0_)), d_ = vmull_high_s16(k0, i0_);
+            a_ = vmlal_s16(a_, k1, vld1_s16(xr + 8)); c_ = vmlal_s16(c_, k1, vld1_s16(xi + 8));
+            sr[u] = vaddq_s32(a_, b_); si[u] = vaddq_s32(c_, d_);
+        }
+        vst1q_s32(Dr + k, vpaddq_s32(vpaddq_s32(sr[0], sr[1]), vpaddq_s32(sr[2], sr[3])));
+        vst1q_s32(Di + k, vpaddq_s32(vpaddq_s32(si[0], si[1]), vpaddq_s32(si[2], si[3])));
+#else
+        for (int u = 0; u < 4; u++) dmaw_cmb_dot(CR, CI, tq[u], pq[u], Dr + k + u, Di + k + u);
+#endif
+    }
+}
+// the chunk's sums into the comb ring x2 (pairs; n samples, the first nB turned by (Ar, Ai), the rest by (Br, Bi): the
+// ring's reference and the units in one factor); W under 320: none (-32768, 0). Generic vectors, one function for every
+// build (NEON == ARDSP_SCALAR)
+static __attribute__((noinline)) void dmaw_cmb_q(int16_t *restrict x2, const int32_t *Dr, const int32_t *Di, const int32_t *W, int n, int nB,
+                                                 float Ar, float Ai, float Br, float Bi) {
+    typedef int32_t i4_ __attribute__((vector_size(16))); typedef uint32_t u4_ __attribute__((vector_size(16)));
+    const i4_ one = {1, 1, 1, 1}, lo = {320, 320, 320, 320}, l4 = {0, 1, 2, 3}, sgn = {INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN};
+    const i4_ m16 = {0xffff, 0xffff, 0xffff, 0xffff}, nn = {0x8000, 0x8000, 0x8000, 0x8000};   // (none: -32768, 0)
+    const i4_ w768 = {768, 768, 768, 768}; const dmaw_f4 s768 = {1.0f / 768.0f, 1.0f / 768.0f, 1.0f / 768.0f, 1.0f / 768.0f};
+    const dmaw_f4 h = {0.5f, 0.5f, 0.5f, 0.5f}, cl = {32767.0f, 32767.0f, 32767.0f, 32767.0f}, cn = -cl;
+    const dmaw_f4 vAr = {Ar, Ar, Ar, Ar}, vAi = {Ai, Ai, Ai, Ai}, vBr = {Br, Br, Br, Br}, vBi = {Bi, Bi, Bi, Bi};
+    dmaw_zva(x2, x2 + 2 * n);                                            // (every byte of x2[0 .. 2 n) written below)
+    for (int k = 0; k < n; k += 4) {
+        i4_ dr, di, w; memcpy(&dr, Dr + k, sizeof dr); memcpy(&di, Di + k, sizeof di); memcpy(&w, W + k, sizeof w);
+        const i4_ ok = w >= lo, bb = (l4 + k) >= nB;
+        const dmaw_f4 cr = (dmaw_f4)(((i4_)vBr & bb) | ((i4_)vAr & ~bb)), ci = (dmaw_f4)(((i4_)vBi & bb) | ((i4_)vAi & ~bb));
+        const i4_ e = w != w768;                                       // (1 / w: a division only where a weight is not 768)
+        const dmaw_f4 s = (e[0] | e[1] | e[2] | e[3]) ? 1.0f / __builtin_convertvector((w & ok) | (one & ~ok), dmaw_f4) : s768;
+        const dmaw_f4 fr = __builtin_convertvector(dr, dmaw_f4), fi = __builtin_convertvector(di, dmaw_f4);
+        dmaw_f4 er = (fr * cr - fi * ci) * s, ei = (fr * ci + fi * cr) * s;
+        i4_ m_ = er > cl; er = (dmaw_f4)(((i4_)cl & m_) | ((i4_)er & ~m_)); m_ = er < cn; er = (dmaw_f4)(((i4_)cn & m_) | ((i4_)er & ~m_));
+        m_ = ei > cl; ei = (dmaw_f4)(((i4_)cl & m_) | ((i4_)ei & ~m_)); m_ = ei < cn; ei = (dmaw_f4)(((i4_)cn & m_) | ((i4_)ei & ~m_));
+        const i4_ qr = __builtin_convertvector(er + (dmaw_f4)((i4_)h | ((i4_)er & sgn)), i4_);   // (to nearest, halves away from 0)
+        const i4_ qi = __builtin_convertvector(ei + (dmaw_f4)((i4_)h | ((i4_)ei & sgn)), i4_);
+        const i4_ pk = (((qr & m16) | (i4_)((u4_)qi << 16)) & ok) | (nn & ~ok);
+        if (k + 4 <= n) memcpy(x2 + 2 * k, &pk, sizeof pk); else memcpy(x2 + 2 * k, &pk, 4 * (size_t)(n - k));
+    }
 }
 static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const uint16_t *buf, const float *tt, ardsp_smp_t *restrict out) {
     dmaw_gate_init();
     static const ardsp_smp_t none = {0};
     const int n = pl->n, M = pl->m_pre + pl->m_main;
     for (int m = 0; m < pl->m_pre; m++) out[m] = none;
-    // (detail mode 5: the comb's ring alongside the output, "none" first; the envelope where the taps are mode 5's)
+    // (detail mode 5: the comb's ring alongside the output, the envelope where the taps are mode 5's, else "none"
+    // (-32768, 0); each value written once: the chunks write theirs (dmaw_cmb_q), the rest here or after the chunks)
     int16_t *cxo = NULL; double cmbA = 0, cmbB = 0; int64_t cxi0 = 0;
     if (pl->cx && pl->rb0) {
         cxi0 = pl->cxd ? pl->cxr : out - (const ardsp_smp_t *)pl->rb0;
         if (cxi0 >= 0 && cxi0 + (pl->cxd ? 0 : M) <= RING + RTAIL) {
             cxo = pl->cxd ? pl->cxd : pl->cx + 2 * cxi0;
-            for (int m = 0; m < M; m++) { cxo[2 * m] = -32768; cxo[2 * m + 1] = 0; }
-            if (!pl->cmb) cxo = NULL;
-            else { cmbA = fmod(pl->sc0 - pl->kap * (double)(cxi0 + pl->m_pre), 1.0); cmbB = fmod(cmbA + pl->kap * (double)RING, 1.0); }
+            if (!pl->cmb || !pl->chroma) { dmaw_cmb_none(cxo, 0, M); cxo = NULL; }
+            else { dmaw_cmb_none(cxo, 0, pl->m_pre); cmbA = fmod(pl->sc0 - pl->kap * (double)(cxi0 + pl->m_pre), 1.0); cmbB = fmod(cmbA + pl->kap * (double)RING, 1.0); }
         }
     }
-    if (pl->hold || n < 16) { for (int m = pl->m_pre; m < M; m++) out[m] = none; return M; }
+    if (pl->hold || n < 16) { for (int m = pl->m_pre; m < M; m++) out[m] = none; if (cxo) dmaw_cmb_none(cxo, pl->m_pre, M); return M; }
     if (!sc0->w) sc0->w = calloc(1, sizeof(struct dmaw_scratch));
     struct dmaw_scratch *sc = sc0->w; if (!sc) return 0;
     DPROF0();
@@ -1140,12 +1233,14 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
     // point, rounded half up; chroma: the windows' table in int16 once a chunk (smp_q16n))
     const int64_t A36 = llrint(1024.0 * (double)cw * 68719476736.0), KT = llrint(1024.0 * (double)kvt * 68719476736.0), KL = llrint(1024.0 * (double)kvv * 68719476736.0);
     int16_t CUq[LN / 4 + 8] __attribute__((aligned(16))), CVq[LN / 4 + 8] __attribute__((aligned(16)));
-    float CPr[LN + 24], CPi[LN + 24], CPw[LN + 24]; int ncp = 0;    // (mode 5: the products' box3 prefix sums, dmaw_cmb_put)
-    const float kc5 = 2.0f * U * gcomp;
-    float CTr[LN + 24], CTi[LN + 24];                                  // (mode 5: the subcarrier's conjugate t natives on, e^(-j 2 pi kf t))
-    if (cxo) { double cr = 1, ci = 0; const double rc = cos(2 * M_PI * kf), rs = -sin(2 * M_PI * kf);
-        for (int t = 0; t < LN + 24; t++) { CTr[t] = (float)cr; CTi[t] = (float)ci; const double nr = cr * rc - ci * rs; ci = cr * rs + ci * rc; cr = nr; } }
-    const float cAr = (float)cos(2 * M_PI * cmbA), cAi = (float)sin(2 * M_PI * cmbA), cBr = (float)cos(2 * M_PI * cmbB), cBi = (float)sin(2 * M_PI * cmbB);
+    // (mode 5: the chroma pass's products a native (CR16, CI16: native lo + t at [t]); the chunk's grid samples' comb sums
+    // (CDr, CDi, read weight CDw; output m at [m - mc0]); the units (R, I carry 32000 / 32768) and the ring's reference
+    // (cmbA, past the ring's end cmbB) as one factor a sample (dmaw_cmb_q))
+    int16_t CR16[LN + 16] __attribute__((aligned(16))), CI16[LN + 16] __attribute__((aligned(16)));
+    enum { NCD = DMAW_CH + 8 }; int32_t CDr[NCD + 4] __attribute__((aligned(16))), CDi[NCD + 4] __attribute__((aligned(16))), CDw[NCD + 4] __attribute__((aligned(16)));
+    int16_t CTt[NCD + 4] __attribute__((aligned(16))); uint8_t CTp[NCD + 4];   // (the chunk's grid samples' native (local) and phase; -1: no comb)
+    const float kq5 = 2.0f * U * gcomp / aq * ARDSP_KC;
+    const float cAr = (float)cos(2 * M_PI * cmbA) * kq5, cAi = (float)sin(2 * M_PI * cmbA) * kq5, cBr = (float)cos(2 * M_PI * cmbB) * kq5, cBi = (float)sin(2 * M_PI * cmbB) * kq5;
     const int64_t cxw = RING - (cxi0 + pl->m_pre);                    // (output m from here on lies past the ring's end: its reference cmbB)
 #ifdef V3_NEON
     const int kq32 = KL > 0 && KL <= INT32_MAX && KT > 0 && KT <= INT32_MAX;   // (the four-at-once path multiplies 32 x 32 bits)
@@ -1168,7 +1263,7 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             int16_t zr[8], zi[8];
             const double w0 = 2 * M_PI * fmod(ph0 + kf * (double)lo, 1.0), cb = cos(w0), sb = sin(w0);
             for (int l = 0; l < 8; l++) { zr[l] = (int16_t)lrint(32000.0 * (cb * cl[l] - sb * sl[l])); zi[l] = (int16_t)lrint(-32000.0 * (sb * cl[l] + cb * sl[l])); }
-            dmaw_chromapass(hr16 + 8, ok16 + 8, nl, zr, zi, rr, ri, BP);
+            dmaw_chromapass(hr16 + 8, ok16 + 8, nl, zr, zi, rr, ri, BP, cxo ? CR16 : NULL, cxo ? CI16 : NULL);
 #ifdef DMAW_PROF_SPLIT
             DPROF(11, "w4 p chromapass");
 #endif
@@ -1176,30 +1271,12 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             if (gdef_) dmaw_gate(BP, nl / 4 - 5, KG, Kc, CU, CV); else dmaw_gate_v(BP, nl / 4 - 5, KG, Kc, ga_, gb_, CU, CV);
             const int nq = (nl / 4 - 5 + 3) & ~3;                     // (what the gate wrote)
             smp_q16n(CU, ARDSP_KC, CUq, nq); smp_q16n(CV, ARDSP_KC, CVq, nq);
-            if (cxo) {
-                // (per native t = 0 .. nt - 1: y as the chroma pass's ([1 2 1] of hr where three are read), its products
-                // with the subcarrier's conjugate (turned a native, from the chunk's start in double), the 3-native box
-                // and its prefix sums CP[t + 1] (from t = 1), all in one pass; the read count's prefix CPw is whole numbers)
-                const int nt = nl + 6;
-                const double w0 = 2 * M_PI * fmod(ph0 + kf * (double)lo, 1.0);
-                const float br = (float)cos(w0), bi = (float)-sin(w0);
-                const int16_t *const h_ = hr16 + 8, *const k_ = ok16 + 8;
-                float ar = 0, ai = 0, aw = 0, sr = 0, si = 0, sw = 0, pr_ = 0, pi_ = 0, pw_ = 0;   // (running: the products at t - 1 and t, the prefix)
-                CPr[0] = CPi[0] = CPw[0] = 0; CPr[1] = CPi[1] = CPw[1] = 0;
-                for (int t = 0; t < nt; t++) {
-                    const float w = (float)((k_[t - 1] & k_[t] & k_[t + 1]) & 1);
-                    const float y = w * 0.25f * ((float)h_[t - 1] + 2.0f * (float)h_[t] + (float)h_[t + 1]);
-                    const float zr_ = br * CTr[t] - bi * CTi[t], zi_ = br * CTi[t] + bi * CTr[t];
-                    const float yr = y * zr_, yi = y * zi_;
-                    if (t >= 2) { sr += ar + pr_ + yr; si += ai + pi_ + yi; sw += aw + pw_ + w; CPr[t] = sr; CPi[t] = si; CPw[t] = sw; }   // (box3 centred on t - 1)
-                    ar = pr_; ai = pi_; aw = pw_; pr_ = yr; pi_ = yi; pw_ = w;
-                }
-                ncp = nt;
-            }
         }
 #ifdef DMAW_PROF_SPLIT
         DPROF(16, "w4 p gate+q16");
 #endif
+        const int mc0 = m;                                            // (mode 5: the chunk's first grid sample)
+        if (cxo) memset(CTt, 0xff, sizeof CTt);
         for (; m < Mo; m++, Xm += R32) {
             ardsp_smp_t *const o = &out[pl->m_pre + m];
 #ifdef V3_NEON
@@ -1232,9 +1309,10 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
                         const int b2_ = (t2 + (p2 >= DMAW_NP / 2) - 10) >> 2, b3_ = (t3 + (p3 >= DMAW_NP / 2) - 10) >> 2;
                         cu4 = vld1_lane_s16(CUq + b0_, cu4, 0); cu4 = vld1_lane_s16(CUq + b1_, cu4, 1); cu4 = vld1_lane_s16(CUq + b2_, cu4, 2); cu4 = vld1_lane_s16(CUq + b3_, cu4, 3);
                         cv4 = vld1_lane_s16(CVq + b0_, cv4, 0); cv4 = vld1_lane_s16(CVq + b1_, cv4, 1); cv4 = vld1_lane_s16(CVq + b2_, cv4, 2); cv4 = vld1_lane_s16(CVq + b3_, cv4, 3);
-                        if (cxo) {
-                            const int tq[4] = {t0, t1, t2, t3}, pq[4] = {p0, p1, p2, p3};
-                            for (int u = 0; u < 4; u++) { const int w_ = m + u >= cxw; dmaw_cmb_put(cxo + 2 * (pl->m_pre + m + u), CPr, CPi, CPw, ncp, (float)tq[u] + (float)pq[u] * (1.0f / DMAW_NP), kc5, w_ ? cBr : cAr, w_ ? cBi : cAi); }
+                        if (cxo && m - mc0 + 4 <= NCD) {   // (the comb: where and which phase, dmaw_cmb_sums after the chunk)
+                            int16_t *const ct_ = CTt + (m - mc0); uint8_t *const cp_ = CTp + (m - mc0);
+                            ct_[0] = (int16_t)t0; ct_[1] = (int16_t)t1; ct_[2] = (int16_t)t2; ct_[3] = (int16_t)t3;
+                            cp_[0] = (uint8_t)p0; cp_[1] = (uint8_t)p1; cp_[2] = (uint8_t)p2; cp_[3] = (uint8_t)p3;
                         }
                     }
                     uint16x4_t rn = vdup_n_u16(0);
@@ -1277,12 +1355,25 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             // (chroma: the window of six blocks (24 natives, 1.07 us) whose centre is nearest the point, within 1.5 natives;
             // each grid sample its own (no longer every other held, ARDSP_DMAW_CH2: the table per window costs less))
             if (chroma) { const int bw = (ti + (p >= DMAW_NP / 2) - 10) >> 2; o->cu = CUq[bw]; o->cv = CVq[bw]; } else o->cu = o->cv = 0;
-            if (cxo) { const int w_ = m >= cxw; dmaw_cmb_put(cxo + 2 * (pl->m_pre + m), CPr, CPi, CPw, ncp, (float)ti + (float)p * (1.0f / DMAW_NP), kc5, w_ ? cBr : cAr, w_ ? cBi : cAi); }
+            if (cxo && m - mc0 < NCD) { CTt[m - mc0] = (int16_t)ti; CTp[m - mc0] = (uint8_t)p; }
             if (pic) { o->vt = ARDSP_VT_PIC; o->ok = 0; o->pc = (uint16_t)pc; continue; }
             pc++;
             o->pc = (uint16_t)pc; o->ok = (uint16_t)(nearfill ? 3 : 1);
         }
+        if (cxo && m > mc0) {
+            const int nc_ = m - mc0 < NCD ? m - mc0 : NCD; const int64_t nb_ = cxw - mc0;
+            dmaw_cmb_sums(CR16, CI16, ok16 + 8, rll, CTt, CTp, nc_, CDr, CDi, CDw);
+            if (m - mc0 > NCD) dmaw_cmb_none(cxo, pl->m_pre + mc0 + NCD, pl->m_pre + m);
+#ifdef DMAW_PROF_SPLIT
+            DPROF(9, "w4 output");
+#endif
+            dmaw_cmb_q(cxo + 2 * (pl->m_pre + mc0), CDr, CDi, CDw, nc_, nb_ < 0 ? 0 : nb_ > nc_ ? nc_ : (int)nb_, cAr, cAi, cBr, cBi);
+#ifdef DMAW_PROF_SPLIT
+            DPROF(24, "w4 comb q");
+#endif
+        }
     }
+    if (cxo) dmaw_cmb_none(cxo, pl->m_pre + m, M);
     for (; m < Mo; m++) { ardsp_smp_t *o = &out[pl->m_pre + m]; *o = none; o->pc = (uint16_t)pc; }
     DPROF(9, "w4 output");
     return M;

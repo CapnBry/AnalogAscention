@@ -23,7 +23,7 @@ static int ardsp_bigcap(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_
 
 enum { ST_BOOT, ST_SETTLE, ST_ACQ, ST_TRACK };
 
-// DMA wide, detail mode 5 (dma_wide.inc dmaw_cmb_t, trk_luma_comb): the line comb's ring (two int16 a grid sample: the
+// DMA wide, detail mode 5 (dma_wide.inc dmaw_cmb_t, cmb_line): the line comb's ring (two int16 a grid sample: the
 // subcarrier band's envelope against the ring's reference, -32768 without; written by the workers as the samples) and
 // the tracker's last lines (per pixel: the envelope, the luma, the chroma, data), made on the first request for mode 5
 // and kept
@@ -2899,13 +2899,11 @@ static __attribute__((noinline)) void trk_seg(const ardsp_smp_t *restrict sp, co
 }
 #endif
 
-// DMA wide, detail mode 5: a line's luma with the line comb (plain C, the same in every build). Per pixel as the plain
-// loop (data flags, the stand-ins, knee, noise filter), with the subcarrier band's luma added: the envelope D of this line
-// (the comb ring, between the two grid samples linearly) less the comb line before's at the same pixel, halved (the
-// chroma cancels, dma_wide.inc dmaw_cmb_t), times cg, put back on the subcarrier (the ring's reference: ph, 2^32 a turn, a
-// table of 4096), faded out where the two lines' luma or chroma differ (th: from th[0] to th[1] IRE of luma, th[2] to
-// th[3] of chroma; ire: MHz an IRE). Keeps this line's D, luma and chroma per pixel for the next (Dn, Vn, Cn, okn); Dp
-// NULL: no comb line before (the luma as the taps alone give it). Returns the pixels without data.
+// DMA wide, detail mode 5: the line comb's part of a line's luma (cmb_line below; trk_luma / the plain pixel loop take it
+// off each pixel's level index): the envelope D of this line (the comb ring, between the two grid samples linearly) less
+// the comb line before's at the same pixel, halved (the chroma cancels, dma_wide.inc dmaw_cmb_t), times cg, put back on
+// the subcarrier (the ring's reference: ph, 2^32 a turn, a table of 4096), faded out where the two lines' luma or chroma
+// differ (th: from th[0] to th[1] IRE of luma, th[2] to th[3] of chroma; ire: MHz an IRE).
 static float cmb_cos[4096], cmb_sin[4096];
 // (detail mode 5: the comb's part comes off a pixel's level only after the level is computed as without it, in the
 // NEON loop and in the plain one alike: -ffast-math would otherwise fold it into the chain differently in each)
@@ -2916,125 +2914,228 @@ static float cmb_cos[4096], cmb_sin[4096];
 #else
 #define CMB_KEEP(x) ((void)0)
 #endif
-// Detail mode 5: n grid samples and their envelope out of the rings into arrays (MHz, exact: as ardsp_vv / ardsp_cu);
-// m 1 where the sample has data and an envelope, else 0. NEON: four at once (ld3 of the samples' 32-bit words, ld2 of
-// the envelope), the same values.
-static void cmb_soa(const ardsp_smp_t *restrict sp, const int16_t *restrict xs, const int n, float *restrict dr, float *restrict di,
-                    float *restrict vv, float *restrict cu, float *restrict cv, float *restrict m) {
-    int k = 0;
+// Detail mode 5: four grid samples out of the rings as integers (the rings' units: vv 1/1024 MHz, cu, cv and the
+// envelope dr, di 1/2048 MHz) and m, all ones where the sample has data and an envelope. NEON: ld3 of the samples'
+// 32-bit words, ld2 of the envelope; plain: one by one (the same integers).
+typedef float cmb_f4 __attribute__((vector_size(16)));
+typedef int32_t cmb_i4 __attribute__((vector_size(16)));
+typedef struct { cmb_i4 vv, cu, cv, dr, di, m; } cmb_s4;
+static inline void cmb_ld4(const ardsp_smp_t *restrict sp, const int16_t *restrict xs, cmb_s4 *restrict o) {
 #ifdef TRK_NEON
-    for (; k + 4 <= n; k += 4) {
-        const uint32x4x3_t p = vld3q_u32((const uint32_t *)(const void *)(sp + k));
-        const int16x4x2_t a = vld2_s16(xs + 2 * k);
-        vst1q_f32(vv + k, vcvtq_n_f32_s32(vshrq_n_s32(vreinterpretq_s32_u32(p.val[0]), 16), 10));
-        vst1q_f32(cu + k, vcvtq_n_f32_s32(vshrq_n_s32(vshlq_n_s32(vreinterpretq_s32_u32(p.val[1]), 16), 16), 11));
-        vst1q_f32(cv + k, vcvtq_n_f32_s32(vshrq_n_s32(vreinterpretq_s32_u32(p.val[1]), 16), 11));
-        vst1q_f32(dr + k, vcvtq_n_f32_s32(vmovl_s16(a.val[0]), 11)); vst1q_f32(di + k, vcvtq_n_f32_s32(vmovl_s16(a.val[1]), 11));
-        const uint32x4_t ok = vandq_u32(vtstq_u32(p.val[2], vdupq_n_u32(0xffff)), vreinterpretq_u32_s32(vmovl_s16(vreinterpret_s16_u16(vmvn_u16(vceq_s16(a.val[0], vdup_n_s16(-32768)))))));   // (sign-extended: all ones)
-        vst1q_f32(m + k, vreinterpretq_f32_u32(vandq_u32(ok, vreinterpretq_u32_f32(vdupq_n_f32(1.0f)))));
+    const uint32x4x3_t p = vld3q_u32((const uint32_t *)(const void *)sp);
+    const int16x4x2_t a = vld2_s16(xs);
+    o->vv = (cmb_i4)vshrq_n_s32(vreinterpretq_s32_u32(p.val[0]), 16);
+    o->cu = (cmb_i4)vshrq_n_s32(vshlq_n_s32(vreinterpretq_s32_u32(p.val[1]), 16), 16);
+    o->cv = (cmb_i4)vshrq_n_s32(vreinterpretq_s32_u32(p.val[1]), 16);
+    o->dr = (cmb_i4)vmovl_s16(a.val[0]); o->di = (cmb_i4)vmovl_s16(a.val[1]);
+    o->m = (cmb_i4)vandq_u32(vtstq_u32(p.val[2], vdupq_n_u32(0xffff)), vreinterpretq_u32_s32(vmovl_s16(vreinterpret_s16_u16(vmvn_u16(vceq_s16(a.val[0], vdup_n_s16(-32768)))))));
+#else
+    int32_t t_[6][4];
+    for (int l = 0; l < 4; l++) {
+        t_[0][l] = sp[l].vv; t_[1][l] = sp[l].cu; t_[2][l] = sp[l].cv; t_[3][l] = xs[2 * l]; t_[4][l] = xs[2 * l + 1];
+        t_[5][l] = sp[l].ok && xs[2 * l] != -32768 ? -1 : 0;
     }
+    memcpy(&o->vv, t_[0], 16); memcpy(&o->cu, t_[1], 16); memcpy(&o->cv, t_[2], 16); memcpy(&o->dr, t_[3], 16); memcpy(&o->di, t_[4], 16); memcpy(&o->m, t_[5], 16);
 #endif
-    for (; k < n; k++) {
-        const int16_t *const a = xs + 2 * k;
-        vv[k] = ardsp_vv(&sp[k]); cu[k] = ardsp_cu(&sp[k]); cv[k] = ardsp_cv(&sp[k]);
-        dr[k] = (float)a[0] * (1.0f / ARDSP_KC); di[k] = (float)a[1] * (1.0f / ARDSP_KC);
-        m[k] = sp[k].ok && a[0] != -32768 ? 1.0f : 0.0f;
+}
+static inline cmb_f4 cmb_cvt(cmb_i4 x) { return __builtin_convertvector(x, cmb_f4); }
+static inline cmb_f4 cmb_abs(cmb_f4 x) { const cmb_i4 k = {INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX}; return (cmb_f4)((cmb_i4)x & k); }
+static inline cmb_i4 cmb_iabs(cmb_i4 x) { const cmb_i4 s = x >> 31; return (x ^ s) - s; }
+static inline cmb_f4 cmb_min(cmb_f4 a, cmb_f4 b) { const cmb_i4 m = a < b; return (cmb_f4)(((cmb_i4)a & m) | ((cmb_i4)b & ~m)); }
+static inline cmb_f4 cmb_c01(cmb_f4 x) {                          // (clamped to 0 .. 1)
+    const cmb_f4 z = {0, 0, 0, 0}, o = {1, 1, 1, 1}; cmb_i4 m = x < z; x = (cmb_f4)((cmb_i4)x & ~m); m = x > o; return (cmb_f4)(((cmb_i4)o & m) | ((cmb_i4)x & ~m));
+}
+// the subcarrier at 16 pixels: the block's phasor (br_, bi_) turned by er, ei (e^(j k dph));
+// each product kept apart (no fused multiply-add: the same values wherever it is inlined)
+static inline void cmb_sub16(const float br_, const float bi_, const float *er, const float *ei, float *restrict PRb, float *restrict PIb) {
+    const cmb_f4 br = {br_, br_, br_, br_}, bi = {bi_, bi_, bi_, bi_};
+    for (int k = 0; k < 16; k += 4) {
+        cmb_f4 E, I; memcpy(&E, er + k, sizeof E); memcpy(&I, ei + k, sizeof I);
+        cmb_f4 a_ = br * E, b_ = bi * I; CMB_KEEP(a_); CMB_KEEP(b_); const cmb_f4 pr = a_ - b_;
+        cmb_f4 c_ = br * I, d_ = bi * E; CMB_KEEP(c_); CMB_KEEP(d_); const cmb_f4 pi = c_ + d_;
+        memcpy(PRb + k, &pr, sizeof pr); memcpy(PIb + k, &pi, sizeof pi);
     }
 }
+// Detail mode 5, pass 1's int16 parts. Eight grid samples out of the rings (the rings' units: vv 1/1024 MHz, cu, cv and
+// the envelope dr, di 1/2048 MHz) and m, all ones where the sample has data and an envelope. NEON: two ld3 of the
+// samples' 32-bit words, ld2 of the envelope; plain: one by one (the same integers).
+typedef int16_t cmb_s8 __attribute__((vector_size(16)));
+typedef struct { cmb_s8 vv, cu, cv, dr, di, m; } cmb_s8x;
+static inline void cmb_ld8(const ardsp_smp_t *restrict sp, const int16_t *restrict xs, cmb_s8x *restrict o) {
+#ifdef TRK_NEON
+    const uint32x4x3_t p = vld3q_u32((const uint32_t *)(const void *)sp), q = vld3q_u32((const uint32_t *)(const void *)(sp + 4));
+    const int16x8x2_t a = vld2q_s16(xs);
+    o->vv = (cmb_s8)vuzp2q_s16(vreinterpretq_s16_u32(p.val[0]), vreinterpretq_s16_u32(q.val[0]));
+    o->cu = (cmb_s8)vuzp1q_s16(vreinterpretq_s16_u32(p.val[1]), vreinterpretq_s16_u32(q.val[1]));
+    o->cv = (cmb_s8)vuzp2q_s16(vreinterpretq_s16_u32(p.val[1]), vreinterpretq_s16_u32(q.val[1]));
+    const uint16x8_t ok = vtstq_u16(vuzp1q_u16(vreinterpretq_u16_u32(p.val[2]), vreinterpretq_u16_u32(q.val[2])), vdupq_n_u16(0xffff));
+    o->dr = (cmb_s8)a.val[0]; o->di = (cmb_s8)a.val[1];
+    o->m = (cmb_s8)vbicq_u16(ok, vceqq_s16(a.val[0], vdupq_n_s16(-32768)));
+#else
+    int16_t t_[6][8];
+    for (int l = 0; l < 8; l++) {
+        t_[0][l] = sp[l].vv; t_[1][l] = sp[l].cu; t_[2][l] = sp[l].cv; t_[3][l] = xs[2 * l]; t_[4][l] = xs[2 * l + 1];
+        t_[5][l] = (int16_t)(sp[l].ok && xs[2 * l] != -32768 ? -1 : 0);
+    }
+    memcpy(&o->vv, t_[0], 16); memcpy(&o->cu, t_[1], 16); memcpy(&o->cv, t_[2], 16); memcpy(&o->dr, t_[3], 16); memcpy(&o->di, t_[4], 16); memcpy(&o->m, t_[5], 16);
+#endif
+}
+// ((a b + 2^14) >> 15, as sqrdmulh; b never -32768 here) ; |x| (-32768 stays); (a - b) >> 1 without overflow, as shsub
+static inline cmb_s8 cmb_qrdmulh(cmb_s8 a, cmb_s8 b) {
+#ifdef TRK_NEON
+    return (cmb_s8)vqrdmulhq_s16((int16x8_t)a, (int16x8_t)b);
+#else
+    cmb_s8 r; for (int l = 0; l < 8; l++) r[l] = (int16_t)(((((int32_t)a[l] * b[l]) >> 14) + 1) >> 1);
+    return r;
+#endif
+}
+static inline cmb_i4 cmb_lo32(cmb_s8 x) {                       // (lanes 0 - 3 / 4 - 7 widened)
+#ifdef TRK_NEON
+    return (cmb_i4)vmovl_s16(vget_low_s16((int16x8_t)x));
+#else
+    return __builtin_convertvector(__builtin_shufflevector(x, x, 0, 1, 2, 3), cmb_i4);
+#endif
+}
+static inline cmb_i4 cmb_hi32(cmb_s8 x) {
+#ifdef TRK_NEON
+    return (cmb_i4)vmovl_high_s16((int16x8_t)x);
+#else
+    return __builtin_convertvector(__builtin_shufflevector(x, x, 4, 5, 6, 7), cmb_i4);
+#endif
+}
+static inline cmb_s8 cmb_abs16(cmb_s8 x) { const cmb_s8 s = x >> 15; return (x ^ s) - s; }
+static inline cmb_s8 cmb_hsub16(cmb_s8 a, cmb_s8 b) { return (a >> 1) - (b >> 1) - (~a & b & 1); }
+static inline cmb_s8 cmb_min16(cmb_s8 a, cmb_s8 b) { const cmb_s8 m = a < b; return (a & m) | (b & ~m); }
+// a fade as a Q14 ramp: x (units) from 0 to r gives 0 .. 16384: qrdmulh(clamp(x, 0, r), M) << e, M Q15 (r M 2^e / 32768
+// = 16384); t: the threshold the caller measures x from
+typedef struct { cmb_s8 t, r, M; int e; } cmb_rp_t;
+static void cmb_ramp(float t, float r, cmb_rp_t *o) {
+    int ri_ = (int)lrintf(r); ri_ = ri_ < 1 ? 1 : ri_ > 32767 ? 32767 : ri_;
+    const int ti_ = (int)lrintf(t < -32768.0f ? -32768.0f : t > 32767.0f ? 32767.0f : t);
+    const double S = 16384.0 / ri_; int e = 0; while (S * 32768.0 / (double)(1 << e) > 32767.0) e++;
+    const int M = (int)lrint(S * 32768.0 / (double)(1 << e));
+    for (int l = 0; l < 8; l++) { o->t[l] = (int16_t)ti_; o->r[l] = (int16_t)ri_; o->M[l] = (int16_t)(M > 32767 ? 32767 : M); }
+    o->e = e;
+}
+static inline cmb_s8 cmb_rampv(cmb_s8 x, const cmb_rp_t *p) {
+    const cmb_s8 z = {0}; x = (x & ~(cmb_s8)(x < z)); x = cmb_min16(x, p->r);
+    return cmb_qrdmulh(x, p->M) << p->e;
+}
 // Detail mode 5's line comb for one line (emit_line_body), in two passes. 1, on the line's grid samples (ns from ring
-// index i0; the comb line's are dlt samples back, its values interpolated with one weight for the whole line):
+// index i0; the comb line's are dlt samples back, its values interpolated with one weight for the whole line), four at
+// a time straight from the rings (cmb_ld4), in the rings' units, generic vectors (the same code in every build):
 // Y = (D - D_before) / 2 (the line before turned by rr, ri), faded where the luma or the chroma differ from the line
 // before (th, IRE), cored (core: a floor in IRE or core[2] times the noise nlev, plus a part of the chroma's size),
-// times the comb path's gain cg; none where either has no envelope or no data. As arrays (cmb_soa), plain loops that
-// vectorise. The small values' share for the noise estimate: nsum (below nlev) of ncnt. 2, per pixel: Y between its two
-// samples (as the luma), turned by the subcarrier at the pixel (the ring's reference: ph, dph turns as 2^32), the real
-// part times k8: hk[], which the luma loop takes off the pixel's level index.
+// times the comb path's gain cg; none where either has no envelope or no data. The small values' share for the noise
+// estimate: nsum (below nlev) of ncnt. 2, per pixel: Y between its two samples (as the luma), turned by the subcarrier
+// at the pixel (the ring's reference: ph, dph turns as 2^32), the real part times k8: hk[], which the luma loop takes off
+// the pixel's level index. (Before: the samples first into twelve float arrays of 1448 a line, 70 KB of stack: on the
+// A55, whose L1 is 32 KB with no L2 behind it, 26 us a line.)
 static __attribute__((noinline)) void cmb_line(const ardsp_smp_t *restrict rb, const int16_t *restrict xs, const int64_t i0, const int ns, const double dlt,
                                                uint32_t pos, const uint32_t step, const uint32_t ph, const uint32_t dph, const float k8,
                                                const float cg, const float ire, const float *th, const float rr, const float ri, const float *core,
                                                const float nlev, float *restrict nsum, int *restrict ncnt, float *restrict hk) {
     enum { NX = ARDSP_COLS, NG = 2 * ARDSP_COLS + 8 };
-    const float ku = 1.0f / 65536.0f;
-    const float v1_ = th[0] * ire, v2_ = th[1] * ire, c1_ = th[2] * ire, c2_ = th[3] * ire;
-    const float ivd = v2_ > v1_ ? 1.0f / (v2_ - v1_) : 1e9f, icd = c2_ > c1_ ? 1.0f / (c2_ - c1_) : 1e9f;
-    const float ca0 = cg > 0 ? core[0] * ire / cg : 0, ca = ca0 > core[2] * nlev ? ca0 : core[2] * nlev, cr_ = core[1], ica = ca > 0 ? 1.0f / ca : 1e9f;
-    float YR[NG + 20] __attribute__((aligned(16))), YI[NG + 20] __attribute__((aligned(16)));
-    float DR[NG + 4] __attribute__((aligned(16))), DI[NG + 4] __attribute__((aligned(16))), VV[NG + 4] __attribute__((aligned(16)));
-    float CU[NG + 4] __attribute__((aligned(16))), CV[NG + 4] __attribute__((aligned(16))), MK[NG + 4] __attribute__((aligned(16)));
-    float QR[NG + 4] __attribute__((aligned(16))), QI[NG + 4] __attribute__((aligned(16))), QV[NG + 4] __attribute__((aligned(16)));
-    float QU[NG + 4] __attribute__((aligned(16))), QW[NG + 4] __attribute__((aligned(16))), QM[NG + 4] __attribute__((aligned(16)));
+    const float ku = 1.0f / 65536.0f, KV = ARDSP_KV, KC = ARDSP_KC;
+    const float ca0 = cg > 0 ? core[0] * ire / cg : 0, ca = (ca0 > core[2] * nlev ? ca0 : core[2] * nlev) * KC;   // (the coring's floor, chroma units)
+    float YC[2 * NG + 48] __attribute__((aligned(16)));                // (Y a sample, re and im side by side)
     const int n_ = ns < NG ? ns : NG;
-    // 1.
-    const int64_t dI = (int64_t)floor(dlt); const float f = (float)(1.0 - (dlt - (double)dI)), g = 1.0f - f;   // (sample i's comb point: i - dI - 1 + f)
-    cmb_soa(rb + i0, xs + 2 * i0, n_, DR, DI, VV, CU, CV, MK);
-    cmb_soa(rb + (i0 - dI - 1), xs + 2 * (i0 - dI - 1), n_ + 1, QR, QI, QV, QU, QW, QM);
-    const int fn = f >= 0.5f;
-    const float *const QUc = QU + fn, *const QWc = QW + fn;
-    float ns_ = 0, nc_ = 0;
-    for (int k = 0; k < n_; k++) {
-        const float ok = MK[k] * QM[k] * QM[k + 1];
-        const float pr0 = QR[k] * g + QR[k + 1] * f, pi0 = QI[k] * g + QI[k + 1] * f;
-        const float pr = pr0 * rr - pi0 * ri, pi = pr0 * ri + pi0 * rr;
-        const float cu = CU[k], cv = CV[k];
-        const float dv = fabsf(VV[k] - (QV[k] * g + QV[k + 1] * f)), dc = fabsf(cu - QUc[k]) + fabsf(cv - QWc[k]);
-        float kv = (v2_ - dv) * ivd, kc = (c2_ - dc) * icd;
-        kv = kv < 0 ? 0 : kv > 1 ? 1 : kv; kc = kc < 0 ? 0 : kc > 1 ? 1 : kc;
-        const float yr = 0.5f * (DR[k] - pr), yi = 0.5f * (DI[k] - pi);
-        const float ym = fabsf(yr) + fabsf(yi), T = ca + cr_ * (fabsf(cu) + fabsf(cv));
-        float kk = (ym - T) * ica; kk = kk < 0 ? 0 : kk > 1 ? 1 : kk;   // (fully in from T + ca: no division)
-        const float w = ok * cg * (kv < kc ? kv : kc) * kk;
-        ns_ += ym < nlev ? ok : 0.0f; nc_ += ok;
-        YR[k] = w * yr; YI[k] = w * yi;
+    // 1. (eight samples at a time in int16, the rings' units (vv 1/1024 MHz, chroma and envelope 1/2048 MHz): the line
+    // before between its two samples by a Q15 weight, Y = (D - D_before) / 2 exact (halving subtract), the fades as
+    // Q14 ramps (cmb_ramp), their product Q13; then Y times the weight in float, the units and cg in one factor. Only
+    // the rounding multiply (cmb_qrdmulh) and the loads are NEON intrinsics; the plain build does the same integers.)
+    const int64_t dI = (int64_t)floor(dlt); const float f = (float)(1.0 - (dlt - (double)dI));   // (sample i's comb point: i - dI - 1 + f)
+    const int fn = f >= 0.5f, rot = !(rr == 1.0f && ri == 0.0f);
+    const ardsp_smp_t *const sc = rb + i0, *const sq = rb + (i0 - dI - 1);
+    const int16_t *const xc = xs + 2 * i0, *const xq = xs + 2 * (i0 - dI - 1);
+    cmb_rp_t rv, rc, rk;
+    cmb_ramp(th[1] * ire * KV, (th[1] - th[0]) * ire * KV, &rv); cmb_ramp(th[3] * ire * KC, (th[3] - th[2]) * ire * KC, &rc);
+    cmb_ramp(0, ca, &rk);
+    const int f15 = (int)lrintf(f * 32768.0f);
+#define CMB_V8(x) {x, x, x, x, x, x, x, x}
+    const cmb_s8 vf = CMB_V8((int16_t)(f15 > 32767 ? 32767 : f15)), vrr = CMB_V8((int16_t)lrintf(rr * 32767.0f)), vri = CMB_V8((int16_t)lrintf(ri * 32767.0f));
+    const cmb_s8 vca = rk.r, vcr = CMB_V8((int16_t)lrintf(core[1] * 32768.0f > 32767.0f ? 32767.0f : core[1] * 32768.0f));
+    const float nlu = nlev * KC; const cmb_s8 vnl = CMB_V8((int16_t)(nlu > 32767.0f ? 32767 : (int)nlu + 1));   // (ym < nlev: ym <= floor(nlev))
+    const cmb_s8 l8 = {0, 1, 2, 3, 4, 5, 6, 7}, vn = CMB_V8((int16_t)n_), m13 = CMB_V8(8191);
+    const float kw = cg / KC / 8192.0f; const cmb_f4 vkw = {kw, kw, kw, kw};
+#undef CMB_V8
+    cmb_s8 nsv = {0}, ncv = {0};
+    cmb_s8x qa; cmb_ld8(sq, xq, &qa);
+    for (int k = 0; k < n_; k += 8) {
+        cmb_s8x c, qb; cmb_ld8(sc + k, xc + 2 * k, &c); cmb_ld8(sq + k + 8, xq + 2 * k + 16, &qb);
+#define CMB_X1(a_, b_) __builtin_shufflevector(a_, b_, 1, 2, 3, 4, 5, 6, 7, 8)
+        const cmb_s8 q1v = CMB_X1(qa.vv, qb.vv), q1r = CMB_X1(qa.dr, qb.dr), q1i = CMB_X1(qa.di, qb.di), q1m = CMB_X1(qa.m, qb.m);
+        const cmb_s8 qu = fn ? CMB_X1(qa.cu, qb.cu) : qa.cu, qw = fn ? CMB_X1(qa.cv, qb.cv) : qa.cv;   // (the chroma before: the nearer sample)
+#undef CMB_X1
+        const cmb_s8 okm = c.m & qa.m & q1m & (cmb_s8)((l8 + (int16_t)k) < vn);
+        cmb_s8 pr = qa.dr + cmb_qrdmulh(q1r - qa.dr, vf), pi = qa.di + cmb_qrdmulh(q1i - qa.di, vf);
+        if (rot) { const cmb_s8 t_ = cmb_qrdmulh(pr, vrr) - cmb_qrdmulh(pi, vri); pi = cmb_qrdmulh(pr, vri) + cmb_qrdmulh(pi, vrr); pr = t_; }
+        const cmb_s8 dv = cmb_abs16(c.vv - (qa.vv + cmb_qrdmulh(q1v - qa.vv, vf)));
+        const cmb_s8 dc = cmb_abs16(c.cu - qu) + cmb_abs16(c.cv - qw);
+        const cmb_s8 kv = cmb_rampv(rv.t - dv, &rv), kc = cmb_rampv(rc.t - dc, &rc);
+        const cmb_s8 yr = cmb_hsub16(c.dr, pr), yi = cmb_hsub16(c.di, pi);
+        const cmb_s8 ym = cmb_abs16(yr) + cmb_abs16(yi), T = vca + cmb_qrdmulh(cmb_abs16(c.cu) + cmb_abs16(c.cv), vcr);
+        const cmb_s8 kk = cmb_rampv(ym - T, &rk);                    // (fully in from T + ca)
+        const cmb_s8 w = cmb_min16(cmb_qrdmulh(cmb_min16(kv, kc), kk), m13) & okm;   // (Q13)
+        nsv -= (cmb_s8)(ym < vnl) & okm; ncv -= okm;
+        const cmb_f4 w0 = cmb_cvt(cmb_lo32(w)) * vkw, w1 = cmb_cvt(cmb_hi32(w)) * vkw;
+        const cmb_f4 r0 = cmb_cvt(cmb_lo32(yr)) * w0, r1 = cmb_cvt(cmb_hi32(yr)) * w1;
+        const cmb_f4 i0_ = cmb_cvt(cmb_lo32(yi)) * w0, i1_ = cmb_cvt(cmb_hi32(yi)) * w1;
+        const cmb_f4 z0 = __builtin_shufflevector(r0, i0_, 0, 4, 1, 5), z1 = __builtin_shufflevector(r0, i0_, 2, 6, 3, 7);
+        const cmb_f4 z2 = __builtin_shufflevector(r1, i1_, 0, 4, 1, 5), z3 = __builtin_shufflevector(r1, i1_, 2, 6, 3, 7);
+        memcpy(YC + 2 * k, &z0, 16); memcpy(YC + 2 * k + 4, &z1, 16); memcpy(YC + 2 * k + 8, &z2, 16); memcpy(YC + 2 * k + 12, &z3, 16);
+        qa = qb;
     }
-    for (int k = n_; k < NG + 20; k++) YR[k] = YI[k] = 0;
-    *nsum = ns_; *ncnt = (int)nc_;
-    // 2. (the subcarrier: blocks of 16 pixels from the table, within them turned by e^(j k dph); then per pixel Y
-    // between its samples and the real part, each product as computed (CMB_KEEP / V3_KEEP): NEON and plain alike)
+    for (int k = 2 * n_; k < 2 * n_ + 40; k++) YC[k] = 0;
+    { int a_ = 0, b_ = 0; for (int l = 0; l < 8; l++) { a_ += nsv[l]; b_ += ncv[l]; } *nsum = (float)a_; *ncnt = b_; }
+#ifdef CMB_PROF
+    DPROF(26, "trk cmb pass 1");
+#endif
+    // 2. (the subcarrier: blocks of 16 pixels, each block's phasor (BR, BI) by a recurrence from the line's start in
+    // double, within them turned by e^(j k dph) (cmb_sub16); then per pixel Y between its samples (one 16-byte load:
+    // Y and the next, re and im) and the real part, each product as computed (CMB_KEEP / V3_KEEP): NEON and plain alike.
+    // (Before: the phasor a block from the 32 KB table, a cache miss each, and the samples by 4-register table look-ups.)
     float er[16], ei[16]; er[0] = 1; ei[0] = 0;
     { const float c1 = cmb_cos[dph >> 20], s1 = cmb_sin[dph >> 20];
       for (int k = 1; k < 16; k++) { er[k] = er[k - 1] * c1 - ei[k - 1] * s1; ei[k] = er[k - 1] * s1 + ei[k - 1] * c1; } }
-    float PR[NX] __attribute__((aligned(16))), PI[NX] __attribute__((aligned(16)));
-    for (int x0 = 0; x0 < NX; x0 += 16) {
-        const uint32_t q = (ph + (uint32_t)x0 * dph) >> 20; const float br = cmb_cos[q], bi = cmb_sin[q];
-        for (int k = 0; k < 16; k++) { PR[x0 + k] = br * er[k] - bi * ei[k]; PI[x0 + k] = br * ei[k] + bi * er[k]; }
+    enum { NBk = (NX + 15) / 16 }; float BR[NBk], BI[NBk];
+    {   const double t0 = 2 * M_PI * (double)ph / 4294967296.0, t1 = 2 * M_PI * (double)(uint32_t)(16u * dph) / 4294967296.0;
+        double br = cos(t0), bi = sin(t0); const double cr = cos(t1), ci = sin(t1);
+        for (int q = 0; q < NBk; q++) { BR[q] = (float)br; BI[q] = (float)bi; const double t_ = br * cr - bi * ci; bi = br * ci + bi * cr; br = t_; }
     }
+    float PR[16] __attribute__((aligned(16))), PI[16] __attribute__((aligned(16)));
     int x = 0;
 #ifdef TRK_NEON
-    if (step < 61000 && (int)(((uint64_t)pos + (uint64_t)step * (NX - 16)) >> 16) + 16 <= NG) {   // (as trk_luma: a 16-sample window holds 16 pixels' samples)
-        const uint32x4_t vs = vdupq_n_u32(step), m16 = vdupq_n_u32(0xffff);
-        const uint32x4_t j0 = vmulq_u32((uint32x4_t){0, 1, 2, 3}, vs), j1 = vaddq_u32(j0, vshlq_n_u32(vs, 2)), j2 = vaddq_u32(j1, vshlq_n_u32(vs, 2)), j3 = vaddq_u32(j2, vshlq_n_u32(vs, 2));
-        static const uint8_t pat[4][16] = {{0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3}, {4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7},
-                                           {8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11}, {12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15}};
-        const uint8x16_t b4 = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3};
-        const uint8x16_t P0 = vld1q_u8(pat[0]), P1 = vld1q_u8(pat[1]), P2 = vld1q_u8(pat[2]), P3 = vld1q_u8(pat[3]);
+    if ((int)(((uint64_t)pos + (uint64_t)step * (NX - 1)) >> 16) + 2 <= NG) {
+        const uint32x4_t m16 = vdupq_n_u32(0xffff), jv = vmulq_u32((uint32x4_t){0, 1, 2, 3}, vdupq_n_u32(step));
         const float32x4_t vku = vdupq_n_f32(ku), vk8 = vdupq_n_f32(k8);
-        for (; x < NX; x += 16, pos += 16 * step) {
-            const int i0_ = (int)(pos >> 16);
-            const uint32x4_t fr0 = vdupq_n_u32(pos & 0xffff);
-            const uint32x4_t q0 = vaddq_u32(fr0, j0), q1 = vaddq_u32(fr0, j1), q2 = vaddq_u32(fr0, j2), q3 = vaddq_u32(fr0, j3);
-            const uint8x16_t li = vcombine_u8(vmovn_u16(vcombine_u16(vshrn_n_u32(q0, 16), vshrn_n_u32(q1, 16))), vmovn_u16(vcombine_u16(vshrn_n_u32(q2, 16), vshrn_n_u32(q3, 16))));
-            const uint8x16x4_t Rt = vld1q_u8_x4((const uint8_t *)(YR + i0_)), It = vld1q_u8_x4((const uint8_t *)(YI + i0_));
-            const uint8x16_t l4 = vshlq_n_u8(li, 2);
-#define CMB_H(k, P, q) {                                                                                                   \
-                const uint8x16_t ix = vaddq_u8(vqtbl1q_u8(l4, P), b4), ix4 = vaddq_u8(ix, vdupq_n_u8(4));                  \
-                const float32x4_t r0 = vreinterpretq_f32_u8(vqtbl4q_u8(Rt, ix)), r1 = vreinterpretq_f32_u8(vqtbl4q_u8(Rt, ix4)); \
-                const float32x4_t s0 = vreinterpretq_f32_u8(vqtbl4q_u8(It, ix)), s1 = vreinterpretq_f32_u8(vqtbl4q_u8(It, ix4)); \
-                float32x4_t fr = vmulq_f32(vcvtq_f32_u32(vandq_u32(q, m16)), vku); V3_KEEP(fr);                          \
-                float32x4_t dr = vsubq_f32(r1, r0), di = vsubq_f32(s1, s0); V3_KEEP(dr); V3_KEEP(di);                     \
-                const float32x4_t yr = vfmaq_f32(r0, dr, fr), yi = vfmaq_f32(s0, di, fr);                                  \
-                float32x4_t a_ = vmulq_f32(yr, vld1q_f32(PR + x + 4 * k)), b_ = vmulq_f32(yi, vld1q_f32(PI + x + 4 * k)); V3_KEEP(a_); V3_KEEP(b_); \
-                vst1q_f32(hk + x + 4 * k, vmulq_f32(vsubq_f32(a_, b_), vk8)); }
-            CMB_H(0, P0, q0) CMB_H(1, P1, q1) CMB_H(2, P2, q2) CMB_H(3, P3, q3)
-#undef CMB_H
+        for (; x < NX; x += 16) {
+            cmb_sub16(BR[x >> 4], BI[x >> 4], er, ei, PR, PI);
+            for (int k = 0; k < 16; k += 4, pos += 4 * step) {
+                const uint32_t p1 = pos + step, p2 = p1 + step, p3 = p2 + step;
+                const float32x4_t q0 = vld1q_f32(YC + 2 * (pos >> 16)), q1 = vld1q_f32(YC + 2 * (p1 >> 16));
+                const float32x4_t q2 = vld1q_f32(YC + 2 * (p2 >> 16)), q3 = vld1q_f32(YC + 2 * (p3 >> 16));
+                const float64x2_t t0 = vreinterpretq_f64_f32(vtrn1q_f32(q0, q1)), t1 = vreinterpretq_f64_f32(vtrn2q_f32(q0, q1));
+                const float64x2_t t2 = vreinterpretq_f64_f32(vtrn1q_f32(q2, q3)), t3 = vreinterpretq_f64_f32(vtrn2q_f32(q2, q3));
+                const float32x4_t r0 = vreinterpretq_f32_f64(vtrn1q_f64(t0, t2)), r1 = vreinterpretq_f32_f64(vtrn2q_f64(t0, t2));
+                const float32x4_t s0 = vreinterpretq_f32_f64(vtrn1q_f64(t1, t3)), s1 = vreinterpretq_f32_f64(vtrn2q_f64(t1, t3));
+                float32x4_t fr = vmulq_f32(vcvtq_f32_u32(vandq_u32(vaddq_u32(vdupq_n_u32(pos), jv), m16)), vku); V3_KEEP(fr);
+                float32x4_t dr = vsubq_f32(r1, r0), di = vsubq_f32(s1, s0); V3_KEEP(dr); V3_KEEP(di);
+                const float32x4_t yr = vfmaq_f32(r0, dr, fr), yi = vfmaq_f32(s0, di, fr);
+                float32x4_t a_ = vmulq_f32(yr, vld1q_f32(PR + k)), b_ = vmulq_f32(yi, vld1q_f32(PI + k)); V3_KEEP(a_); V3_KEEP(b_);
+                vst1q_f32(hk + x + k, vmulq_f32(vsubq_f32(a_, b_), vk8));
+            }
         }
     }
 #endif
-    for (; x < NX; x++, pos += step) {
+    for (int x0 = x; x < NX; x++, pos += step) {
+        if (x == x0 || (x & 15) == 0) cmb_sub16(BR[x >> 4], BI[x >> 4], er, ei, PR, PI);
         const uint32_t ip = pos >> 16; float fr = (float)(pos & 0xffff) * ku; CMB_KEEP(fr);
         const int ii = ip < (uint32_t)NG ? (int)ip : NG - 1;
-        float dr = YR[ii + 1] - YR[ii], di = YI[ii + 1] - YI[ii]; CMB_KEEP(dr); CMB_KEEP(di);
-        const float yr = YR[ii] + dr * fr, yi = YI[ii] + di * fr;
-        float a_ = yr * PR[x], b_ = yi * PI[x]; CMB_KEEP(a_); CMB_KEEP(b_);
+        const float *const y_ = YC + 2 * ii;
+        float dr = y_[2] - y_[0], di = y_[3] - y_[1]; CMB_KEEP(dr); CMB_KEEP(di);
+        const float yr = y_[0] + dr * fr, yi = y_[1] + di * fr;
+        float a_ = yr * PR[x & 15], b_ = yi * PI[x & 15]; CMB_KEEP(a_); CMB_KEEP(b_);
         hk[x] = (a_ - b_) * k8;
     }
 }
@@ -3314,6 +3415,9 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         const int r0 = R(base);
         struct ardsp_cmb *const cm = d->w4live ? __atomic_load_n(&d->cmb, __ATOMIC_ACQUIRE) : NULL;
         float hkc[ARDSP_COLS] __attribute__((aligned(16))); const float *hk_ = NULL;   // (detail mode 5: the comb's part of each pixel's level index)
+#ifdef CMB_PROF
+        DPROF0();
+#endif
         if (cm && dmaw_lmode() == 5 && r0 + span < RING && !d->coldbg && holekeep >= 0) {
             // (detail mode 5: the line comb, cmb_line; the comb line: one line back (PAL two), its first pixel's ring
             // index in cm's slots; not across the ring's end (the reference turns there) nor a line whose burst moved
@@ -3340,7 +3444,13 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             const double kap = cm->kap, ph0 = kap * ((double)r0 + pos / 65536.0), dph = kap * step / 65536.0;
             const uint32_t ph = (uint32_t)(int64_t)llrint((ph0 - floor(ph0)) * 4294967296.0), dq = (uint32_t)(int64_t)llrint((dph - floor(dph)) * 4294967296.0);
             if (hasp) {
+#ifdef CMB_PROF
+                DPROF(25, "trk comb setup");
+#endif
                 cmb_line(d->rb, cm->x, r0, span + 1, dlt, pos, step, ph, dq, k8, cm->cg, (float)(d->g / 40.0), cm->th, rr, ri, cm->core, cm->nlev, &nsum_, &ncnt_, hkc);
+#ifdef CMB_PROF
+                DPROF(27, "trk cmb pass 2");
+#endif
                 hk_ = hkc;
             }
             cm->qb += nsum_; cm->qt += ncnt_;
@@ -3353,9 +3463,16 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             }
             cm->id[sl] = ln; cm->r0[sl] = r0; cm->st[sl] = st; cm->n_lines++; cm->n_comb += (uint64_t)hasp;
         }
+#ifdef CMB_PROF
+        DPROF(29, "trk comb rest");
+#endif
 #ifdef TRK_NEON
         if (r0 + span < RING && !d->coldbg && holekeep >= 0 && step < 61000)   // (the usual case: no wrap inside the line)
-            bad = trk_luma(d->rb + r0, pos, step, k8, b8, kf, knee, tnr8_, tnr_on, holekeep, px, hm ? hko : NULL, hk_);
+            { bad = trk_luma(d->rb + r0, pos, step, k8, b8, kf, knee, tnr8_, tnr_on, holekeep, px, hm ? hko : NULL, hk_);
+#ifdef CMB_PROF
+        DPROF(28, "trk luma");
+#endif
+            }
         else
 #endif
         if (r0 + span < RING) {                                             // the usual case: no wrap inside the line
@@ -4558,7 +4675,7 @@ void ardsp_set_sharpness(ardsp_t *d, int level) {
 // Picture detail on DMA wide (dma_wide.inc dmaw_lshape): 0 the Sharpness setting's response as designed (the default),
 // 1 least-squares taps with an exact subcarrier null (less dot crawl, a little more detail), 2 as 1 with the tracker's
 // pixel-interpolation loss taken out (the Sharpness setting's response on the screen; mode 1 while the signal is weak);
-// zero CPU (taps only); 5 the line comb (dma_wide.inc dmaw_cmb_t, trk_luma_comb: the luma around the subcarrier from
+// zero CPU (taps only); 5 the line comb (dma_wide.inc dmaw_cmb_t, cmb_line: the luma around the subcarrier from
 // this line and the one before, mode 1 while the signal is weak; tracker CPU). The new taps are designed here, on the
 // caller's thread, as for the sharpness. The standard path and DMA narrow do not use it.
 void ardsp_set_dma_detail(ardsp_t *d, int mode) {
