@@ -121,6 +121,11 @@ typedef struct {
     int w4c; float w4tb, w4tf;                             // (wide, timeline: tt compact, the run's first time and native period: dmaw_plan_samples)
     double w4e;                                            // (wide on the timeline: the frame stamps' read time minus the native count's, cycles)
     float w4top1, w4z2;                                    // (wide on the timeline: the one-native steps' window top; two-native steps under w4z2 have two candidates, MHz)
+    // (wide, detail mode 5, the line comb: the ring's start rb0 and the comb's ring cx (two int16 a grid sample: the
+    // subcarrier band's envelope, or -32768 without), NULL when off; cmb: this frame's taps are mode 5's (else cx gets
+    // -32768); kap: the subcarrier's turns a grid sample)
+    const void *rb0; int16_t *cx; int cmb; double kap;
+    int16_t *cxd; int64_t cxr;                             // (or: the envelope into cxd, out[0]'s ring index cxr: a frame decoded off the ring, ardsp_frame_dma)
 } ardsp_dplan_t;
 typedef struct ardsp_dscratch ardsp_dscratch_t;
 ardsp_dscratch_t *ardsp_dma_scratch_new(void);

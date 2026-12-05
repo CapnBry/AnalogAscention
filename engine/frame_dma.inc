@@ -979,6 +979,7 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
 typedef struct dmaw_fir dmaw_fir_t;
 static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal, int lm);
 static int dmaw_lmode(void);
+static int dmaw_fir_cmb(const dmaw_fir_t *F, float *cg);
 // ---- narrow filter AUTO on the wide timeline: one time axis across a switch (ARDSP_DMAW=1; ARDSP_DMANSW=0: off, as before)
 // The radio takes a filter change at its step restart, the sweep hole: the frame that holds it is the old filter's
 // reads, the hole, the new filter's. The wide timeline places its samples on its own native count (W, dma_wide.inc),
@@ -1041,6 +1042,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     v3_rx_init();
     if (v3_l5c == 0) { const char *e = getenv("ARDSP_L5"); v3_set_l5(e ? atof(e) : 0.85); v3_l5g = (float)(e ? atof(e) : 0.85); }
     const int k = (int)h->k;
+    pl->cx = NULL; pl->cmb = 0; pl->rb0 = NULL; pl->kap = 0; pl->cxd = NULL; pl->cxr = 0;
     pl->n = 0; pl->m_pre = pl->m_main = 0; pl->fill = 0; pl->hold = 0; pl->unif = 0; pl->tu0 = 0; pl->ngap = 0; pl->w4 = 0; pl->w4c = 0; pl->w4e = 0;
     if (h->flags & 4) { tb->have = 0; tb->npre = 0; return 0; }     // (error frame: the stream is over)
     if (k < 32 || k > 4096) return 0;
@@ -1331,7 +1333,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         memcpy(pl->fir, tab[l5x], sizeof pl->fir);
         // (the detail mode, dma_wide.inc: not on the low-C/N taps; mode 2's interpolation-loss lift (+2 dB of luma noise)
         // only while the signal is not weak (v3_rx_weak: video SNR below ARDSP_RXCN, 15 dB): mode 1 there)
-        int lm_ = l5x ? 0 : dmaw_lmode(); if (lm_ == 2 && weak) lm_ = 1;
+        int lm_ = l5x ? 0 : dmaw_lmode(); if ((lm_ == 2 || lm_ == 5) && weak) lm_ = 1;
         if (pl->w4) pl->w4fir = dmaw_fir(a5, b5, c5, d->pal && !l5x && !dmaw_weak(d), lm_);   // (PAL weak: NTSC's band, as the CPU path's)
     }
     { float t = d->recgate * d->amp; pl->a2rec = t * t; }
@@ -1357,6 +1359,15 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     int m_main = (int)floor((tend - tr0) / step) + 1; if (m_main < 0) m_main = 0; if (m_main > 8192 - m_pre) m_main = 8192 - m_pre;
     pl->m_pre = m_pre; pl->m_main = m_main; pl->tr0 = (float)tr0; pl->fstep = (float)step;
     pl->sc0 = fmod(((double)t0 + tr0) * (pl->fsc / 400.0), 1.0);          // subcarrier phase (turns) at the first output sample
+    {   // (detail mode 5, the line comb: its ring once made (ardsp_set_dma_detail); the envelope where this frame's taps are
+        // mode 5's (not on a weak signal), else "none" (the tracker's comb then leaves those lines alone))
+        struct ardsp_cmb *const cm_ = __atomic_load_n(&d->cmb, __ATOMIC_ACQUIRE);
+        if (cm_ && pl->w4 && pl->chroma) {
+            pl->rb0 = d->rb; pl->cx = cm_->x; pl->kap = step * pl->fsc / 400.0;
+            float cg_ = 0; pl->cmb = dmaw_fir_cmb((const dmaw_fir_t *)pl->w4fir, &cg_);
+            if (pl->cmb) { cm_->cg = cg_; cm_->kap = pl->kap; }
+        }
+    }
     // sweep holes found above: their place in the field (ardsp_hole), with v3's rule for the broad pulses
     for (int q = 0; q < d->hole_qk; q++) {
         const int64_t ht = d->hole_qt[q];
@@ -1867,6 +1878,10 @@ int ardsp_frame_dma(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const 
         const int k = left > 4096 ? 4096 : left;
         ardsp_push_block(d, empty, k); left -= k;
     }
+    // (detail mode 5: the comb's envelope beside out, into the ring by the caller's ardsp_push_block, which puts out at d->n)
+    static int16_t cside[2 * 16384 + 64];
+    d->cmb_side = NULL;
+    if (pl.cx && cap <= 16384) { pl.cxd = cside; pl.cxr = R(d->n); d->cmb_side = cside; }
     return ardsp_dma_work(sc, &pl, buf, tt, out);
 }
 
@@ -1880,6 +1895,6 @@ void ardsp_dma_prewarm(ardsp_t *d) {
     if (v3_l5c == 0) { const char *e = getenv("ARDSP_L5"); v3_set_l5(e ? atof(e) : 0.85); v3_l5g = (float)(e ? atof(e) : 0.85); }
     if (!dmaw_on()) return;
     dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, dmaw_lmode(), 0);
-    if (dmaw_lmode() == 2) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0);   // (mode 2 takes mode 1's taps on a weak signal)
+    if (dmaw_lmode() == 2 || dmaw_lmode() == 5) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0);   // (modes 2, 5 take mode 1's taps on a weak signal)
     dmaw_fir_get(v3_l5low[0], v3_l5low[1], v3_l5low[2], 0, 0, 0);
 }

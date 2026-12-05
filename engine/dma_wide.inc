@@ -60,7 +60,7 @@ static int dmaw_fuse(void) { static int v = -1; if (v < 0) v = (!getenv("ARDSP_D
 // +-L native samples, each phase scaled to 1 at DC. The per-native-sample value is the mean frequency over its 44.6 ns,
 // so T is divided by that box's response.
 // The work uses the taps in Q14 (hq), each phase's sum exactly 16384 (the rounding's rest on its largest tap).
-struct dmaw_fir { float a5, b5, c5; int pal, lm; float h[DMAW_NP][2 * DMAW_L]; int16_t hq[DMAW_NP][2 * DMAW_L] __attribute__((aligned(16))); };
+struct dmaw_fir { float a5, b5, c5; int pal, lm; float cg; float h[DMAW_NP][2 * DMAW_L]; int16_t hq[DMAW_NP][2 * DMAW_L] __attribute__((aligned(16))); };
 // (The inner sum's cosine: tn = K / 32 with K = 32 (j - L + 1) - p an integer, so the angle is 2 pi q K / 131072 and
 // every cosine is an entry of one quarter-wave table, made once: no trigonometry a tap. The taps are bit-identical to
 // the cos() a term of before (tools/firdes_test.c: hq and h for sharpness 0.5 .. 1.2, NTSC and PAL), 8x faster on x86,
@@ -125,12 +125,48 @@ static int dmaw_ls_solve(double *A, double *b, int n) {     // A n x n row-major
     for (int c = n - 1; c >= 0; c--) { double t = b[c]; for (int k = c + 1; k < n; k++) t -= A[c * n + k] * b[k]; b[c] = t / A[c * n + c]; }
     return 0;
 }
+// ---- detail mode 5: the line comb (ardsp.c trk_luma_comb). Besides the luma, the work puts on the grid (in the comb's
+// ring, dmaw_work) the subcarrier band's complex envelope D: the chroma pass's products summed over two blocks
+// (8 natives, 357 ns), between the windows linearly; the tracker takes, per pixel, the half difference of D on this
+// line and on the comb line before it (NTSC one line, PAL two), where the chroma (the same colour gives the same D against
+// the absolute-time reference) cancels and the luma detail around the subcarrier (whose D turns by w H = pi a line,
+// 2 pi x 283.75 x 2 for PAL's two) remains, and puts it back on the subcarrier: luma at 2.4 - 5 MHz that the notch
+// takes out. The luma taps leave that band to it: their target is the screen's target less what the comb path gives
+// (dmaw_cmb_g), so on a still picture both together give the Sharpness setting's response up to the subcarrier and the comb
+// path's roll-off above it; where the lines differ the tracker falls back to the notch alone (the taps' exact null and
+// little around it: also less chroma left in the luma than modes 0 - 2).
+// the comb path's response at f (MHz; fs: the subcarrier) relative to the chroma pass's at fs (gcomp takes out the
+// native box and the [1 2 1] there; norm 1: the high pass's gain at fs alone): the native box, the high pass (native less
+// the 9-native trapezoid), the [1 2 1], the two-block window, the linear interpolations between the windows (5.6 MS/s)
+// and in the tracker (8.4 MS/s)
+static double dmaw_cmb_g(double f, double fs, int norm) {
+    const double w = 2 * M_PI * f / 22.4, B8 = (2 * (1 + 2 * cos(w) + 2 * cos(2 * w) + 2 * cos(3 * w)) + 2 * cos(4 * w)) / 16, hp = 1 - B8;
+    if (norm) return hp;
+    const double bx = M_PI * f / 22.4, box = f > 0 ? sin(bx) / bx : 1, c2 = cos(0.5 * w) * cos(0.5 * w);
+    const double bs = M_PI * fs / 22.4, boxs = sin(bs) / bs, c2s = cos(M_PI * fs / 22.4) * cos(M_PI * fs / 22.4);
+    const double dl = f - fs, ww = fabs(dl) < 1e-9 ? 1 : sin(8 * M_PI * dl / 22.4) / (8 * sin(M_PI * dl / 22.4));
+    const double x1 = M_PI * dl / 5.6, s1 = fabs(x1) < 1e-9 ? 1 : sin(x1) / x1, x2 = M_PI * dl / 8.4, s2 = fabs(x2) < 1e-9 ? 1 : sin(x2) / x2;
+    return box / boxs * hp * c2 / c2s * ww * s1 * s1 * s2 * s2;
+}
+// mode 5's tap target at f (the design's units: divided by the native box): the screen's target Q (the five-tap response
+// up to 2 MHz, then its 2 MHz gain g2 held to the subcarrier) less g2 times the comb path's (dmaw_cmb_g, 1 at the
+// subcarrier), divided by the tracker's interpolation loss sinc^2(f / 8.4) (at most x 2.5); 0 from the subcarrier up
+static double dmaw_cmb_t(double f, double sc, double fnull, double box, double a5, double b5, double c5) {
+    const double fx = f / sc, fs = fnull * sc;
+    if (fx >= fnull) return 0;
+    const double g2 = dmaw_l5t(a5, b5, c5, 2.0), Q = fx < 2.0 ? dmaw_l5t(a5, b5, c5, fx) : g2;
+    const double Gn = dmaw_cmb_g(f, fs, 0) / dmaw_cmb_g(fs, fs, 1);
+    const double gx = M_PI * f / 8.4, sg = f > 0 ? sin(gx) / gx : 1, k = 1 / (sg * sg);
+    return (Q - g2 * Gn) / box * (k < 2.5 ? k : 2.5);
+}
 static void dmaw_design(dmaw_fir_t *F) {
     dmaw_cos_init();
     const double fsr = 400.0 / V3_READ_CYC, sc = F->pal ? 4.43361875 / 3.579545 : 1.0, fnull = 3.579545;
     // (the v3 response is symmetric about fsr / 2 = 4.348; up to 4.0 as the old DMA design, then a taper to 4.9 MHz)
     const double fa = 4.0 * sc, fb = 4.9 * sc;
-    const int ls = F->lm == 1 || F->lm == 2 || F->lm == 4, tg = F->lm == 2 ? 1 : F->lm == 3 ? 3 : F->lm == 4 ? 2 : 0;
+    const int ls = F->lm == 1 || F->lm == 2 || F->lm == 4 || F->lm == 5, tg = F->lm == 2 ? 1 : F->lm == 3 ? 3 : F->lm == 4 ? 2 : 0;
+    F->cg = 0;
+    if (F->lm == 5) F->cg = (float)(2.0 * dmaw_l5t(F->a5, F->b5, F->c5, 2.0) / dmaw_cmb_g(fnull * sc, fnull * sc, 1));
     enum { NFq = 2048, N2 = 2 * DMAW_L, NS = 2 * DMAW_L + 3 }; double T[NFq + 1], Wq[NFq + 1];   // (on the stack: two threads may design at once)
     for (int q = 0; q <= NFq; q++) {
         const double f = 11.2 * q / NFq, fx = f / sc, x = 2 * M_PI * fx / fsr;
@@ -138,6 +174,7 @@ static void dmaw_design(dmaw_fir_t *F) {
         if (f > fa) t *= f >= fb ? 0 : 0.5 * (1 + cos(M_PI * (f - fa) / (fb - fa)));
         const double bx = M_PI * f / 22.4, box = f > 0 ? sin(bx) / bx : 1; t /= box;
         if (tg) t = dmaw_lshape(tg, t, f, sc, fnull, F->a5, F->b5, F->c5);
+        if (F->lm == 5) t = dmaw_cmb_t(f, sc, fnull, box, F->a5, F->b5, F->c5);
         T[q] = (q == 0 || q == NFq ? 0.5 : 1.0) * t;           // (the trapezoid's end weights in T)
         Wq[q] = (q == 0 || q == NFq ? 0.5 : 1.0) * box * box * (fx >= 3.2 && fx <= 4.4 ? 4.0 : 1.0);
     }
@@ -223,11 +260,12 @@ static const dmaw_fir_t *dmaw_fir_get(float a5, float b5, float c5, int pal, int
     return F;
 }
 static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal, int lm) { return dmaw_fir_get(a5, b5, c5, pal, lm, 1); }
+static int dmaw_fir_cmb(const dmaw_fir_t *F, float *cg) { if (!F || F->lm != 5) return 0; *cg = F->cg; return 1; }   // (mode 5's taps: the comb path's gain)
 // the detail mode in force (ardsp_set_dma_detail; its first value ARDSP_DMAW_LCOMP, default 0)
 static int dmaw_lmode_v = -1;
 static int dmaw_lmode(void) {
     int v = __atomic_load_n(&dmaw_lmode_v, __ATOMIC_ACQUIRE);
-    if (v < 0) { v = getenv("ARDSP_DMAW_LCOMP") ? atoi(getenv("ARDSP_DMAW_LCOMP")) : 0; v = v < 0 || v > 4 ? 0 : v; int e = -1; __atomic_compare_exchange_n(&dmaw_lmode_v, &e, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); v = __atomic_load_n(&dmaw_lmode_v, __ATOMIC_ACQUIRE); }
+    if (v < 0) { v = getenv("ARDSP_DMAW_LCOMP") ? atoi(getenv("ARDSP_DMAW_LCOMP")) : 0; v = v < 0 || v > 5 ? 0 : v; int e = -1; __atomic_compare_exchange_n(&dmaw_lmode_v, &e, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); v = __atomic_load_n(&dmaw_lmode_v, __ATOMIC_ACQUIRE); }
     return v;
 }
 
@@ -724,11 +762,39 @@ static inline void dmaw_slide(dmaw_fill_t *s, struct dmaw_scratch *sc, int lo, i
 }
 
 // ---- work
+// (detail mode 5) the comb's envelope at a grid sample, local native position P (hr's index): the products of the
+// chroma pass's y with the subcarrier, per native, through a 3-native box and an 8-native box (the pair's nulls at
+// 7.5 and 8.4 MHz hold the products' twice-subcarrier term, 7.16 MHz, under 2 %: it would otherwise alias onto the
+// grid differently on each line, and the comb would not cancel it), as prefix sums (Pr, Pi, Pw: natives below k),
+// normalised by the read natives' weight in the same window (at least 10 of its 24), between the integer centres
+// linearly; turned by (cr, ci) to the ring's reference (ardsp.c trk_luma_comb), in the chroma's units (kc); -32768 without
+static inline void dmaw_cmb_put(int16_t *restrict x2, const float *Pr, const float *Pi, const float *Pw, int np, float P, float kc, float cr, float ci) {
+    const float u = P - 0.5f; const int i = (int)floorf(u); const float a = u - (float)i;
+    if (i < 3 || i + 6 > np) { x2[0] = -32768; x2[1] = 0; return; }
+    const float w0 = Pw[i + 5] - Pw[i - 3], w1 = Pw[i + 6] - Pw[i - 2], w = w0 + a * (w1 - w0);
+    if (!(w >= 10.0f)) { x2[0] = -32768; x2[1] = 0; return; }   // (under 10 of the 24 natives read: none)
+    const float r0 = Pr[i + 5] - Pr[i - 3], r1 = Pr[i + 6] - Pr[i - 2], i0 = Pi[i + 5] - Pi[i - 3], i1 = Pi[i + 6] - Pi[i - 2];
+    const float k = kc / w, dr = (r0 + a * (r1 - r0)) * k, di = (i0 + a * (i1 - i0)) * k;
+    const float er = (dr * cr - di * ci) * ARDSP_KC, ei = (dr * ci + di * cr) * ARDSP_KC;
+    const long qr = lrintf(er), qi = lrintf(ei);
+    x2[0] = (int16_t)(qr < -32767 ? -32767 : qr > 32767 ? 32767 : qr); x2[1] = (int16_t)(qi < -32767 ? -32767 : qi > 32767 ? 32767 : qi);
+}
 static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const uint16_t *buf, const float *tt, ardsp_smp_t *restrict out) {
     dmaw_gate_init();
     static const ardsp_smp_t none = {0};
     const int n = pl->n, M = pl->m_pre + pl->m_main;
     for (int m = 0; m < pl->m_pre; m++) out[m] = none;
+    // (detail mode 5: the comb's ring alongside the output, "none" first; the envelope where the taps are mode 5's)
+    int16_t *cxo = NULL; double cmbA = 0, cmbB = 0; int64_t cxi0 = 0;
+    if (pl->cx && pl->rb0) {
+        cxi0 = pl->cxd ? pl->cxr : out - (const ardsp_smp_t *)pl->rb0;
+        if (cxi0 >= 0 && cxi0 + (pl->cxd ? 0 : M) <= RING + RTAIL) {
+            cxo = pl->cxd ? pl->cxd : pl->cx + 2 * cxi0;
+            for (int m = 0; m < M; m++) { cxo[2 * m] = -32768; cxo[2 * m + 1] = 0; }
+            if (!pl->cmb) cxo = NULL;
+            else { cmbA = fmod(pl->sc0 - pl->kap * (double)(cxi0 + pl->m_pre), 1.0); cmbB = fmod(cmbA + pl->kap * (double)RING, 1.0); }
+        }
+    }
     if (pl->hold || n < 16) { for (int m = pl->m_pre; m < M; m++) out[m] = none; return M; }
     if (!sc0->w) sc0->w = calloc(1, sizeof(struct dmaw_scratch));
     struct dmaw_scratch *sc = sc0->w; if (!sc) return 0;
@@ -1060,6 +1126,13 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
     // point, rounded half up; chroma: the windows' table in int16 once a chunk (smp_q16n))
     const int64_t A36 = llrint(1024.0 * (double)cw * 68719476736.0), KT = llrint(1024.0 * (double)kvt * 68719476736.0), KL = llrint(1024.0 * (double)kvv * 68719476736.0);
     int16_t CUq[LN / 4 + 8] __attribute__((aligned(16))), CVq[LN / 4 + 8] __attribute__((aligned(16)));
+    float CPr[LN + 24], CPi[LN + 24], CPw[LN + 24]; int ncp = 0;    // (mode 5: the products' prefix sums, dmaw_cmb_put)
+    const float kc5 = 2.0f * U * gcomp;
+    float CTr[LN + 24], CTi[LN + 24];                                  // (mode 5: the subcarrier's conjugate t natives on, e^(-j 2 pi kf t))
+    if (cxo) { double cr = 1, ci = 0; const double rc = cos(2 * M_PI * kf), rs = -sin(2 * M_PI * kf);
+        for (int t = 0; t < LN + 24; t++) { CTr[t] = (float)cr; CTi[t] = (float)ci; const double nr = cr * rc - ci * rs; ci = cr * rs + ci * rc; cr = nr; } }
+    const float cAr = (float)cos(2 * M_PI * cmbA), cAi = (float)sin(2 * M_PI * cmbA), cBr = (float)cos(2 * M_PI * cmbB), cBi = (float)sin(2 * M_PI * cmbB);
+    const int64_t cxw = RING - (cxi0 + pl->m_pre);                    // (output m from here on lies past the ring's end: its reference cmbB)
 #ifdef V3_NEON
     const int kq32 = KL > 0 && KL <= INT32_MAX && KT > 0 && KT <= INT32_MAX;   // (the four-at-once path multiplies 32 x 32 bits)
 #endif
@@ -1089,6 +1162,27 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             if (gdef_) dmaw_gate(BP, nl / 4 - 5, KG, Kc, CU, CV); else dmaw_gate_v(BP, nl / 4 - 5, KG, Kc, ga_, gb_, CU, CV);
             const int nq = (nl / 4 - 5 + 3) & ~3;                     // (what the gate wrote)
             smp_q16n(CU, ARDSP_KC, CUq, nq); smp_q16n(CV, ARDSP_KC, CVq, nq);
+            if (cxo) {
+                // (per native t = 0 .. nt - 1: y as the chroma pass's ([1 2 1] of hr where three are read), its products
+                // with the subcarrier's conjugate (turned a native, from the chunk's start in double), the 3-native box,
+                // then the prefix sums)
+                const int nt = nl + 6; float yr_[LN + 24], yi_[LN + 24], yw_[LN + 24];
+                const double w0 = 2 * M_PI * fmod(ph0 + kf * (double)lo, 1.0);
+                const float br = (float)cos(w0), bi = (float)-sin(w0);
+                const int16_t *const h_ = hr16 + 8, *const k_ = ok16 + 8;
+                for (int t = 0; t < nt; t++) {
+                    const float w = (float)((k_[t - 1] & k_[t] & k_[t + 1]) & 1);
+                    const float y = w * 0.25f * ((float)h_[t - 1] + 2.0f * (float)h_[t] + (float)h_[t + 1]);
+                    const float zr_ = br * CTr[t] - bi * CTi[t], zi_ = br * CTi[t] + bi * CTr[t];
+                    yr_[t] = y * zr_; yi_[t] = y * zi_; yw_[t] = w;
+                }
+                CPr[0] = CPi[0] = CPw[0] = 0; CPr[1] = CPi[1] = CPw[1] = 0;
+                for (int t = 1; t < nt - 1; t++) {
+                    CPr[t + 1] = CPr[t] + (yr_[t - 1] + yr_[t] + yr_[t + 1]); CPi[t + 1] = CPi[t] + (yi_[t - 1] + yi_[t] + yi_[t + 1]);
+                    CPw[t + 1] = CPw[t] + (yw_[t - 1] + yw_[t] + yw_[t + 1]);
+                }
+                ncp = nt;
+            }
         }
 #ifdef DMAW_PROF_SPLIT
         DPROF(16, "w4 p gate+q16");
@@ -1125,6 +1219,10 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
                         const int b2_ = (t2 + (p2 >= DMAW_NP / 2) - 10) >> 2, b3_ = (t3 + (p3 >= DMAW_NP / 2) - 10) >> 2;
                         cu4 = vld1_lane_s16(CUq + b0_, cu4, 0); cu4 = vld1_lane_s16(CUq + b1_, cu4, 1); cu4 = vld1_lane_s16(CUq + b2_, cu4, 2); cu4 = vld1_lane_s16(CUq + b3_, cu4, 3);
                         cv4 = vld1_lane_s16(CVq + b0_, cv4, 0); cv4 = vld1_lane_s16(CVq + b1_, cv4, 1); cv4 = vld1_lane_s16(CVq + b2_, cv4, 2); cv4 = vld1_lane_s16(CVq + b3_, cv4, 3);
+                        if (cxo) {
+                            const int tq[4] = {t0, t1, t2, t3}, pq[4] = {p0, p1, p2, p3};
+                            for (int u = 0; u < 4; u++) { const int w_ = m + u >= cxw; dmaw_cmb_put(cxo + 2 * (pl->m_pre + m + u), CPr, CPi, CPw, ncp, (float)tq[u] + (float)pq[u] * (1.0f / DMAW_NP), kc5, w_ ? cBr : cAr, w_ ? cBi : cAi); }
+                        }
                     }
                     uint16x4_t rn = vdup_n_u16(0);
                     rn = vld1_lane_u16(rll + (j0 - lo) + DMAW_L, rn, 0); rn = vld1_lane_u16(rll + (j1 - lo) + DMAW_L, rn, 1); rn = vld1_lane_u16(rll + (j2 - lo) + DMAW_L, rn, 2); rn = vld1_lane_u16(rll + (j3 - lo) + DMAW_L, rn, 3);
@@ -1166,6 +1264,7 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             // (chroma: the window of six blocks (24 natives, 1.07 us) whose centre is nearest the point, within 1.5 natives;
             // each grid sample its own (no longer every other held, ARDSP_DMAW_CH2: the table per window costs less))
             if (chroma) { const int bw = (ti + (p >= DMAW_NP / 2) - 10) >> 2; o->cu = CUq[bw]; o->cv = CVq[bw]; } else o->cu = o->cv = 0;
+            if (cxo) { const int w_ = m >= cxw; dmaw_cmb_put(cxo + 2 * (pl->m_pre + m), CPr, CPi, CPw, ncp, (float)ti + (float)p * (1.0f / DMAW_NP), kc5, w_ ? cBr : cAr, w_ ? cBi : cAi); }
             if (pic) { o->vt = ARDSP_VT_PIC; o->ok = 0; o->pc = (uint16_t)pc; continue; }
             pc++;
             o->pc = (uint16_t)pc; o->ok = (uint16_t)(nearfill ? 3 : 1);

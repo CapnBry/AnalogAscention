@@ -23,8 +23,26 @@ static int ardsp_bigcap(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_
 
 enum { ST_BOOT, ST_SETTLE, ST_ACQ, ST_TRACK };
 
+// DMA wide, detail mode 5 (dma_wide.inc dmaw_cmb_t, trk_luma_comb): the line comb's ring (two int16 a grid sample: the
+// subcarrier band's envelope against the ring's reference, -32768 without; written by the workers as the samples) and
+// the tracker's last lines (per pixel: the envelope, the luma, the chroma, data), made on the first request for mode 5
+// and kept
+#define CMB_SL 4
+struct ardsp_cmb {
+    int16_t x[2 * (RING + RTAIL)];
+    volatile float cg; volatile double kap;               // (from the plan: the comb path's gain, the subcarrier's turns a grid sample)
+    float D[CMB_SL][2 * ARDSP_COLS], V[CMB_SL][ARDSP_COLS], C[CMB_SL][2 * ARDSP_COLS]; uint8_t ok[CMB_SL][ARDSP_COLS];
+    uint64_t id[CMB_SL]; int r0[CMB_SL]; float Br[CMB_SL], Bi[CMB_SL];   // (Br, Bi: the line's burst in D)
+    float th[4];                                          // (ARDSP_DMAW_CMBT: luma and chroma line differences where the comb fades, IRE)
+    float core[3];                                        // (ARDSP_DMAW_CMBC: the comb luma's coring: a floor (IRE), a part of the chroma's size, times its noise)
+    float nlev; double qb, qt; uint64_t qf;              // (the comb luma's noise: its lower quartile of |re| + |im|, D units, kept field by field from the share below it)
+    uint64_t n_lines, n_comb;                             // (statistics: lines in mode 5, lines with a comb line before)
+};
 struct ardsp {
     double fs;                                   // grid rate (Hz)
+    struct ardsp_cmb *cmb;                       // (DMA wide, detail mode 5: the line comb; NULL until asked for)
+    const int16_t *cmb_side;                     // (... a frame decoded off the ring (ardsp_frame_dma): its envelope, for ardsp_push_block)
+    int cmb_bur;                                 // (... the comb line turned by the bursts (ARDSP_DMAW_CMBB=1; off by default: no gain on the test pattern, the turn is ~0.03 rad of noise))
     volatile int32_t Ct, Cv;                     // window centres, angle units (65536 = one wrap)
     volatile float unit_mhz;                     // MHz per angle unit (raw rate / 65536)
     float wrap_mhz;                              // one wrap in MHz (= raw sample rate)
@@ -430,9 +448,25 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
     return 1;
 }
 
+static int dmaw_on(void); static int dmaw_lmode(void);
+static void cmb_alloc(ardsp_t *d) {                                     // (detail mode 5: the comb's memory, once)
+    if (__atomic_load_n(&d->cmb, __ATOMIC_ACQUIRE)) return;
+    struct ardsp_cmb *c = calloc(1, sizeof *c); if (!c) return;
+    for (int i = 0; i < RING + RTAIL; i++) c->x[2 * i] = -32768;
+    const float th0[4] = {3, 9, 3, 9};
+    for (int i = 0; i < 4; i++) c->th[i] = th0[i];
+    c->core[0] = 1.0f; c->core[1] = 0.1f; c->core[2] = 4.0f;
+    if (getenv("ARDSP_DMAW_CMBC")) sscanf(getenv("ARDSP_DMAW_CMBC"), "%f,%f,%f", &c->core[0], &c->core[1], &c->core[2]);
+    if (getenv("ARDSP_DMAW_CMBT")) sscanf(getenv("ARDSP_DMAW_CMBT"), "%f,%f,%f,%f", &c->th[0], &c->th[1], &c->th[2], &c->th[3]);
+    for (int i = 0; i < CMB_SL; i++) c->id[i] = ~0ull;
+    struct ardsp_cmb *e = NULL;
+    if (!__atomic_compare_exchange_n(&d->cmb, &e, c, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(c);
+}
 ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user) {
     ardsp_t *d = calloc(1, sizeof *d);
     if (!d) return NULL;
+    if (dmaw_on() && dmaw_lmode() == 5) cmb_alloc(d);
+    d->cmb_bur = getenv("ARDSP_DMAW_CMBB") ? atoi(getenv("ARDSP_DMAW_CMBB")) : 0;
     for (int i = 0; i < 1024; i++) CL[i] = (float)cos(2 * M_PI * i / 1024.0);
     for (int i = 0; i < 1024; i++) gamma_lut[i] = (uint8_t)lrint(255.0 * i / 1023.0);
     d->fs = fs; d->fcb = fcb; d->lcb = lcb; d->user = user;
@@ -584,7 +618,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->ws_cr = d->ws_lowsync = -1;                                  // (ardsp_set_weak_decoder: none asked)
     return d;
 }
-void ardsp_free(ardsp_t *d) { free(d); }
+void ardsp_free(ardsp_t *d) { if (d) free(d->cmb); free(d); }
 
 // ---------------------------------------------------------------- stage 1: demod + time base (reader thread)
 static uint64_t unwrap_t(ardsp_tb_t *tb, uint32_t t) {
@@ -2863,6 +2897,87 @@ static __attribute__((noinline)) void trk_seg(const ardsp_smp_t *restrict sp, co
 }
 #endif
 
+// DMA wide, detail mode 5: a line's luma with the line comb (plain C, the same in every build). Per pixel as the plain
+// loop (data flags, the stand-ins, knee, noise filter), with the subcarrier band's luma added: the envelope D of this line
+// (the comb ring, between the two grid samples linearly) less the comb line before's at the same pixel, halved (the
+// chroma cancels, dma_wide.inc dmaw_cmb_t), times cg, put back on the subcarrier (the ring's reference: ph, 2^32 a turn, a
+// table of 4096), faded out where the two lines' luma or chroma differ (th: from th[0] to th[1] IRE of luma, th[2] to
+// th[3] of chroma; ire: MHz an IRE). Keeps this line's D, luma and chroma per pixel for the next (Dn, Vn, Cn, okn); Dp
+// NULL: no comb line before (the luma as the taps alone give it). Returns the pixels without data.
+static float cmb_cos[4096], cmb_sin[4096];
+static __attribute__((noinline)) int trk_luma_comb(const ardsp_smp_t *restrict sp, const int16_t *restrict xs, uint32_t pos, const uint32_t step,
+                                                   const float k8, const float b8, const uint8_t *restrict knee, const int16_t *restrict tnr,
+                                                   const int tnr_on, const int holekeep, const int hm, uint8_t *restrict px, uint8_t *restrict hko,
+                                                   float *restrict Dn, float *restrict Vn, float *restrict Cn, uint8_t *restrict okn,
+                                                   const float *restrict Dp, const float *restrict Vp, const float *restrict Cp, const uint8_t *restrict okp,
+                                                   uint32_t ph, const uint32_t dph, const float cg, const float ire, const float *th, const float rr, const float ri, const float *core,
+                                                   const float nlev, float *restrict nsum, int *restrict ncnt) {
+    enum { NX = ARDSP_COLS };
+    const float kx = 1.0f / ARDSP_KC, ku = 1.0f / 65536.0f;
+    const float v1_ = th[0] * ire, v2_ = th[1] * ire, c1_ = th[2] * ire, c2_ = th[3] * ire;
+    const float ivd = v2_ > v1_ ? 1.0f / (v2_ - v1_) : 1e9f, icd = c2_ > c1_ ? 1.0f / (c2_ - c1_) : 1e9f;
+    // (coring in D's units: the comb luma below ca + cr_ |chroma| is taken for noise or chroma left over; ca: the floor or
+    // core[2] times the noise, nlev: the comb luma's lower quartile over a field, kept by the share of values below it)
+    const float ca0 = cg > 0 ? core[0] * ire / cg : 0, ca = ca0 > core[2] * nlev ? ca0 : core[2] * nlev, cr_ = core[1], nl3 = nlev;
+    float HF[NX] __attribute__((aligned(16))), PR[NX] __attribute__((aligned(16))), PI[NX] __attribute__((aligned(16))), MK[NX] __attribute__((aligned(16)));
+    uint8_t OK[NX], FL[NX];
+    // 1. per pixel (gathers): data flags, luma, D (between its two grid samples), chroma (the nearer sample)
+    {
+        uint32_t ps = pos;
+        for (int x = 0; x < NX; x++, ps += step) {
+            const uint32_t ip = ps >> 16; const unsigned o0 = smp_okp(&sp[ip], hm), o1 = smp_okp(&sp[ip + 1], hm);
+            OK[x] = (o0 & o1) && !((o0 | o1) & 4); FL[x] = (uint8_t)((o0 | o1) & 2);
+            const float fr = (float)(ps & 0xffff) * ku;
+            const float v0 = ardsp_vv(&sp[ip]), v1 = ardsp_vv(&sp[ip + 1]);
+            Vn[x] = v0 + (v1 - v0) * fr;
+            const int16_t *const a = xs + 2 * ip;
+            const int dv_ = OK[x] && a[0] != -32768 && a[2] != -32768;
+            okn[x] = (uint8_t)dv_;
+            Dn[2 * x] = ((float)a[0] + (float)(a[2] - a[0]) * fr) * kx; Dn[2 * x + 1] = ((float)a[1] + (float)(a[3] - a[1]) * fr) * kx;
+            const ardsp_smp_t *const sn = &sp[ip + (fr >= 0.5f)];
+            Cn[2 * x] = ardsp_cu(sn); Cn[2 * x + 1] = ardsp_cv(sn);
+            MK[x] = Dp && dv_ && okp[x] ? 1.0f : 0.0f;
+        }
+    }
+    // 2. the subcarrier at each pixel (the ring's reference): blocks of 16 from the table, within them turned by e^(j k dph)
+    {
+        const float c1 = cmb_cos[dph >> 20], s1 = cmb_sin[dph >> 20];
+        float er[16], ei[16]; er[0] = 1; ei[0] = 0;
+        for (int k = 1; k < 16; k++) { er[k] = er[k - 1] * c1 - ei[k - 1] * s1; ei[k] = er[k - 1] * s1 + ei[k - 1] * c1; }
+        for (int x0 = 0; x0 < NX; x0 += 16) {
+            const uint32_t q = (ph + (uint32_t)x0 * dph) >> 20; const float br = cmb_cos[q], bi = cmb_sin[q];
+            for (int k = 0; k < 16; k++) { PR[x0 + k] = br * er[k] - bi * ei[k]; PI[x0 + k] = br * ei[k] + bi * er[k]; }
+        }
+    }
+    // 3. the comb (no branches: Dp NULL gives MK 0)
+    float ns_ = 0; int nc_ = 0;
+    if (Dp) for (int x = 0; x < NX; x++) {
+        const float dr = Dn[2 * x], di = Dn[2 * x + 1], cu = Cn[2 * x], cv = Cn[2 * x + 1];
+        const float dv = fabsf(Vn[x] - Vp[x]), dc = fabsf(cu - Cp[2 * x]) + fabsf(cv - Cp[2 * x + 1]);
+        float kv = (v2_ - dv) * ivd, kc = (c2_ - dc) * icd;
+        kv = kv < 0 ? 0 : kv > 1 ? 1 : kv; kc = kc < 0 ? 0 : kc > 1 ? 1 : kc;
+        const float k = kv < kc ? kv : kc;
+        const float pr = Dp[2 * x] * rr - Dp[2 * x + 1] * ri, pi = Dp[2 * x] * ri + Dp[2 * x + 1] * rr;   // (the line before turned by its burst's turn)
+        const float yr = 0.5f * (dr - pr), yi = 0.5f * (di - pi);
+        const float ym = fabsf(yr) + fabsf(yi), T = ca + cr_ * (fabsf(cu) + fabsf(cv));
+        ns_ += ym < nl3 ? MK[x] : 0.0f; nc_ += (int)MK[x];
+        float kk = T > 0 ? (ym - T) / T : 1; kk = kk < 0 ? 0 : kk > 1 ? 1 : kk;
+        HF[x] = MK[x] * cg * k * kk * (yr * PR[x] - yi * PI[x]);
+    } else for (int x = 0; x < NX; x++) HF[x] = 0;
+    // 4. the pixels, as the plain loop
+    int bad = 0;
+    for (int x = 0; x < NX; x++) {
+        if (!OK[x]) { bad++; continue; }
+        const float yf = b8 - (Vn[x] + HF[x]) * k8;
+        const int yi_ = (int)yf;
+        const int nv = knee[yi_ < 0 ? 0 : yi_ > 383 ? 383 : yi_];
+        if (FL[x] && holekeep && (nv - px[x] > holekeep || px[x] - nv > holekeep)) continue;
+        if (hko && FL[x]) hko[x] = 0xff;
+        if (tnr_on) px[x] = (uint8_t)(px[x] + tnr[nv - px[x] + 256]); else px[x] = (uint8_t)nv;
+    }
+    *nsum = ns_; *ncnt = nc_;
+    return bad;
+}
 static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced);
 // DMA wide on the timeline (w4live; ARDSP_HOLEMOT = T, default 6; 0: as the other paths). The radio's block change,
 // once a frame (96 - 112 cycles: 5 - 6 native samples not read), left ~11 pixels on a line without data and ~4 either
@@ -3137,6 +3252,44 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             fprintf(stderr, NL);
         }
         const int r0 = R(base);
+        struct ardsp_cmb *const cm = d->w4live ? __atomic_load_n(&d->cmb, __ATOMIC_ACQUIRE) : NULL;
+        if (cm && dmaw_lmode() == 5 && r0 + span < RING && !d->coldbg && holekeep >= 0) {
+            // (detail mode 5: the line comb, trk_luma_comb; the comb line before: one line back (PAL two), held in
+            // cm's slots, not across the ring's end (the reference turns there) nor a line whose burst moved it
+            // (burst_kq: its subcarrier phase jumped))
+            const uint64_t ln = d->s_lines, lp = ln - (d->pal ? 2 : 1); const int sl = (int)(ln % CMB_SL), sp_ = (int)(lp % CMB_SL);
+            const int kqj = d->bkq_line == d->s_lines && d->bkq != d->bkq_prev;
+            const int hasp = cm->id[sp_] == lp && cm->r0[sp_] < r0 && !kqj;
+            {   // this line's burst in D (the ring's reference: as the picture's D), over burst_lock's window
+                double sr = 0, si = 0; int bc = 0;
+                for (int64_t k = a + (int64_t)(d->bw0 * us), ke = a + (int64_t)(d->bw1 * us); k < ke; k++) {
+                    const int16_t *q = cm->x + 2 * R(k); if (q[0] != -32768) { sr += q[0]; si += q[1]; bc++; }
+                }
+                cm->Br[sl] = bc >= 6 ? (float)(sr / bc / ARDSP_KC) : 0; cm->Bi[sl] = bc >= 6 ? (float)(si / bc / ARDSP_KC) : 0;
+            }
+            float rr = 1, ri = 0;
+            if (hasp && d->cmb_bur) {   // (ARDSP_DMAW_CMBB: the line before turned by the bursts' turn between the two)
+                const float ar = cm->Br[sl] * cm->Br[sp_] + cm->Bi[sl] * cm->Bi[sp_], ai = cm->Bi[sl] * cm->Br[sp_] - cm->Br[sl] * cm->Bi[sp_];
+                const float m2 = ar * ar + ai * ai, bn = cm->Br[sl] * cm->Br[sl] + cm->Bi[sl] * cm->Bi[sl];
+                if (m2 > 0 && bn > 0.25f * d->bur_amp * d->bur_amp) { const float im = 1.0f / sqrtf(m2); rr = ar * im; ri = ai * im; }
+            }
+            if (!cmb_cos[1]) for (int i = 0; i < 4096; i++) { cmb_cos[i] = (float)cos(2 * M_PI * (i + 0.5) / 4096); cmb_sin[i] = (float)sin(2 * M_PI * (i + 0.5) / 4096); }
+            float nsum_ = 0; int ncnt_ = 0;
+            const double kap = cm->kap, ph0 = kap * ((double)r0 + pos / 65536.0), dph = kap * step / 65536.0;
+            const uint32_t ph = (uint32_t)(int64_t)llrint((ph0 - floor(ph0)) * 4294967296.0), dq = (uint32_t)(int64_t)llrint((dph - floor(dph)) * 4294967296.0);
+            bad = trk_luma_comb(d->rb + r0, cm->x + 2 * r0, pos, step, k8, b8, knee, tnr, tnr_on, holekeep, hm, px, hm ? hko : NULL,
+                                cm->D[sl], cm->V[sl], cm->C[sl], cm->ok[sl], hasp ? cm->D[sp_] : NULL, cm->V[sp_], cm->C[sp_], cm->ok[sp_],
+                                ph, dq, cm->cg, (float)(d->g / 40.0), cm->th, rr, ri, cm->core, cm->nlev, &nsum_, &ncnt_);
+            cm->qb += nsum_; cm->qt += ncnt_;
+            if (cm->qf != d->fields) {   // (once a field: up while more than a quarter are below, down while less; not under a 20th of the floor)
+                if (cm->qt > 2000) {
+                    const float fl_ = cm->cg > 0 ? 0.05f * cm->core[0] * (float)(d->g / 40.0) / cm->cg : 0;
+                    cm->nlev *= expf(2.0f * (0.25f - (float)(cm->qb / cm->qt))); if (cm->nlev < fl_) cm->nlev = fl_;
+                }
+                cm->qb = cm->qt = 0; cm->qf = d->fields;
+            }
+            cm->id[sl] = ln; cm->r0[sl] = r0; cm->n_lines++; cm->n_comb += (uint64_t)hasp;
+        } else
 #ifdef TRK_NEON
         if (r0 + span < RING && !d->coldbg && holekeep >= 0 && step < 61000)   // (the usual case: no wrap inside the line)
             bad = trk_luma(d->rb + r0, pos, step, k8, b8, kf, knee, tnr8_, tnr_on, holekeep, px, hm ? hko : NULL);
@@ -4333,18 +4486,27 @@ void ardsp_set_sharpness(ardsp_t *d, int level) {
     // (DMA wide: the new taps' FIR is designed here, on the caller's thread, before the plan sees them: the plan thread
     // designing it at its next frame stalled it ~15 ms, ~60 frames dropped. Again after the switch, in case the taps
     // came out other than v3_calc_l5's: then it is found, or designed here and not by the plan.)
-    if (dmaw_on()) { float o[3]; v3_calc_l5(G, o); dmaw_fir_get(o[0], o[1], o[2], 0, dmaw_lmode(), 0); if (dmaw_lmode() == 2) dmaw_fir_get(o[0], o[1], o[2], 0, 1, 0); }
+    if (dmaw_on()) { float o[3]; v3_calc_l5(G, o); dmaw_fir_get(o[0], o[1], o[2], 0, dmaw_lmode(), 0); if (dmaw_lmode() == 2 || dmaw_lmode() == 5) dmaw_fir_get(o[0], o[1], o[2], 0, 1, 0); }
     (void)d; v3_set_l5(G);
-    if (dmaw_on()) { dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, dmaw_lmode(), 0); if (dmaw_lmode() == 2) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0); }
+    if (dmaw_on()) { dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, dmaw_lmode(), 0); if (dmaw_lmode() == 2 || dmaw_lmode() == 5) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0); }
 }
 // Picture detail on DMA wide (dma_wide.inc dmaw_lshape): 0 the Sharpness setting's response as designed (the default),
 // 1 least-squares taps with an exact subcarrier null (less dot crawl, a little more detail), 2 as 1 with the tracker's
 // pixel-interpolation loss taken out (the Sharpness setting's response on the screen; mode 1 while the signal is weak);
-// zero CPU (taps only). The new taps are designed here, on the
+// zero CPU (taps only); 5 the line comb (dma_wide.inc dmaw_cmb_t, trk_luma_comb: the luma around the subcarrier from
+// this line and the one before, mode 1 while the signal is weak; tracker CPU). The new taps are designed here, on the
 // caller's thread, as for the sharpness. The standard path and DMA narrow do not use it.
 void ardsp_set_dma_detail(ardsp_t *d, int mode) {
-    (void)d; mode = mode < 0 || mode > 4 ? 0 : mode;
-    if (dmaw_on() && v3_l5c != 0) { dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, mode, 0); if (mode == 2) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0); }
+    mode = mode < 0 || mode > 5 ? 0 : mode;
+    if (mode == 5 && dmaw_on()) {
+        cmb_alloc(d);
+        struct ardsp_cmb *const c = __atomic_load_n(&d->cmb, __ATOMIC_ACQUIRE);
+        if (c && dmaw_lmode() != 5) {   // (back to mode 5: the comb ring's old values out (no work writes it while the mode is not 5))
+            for (int i = 0; i < RING + RTAIL; i++) c->x[2 * i] = -32768;
+            for (int i = 0; i < CMB_SL; i++) c->id[i] = ~0ull;
+        }
+    }
+    if (dmaw_on() && v3_l5c != 0) { dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, mode, 0); if (mode == 2 || mode == 5) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0); }
     (void)dmaw_lmode(); __atomic_store_n(&dmaw_lmode_v, mode, __ATOMIC_RELEASE);
 }
 // The colour gate's thresholds on DMA wide (dma_wide.inc dmaw_gate_set; lo / hi in hundredths, default 20 / 35)
@@ -4514,6 +4676,8 @@ int ardsp_hole(const ardsp_t *d, float *field_line, int *valid, int *pal, double
 void ardsp_ring_commit(ardsp_t *d, int64_t start, int n) {                  // what ran past the ring's end goes to its start
     int over = R(start) + n - RING;
     if (over > 0) memcpy(d->rb, d->rb + RING, sizeof(ardsp_smp_t) * (size_t)over);
+    struct ardsp_cmb *const cm = __atomic_load_n(&d->cmb, __ATOMIC_ACQUIRE);
+    if (over > 0 && cm) memcpy(cm->x, cm->x + 2 * RING, 4 * (size_t)over);
 }
 // same thread for everything (file replay): copy a block in, give it its running count, consume it
 void ardsp_push_block(ardsp_t *d, const ardsp_smp_t *s, int n) {
@@ -4527,10 +4691,12 @@ void ardsp_push_block(ardsp_t *d, const ardsp_smp_t *s, int n) {
             o[i] = s[i];                                                 // (ok keeps its flag bits: bit 1 = filled in across a pause)
             pc += o[i].ok != 0; o[i].pc = (uint16_t)pc;
         }
+        if (d->cmb_side && d->cmb) { memcpy(d->cmb->x + 2 * R(st), d->cmb_side, 4 * (size_t)cnt); d->cmb_side += 2 * cnt; }
         ardsp_ring_commit(d, st, cnt);
         ardsp_consume(d, st, cnt);
         s += cnt; n -= cnt;
     }
+    d->cmb_side = NULL;
 }
 // another channel (ardsp_retune): everything learned is void
 static void retune_now(ardsp_t *d) {

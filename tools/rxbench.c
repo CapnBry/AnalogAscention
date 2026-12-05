@@ -396,6 +396,9 @@ static double trk_at(double t, int back) {
 // path's read times): a composite signal by the standard (NTSC 525 / 59.94, setup 7.5 IRE; PAL 625 / 50), sync and
 // the vertical interval's pulses, burst, and on the active lines from the top: 75 % colour bars, a multiburst (packets
 // of 0.5, 1, 2, 3, 4.2, 5 MHz, +-20 IRE around 50), eight black / white bars with sharp edges (rise 100 ns), a flat grey.
+// RXB_PAT=ntsc2 (the line comb's tests): diagonal black / white bars (45 deg, steep), 3 MHz gratings turned 90 / 180 deg a
+// field line, colour blocks on grey of the same luma (red, blue; magenta stripes two field lines high), luma packets at
+// 2.5, 3.0, 3.58, 4.0, 4.5 MHz.
 // FM: sync tip at RXB_PAT_TIP MHz (0.65, the standard wide LO), 1.9 MHz per 40 IRE (RXB_PAT_DEV), lower frequency
 // for white (vt = LO - f, as the demodulator has it). The receiver's off times are left out.
 static int pat_mode;                                              // 0 off, 1 NTSC, 2 PAL
@@ -440,6 +443,27 @@ static double pat_at(double tc) {                                  // tc: radio 
         const double y = (double)(fl - a0) / (a1 - a0), aw = pat_box(ts, x0, x1, 0.2);
         const double setup = pal ? 0 : 7.5, wh = pal ? 93.33 : 100.0, k_ = wh - setup;
         double Y = 0, U = 0, V = 0, l = 0;
+        if (pat_mode == 3) {                                          // RXB_PAT=ntsc2: the comb's tests (rxbench.c, above)
+            const double fl_ = (double)(fl - a0);
+            if (y < 0.25) {                                           // diagonal black / white bars: 45 deg (left), steep (right)
+                const double sl = ts < 36.0 ? 0.164 : 0.05, ph = fmod(ts - sl * fl_ + 1000.0, 4.0);
+                l = 15 + 70 * (pat_box(ph, 1.0, 3.0, 0.1));
+            } else if (y < 0.5) {                                     // 3 MHz gratings, +-20 IRE: turned 90 deg a field line (left), 180 (right)
+                const double q = ts < 36.0 ? 0.25 : 0.5;
+                l = 50 + 20 * sin(2 * M_PI * (3.0 * ts - q * fl_)) * pat_box(ts, x0 + 1.0, x1 - 1.0, 0.3);
+            } else if (y < 0.75) {                                    // colour blocks on grey 50 IRE, the same luma (pure chroma, 20 IRE): red, blue; magenta stripes two field lines high
+                const double yb = (y - 0.5) / 0.25; l = 50;
+                const int inb = yb > 0.25 && yb < 0.75, st = ((fl - a0) >> 1) & 1;
+                if (inb && ts > 20 && ts < 30) { U = -0.25; V = 0.6; }
+                if (inb && ts > 35 && ts < 45) { U = 0.6; V = -0.15; }
+                if (st && ts > 50 && ts < 58 && yb > 0.1 && yb < 0.9) { U = 0.45; V = 0.45; }
+                ch += 20.0 / 0.65 * (U * sin(wt) + V * cos(wt)) * aw;
+            } else {                                                  // luma packets, vertically the same: 2.5, 3.0, 3.58, 4.0, 4.5 MHz
+                static const double mf[5] = {2.5, 3.0, 3.579545, 4.0, 4.5};
+                const double pw = (x1 - x0 - 2.0) / 5; l = 50;
+                for (int q = 0; q < 5; q++) { const double a = x0 + 1.0 + q * pw + 0.4, b = a + pw - 0.8; const double e = pat_box(ts, a, b, 0.3); if (e > 0) l += e * 20.0 * sin(2 * M_PI * mf[q] * (ts - a)); }
+            }
+        } else
         if (y < 0.33) {                                               // colour bars
             static const double bars[7][3] = {{.75, .75, .75}, {.75, .75, 0}, {0, .75, .75}, {0, .75, 0}, {.75, 0, .75}, {.75, 0, 0}, {0, 0, .75}};
             const double bwd = (x1 - x0) / 7; int k = (int)((ts - x0) / bwd); k = k < 0 ? 0 : k > 6 ? 6 : k;
@@ -521,7 +545,7 @@ static void syn_native(double cn, int narrow, double dev) {
     }
     // the receiver's off times: runs of off reads (|z| < 8), from the read before to the read after
     nholes = 0; int hcap = 0;
-    if (getenv("RXB_PAT")) { pat_mode = !strcmp(getenv("RXB_PAT"), "pal") ? 2 : 1; if (getenv("RXB_PAT_TIP")) pat_tip = atof(getenv("RXB_PAT_TIP")); if (getenv("RXB_PAT_DEV")) pat_dev = atof(getenv("RXB_PAT_DEV")); }
+    if (getenv("RXB_PAT")) { pat_mode = !strcmp(getenv("RXB_PAT"), "pal") ? 2 : !strcmp(getenv("RXB_PAT"), "ntsc2") ? 3 : 1; if (getenv("RXB_PAT_TIP")) pat_tip = atof(getenv("RXB_PAT_TIP")); if (getenv("RXB_PAT_DEV")) pat_dev = atof(getenv("RXB_PAT_DEV")); }
     for (size_t i = 0; i < nrd; i++) {
         const int I = iq_i(rd[i].x), Q = iq_q(rd[i].x);
         if (I * I + Q * Q >= 64) continue;
