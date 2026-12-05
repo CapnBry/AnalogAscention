@@ -15,6 +15,90 @@
 
 static const char *prefix; static int maxw, written, skip; static ardsp_t *gd;
 
+// ---- RX_AUTO=TWIN.bin:HOLES.txt: narrow AUTO in a closed loop on a DMA stream (tests). The input is the wide filter's
+// stream, TWIN the narrow filter's of the same signal (rxbench syn dma4, the same read schedule), HOLES where a change
+// the radio takes at each sweep hole lands ("frame read" lines, rxbench RXB_HOLES_OUT). aa_engine.c's rx_fast rule runs
+// every 10 ms of stream time on the demodulator's stats (its thresholds; the level is the envelope's C/N only: rx_cn
+// needs the radio's gain); a change is told to the demodulator after the next hole it reports (rx_move: up to 40 ms,
+// at once when none was seen for 0.1 s) and the radio's stream changes at the sweep hole after that one.
+static FILE *rxa_tw; static int rxa_on, rxa_nh, rxa_src, rxa_sp = -1, rxa_spf, rxa_spr, (*rxa_h)[2];
+static int rxa_nar, rxa_ask = -1, rxa_ask_hc, rxa_n[2], rxa_hi; static double rxa_ask_t, rxa_tpic = -99, rxa_bad0 = -1, rxa_up0 = -1,
+    rxa_dn0 = -1, rxa_tsw = -99, rxa_cnf = 99, rxa_hist[25], rxa_fail = -99, rxa_tdec, rxa_tnar, rxa_tlast;
+static void rxa_open(void) {
+    const char *e = getenv("RX_AUTO"); if (!e) return;
+    char tw[512]; snprintf(tw, sizeof tw, "%s", e); char *c = strrchr(tw, ':'); if (!c) return; *c = 0;
+    rxa_tw = fopen(tw, "rb"); FILE *hf = fopen(c + 1, "r"); if (!rxa_tw || !hf) { fprintf(stderr, "rxfile: RX_AUTO: cannot open %s\n", e); exit(2); }
+    int cap = 0, f_, r_;
+    while (fscanf(hf, "%d %d", &f_, &r_) == 2) { if (rxa_nh == cap) { cap = cap ? 2 * cap : 1024; rxa_h = realloc(rxa_h, (size_t)cap * sizeof *rxa_h); } rxa_h[rxa_nh][0] = f_; rxa_h[rxa_nh][1] = r_; rxa_nh++; }
+    fclose(hf); rxa_on = 1; printf("auto: twin %s, %d sweep holes\n", tw, rxa_nh);
+}
+// the twin's record in step with the input's; the frame the radio sends: the wide one, the narrow one, or the two
+// joined at the sweep hole where a change lands
+static void rxa_frame(uint8_t *fr, uint32_t len, int fno) {
+    static uint8_t ft[2 * 8192 + 64]; uint32_t ht[4];
+    if (fread(ht, 4, 4, rxa_tw) != 4 || ht[1] != len || fread(ft, 1, len, rxa_tw) != len) { fprintf(stderr, "rxfile: RX_AUTO: the twin is not in step at frame %d\n", fno); exit(2); }
+    ardsp_dmahdr_t dh; const uint16_t *ds;
+    if (!ardsp_dma_parse(fr, (int)len, &dh, &ds)) return;
+    const size_t o = (size_t)((const uint8_t *)ds - fr); const int k = (int)dh.k;
+    if (rxa_sp >= 0 && fno == rxa_spf) {
+        const int r = rxa_spr < k ? rxa_spr : k;
+        if (rxa_sp) memcpy(fr + o + 2 * (size_t)r, ft + o + 2 * (size_t)r, 2 * (size_t)(k - r));   // (wide reads, then the narrow ones)
+        else memcpy(fr + o, ft + o, 2 * (size_t)r);                                                // (narrow reads, then the wide ones)
+        printf("auto: the radio takes %s at frame %d read %d\n", rxa_sp ? "narrow" : "wide", fno, r);
+        rxa_src = rxa_sp; rxa_sp = -1;
+    } else if (rxa_src) memcpy(fr + o, ft + o, 2 * (size_t)k);
+}
+static void rxa_post(ardsp_t *d, int fno, double now) {   // (after the frame; now: stream seconds)
+    float hf; int hv, hp; double hpos; const int hc = ardsp_hole(d, &hf, &hv, &hp, &hpos);
+    static int hseen = -1; static double hseen_t;
+    if (hc != hseen) { hseen = hc; hseen_t = now; }
+    if (rxa_ask >= 0 && (hc != rxa_ask_hc || now - rxa_ask_t >= 0.04 || hc == 0 || now - hseen_t > 0.1)) {   // (rx_after_hole)
+        const int seen = hc != rxa_ask_hc;
+        ardsp_set_rxfilter_at(d, rxa_ask, rxa_ask ? 2.0 : -2.0, seen ? hc + 1 : 0);
+        int k = 0; while (k < rxa_nh && rxa_h[k][0] <= fno) k++;
+        if (k < rxa_nh) { rxa_sp = rxa_ask; rxa_spf = rxa_h[k][0]; rxa_spr = rxa_h[k][1]; }
+        printf("auto: t %.3f told %s (hole %d), the radio at frame %d\n", now, rxa_ask ? "narrow" : "wide", seen ? hc + 1 : 0, k < rxa_nh ? rxa_h[k][0] : -1);
+        rxa_ask = -1;
+    }
+    static double next; if (now < next) return; next = now + 0.01;
+    ardsp_stats_t st; ardsp_stats(d, &st);
+    const int pic = st.locked && st.lev_ok;
+    if (pic) rxa_tpic = now;
+    if (rxa_nar) rxa_tnar += now - rxa_tlast;
+    rxa_tlast = now;
+    if (rxa_ask >= 0 || rxa_sp >= 0 || ardsp_rxfilter_pending(d)) { rxa_bad0 = rxa_up0 = rxa_dn0 = -1; return; }
+    const double cn = st.cn_db > 0 ? st.cn_db - (rxa_nar ? 2.5 : 0.0) : 99;
+    rxa_cnf += 0.35 * (cn - rxa_cnf);
+    const double ago = rxa_hist[rxa_hi]; rxa_hist[rxa_hi] = rxa_cnf; rxa_hi = (rxa_hi + 1) % 25;
+    const double dn = 4.0, up = 9.0, margin = 2.0, dropdb = 6.0, loss = 0.04, q = 0.3, q_s = 0.02, floor_ = 0.0, strong_db = 15.0;
+    if (rxa_fail > -99) rxa_fail -= 0.2 * 0.01;
+    if (now - rxa_tsw < 0.1) { rxa_bad0 = rxa_up0 = rxa_dn0 = -1; return; }
+    int to = -1; const char *why = "";
+    if (!rxa_nar) {
+        const int tracking = st.stage == 3, recent = now - rxa_tpic < 5.0; int bad; double need = q_s;
+        if (st.fade) { bad = rxa_cnf > floor_; why = "coasts through a fade with a carrier there"; }
+        else if (!tracking) { bad = 1; why = "lost the lock"; }
+        else if (!pic) { bad = 1; why = "lost the picture"; need = loss; }
+        else { bad = st.edgeq < q; why = "sync edges failing"; }
+        if (!recent) need = 1.0;
+        if (!bad) rxa_bad0 = -1; else if (rxa_bad0 < 0) rxa_bad0 = now;
+        const int lost = bad && now - rxa_bad0 >= need && rxa_cnf < strong_db;
+        const int drop = pic && ago < 90 && ago - rxa_cnf >= dropdb && rxa_cnf < up;
+        if (rxa_cnf < dn) { if (rxa_dn0 < 0) rxa_dn0 = now; } else rxa_dn0 = -1;
+        const int deep = rxa_dn0 >= 0 && now - rxa_dn0 >= 0.02 && !(st.fade && rxa_cnf <= floor_);
+        if (lost || drop || deep) { rxa_fail = rxa_cnf > rxa_fail ? rxa_cnf : rxa_fail; to = 1; if (!lost) why = drop ? "level falling fast" : "in a deep fade"; }
+    } else {
+        const double need = up > rxa_fail + margin ? up : rxa_fail + margin;
+        if (rxa_cnf > need) { if (rxa_up0 < 0) rxa_up0 = now; } else rxa_up0 = -1;
+        if (rxa_up0 >= 0 && now - rxa_up0 >= 0.03) { to = 0; why = "level over the need"; }
+    }
+    if (to >= 0) {
+        printf("auto: t %.3f frame %d: %s -> %s (%s; level %.1f dB, edges %.2f, picture %d, fail %.1f)\n", now, fno, rxa_nar ? "narrow" : "wide", to ? "narrow" : "wide", why, rxa_cnf, st.edgeq, pic, rxa_fail);
+        rxa_nar = to; rxa_n[to]++; rxa_tsw = now; rxa_ask = to; rxa_ask_hc = hc; rxa_ask_t = now; rxa_tdec = now;
+        rxa_bad0 = rxa_up0 = rxa_dn0 = -1;
+    }
+}
+
 static void on_field(void *u, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t no) {
     (void)u; (void)parity; (void)pal; (void)line_us;
     if (getenv("RX_CSTAT")) {                          // RX_CSTAT: per field, the mean |chroma| (Cb, Cr against 128; rows 20 on)
@@ -91,6 +175,7 @@ int main(int argc, char **argv) {
         ardsp_set_picture(d, &p);
     }
 #endif
+    rxa_open();
     const int retune_at = getenv("RX_RETUNE") ? atoi(getenv("RX_RETUNE")) : -1, mark = getenv("RX_MARK") ? atoi(getenv("RX_MARK")) : -1;
     const int locklog = getenv("RX_LOCKLOG") != NULL;
     const int timing = getenv("RX_TIMING") != NULL; double t_push = 0;   // RX_TIMING: the tracking stage's time per stream second
@@ -152,6 +237,7 @@ int main(int argc, char **argv) {
         if (h[0] == 0x52444141u) {                     // DMA stream record (aadmarec): 'AADR', len, u64 receive time; an AAD1 frame
             static uint8_t fr[2 * 8192 + 64]; static ardsp_tbd_t tbd; static ardsp_smp_t dm[16384]; ardsp_dmahdr_t dh; const uint16_t *ds;
             if (h[1] > sizeof fr || fread(fr, 1, h[1], in) != h[1]) break;
+            if (rxa_on) rxa_frame(fr, h[1], fno);
             if (!ardsp_dma_parse(fr, (int)h[1], &dh, &ds)) continue;
             {   // RX_DMADROP=P: drop P % of the frames at random before the plan, as the engine's reader does when its queue
                 // is full (an overloaded decoder); RX_DMADROP_SEED
@@ -171,13 +257,15 @@ int main(int argc, char **argv) {
                 }
             }
             if (getenv("RX_QLOG")) { static int qn_; if (!(qn_++ % 4)) { ardsp_stats_t s_; ardsp_stats(d, &s_);
-                printf("q %.4f %.3f %d %d %d %d %.1f %.3f narrow %d locked %d fno %d\n", tcyc / 400e6, s_.syncq, s_.sync32, s_.solid && s_.lev_ok, s_.fade, s_.stage, s_.cn_db, s_.edgeq, s_.narrow, s_.locked, fno); } }
+                ardsp_colour_t c_; ardsp_colour_info(d, &c_);
+                printf("q %.4f %.3f %d %d %d %d %.1f %.3f narrow %d locked %d fno %d col %d %.3f lev %d\n", tcyc / 400e6, s_.syncq, s_.sync32, s_.solid && s_.lev_ok, s_.fade, s_.stage, s_.cn_db, s_.edgeq, s_.narrow, s_.locked, fno, c_.locked, c_.chroma_gain, s_.lev_ok); } }
             const int m3 = ardsp_frame_dma(d, &tbd, &dh, ds, dm, 16384);
             struct timespec ta, tb_; if (timing) clock_gettime(CLOCK_MONOTONIC, &ta);
             ardsp_push_block(d, dm, m3); total += dh.k;
             if (timing) { clock_gettime(CLOCK_MONOTONIC, &tb_); t_push += (tb_.tv_sec - ta.tv_sec) * 1e9 + (tb_.tv_nsec - ta.tv_nsec); }
             if (fno) { const uint32_t dc = (uint32_t)(dh.mcycle - lastend); tcyc += dc; if (pl_ == 1) tlock += dc; }
             lastend = dh.mcycle;
+            if (rxa_on) rxa_post(d, fno, tcyc / 400e6);
             if (locklog && tcyc >= (uint64_t)(secs + 1) * 400000000u) { secs++; secs_lock += pl_ == 1; }
             if (locklog) {
                 const double tl = tcyc / (63.556e-6 * 400e6);
@@ -215,6 +303,7 @@ int main(int argc, char **argv) {
     printf("burst amplitude %.3f MHz\n", st.burst_mhz);
     if (getenv("RX_FADES")) printf("fades %llu, coasting %d, held frames %llu\n", (unsigned long long)st.fades, st.fade, (unsigned long long)st.held_frames);   // (RX_FADES: the fade flywheel's and the fade hold's counts)
     if (getenv("RX_SWITCH")) printf("rxfilter: narrow %d, level moves %llu, pending %d\n", st.narrow, (unsigned long long)st.rf_moves, st.rf_pending);
+    if (rxa_on) printf("auto: %d to narrow, %d to wide, %.2f s narrow of %.2f s\n", rxa_n[1], rxa_n[0], rxa_tnar, tcyc / 400e6);
 #ifndef RX_NO_PIC
     if (getenv("RX_COLINFO")) {          // (a line of its own, only on request: the regression scripts compare the lines above)
         ardsp_colour_t ci; ardsp_colour_info(d, &ci);
