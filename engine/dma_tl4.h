@@ -53,6 +53,7 @@ typedef struct {
     uint64_t c7_bc, c7_fix, c7_fb, c7_anc, c7_lost;   // (format level 7) segment starts placed from their counter; of them with
                                        // the count before put right; with no candidate there (the gap search instead); line anchored; dropped
     double c7_res;                     // (level 7) the chosen first read after the last counter (cycles)
+    uint64_t dpb, dpb_st, dpb_re, dpb_tr;      // (level 5) B units placed by the Viterbi after their stamp (DTL4_DPB); its states relaxed; units run again with the phase put right
 } dtl4_stats_t;
 
 typedef struct {

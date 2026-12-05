@@ -108,6 +108,7 @@ int main(int argc, char **argv) {
                         (unsigned long long)s.l5_st, (unsigned long long)s.l5_fix, (unsigned long long)s.l5_odd, (unsigned long long)s.l5_anc, (unsigned long long)s.l5_lost, (unsigned long long)s.l5_bc, (unsigned long long)s.l5_retro, s.l5_res);
     if (s.c7_bc || s.c7_anc) printf("level-7 counters: segment starts placed %llu, count put right %llu, no candidate %llu, line anchored %llu, dropped %llu; last first read %.2f cycles after its counter\n",
                         (unsigned long long)s.c7_bc, (unsigned long long)s.c7_fix, (unsigned long long)s.c7_fb, (unsigned long long)s.c7_anc, (unsigned long long)s.c7_lost, s.c7_res);
+    if (s.dpb) printf("B units placed by the Viterbi after the stamp %llu, states relaxed %.1f a unit, start moved %llu, phase put right %llu\n", (unsigned long long)s.dpb, (double)s.dpb_st / (double)s.dpb, (unsigned long long)s.dpb_tr, (unsigned long long)s.dpb_re);
     printf("busy windows (frame stamps) %llu, long spacings searched in them %llu\n", (unsigned long long)s.bwins, (unsigned long long)s.bwin);
     { const double ns = (double)(s.coast + s.search[0] + s.search[1] + s.search[2] + s.search[3]); printf("long spacings: without a search %.1f %%, searched: several hypotheses %.1f %%, noise / start %.1f %%, usual spacing did not fit %.1f %%, 28 group possible %.1f %%\n",
       100.0 * (double)s.coast / ns, 100.0 * (double)s.search[0] / ns, 100.0 * (double)s.search[1] / ns, 100.0 * (double)s.search[2] / ns, 100.0 * (double)s.search[3] / ns); }

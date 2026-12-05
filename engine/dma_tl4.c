@@ -54,6 +54,8 @@ static const int32_t C7H[4][C7N] = {   // 1e-5 of the boundaries: g1 unit start,
     {0, 0, 0, 1451, 41862, 2969, 7939, 9822, 8822, 4589, 2528, 1614, 2501, 2630, 2450, 1059, 2258, 1349, 38, 36, 40, 42, 25, 31, 44, 29, 40, 53, 47, 43, 86, 69, 69, 51, 278, 132, 165, 145, 273, 339, 234, 43, 146, 89, 81, 53, 85, 163, 86, 36, 49, 40, 208, 274, 99, 1517, 103, 179, 114, 99, 105, 32, 27, 26, 61, 28, 16, 15, 11, 7, 16, 9, 4, 2, 9, 2, 4, 4, 5, 1},   // g1 inside: n 81606, outside 1
     {0, 0, 0, 0, 45642, 2541, 8871, 14035, 7117, 3328, 1431, 1146, 10710, 274, 303, 297, 360, 137, 156, 148, 152, 153, 255, 91, 140, 104, 725, 93, 270, 216, 187, 107, 222, 294, 74, 45, 65, 80, 25, 26, 17, 20, 20, 28, 22, 39, 15, 5, 2, 6, 5, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},   // g2 inside: n 81606, outside 0
 };
+#define DPB_MAXG 128                   // (B units, the Viterbi after the stamp) long spacings at most, positions kept per count
+#define DPB_W 64
 
 typedef struct { int64_t nat; int64_t j0; int32_t cost; int32_t cj; int32_t node; int32_t par; int16_t ph; int16_t ev; int8_t L, sh, nb; uint8_t bw, wid, bc; int8_t kf; } hyp_t;   // node -2: not made yet (parent par)
 typedef struct { int64_t nat; int64_t j0; int32_t parent; int16_t L; int16_t ev; int16_t sh; int16_t ph; int8_t bc; } node_t;   // ev: the spacing before j0 (cycles; 0 cold)
@@ -102,6 +104,7 @@ struct dtl4 {
     node_t *pool; int32_t pn;                      // next node: a counter mod 2^31 (index & (NPOOL-1)); ids are >= 0, -1 / -2 mean none
                                                    // (it ran on into the negative ids after 2^31 nodes, ~55 minutes at 16.4 MS/s: see new_node)
     uint8_t mb[T][32], cb[33][32];                 // bytes 0xff where mask bit i is set; the first cnt bytes
+    uint8_t ml[T][16];                             // (dpb) bytes 0xff where a long spacing (34) i + 1 reads after a read of phase s spans 2 natives
     uint8_t E[T][48], G[T][48];                    // reads k steps into a group from phase s: native samples after its first, the last step's 2-sample flag
     uint32_t mask[T];                              // bit i-1: step i of a group from phase s spans 2 native samples
     int16_t gp[160];                               // gap_prior by gap
@@ -131,6 +134,8 @@ struct dtl4 {
     dl5_line_t c7; int64_t c7_64; uint32_t c7_last; int c7_have, c7on, c7k, c7kr, c7off;   // (level 7) the counters' line (cycles = 4 x the
                                                    // unwrapped counter -> P), the unwrap; DTL4_C7=0: counters not used; a count's price; range; a run of counts put right
     int16_t c7s[4][C7X], c7c[4][C7N]; int8_t c7o[4][C7N];   // (level 7) prior costs by cycle (C7H smoothed), the least by tick, the ticks in order
+    int lv5, b48, mbu5, mbun, mbb, dpb_rr;       // (level 5 frame; B units: 48 spacings searched, beams after / without the stamp, at the block change)
+    int dpb, dpb_thr, dpb_w, dpb_ref, dpb_n, dpb_lmin; int16_t dpb_pr[16]; int32_t *dpb_v; uint8_t *dpb_bp;   // (level 5, B units) the Viterbi after the stamp (dpb_run)
     dtl4_stats_t st;
 };
 
@@ -165,6 +170,7 @@ dtl4_t *dtl4_new(void) {
         for (int k = 1; k <= 32; k++) { const int b = (m >> (k - 1)) & 1; e += 1 + b; t->E[s][k] = (uint8_t)e; t->G[s][k] = (uint8_t)b; }
     }
     for (int c = 0; c <= 32; c++) for (int i = 0; i < 32; i++) t->cb[c][i] = i < c ? 0xff : 0;
+    for (int s = 0; s < T; s++) for (int i = 0; i < 16; i++) t->ml[s][i] = (s + 43 * i) % T >= 12 ? 0xff : 0;
     for (int G = 0; G < 160; G++) t->gp[G] = (int16_t)gap_prior(G);
     for (int G = 0; G < G53MAX; G++) { t->gpa53[G] = (int16_t)gap_prior53(G, 0); t->gpb53[G] = (int16_t)gap_prior53(G, 1); }
     { static const double pd[5] = {0, 0.052, 0.025, 0.016, 0.009}; const double kx = getenv("TL4_LBPK") ? atof(getenv("TL4_LBPK")) : 1.0, ax = getenv("TL4_LBPA") ? atof(getenv("TL4_LBPA")) : 0.0;
@@ -210,11 +216,25 @@ dtl4_t *dtl4_new(void) {
     }
     for (int u = 0; u < 2; u++) { t->c7m1[u] = t->c7c[u ? 0 : 2][t->c7o[u ? 0 : 2][0]]; t->c7m2[u] = t->c7c[u ? 1 : 3][t->c7o[u ? 1 : 3][0]]; }   // (the least g1 / g2 costs: c7u 1 = a unit start)
     t->xhn = HB; t->l5_us = -1; e = getenv("DTL4_L5RETRO"); t->l5_retro = e ? atoi(e) : 1; e = getenv("DTL4_L8RETRO"); t->l8retro = e ? atoi(e) : 1; e = getenv("DTL4_L8TGT"); t->l8tgt = e ? atoi(e) : 1; e = getenv("DTL4_L8CAP"); t->l8cap = (e ? atoi(e) : 12) * QC; e = getenv("DTL4_L8SL"); t->l8sl = e ? atoi(e) * QC / 2 : 0; e = getenv("DTL4_L8FIT"); t->l8fit = e ? atoi(e) * QC : t->fit;
+    e = getenv("DTL4_DPB"); t->dpb = e ? atoi(e) : 1; e = getenv("DTL4_DPBT"); t->dpb_thr = (e ? atoi(e) : 8) * QC;
+    e = getenv("TL4_B48"); t->b48 = e ? atoi(e) : 0; e = getenv("DTL4_MBU5"); t->mbu5 = e ? atoi(e) : 2; e = getenv("DTL4_MBUN"); t->mbun = e ? atoi(e) : 24;
+    e = getenv("DTL4_MBB"); t->mbb = e ? atoi(e) : 4; e = getenv("DTL4_DPBRR"); t->dpb_rr = e ? atoi(e) : 0;
+    e = getenv("DTL4_DPBN"); t->dpb_n = e ? atoi(e) : 100;
+    e = getenv("DTL4_DPBR"); t->dpb_ref = (e ? atoi(e) : 2) * QC;
+    e = getenv("DTL4_DPBW"); t->dpb_w = e ? atoi(e) : 48; if (t->dpb_w < 16) t->dpb_w = 16; if (t->dpb_w > DPB_W) t->dpb_w = DPB_W;
+    {   // the group lengths' priors against 15 (as lbpr, and the rare 10 / 9: d53sched.py on dd3's B units 0.003 / 0.002)
+        static const double pd[7] = {0.896, 0.045, 0.022, 0.018, 0.014, 0.003, 0.002};
+        for (int L = 0; L < 16; L++) t->dpb_pr[L] = L < 9 ? 30000 : L == 15 ? 0 : (int16_t)lrint(-log(pd[15 - L] / pd[0]) * QC);
+        for (int d = 1; d <= 4; d++) t->dpb_pr[15 - d] = t->lbpr[d];
+        e = getenv("DTL4_DPBL"); t->dpb_lmin = e ? atoi(e) : 11; if (t->dpb_lmin < 9) t->dpb_lmin = 9; if (t->dpb_lmin > 15) t->dpb_lmin = 15;
+        e = getenv("DTL4_DPBP"); if (e) for (int L = 9; L < 15; L++) if (t->dpb_pr[L] < 30000) t->dpb_pr[L] = (int16_t)(t->dpb_pr[L] + atoi(e) * QC / 2);
+    }
+    t->dpb_v = malloc(sizeof(int32_t) * DPB_MAXG * DPB_W); t->dpb_bp = malloc(DPB_MAXG * DPB_W);
     t->b0 = -HB; t->angles = 1;
     e = getenv("DTL4_PN0"); t->pn = e ? (int32_t)(strtoll(e, NULL, 0) & INT32_MAX) : 0;   // (test: the node count's start; 2^31 - 39e6: its wrap after ~60 s live)
     dtl4_reset(t); return t;
 }
-void dtl4_free(dtl4_t *t) { if (t) { free(t->h); free(t->h2); free(t->pool); free(t->ev); free(t->evf); free(t); } }
+void dtl4_free(dtl4_t *t) { if (t) { free(t->h); free(t->h2); free(t->pool); free(t->ev); free(t->evf); free(t->dpb_v); free(t->dpb_bp); free(t); } }
 void dtl4_reset(dtl4_t *t) { t->nh = 0; t->prev_b = 0; t->have_first = 0; t->prev_guard = 0; t->st_have = 0; t->st_n = 0; t->bwb[0] = t->bwb[1] = 0; t->bwopen = 0; t->qq[0] = t->qq[1] = 0; dl5_reset(&t->l5); dl5_reset(&t->c7); t->c7_have = 0; t->c7off = 0; dtl4_ev_reset(t->ev); }
 void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s) { *s = t->st; s->sigma = t->sig / 65536.0; }
 void dtl4_timing(dtl4_t *t, int on) { t->timing = on; }
@@ -906,6 +926,192 @@ static void busy_gate(dtl4_t *t, const dtl4_evf_t *in) {
     } else t->qq[0] = t->qq[1] = 0;
     t->st_it = in->items; t->st_mc = in->mcycle; t->st_have = 1;
 }
+// ---- (level 5, B units) the Viterbi after the stamp (DTL4_DPB, on by default). From the stamped read J0 (every hypothesis' group
+// starts there, after the CPU's slot) to the unit's end, the reads' times follow from where the long spacings (34 cycles)
+// fall: read j after m of them is at P0 + 168 (j - J0) + 70 m (1/7 cycle). A group is 15 reads, or 9 - 14 (the radio
+// CPU's RAM traffic: ~10 % of groups, independent of each other; 9 / 10 so rare they are left out, DTL4_DPBL). State (p, m): a group starts at read p after m long
+// spacings, V = the least cost through read p. A group's cost is a difference of running sums of dc over the steps that
+// span 2 natives on lattice m. No beam: every place of every short group is weighed against its prior (the beam kept 8
+// paths, and two lattices a short group apart differ in only a few reads a group, so it lost the right one); the window
+// of positions per m is dpb_w, and states over the best + dpb_thr there (compared at the window's last read) dropped.
+// The best path's nodes are made at the unit's end; the end states (one per count, near the best, up to 3) go on to the
+// block change. Only the best hypothesis at the stamp is carried (the stamp fixes the time to +-2 cycles); its phase is
+// tried one 2-cycle step either side over the first dpb_n reads (a phase a step off makes the path drift a native),
+// and moved by up to 1 cycle if the path's per-phase costs say so. Up to the stamp the B unit keeps a beam of 2, the
+// block change one of 4; a unit without a stamp a beam of 24 (all only when not noisy).
+static inline int dcj(const dtl4_t *t, int64_t j) { return t->dcb[j - t->b0]; }
+typedef struct { int64_t lo[DPB_MAXG]; int wn[DPB_MAXG]; int32_t endv[DPB_MAXG]; int endk[DPB_MAXG]; int mlast; int32_t be; } dpb_res_t;
+// A group starting at read p (phase s) on its lattice, in 16 lanes: S[i] the cost of its 24-cycle steps into reads
+// p+1 .. p+1+i, A[i] that of arriving at read p+1+i through a long spacing (34) after the steps into p+1 .. p+i (a group
+// of i + 1 reads). Costs relative to 1 native a step, as mask_sum / ev_cost.
+static inline void dpb_grp(const dtl4_t *t, int64_t p, int s, int16_t *restrict S, int16_t *restrict A) {
+    const int8_t *d = t->dcb + (p + 1 - t->b0);
+#if defined(__aarch64__)
+    const int8x16_t x = vld1q_s8(d);
+    const int8x16_t in = vandq_s8(x, vreinterpretq_s8_u8(vld1q_u8(t->mb[s]))), lg = vandq_s8(x, vreinterpretq_s8_u8(vld1q_u8(t->ml[s])));
+    const int16x8_t z = vdupq_n_s16(0);
+    int16x8_t il = vmovl_s8(vget_low_s8(in)), ih = vmovl_s8(vget_high_s8(in));
+    il = vaddq_s16(il, vextq_s16(z, il, 7)); il = vaddq_s16(il, vextq_s16(z, il, 6)); il = vaddq_s16(il, vextq_s16(z, il, 4));
+    ih = vaddq_s16(ih, vextq_s16(z, ih, 7)); ih = vaddq_s16(ih, vextq_s16(z, ih, 6)); ih = vaddq_s16(ih, vextq_s16(z, ih, 4));
+    ih = vaddq_s16(ih, vdupq_laneq_s16(il, 7));
+    vst1q_s16(S, il); vst1q_s16(S + 8, ih);
+    vst1q_s16(A, vaddq_s16(vextq_s16(z, il, 7), vmovl_s8(vget_low_s8(lg))));
+    vst1q_s16(A + 8, vaddq_s16(vextq_s16(il, ih, 7), vmovl_s8(vget_high_s8(lg))));
+#elif defined(__SSE2__)
+    const __m128i x = _mm_loadu_si128((const __m128i *)d);
+    const __m128i in = _mm_and_si128(x, _mm_loadu_si128((const __m128i *)t->mb[s])), lg = _mm_and_si128(x, _mm_loadu_si128((const __m128i *)t->ml[s]));
+    __m128i il = _mm_srai_epi16(_mm_unpacklo_epi8(in, in), 8), ih = _mm_srai_epi16(_mm_unpackhi_epi8(in, in), 8);
+    il = _mm_add_epi16(il, _mm_slli_si128(il, 2)); il = _mm_add_epi16(il, _mm_slli_si128(il, 4)); il = _mm_add_epi16(il, _mm_slli_si128(il, 8));
+    ih = _mm_add_epi16(ih, _mm_slli_si128(ih, 2)); ih = _mm_add_epi16(ih, _mm_slli_si128(ih, 4)); ih = _mm_add_epi16(ih, _mm_slli_si128(ih, 8));
+    ih = _mm_add_epi16(ih, _mm_set1_epi16((int16_t)_mm_extract_epi16(il, 7)));
+    _mm_storeu_si128((__m128i *)S, il); _mm_storeu_si128((__m128i *)(S + 8), ih);
+    const __m128i gl = _mm_srai_epi16(_mm_unpacklo_epi8(lg, lg), 8), gh = _mm_srai_epi16(_mm_unpackhi_epi8(lg, lg), 8);
+    _mm_storeu_si128((__m128i *)A, _mm_add_epi16(_mm_slli_si128(il, 2), gl));
+    _mm_storeu_si128((__m128i *)(A + 8), _mm_add_epi16(_mm_or_si128(_mm_slli_si128(ih, 2), _mm_srli_si128(il, 14)), gh));
+#else
+    int16_t c = 0;
+    for (int i = 0; i < 16; i++) { A[i] = (int16_t)(c + (int8_t)(d[i] & (int8_t)t->ml[s][i])); c = (int16_t)(c + (int8_t)(d[i] & (int8_t)t->mb[s][i])); S[i] = c; }
+#endif
+}
+// one pass of the Viterbi from read J0 (phase P0, cost v0) to se: the rows V / BP (t->dpb_v / dpb_bp), the end states in r
+static void dpb_pass(dtl4_t *t, int64_t J0, int64_t se, int64_t P0, int32_t v0, dpb_res_t *r) {
+    const int W = t->dpb_w; int32_t *V = t->dpb_v; uint8_t *BP = t->dpb_bp; const int lmin = t->dpb_lmin;
+    static _Thread_local int32_t nq[4096 + 64]; static _Thread_local int16_t SA[DPB_W][32];
+    {   // the least any path can cost, running (sum of min(dc, 0)) over reads J0 .. se - 1
+        int32_t c = 0; const int8_t *d = t->dcb + (J0 - t->b0); const int n = (int)(se - J0);
+        nq[0] = 0; for (int i = 1; i < n; i++) { const int x = d[i]; c += x < 0 ? x : 0; nq[i] = c; }
+    }
+    r->lo[0] = J0; r->wn[0] = 1; V[0] = v0; BP[0] = 0; r->mlast = 0; r->be = INT32_MAX;
+    uint64_t nrel = 0;
+    for (int m = 0; ; m++) {
+        r->mlast = m; r->endv[m] = INT32_MAX; r->endk[m] = -1;
+        const int64_t l = r->lo[m]; const int w = r->wn[m]; int32_t *Vm = V + m * W;
+        const int ph = (int)((P0 + 168 * (l - J0) + 70 * (int64_t)m) % T);
+        const int X = (int64_t)(w - 1) < se - 1 - l ? w - 1 : (int)(se - 1 - l); const int64_t lx = l - J0;
+        // (the states compared at the window's last read X: the group on to X, at most 14 reads; past that the least any
+        // path could cost; over the best + thr dropped; a window over W wide loses its worse end)
+        int32_t mt[DPB_W]; int32_t vb = INT32_MAX; int ps = ph;
+        for (int k = 0; k < w; k++, ps = ps + 43 >= T ? ps + 43 - T : ps + 43) {
+            if (Vm[k] == INT32_MAX) { mt[k] = INT32_MAX; continue; }
+            dpb_grp(t, l + k, ps, SA[k], SA[k] + 16);
+            const int e = k + 14 < X ? k + 14 : X;
+            mt[k] = Vm[k] + (e > k ? SA[k][e - k - 1] : 0) + nq[lx + X] - nq[lx + e]; if (mt[k] < vb) vb = mt[k];
+        }
+        const int32_t cut = vb + t->dpb_thr;
+        int k0 = -1, k1 = -1;
+        for (int k = 0; k < w; k++) { if (mt[k] > cut) { Vm[k] = INT32_MAX; continue; } if (k0 < 0) k0 = k; k1 = k; }
+        while (k0 >= 0 && k1 - k0 + 15 - lmin >= W) {
+            if (mt[k0] > mt[k1]) { Vm[k0] = INT32_MAX; do k0++; while (Vm[k0] == INT32_MAX); }
+            else { Vm[k1] = INT32_MAX; do k1--; while (Vm[k1] == INT32_MAX); }
+        }
+        int64_t nlo = INT64_MAX, nhi = -1;
+        for (int k = k0; k >= 0 && k <= k1; k++) {
+            if (Vm[k] == INT32_MAX) continue;
+            const int64_t p = l + k;
+            if (p + 15 >= se) { const int32_t e = Vm[k] + (se - 1 > p ? SA[k][se - p - 2] : 0); if (e < r->endv[m]) { r->endv[m] = e; r->endk[m] = k; } }
+            if (p + lmin < se) { if (p + lmin < nlo) nlo = p + lmin; const int64_t x = p + 15 < se ? p + 15 : se - 1; if (x > nhi) nhi = x; }
+        }
+        if (r->endv[m] < r->be) r->be = r->endv[m];
+        if (nhi < nlo || m + 1 >= DPB_MAXG) break;
+        const int nw = (int)(nhi - nlo + 1); int32_t *Vn = V + (m + 1) * W; uint8_t *Bn = BP + (m + 1) * W;
+        r->lo[m + 1] = nlo; r->wn[m + 1] = nw;
+        for (int k = 0; k < nw; k++) Vn[k] = INT32_MAX;
+        for (int k = k0; k >= 0 && k <= k1; k++) {
+            if (Vm[k] == INT32_MAX) continue;
+            const int64_t p = l + k; const int32_t v = Vm[k]; const int16_t *A = SA[k] + 16;
+            const int Lx = se - p - 1 < 15 ? (int)(se - p - 1) : 15;
+            for (int L = lmin; L <= Lx; L++) {
+                const int32_t c = v + A[L - 1] + t->dpb_pr[L];
+                const int d = (int)(p + L - nlo); nrel++;
+                if (c < Vn[d]) { Vn[d] = c; Bn[d] = (uint8_t)L; }
+            }
+        }
+    }
+    t->st.dpb_st += nrel;
+}
+// the long spacings' reads of the path ending in end state (me, its k): ps[0] = J0 .. ps[me]
+static void dpb_back(const dtl4_t *t, const dpb_res_t *r, int64_t J0, int me, int64_t *ps) {
+    const int W = t->dpb_w; int mm = me, kk = r->endk[me];
+    while (mm > 0) { ps[mm] = r->lo[mm] + kk; const int64_t pp = ps[mm] - t->dpb_bp[mm * W + kk]; mm--; kk = (int)(pp - r->lo[mm]); }
+    ps[0] = J0;
+}
+// the phase offset (1/7 cycle, -7 .. 7) that fits the path best: its reads' costs by phase, then each offset's sum
+static int dpb_delta(const dtl4_t *t, int64_t J0, int64_t se, int64_t P0, const int64_t *ps, int me, int32_t *gain) {
+    int32_t hi[T], hl[T]; memset(hi, 0, sizeof hi); memset(hl, 0, sizeof hl);
+    int g = 0; int ph = (int)(P0 % T);
+    for (int64_t j = J0 + 1; j < se; j++) {
+        const int lng = g < me && ps[g + 1] == j;
+        if (lng) { hl[ph] += dcj(t, j); g++; ph += 113; } else { hi[ph] += dcj(t, j); ph += 43; }   // (238 - 125 = 113)
+        if (ph >= T) ph -= T;
+    }
+    // c(d) = sum of hi over phases p with (p + d) mod T >= 82, of hl over (p + d) mod T >= 12
+    int32_t ci[2 * T + 1], cl[2 * T + 1]; ci[0] = cl[0] = 0;
+    for (int i = 0; i < 2 * T; i++) { ci[i + 1] = ci[i] + hi[i % T]; cl[i + 1] = cl[i] + hl[i % T]; }
+    int bd = 0; int32_t c0 = 0, bc = INT32_MAX;
+    for (int d = -7; d <= 7; d++) {
+        // phases p in [82 - d, 124 - d] mod T: (as a range in 0 .. 2T) and [12 - d, 124 - d]
+        const int a1 = (82 - d + T) % T, a2 = (12 - d + T) % T;
+        const int32_t c = ci[a1 + 43] - ci[a1] + cl[a2 + 113] - cl[a2];
+        if (!d) c0 = c;
+        if (c < bc || (c == bc && !d)) { bc = c; bd = d; }
+    }
+    *gain = c0 - bc; return bd;
+}
+static int dpb_run(dtl4_t *t, int64_t J0, int64_t se) {
+    hyp_t *h = t->h; int bi = 0;
+    for (int i = 1; i < t->nh; i++) if (h[i].cj < h[bi].cj) bi = i;
+    const hyp_t b = h[bi];
+    int64_t P0 = b.nat * T + b.ph; int32_t c0 = b.cost;
+    static _Thread_local dpb_res_t r; int64_t ps_[DPB_MAXG];
+    // (the stamp says where the unit's read is to +-2 cycles, and ~30 reads since the block change tell the 2-cycle
+    // lattice's points apart only weakly; a start one point (14) off is put right by the Viterbi with two more long
+    // spacings (140 = a native + 15), a native late for the rest of the unit. So the points either side of the best
+    // are tried over the first dpb_n reads, each from the beam's hypothesis there (or the best's cost + 2 log units),
+    // and the cheapest there goes on)
+    if (t->dpb_n > 0 && se - J0 > t->dpb_n + 30) {
+        int64_t bp = P0; int32_t bc = INT32_MAX, bcs = c0;
+        for (int u = -1; u <= 1; u++) {
+            const int64_t P = P0 + 14 * u; int32_t c = u ? c0 + 2 * QC : c0;
+            for (int i = 0; i < t->nh; i++) if (h[i].nat * T + h[i].ph == P && h[i].cost < c) c = h[i].cost;
+            dpb_pass(t, J0, J0 + t->dpb_n, P, c, &r);
+            if (r.be < bc) { bc = r.be; bp = P; bcs = c; }
+        }
+        t->st.dpb_tr += bp != P0; P0 = bp; c0 = bcs;
+    }
+    dpb_pass(t, J0, se, P0, c0, &r);
+    if (r.be == INT32_MAX) return t->nh;                  // (nothing reached the end: as the beam left it)
+    t->st.dpb++;
+    // (the start's phase is the beam's best at the stamp, to a few 1/7 cycles: the path says which fits; again with it
+    // where that is clearly better)
+    if (t->dpb_ref) {
+        int me = 0; for (int m = 0; m <= r.mlast; m++) if (r.endv[m] < r.endv[me]) me = m;
+        dpb_back(t, &r, J0, me, ps_); int32_t gn; const int d = dpb_delta(t, J0, se, P0, ps_, me, &gn);
+        if (d && gn >= t->dpb_ref) { P0 += d; t->st.dpb_re++; if (t->dpb_rr) { dpb_pass(t, J0, se, P0, c0, &r); if (r.be == INT32_MAX) return t->nh; } }
+    }
+    // the end states: the best, and per count those within thr of it (up to 3)
+    const int32_t be = r.be; int ms[3], nm = 0;
+    for (int k = 0; k < 3; k++) {
+        int bm = -1;
+        for (int m = 0; m <= r.mlast; m++) {
+            if (r.endv[m] > be + t->thr || (bm >= 0 && r.endv[m] >= r.endv[bm])) continue;
+            int u = 0; for (int x = 0; x < nm; x++) u |= ms[x] == m;
+            if (!u) bm = m;
+        }
+        if (bm < 0) break;
+        ms[nm++] = bm;
+    }
+    int n = 0;
+    for (int k = 0; k < nm; k++) {
+        const int me = ms[k]; dpb_back(t, &r, J0, me, ps_);
+        const int32_t ve = t->dpb_v[me * t->dpb_w + r.endk[me]];
+        if (t->dbg == 11 && k == 0) { fprintf(stderr, "dpb %llu %lld %lld %d %d %d:", (unsigned long long)t->st.frames, (long long)(J0 - t->g0), (long long)(se - J0), me, ve, r.endv[me]); for (int g = 1; g <= me; g++) fprintf(stderr, " %d", (int)(ps_[g] - ps_[g - 1])); fputc(10, stderr); }
+        int32_t par = b.node; int64_t P = P0;
+        for (int g = 1; g <= me; g++) { P = P0 + 168 * (ps_[g] - J0) + 70 * (int64_t)g; par = new_node(t, par, P / T, (int)(P % T), ps_[g], 15, 34, 0, 0); }
+        hyp_t *x = &h[n++]; *x = b; x->nat = P / T; x->ph = (int16_t)(P % T); x->j0 = ps_[me]; x->L = 15; x->cost = ve; x->cj = r.endv[me];
+        x->node = par; x->par = -1; if (me) { x->ev = 34; x->sh = 0; x->bc = 0; x->nb = 0; }
+    }
+    return n;
+}
 int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
     o->n = 0; o->xp = o->x;
     uint16_t *const xo = t->xo; const int xcap = t->xcap; t->xo = NULL;
@@ -965,6 +1171,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
     // (level 8: every segment's stamps in read order, stS / stT from its first sf0[sg] to sf1[sg]; the first is the one
     // the block change anchors on, the others are events of the long-spacing loop as the first)
     int64_t stS[DTL_NST], stT[DTL_NST]; int nstv = 0, sf0[DTL_NSG], sf1[DTL_NSG]; for (int g = 0; g < nseg; g++) { sf0[g] = sf1[g] = 0; }
+    t->lv5 = l4 && in->level >= 5 && in->level < 8 && t->l5on && !c7;   // (level 5 only: level 8's dense stamps are events of the beam)
     if (l4 && in->nst > 0 && t->l5on && !c7) {
         t->l5.rig = in->level >= 8;
         for (int i = 0; i < in->nst && i < DTL_NST; i++) {
@@ -985,7 +1192,9 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
     int wide = t->widen;
     for (int sg = 0; sg < nseg; sg++) {
     const int64_t jb = segb[sg], se = segb[sg + 1]; const int isB = segB[sg], gl = isB ? GLB : GL, gf = isB ? GFIRSTB : GFIRST;
-    const int M = isB && t->mbu ? t->mbu : M0; t->thr = isB && t->thb ? t->thb : thr0;
+    // (level 5, B units: a narrow beam up to the stamp, the Viterbi after it (dpb_run); units without a stamp a wide one)
+    const int b5 = isB && t->lv5 && !noisy;
+    const int M = b5 && t->mbun && sf0[sg] >= sf1[sg] ? t->mbun : b5 && t->mbu5 ? t->mbu5 : isB && t->mbu ? t->mbu : M0; t->thr = isB && t->thb ? t->thb : thr0;
     const int afterB = sg ? segB[sg - 1] : t->prev_b, lab = isB ? GFIRSTB - 1 : LA;   // (the look-ahead stays inside the first group)
     int si = sf0[sg]; const int sie = sf1[sg];
     int64_t sS = si < sie ? stS[si] : -1, sT = si < sie ? stT[si] : 0; int spend = sS >= 0;   // (level 5: this unit's stamped read, its mcycle; pending)
@@ -1151,7 +1360,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
             }
         }
     }
-    nh = prune(t, nh, all ? T : Mb, jb, nh + nv);
+    nh = prune(t, nh, all ? T : b5 && anch && t->mbb ? t->mbb : Mb, jb, nh + nv);
     if (c7 && nh && !all) {
         // (level 7: the line follows the chosen first read where it is in the usual tick (24: 96 .. 100 cycles after the
         // counter; aimed at 98); anchored at a unit start; dropped after 6 counts put right the same way in a row)
@@ -1257,6 +1466,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                 } else { dl5_update(&t->l5, cT, P); t->st.l5_anc++; }
             }
             pJ = J; wide -= gl;
+            if (isB && t->lv5 && t->dpb && !all && !p53 && nh > 0) { t->nh = nh; nh = dpb_run(t, J, se); break; }   // (the rest of the unit: dpb_run)
             continue;
         }
         if (isB && t->bcoast && nh > 1 && !all && !noisy) {
@@ -1337,6 +1547,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
             int nz = 1, rare = 0;
             for (int z = 0; z < nz && n2 + nv + 2 < MAXH; z++) {
                 if (z >= 1 && z <= 3 && (!rare || (isB && t->bsz))) continue;      // (in a window: the other of 34 / 48 only, unless as below)
+                if (z == 4 && isB && t->lv5 && !t->b48 && !pw53) continue;   // (level 5, B units: a 48 only at the stamp's slot)
                 const int sz = sz_cy(z, u0); const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)sz; const int k = (int)(qn / T), phn = (int)(qn % T);
                 if (SPENT(p) && (sz == 48 || sz == 50)) continue;   // (a window's budget spent: no more 48s there)
                 const int e0 = ev_cost(t, J, k), look = LOOK(J, lx, phn) + TG((double)(nl + k) * T + phn, J, J + gl);
