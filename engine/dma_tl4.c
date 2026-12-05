@@ -62,10 +62,19 @@ typedef struct { int64_t nat; int64_t j0; int32_t cost; int32_t cj; int32_t node
 typedef struct { int64_t nat; int64_t j0; int32_t parent; int16_t L; int16_t ev; int16_t sh; int16_t ph; int8_t bc; } node_t;   // ev: the spacing before j0 (cycles; 0 cold)
 
 #define NSZ 5
-static const int16_t SZ_CY[6] = {34, 38, 42, 50, 36, 32};      // (36 and 32 are what the 100 MHz counter shows for 34: not real)
-static const int16_t SZ_PR[6] = {0, 6 * QC, 6 * QC, 13 * QC / 2, 7 * QC, 7 * QC};
+static const int16_t SZ_CY[6] = {34, 38, 42, 50, 36, 40};      // (36 is what the 100 MHz counter shows for 34: not real; 40: below)
+static const int16_t SZ_PR[6] = {0, 6 * QC, 6 * QC, 13 * QC / 2, 7 * QC, 6 * QC};
+// (z 5: a 40, i.e. 34 + 6 cycles. About every 2^30 reads (65.4 s at 16.42 MS/s; live 2026-12-05 the count fixes came in
+// storms at 65, 130, 196, 261, 327 s) the radio runs slower for ~0.85 s: in the recording nudge/rec/s8_3.bin, its reads
+// 0x7fe.. - 0x80a.. (across 2^31), the frames' stamp spacings 4 - 8 cycles over the usual in ~37 % of the frames, mostly
+// 6, and never outside that stretch: long spacings of 40. Not among the sizes tried, the search
+// took 34 or 38 / 42 and the phase walked off: ~20 count fixes a field at the frame stamps (dma_wide.inc) instead of
+// <= 1, every line between a slot and its fix a native sample aside (burst_kq saw k -1 .. -3 on a third of the lines):
+// the picture 1 - 3 px aside for ~50 fields once a minute. Tried as a rare size (as 38 / 42), A units only. On
+// s8_3: count fixes in the stretch 1023 -> 137, lines with a burst k 4403 -> 652 (of 12880), fields with the OSD over
+// 0.25 source px aside 26 -> 0; other clips as before. DTL4_SZ40=0: as before, byte-identical)
 // the spacings tried at long spacing z: the usual one there (u0: 34, or 48 where the radio's CPU probes chain B), the
-// rare 38 / 42 / 50, and the other of 34 / 48 (a probe that did not come, or one not announced)
+// rare 38 / 42 / 50 (and 40, z 5), and the other of 34 / 48 (a probe that did not come, or one not announced)
 static inline int sz_cy(int z, int u0) { return z == 0 ? u0 : z == 4 ? (u0 == 48 ? 34 : 48) : SZ_CY[z]; }
 static inline int sz_pr(int z) { return z == 4 ? 13 * QC / 2 : SZ_PR[z]; }
 // The radio's CPU also takes bus slots in bursts, once a field (the zi / zg e90 counter recordings, modes 37 / 41 / 43:
@@ -122,7 +131,7 @@ struct dtl4 {
     int M, Mb, dbg, thr, widen, timing, fit, busy, bthr, bpr; int thb, mbu, bsz, bcoast;   // (thb, mbu, bsz: B units' threshold, beam, sizes; 0 as A; bcoast: B coast margin)
     uint32_t st_it, st_mc; int st_have, st_n; double st_e[9];   // the frame stamps before (busy windows: busy_gate)
     uint32_t bw0[2], bw1[2];                       // reads (32-bit item index) where the radio's CPU took slots: [bw0, bw1)
-    int blate, bmarg, bhard;
+    int blate, bmarg, bhard, nsz;
     int bwb[2], bwopen; uint8_t bwi[2], bwn;       // their budgets (48s), ids; the last stamp spacing opened one; ids given
     uint32_t qa[2], qb[2]; uint8_t qq[2];          // the last two stamp spacings' reads [qa, qb) and whether quiet (quiet_in)
     double qthr; int qmarg;
@@ -183,6 +192,7 @@ dtl4_t *dtl4_new(void) {
     e = getenv("DTL4_DBG"); t->dbg = e ? atoi(e) : 0;
     e = getenv("DTL4_FIT"); t->fit = e ? atoi(e) : 5 * QC;   // the usual spacing fits: cost over the least possible at most this
     e = getenv("DTL4_BUSY"); t->busy = e ? atoi(e) : 11;
+    e = getenv("DTL4_SZ40"); t->nsz = e && atoi(e) == 0 ? NSZ : NSZ + 1;   // (the 40s: z 5, above)
     e = getenv("DTL4_BUSYT"); t->bthr = e ? atoi(e) : 44;   // cycles over the frames' usual stamp spacing that open a window
     e = getenv("DTL4_BUSYL"); t->blate = e ? atoi(e) : 30;   // the stamp after a long burst comes this late (cycles)
     e = getenv("DTL4_BUSYM"); t->bmarg = e ? atoi(e) : 0;    // 48s a window may take over its stamps' count
@@ -1584,7 +1594,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                     const int pwx = p53 && nx >= segE[sg] - 170 && nx < segE[sg] - 45;
                     const int ux = busy_u0(p, (probes && nx - g0 < 126) || pwx ? 48 : 34, BUSY(p)), spent = SPENT(p) && ux == 34;
                     static int nxz = -1; if (nxz < 0) { const char *e_ = getenv("TL4_NXZ"); nxz = e_ ? atoi(e_) : 1; }   // (B units: a hypothesis whose own spacing comes later is weighed with the usual spacing there only; TL4_NXZ=5 all: 28 % of the B search, k wrong 2.88 -> 2.80 % on mr100)
-                    for (int z = 0; z < (qz ? 1 : isB && nxz < NSZ ? nxz : NSZ); z++) {
+                    for (int z = 0; z < (qz ? 1 : isB && nxz < NSZ ? nxz : isB ? NSZ : t->nsz); z++) {
                         const int sx = sz_cy(z, ux); if (spent && (sx == 48 || sx == 50)) continue;
                         const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)sx; const int k = (int)(qn / T);
                         const int cz = PZ(z, ux, p) + ev_cost(t, nx, k) + LOOK(nx, (int)(e - nx), (int)(qn % T));
@@ -1601,7 +1611,8 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
             int64_t nl = p->nat; int pl = ph; ADV(nl, pl, (uint32_t)(S24 * cnt));
             int nz = 1, rare = 0;
             for (int z = 0; z < nz && n2 + nv + 2 < MAXH; z++) {
-                if (z >= 1 && z <= 3 && (!rare || (isB && t->bsz))) continue;      // (in a window: the other of 34 / 48 only, unless as below)
+                if (((z >= 1 && z <= 3) || z == 5) && (!rare || (isB && t->bsz))) continue;      // (in a window: the other of 34 / 48 only, unless as below)
+                if (z == 5 && isB) continue;                                // (the 40s: A units only)
                 if (z == 4 && isB && t->lv5 && !t->b48 && !pw53) continue;   // (level 5, B units: a 48 only at the stamp's slot)
                 const int sz = sz_cy(z, u0); const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)sz; const int k = (int)(qn / T), phn = (int)(qn % T);
                 if (SPENT(p) && (sz == 48 || sz == 50)) continue;   // (a window's budget spent: no more 48s there)
@@ -1615,7 +1626,7 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
                 }
                 // the rare spacings: only from a hypothesis near the best, and only where the usual one does not
                 // already fit the reads after it about as well as anything could (no path costs less than nfloor)
-                if (z == 0 && c <= rare_lim && !qz) { rare = noisy || all || e0 + look - nfloor > t->fit || pw53; if (rare || BUSY(p)) nz = NSZ; }
+                if (z == 0 && c <= rare_lim && !qz) { rare = noisy || all || e0 + look - nfloor > t->fit || pw53; if (rare || BUSY(p)) nz = isB ? NSZ : t->nsz; }
             }
             if (isB && c <= rare_lim && p->L == GLB && !nrt) {   // B: the group was d = 1 .. 4 reads shorter (its long spacing at J - d)
                 static int rgate = -1; if (rgate < 0) { const char *e_ = getenv("TL4_RGATE"); rgate = e_ ? atoi(e_) : 1; }
