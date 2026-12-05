@@ -15,6 +15,7 @@ typedef struct {
     // menu / OSD plane: ARGB8888, premultiplied alpha, two buffers of ow x oh (the screen's size, or smaller and scaled
     // up by the plane: drmout_osd's cap), shown over the whole screen
     uint32_t oplane, ofb[2], opitch, ohandle[2]; int ow, oh; uint8_t *opx[2]; size_t osize;
+    int ovis;                                              // the menu plane is on screen (drmout_osd_show) or off (drmout_osd_hide)
     uint32_t pfb2; uint8_t *ppx2;                          // second buffer for flipping   // optional scaled plane
     uint32_t pfbn[DRMOUT_NBUF]; uint8_t *ppxn[DRMOUT_NBUF]; int nbuf;   // all picture buffers (pfbn[0] = pfb, [1] = pfb2)
     int crtc_index;                                        // for vblank waits and the board's frame-length control
@@ -62,6 +63,9 @@ int drmout_osd(drmout_t *o, int cap_w, int cap_h);
 // are blank), 0 = the same buffers, -1 = no menu layer any more.
 int drmout_osd_resize(drmout_t *o, int cap_w, int cap_h);
 int drmout_osd_show(drmout_t *o, int b);
+// the menu plane off the screen (nothing on it to show: the display then does not scan its buffer, ~0.2 GB/s at
+// 1280x720 60 Hz); drmout_osd_show puts it back. 0 = done.
+int drmout_osd_hide(drmout_t *o);
 // Picture placement: 0 = 4:3 centred, 1 = stretched over the whole screen, 2 = zoom (the 4:3 picture fills the
 // screen's width, cropped top and bottom: a 16:9 screen loses an eighth at each). Computed from the mode in use; takes
 // effect with the next drmout_plane_show().

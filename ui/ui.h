@@ -230,6 +230,9 @@ enum ui_screen { UI_SCREEN_START, UI_SCREEN_LIVE, UI_SCREEN_CHANNELS, UI_SCREEN_
 int   ui_screen(const ui_t *ui);                /* enum ui_screen */
 int   ui_picture_visible(const ui_t *ui);       /* 0 on the start and search screens (they cover the picture);
                                                    on the player screen the picture is the recording */
+int   ui_overlay_empty(const ui_t *ui);         /* 1 when the last ui_draw drew nothing (all transparent): the live
+                                                   view without banner, no-signal note or REC mark; the player with
+                                                   its bar hidden */
 int   ui_save_now(ui_t *ui);                    /* write the settings file now if anything changed; 0 = ok */
 void  ui_invalidate(ui_t *ui);                  /* the next ui_tick returns 1 (e.g. after the application changed the
                                                    size of the surface it passes to ui_draw; the layout follows the

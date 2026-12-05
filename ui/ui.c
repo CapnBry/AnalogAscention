@@ -325,6 +325,15 @@ int ui_get(const ui_t *ui, int id)
 int ui_screen(const ui_t *ui) { return ui->state; }
 void ui_invalidate(ui_t *ui) { ui->dirty = 1; }
 int ui_picture_visible(const ui_t *ui) { return ui->state != ST_START && ui->state != ST_SEARCH; }
+/* what the last ui_draw drew is nothing at all (the live view without a banner, a no-signal note or the REC mark; the
+ * player with its bar hidden): the application may take the menu plane off and save the display its scan-out */
+int ui_overlay_empty(const ui_t *ui)
+{
+    const ui_view_t *v = &ui->v;
+    if (v->state == ST_LIVE) return !v->nosig && !v->banner && !v->rec_mark;
+    if (v->state == ST_PLAYER) return !v->pl_bar;
+    return 0;
+}
 
 static void clock_now(ui_t *ui, unsigned now)
 {

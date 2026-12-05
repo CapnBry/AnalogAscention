@@ -1229,6 +1229,11 @@ static void cmd_if_asked(void) {
 // cores 1..3 a redraw (12 ms of CPU) took 8-10 s. Core 0's display and tracker threads are real-time (FIFO): the menu
 // there takes only what they leave.
 static const char *conf_path;
+// Sample path DMA (AA_MENU_AUTOOFF=0 / 1 over it): the menu plane is taken off the screen while the menu has drawn
+// nothing on it (the live view without banner, no-signal note or REC mark; ui_overlay_empty) and put back after the
+// redraw that puts something there. A plane change is a display commit of its own (it may hold the picture's commit
+// for a refresh): it happens only when that changes, not at every redraw.
+static int menu_autooff(void) { static int v = -1; if (v < 0) v = getenv("AA_MENU_AUTOOFF") ? atoi(getenv("AA_MENU_AUTOOFF")) > 0 : sp_run; return v; }
 static void *uithread(void *arg) {
     (void)arg;
     { cpu_set_t set; CPU_ZERO(&set); if (sp_run) CPU_SET(0, &set); CPU_SET(1, &set); CPU_SET(2, &set); CPU_SET(3, &set); pthread_setaffinity_np(pthread_self(), sizeof set, &set); }
@@ -1245,6 +1250,7 @@ static void *uithread(void *arg) {
     const ui_ops_t *ops = dvr_available() ? &ops_dvr : &ops_nodvr;
     for (int b = 0; b < UI_BANDS; b++) for (int k = 0; k < 8; k++) chan_khz[8 * b + k] = ui_channel_khz(b, k);
     int sub = 0, seen_osd = -1, sw = 0, shh = 0; unsigned t_draw_max = 0; uint32_t *shadow = NULL;
+    int drawn_some = 1;                              // (menu_autooff: the menu buffer on screen has something on it)
     while (aa_running()) {
         usleep(25000);
         const unsigned t = now_ms();
@@ -1284,13 +1290,24 @@ static void *uithread(void *arg) {
                     const unsigned t0 = now_ms();
                     ui_draw(g_ui, &sf);
                     pthread_mutex_lock(&osd_m);
-                    if (out.oplane && out.ow == sw && out.oh == shh && out.opx[0])
+                    if (out.oplane && out.ow == sw && out.oh == shh && out.opx[0]) {
                         for (int y = 0; y < shh; y++) memcpy(out.opx[0] + (size_t)y * out.opitch, shadow + (size_t)y * (size_t)sw, (size_t)sw * 4);
-                    else ui_invalidate(g_ui);                // (the buffers changed meanwhile: again with their size)
+                        drawn_some = !ui_overlay_empty(g_ui);
+                    } else ui_invalidate(g_ui);              // (the buffers changed meanwhile: again with their size)
                     pthread_mutex_unlock(&osd_m);
                     const unsigned dt = now_ms() - t0;
                     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
                     if (dt > t_draw_max || uidbg) { if (dt > t_draw_max) t_draw_max = dt; fprintf(stderr, "ui: redraw %dx%d took %u ms (%.1f ms of CPU)\n", sw, shh, dt, (double)(c1.tv_sec - c0.tv_sec) * 1e3 + (double)(c1.tv_nsec - c0.tv_nsec) * 1e-6); }
+                }
+                if (menu_autooff()) {                    // (also after a mode change, which shows the plane again)
+                    pthread_mutex_lock(&osd_m);
+                    static int osd_fail;             // (a refused plane change: not tried again, the plane stays as it is)
+                    if (out.oplane && seen_osd == osd_gen && out.ovis != drawn_some && !osd_fail) {
+                        const int r = drawn_some ? drmout_osd_show(&out, 0) : drmout_osd_hide(&out);
+                        if (uidbg || r) fprintf(stderr, "ui: menu plane %s%s\n", drawn_some ? "on" : "off (nothing on it)", r ? ": failed" : "");
+                        osd_fail = r != 0;
+                    }
+                    pthread_mutex_unlock(&osd_m);
                 }
             }
         }
@@ -1446,9 +1463,16 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
     fprintf(stderr, "AnalogAscention %s on %s\n", AA_VERSION, aa_board.name);
     sched_clean();
+    cfg.sample_path = sp_run = conf_sample_path(conf_path);           // (the ctl loaded the radio image for it)
+    if (getenv("AA_SAMPLE_PATH")) sp_run = !strcmp(getenv("AA_SAMPLE_PATH"), "dma");
+    // Sample path DMA: the display's own memory traffic down, for the receiver (DRAM-bound there: box, three dmaperf at
+    // once with the display scanning, us a frame of plan + work + tracker + evidence: 744 as before, 731 without the
+    // primary plane, 716 also without the menu plane). The primary plane (black, under the picture and the menu, at the
+    // screen's size: 0.5 GB/s at 1080p60) off; the menu plane off while it has nothing on it (menu_autooff, uithread).
+    // AA_PRIMARY_OFF=0 / 1 and AA_MENU_AUTOOFF=0 / 1 over that; the standard path keeps both on (as before) by default.
     if (!headless && drmout_open(&out, aa_board.drm_card) == 0) {
         out_open = 1;
-        out.primary_off = getenv("AA_PRIMARY_OFF") && atoi(getenv("AA_PRIMARY_OFF")) > 0;
+        out.primary_off = getenv("AA_PRIMARY_OFF") ? atoi(getenv("AA_PRIMARY_OFF")) > 0 : sp_run;
         if (out.connected) log_screen("screen");
         startup_identity_check();
         if (!out.connected) fprintf(stderr, "app: no picture until a screen is connected\n");
@@ -1463,8 +1487,6 @@ int main(int argc, char **argv) {
     cfg.poll = app_poll;
     const aa_sink_t sink = {on_field, on_line, NULL};
     if (getenv("AA_BWCODE")) { cfg.bwcode = atoi(getenv("AA_BWCODE")); fprintf(stderr, "app: radio bandwidth code %d (AA_BWCODE)\n", cfg.bwcode); }
-    cfg.sample_path = sp_run = conf_sample_path(conf_path);           // (the ctl loaded the radio image for it)
-    if (getenv("AA_SAMPLE_PATH")) sp_run = !strcmp(getenv("AA_SAMPLE_PATH"), "dma");
     if (aa_start(&cfg, &sink)) { fprintf(stderr, "app: the engine did not start\n"); return 1; }
     engine_up = 1;
     pthread_t ft, ut, kt, vt, wt;
