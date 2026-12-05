@@ -11,6 +11,8 @@
 
 #define VLK_HIST 128        // references kept for the camera's period (2 s and more)
 #define VLK_NE 15           // the phase error is the median over the last 15 references
+#define VLK_LW 3600         // the margin's window: the last 3600 references' lateness (a minute)
+#define VLK_LB 200          // ... in 50 us bins (0 .. 10 ms)
 
 typedef struct { int clock_khz, htotal, vtotal, vsync_start, vsync_end, dst_y; } vlk_mode_t;
 enum { VLK_IDLE, VLK_PULLING, VLK_IN_STEP, VLK_REFUSED, VLK_GAVE_UP };
@@ -23,6 +25,9 @@ typedef struct {
     double margin_flip_ns;  // flip: the field is complete this long before the commit deadline (AA_VSYNC_FLIP_MARGIN_US)
     double lead_ns;         // flip: the commit deadline before the vblank (AA_FLIP_LEAD_US)
     int maxl_env;           // AA_VSYNC_MAXLINES (0: by the mode)
+    // the margin from the references' own lateness (vlock.c "the margin"): on unless a margin was given
+    int adapt; double adapt_q, adapt_guard_ns, adapt_min_ns[2], adapt_max_ns[2], adapt_step_ns;
+    uint16_t lring[VLK_LW]; uint32_t lhist[VLK_LB]; unsigned lnum; double late_q;   // late_q: the quantile now (ns)
     // the mode (vlk_set_mode)
     vlk_mode_t m; double Lt, Pm; int dmax, dmin, have_mode;
     // references and the camera's period

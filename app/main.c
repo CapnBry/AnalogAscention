@@ -85,14 +85,16 @@ static volatile unsigned long flips, fields_in, fields_dropped, refr_repeat, dea
 static volatile int64_t last_field_t;              // (a field came recently: a refresh without one is a repeat)
 static volatile int show_req, show_req_vis;        // put buffer scr up again with this many rows (lowest-delay mode)
 static void display_report(const char *what);
-// Flip mode, STEADY: the rows as they come (AA_FLIP_ROWS, on by default; 0: the whole field at its end, as before).
-// The field goes into the buffer being filled while it comes in (fieldout.h fo_inc_*: the rows as the lowest-delay
-// mode writes them, into a hidden buffer), so that at its end only what is not as it was written is done again (a
-// row the decoder did not hand out, the parity guessed wrong, a field lost: the whole field). The plane is the same
-// byte for byte; the field is complete ~0.6 ms sooner (the morning's STEADY copy at the field's end, p50 0.62 ms), and
-// the display lock puts the vblank that much sooner. The buffer is taken at the field's first row (buf_begin): with
-// three buffers one is free then (on screen, the field before waiting for its vblank, this one).
-static fo_inc_t finc; static int finc_ok, finc_b = -1, flip_rows = 1;
+// Flip mode, STEADY: the rows as they come (AA_FLIP_ROWS=1; off by default: the whole field at its end). The field
+// goes into the buffer being filled while it comes in (fieldout.h fo_inc_*: the rows as the lowest-delay mode writes
+// them, into a hidden buffer), so that at its end only what is not as it was written is done again (a row the decoder
+// did not hand out, the parity guessed wrong, a field lost: the whole field). The plane is the same byte for byte. The
+// buffer is taken at the field's first row (buf_begin): with three buffers one is free then (on screen, the field
+// before waiting for its vblank, this one). Measured on the box (DMA wide, 1080p59.94, the lock on, 60 s each,
+// 2026-12-05): the field's end -> ready 0.62 -> 0.35 ms (the compare), but the tracking thread, busy at ~80 % of its
+// core on DMA wide, then hands its lines out later (capture -> line in the buffer, row 259: p50 1.48 -> 1.62 ms, p99
+// 3.5 -> 5.0 ms): the field complete no sooner in the median and later in the tail. Hence off.
+static fo_inc_t finc; static int finc_ok, finc_b = -1, flip_rows;
 
 // ---- the display mode ---------------------------------------------------------------------------------------------
 // Chosen automatically (app/modepick.c: the screen's native size where it has the camera's rate, else 1920x1080, else
@@ -184,6 +186,8 @@ static void vl_init(void) {
     vk.margin_ns = (getenv("AA_VSYNC_MARGIN_US") ? atof(getenv("AA_VSYNC_MARGIN_US")) : 1300.0) * 1e3;
     vk.margin_flip_ns = (getenv("AA_VSYNC_FLIP_MARGIN_US") ? atof(getenv("AA_VSYNC_FLIP_MARGIN_US")) : 1800.0) * 1e3;
     vk.maxl_env = getenv("AA_VSYNC_MAXLINES") ? atoi(getenv("AA_VSYNC_MAXLINES")) : 0;
+    // the margins follow the fields' lateness (vlock.c "the margin"), unless given; AA_VSYNC_ADAPT=0: the fixed ones
+    vk.adapt = !getenv("AA_VSYNC_MARGIN_US") && !getenv("AA_VSYNC_FLIP_MARGIN_US") && !(getenv("AA_VSYNC_ADAPT") && atoi(getenv("AA_VSYNC_ADAPT")) == 0);
     if (vk.maxl_env < 0) vk.maxl_env = 0;
     if (vk.maxl_env > 20) vk.maxl_env = 20;
     if (out_open && aa_board.frame_length && aa_board.frame_length->open(out.crtc_index) == 0) { can_lock = 1; vk.hw = aa_board.frame_length; }
@@ -1369,8 +1373,10 @@ static void display_report(const char *what) {
         copy_ms_sum = 0; copy_ms_max = 0; copy_n = 0;
     }
     if (finc.fields) fprintf(stderr, "; rows as they come: %lu fields, %lu done whole at the end, %lu rows again", finc.fields, finc.full, finc.rows_redone);
-    if (vl_mode) fprintf(stderr, "; lock %s, error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes",
-                         vlk_state_name(&vk), vk.e_med / 1e6, vk.d, vk.dmax, vk.dmin, vk.Fh / 1e3, vk.N, vk.N > 1 ? "es" : "", vk.p0 / 1e3, vk.writes);
+    if (vl_mode) fprintf(stderr, "; lock %s, error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes"
+                         "; margin %.2f ms (%s, fields late p99.9 %.2f ms)",
+                         vlk_state_name(&vk), vk.e_med / 1e6, vk.d, vk.dmax, vk.dmin, vk.Fh / 1e3, vk.N, vk.N > 1 ? "es" : "", vk.p0 / 1e3, vk.writes,
+                         (vk.kind == 0 ? vk.margin_ns : vk.margin_flip_ns) / 1e6, vk.adapt ? "following" : "fixed", vk.late_q / 1e6);
     fprintf(stderr, "\n");
 }
 static void app_poll(void *u) {
@@ -1521,7 +1527,7 @@ int main(int argc, char **argv) {
     dvr_init(aa_board.dvr_path);
     fo_ok = fo_init(&fo) == 0;                        // (without its buffers: STEADY OSD)
     finc_ok = fo_inc_init(&finc) == 0;
-    if (getenv("AA_FLIP_ROWS")) flip_rows = atoi(getenv("AA_FLIP_ROWS")) != 0;
+    if (getenv("AA_FLIP_ROWS")) flip_rows = atoi(getenv("AA_FLIP_ROWS")) != 0;   // (off by default: see finc)
     if (getenv("AA_STEADY_T0")) fo.t0 = atoi(getenv("AA_STEADY_T0"));     // (STEADY's tolerance in levels, for tests: fieldout.h)
     cfg.poll = app_poll;
     const aa_sink_t sink = {on_field, on_line, NULL};

@@ -19,6 +19,14 @@
 //    at different speeds when the rate difference is not 0);
 //  - refused (logged once, unlocked) when the mode cannot follow the camera: not the camera's rate or a multiple, a
 //    multiple in the lowest-delay mode, or a rate difference beyond 70 % of the limits for 2 s;
+//  - the margin (2026-12-05): each reference's lateness against the 15 before it (its phase against theirs, the
+//    median, by the camera's period), over the last minute; the margin (flip: field complete -> commit deadline;
+//    lowest delay: top row written -> scanned out) follows the 99.9th percentile of it plus 0.25 ms, by at most 20 us
+//    a refresh, within 1 .. 6 ms (flip) / 0.6 .. 4 ms (lowest delay), once 300 references are in. The pipeline's
+//    lateness is not the same everywhere: on the box (1080p59.94, AA_LATDBG, 2026-12-05) the standard path's fields
+//    were p99.9 1.4 ms late, DMA wide's 2.6 .. 3.6 ms (its tracker is busier): with the fixed 1.8 ms margin DMA wide
+//    dropped 1.1 % of its fields (each shown a refresh late or not at all, a judder), the standard path 0.06 %.
+//    A margin given (AA_VSYNC_MARGIN_US / AA_VSYNC_FLIP_MARGIN_US) is kept as it is;
 //  - self-check: pulling in for 5 s without the error shrinking by 30 % is logged once with what was seen (lines at
 //    their limit, how much of what the writes asked the vblank really moved, the display's measured frame), then the
 //    lock lets go and tries again 30 s later.
@@ -37,6 +45,29 @@ void vlk_setup(vlock_t *v, const aa_frame_length_t *hw, void (*log)(const char *
     memset(v, 0, sizeof *v);
     v->hw = hw; v->log = log; v->kind = -1; v->state = VLK_IDLE;
     v->margin_ns = 1300e3; v->margin_flip_ns = 1800e3; v->lead_ns = 700e3;
+    v->adapt = 1; v->adapt_q = 0.999; v->adapt_guard_ns = 250e3; v->adapt_step_ns = 20e3;
+    v->adapt_min_ns[0] = 600e3; v->adapt_max_ns[0] = 4000e3; v->adapt_min_ns[1] = 1000e3; v->adapt_max_ns[1] = 6000e3;
+}
+// the lateness window: one more reference (ns late against those before it; early = 0)
+static void late_add(vlock_t *v, double late) {
+    int b = late <= 0 ? 0 : (int)(late / 50e3) + 1; if (b >= VLK_LB) b = VLK_LB - 1;
+    if (v->lnum >= VLK_LW) v->lhist[v->lring[v->lnum % VLK_LW]]--;
+    v->lring[v->lnum % VLK_LW] = (uint16_t)b; v->lhist[b]++; v->lnum++;
+}
+static void late_reset(vlock_t *v) { memset(v->lhist, 0, sizeof v->lhist); v->lnum = 0; v->late_q = 0; }
+// the margin toward the lateness quantile plus the guard (vlock.c top: the margin)
+static void margin_adapt(vlock_t *v) {
+    const unsigned n = v->lnum < VLK_LW ? v->lnum : VLK_LW;
+    if (!v->adapt || n < 300 || v->kind < 0) return;
+    const unsigned want = (unsigned)ceil(v->adapt_q * n); unsigned c = 0; int b = 0;
+    for (; b < VLK_LB - 1; b++) { c += v->lhist[b]; if (c >= want) break; }
+    v->late_q = b * 50e3;
+    const int k = v->kind ? 1 : 0;
+    double tgt = v->late_q + v->adapt_guard_ns;
+    if (tgt < v->adapt_min_ns[k]) tgt = v->adapt_min_ns[k];
+    if (tgt > v->adapt_max_ns[k]) tgt = v->adapt_max_ns[k];
+    double *m = k ? &v->margin_flip_ns : &v->margin_ns;
+    if (tgt > *m + v->adapt_step_ns) *m += v->adapt_step_ns; else if (tgt < *m - v->adapt_step_ns) *m -= v->adapt_step_ns; else *m = tgt;
 }
 static void window_reset(vlock_t *v, int64_t t) { v->pi_since = t; v->eh_t = t; v->neh = 0; v->s_meas = v->s_cmd = 0; v->nfr = v->nlim = 0; }
 void vlk_release(vlock_t *v, int at_once) {
@@ -125,7 +156,7 @@ void vlk_step(vlock_t *v, const vlk_in_t *in) {
     v->v0_prev = in->v0; v->seq_prev = in->seq;
     // references -> history (the period) and wanted vblank instants (the phase)
     const double Fnom = in->pal ? 20.0e6 : 1001.0e9 / 60000.0;
-    if (in->nrefs && in->kind != v->kind) { v->kind = in->kind; v->nref = 0; v->nvw = 0; v->vw_w = 0; }
+    if (in->nrefs && in->kind != v->kind) { v->kind = in->kind; v->nref = 0; v->nvw = 0; v->vw_w = 0; late_reset(v); }
     const double A = (v->m.vtotal - v->m.vsync_start + v->m.dst_y) * Lt;   // vblank event -> the picture's top line
     for (int i = 0; i < in->nrefs; i++) {
         const int64_t t = in->refs[i];
@@ -135,6 +166,17 @@ void vlk_step(vlock_t *v, const vlk_in_t *in) {
     }
     if (v->Fh <= 0 || fabs(v->Fh / Fnom - 1) >= 0.01) v->Fh = Fnom;
     if (in->nrefs) est_period(v, Fnom);
+    // each new reference's lateness: its phase against the median of the 15 before it, by the camera's period
+    for (int i = 0; in->want && i < in->nrefs; i++) {
+        const unsigned k = v->nref - (unsigned)in->nrefs + (unsigned)i;
+        if (k < VLK_NE) continue;
+        const int64_t t = v->ref[k % VLK_HIST];
+        double ph[VLK_NE];
+        for (int j = 0; j < VLK_NE; j++) { double d = fmod((double)(v->ref[(k - 1 - (unsigned)j) % VLK_HIST] - t), v->Fh); if (d >= v->Fh / 2) d -= v->Fh; if (d < -v->Fh / 2) d += v->Fh; ph[j] = d; }
+        qsort(ph, VLK_NE, sizeof ph[0], cmp_d);
+        late_add(v, -ph[VLK_NE / 2]);
+    }
+    margin_adapt(v);
     // something to follow?
     if (!in->want || in->v0 < v->backoff_until) {
         if (!v->idle_since) v->idle_since = in->v0;

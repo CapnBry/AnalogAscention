@@ -163,7 +163,8 @@ them. Designated initialisers (`.tune = ...`) do not warn; `ui_test.c` uses them
 Resolution, Refresh rate and Refresh Sync, then Signal details.
 - Resolution and Refresh rate are hidden unless both `ops->out_modes` and `ops->out_apply` are
   set.
-- Refresh Sync (`UI_SET_VSYNC_LOCK`, key `vsync_lock`, OFF/ON, default OFF) is hidden unless
+- Refresh Sync (`UI_SET_VSYNC_LOCK`, key `vsync_lock`, OFF/ON, default ON since settings version 7;
+  a version-6 file's OFF is read as ON) is hidden unless
   `st->can_vsync_lock` is 1. It is reported through `ops->setting` like the other settings.
 - `st->display_hint` (NULL or "" = none) is drawn as one quiet line under the Display row. The row
   grows by 20 px for it.
