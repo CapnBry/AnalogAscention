@@ -768,13 +768,16 @@ static inline void dmaw_slide(dmaw_fill_t *s, struct dmaw_scratch *sc, int lo, i
 // grid differently on each line, and the comb would not cancel it), as prefix sums (Pr, Pi, Pw: natives below k),
 // normalised by the read natives' weight in the same window (at least 10 of its 24), between the integer centres
 // linearly; turned by (cr, ci) to the ring's reference (ardsp.c trk_luma_comb), in the chroma's units (kc); -32768 without
+static const float dmaw_rcp24[25] = {0, 1.0f, 1.0f / 2, 1.0f / 3, 1.0f / 4, 1.0f / 5, 1.0f / 6, 1.0f / 7, 1.0f / 8, 1.0f / 9, 1.0f / 10, 1.0f / 11, 1.0f / 12,
+    1.0f / 13, 1.0f / 14, 1.0f / 15, 1.0f / 16, 1.0f / 17, 1.0f / 18, 1.0f / 19, 1.0f / 20, 1.0f / 21, 1.0f / 22, 1.0f / 23, 1.0f / 24};
 static inline void dmaw_cmb_put(int16_t *restrict x2, const float *Pr, const float *Pi, const float *Pw, int np, float P, float kc, float cr, float ci) {
     const float u = P - 0.5f; const int i = (int)floorf(u); const float a = u - (float)i;
-    if (i < 3 || i + 6 > np) { x2[0] = -32768; x2[1] = 0; return; }
-    const float w0 = Pw[i + 5] - Pw[i - 3], w1 = Pw[i + 6] - Pw[i - 2], w = w0 + a * (w1 - w0);
-    if (!(w >= 10.0f)) { x2[0] = -32768; x2[1] = 0; return; }   // (under 10 of the 24 natives read: none)
+    if (i < 3 || i + 6 > np - 1) { x2[0] = -32768; x2[1] = 0; return; }
+    const float w0 = Pw[i + 5] - Pw[i - 3], w1 = Pw[i + 6] - Pw[i - 2];   // (whole numbers 0 .. 24: the box3 x box8 kernel's read natives)
+    if (!(w0 + a * (w1 - w0) >= 10.0f)) { x2[0] = -32768; x2[1] = 0; return; }   // (under 10 of the 24 natives read: none)
     const float r0 = Pr[i + 5] - Pr[i - 3], r1 = Pr[i + 6] - Pr[i - 2], i0 = Pi[i + 5] - Pi[i - 3], i1 = Pi[i + 6] - Pi[i - 2];
-    const float k = kc / w, dr = (r0 + a * (r1 - r0)) * k, di = (i0 + a * (i1 - i0)) * k;
+    const float q0 = dmaw_rcp24[(int)w0], q1 = dmaw_rcp24[(int)w1];   // (1 / w by the table, between the two: no division)
+    const float k = kc * (q0 + a * (q1 - q0)), dr = (r0 + a * (r1 - r0)) * k, di = (i0 + a * (i1 - i0)) * k;
     const float er = (dr * cr - di * ci) * ARDSP_KC, ei = (dr * ci + di * cr) * ARDSP_KC;
     const long qr = lrintf(er), qi = lrintf(ei);
     x2[0] = (int16_t)(qr < -32767 ? -32767 : qr > 32767 ? 32767 : qr); x2[1] = (int16_t)(qi < -32767 ? -32767 : qi > 32767 ? 32767 : qi);
@@ -1126,7 +1129,7 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
     // point, rounded half up; chroma: the windows' table in int16 once a chunk (smp_q16n))
     const int64_t A36 = llrint(1024.0 * (double)cw * 68719476736.0), KT = llrint(1024.0 * (double)kvt * 68719476736.0), KL = llrint(1024.0 * (double)kvv * 68719476736.0);
     int16_t CUq[LN / 4 + 8] __attribute__((aligned(16))), CVq[LN / 4 + 8] __attribute__((aligned(16)));
-    float CPr[LN + 24], CPi[LN + 24], CPw[LN + 24]; int ncp = 0;    // (mode 5: the products' prefix sums, dmaw_cmb_put)
+    float CPr[LN + 24], CPi[LN + 24], CPw[LN + 24]; int ncp = 0;    // (mode 5: the products' box3 prefix sums, dmaw_cmb_put)
     const float kc5 = 2.0f * U * gcomp;
     float CTr[LN + 24], CTi[LN + 24];                                  // (mode 5: the subcarrier's conjugate t natives on, e^(-j 2 pi kf t))
     if (cxo) { double cr = 1, ci = 0; const double rc = cos(2 * M_PI * kf), rs = -sin(2 * M_PI * kf);
@@ -1164,22 +1167,21 @@ static int dmaw_work(struct ardsp_dscratch *sc0, const ardsp_dplan_t *pl, const 
             smp_q16n(CU, ARDSP_KC, CUq, nq); smp_q16n(CV, ARDSP_KC, CVq, nq);
             if (cxo) {
                 // (per native t = 0 .. nt - 1: y as the chroma pass's ([1 2 1] of hr where three are read), its products
-                // with the subcarrier's conjugate (turned a native, from the chunk's start in double), the 3-native box,
-                // then the prefix sums)
-                const int nt = nl + 6; float yr_[LN + 24], yi_[LN + 24], yw_[LN + 24];
+                // with the subcarrier's conjugate (turned a native, from the chunk's start in double), the 3-native box
+                // and its prefix sums CP[t + 1] (from t = 1), all in one pass; the read count's prefix CPw is whole numbers)
+                const int nt = nl + 6;
                 const double w0 = 2 * M_PI * fmod(ph0 + kf * (double)lo, 1.0);
                 const float br = (float)cos(w0), bi = (float)-sin(w0);
                 const int16_t *const h_ = hr16 + 8, *const k_ = ok16 + 8;
+                float ar = 0, ai = 0, aw = 0, sr = 0, si = 0, sw = 0, pr_ = 0, pi_ = 0, pw_ = 0;   // (running: the products at t - 1 and t, the prefix)
+                CPr[0] = CPi[0] = CPw[0] = 0; CPr[1] = CPi[1] = CPw[1] = 0;
                 for (int t = 0; t < nt; t++) {
                     const float w = (float)((k_[t - 1] & k_[t] & k_[t + 1]) & 1);
                     const float y = w * 0.25f * ((float)h_[t - 1] + 2.0f * (float)h_[t] + (float)h_[t + 1]);
                     const float zr_ = br * CTr[t] - bi * CTi[t], zi_ = br * CTi[t] + bi * CTr[t];
-                    yr_[t] = y * zr_; yi_[t] = y * zi_; yw_[t] = w;
-                }
-                CPr[0] = CPi[0] = CPw[0] = 0; CPr[1] = CPi[1] = CPw[1] = 0;
-                for (int t = 1; t < nt - 1; t++) {
-                    CPr[t + 1] = CPr[t] + (yr_[t - 1] + yr_[t] + yr_[t + 1]); CPi[t + 1] = CPi[t] + (yi_[t - 1] + yi_[t] + yi_[t + 1]);
-                    CPw[t + 1] = CPw[t] + (yw_[t - 1] + yw_[t] + yw_[t + 1]);
+                    const float yr = y * zr_, yi = y * zi_;
+                    if (t >= 2) { sr += ar + pr_ + yr; si += ai + pi_ + yi; sw += aw + pw_ + w; CPr[t] = sr; CPi[t] = si; CPw[t] = sw; }   // (box3 centred on t - 1)
+                    ar = pr_; ai = pi_; aw = pw_; pr_ = yr; pi_ = yi; pw_ = w;
                 }
                 ncp = nt;
             }
