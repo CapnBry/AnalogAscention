@@ -1883,7 +1883,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         dma_wide_ok = getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : dma_base != 29;
         if (!r) fprintf(stderr, "aa: sample path DMA: receive filter %s; antenna %s\n",
                         dma_wide_ok ? "as the Narrow filter setting (wide on the timeline)" : "NARROW (code 3) whatever the Narrow filter setting",
-                        dma_base == 29 ? "A / B / AUTO (per field) on the 32-bit stream" : "A in this stream; B held = mode 29 with the narrow filter; AUTO = A");
+                        dma_base == 29 ? "A / B / AUTO (per field) on the 32-bit stream" : dma_base == 53 ? "both chains in this stream: AUTO = the radio picks per unit, A / B = patterns 4 / 5" : "A in this stream; B held = mode 29 with the narrow filter; AUTO = A");
     }
     if (!sample_dma) {
         if (stream(1)) { fprintf(stderr, "aa: stream start failed\n"); return start_failed(); }
