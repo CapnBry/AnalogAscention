@@ -259,22 +259,27 @@ int main(int argc, char **argv) {
                 if (dp > 0) { rs = rs * 1664525u + 1013904223u; if ((int)((rs >> 8) % 100u) < dp) { fno++; continue; } }   // (counted: RX_SWITCH's frames stay the stream's)
             }
             {   // RX_DMANOISE=S: the engine's test noise (AA_DMA_NOISE, aa_engine.c dma_noise_add: S LSB rms a component, a
-                // read equal to the one before takes that one's noise - a run of them its first read's -, zero reads left
-                // alone; RX_DMANOISE_OLD=1: the run's reads from the third on each the read before's table entry, as until
+                // read equal to the one before takes that one's noise - a run of them its first read's -, the receiver's
+                // off time (|z| < 8) left alone, a narrow filter frame RX_DMANOISE_NB dB (2.5, as the engine's) less;
+                // RX_DMANOISE_OFF=1: noise on every read but a zero one, as until 2026-12-05 (the sweep hole decoded from
+                // noise); RX_DMANOISE_OLD=1: the run's reads from the third on each the read before's table entry, as until
                 // 2026-12-05; RX_DMANOISE_SEED: where in the table), to replay a recording weaker. RX_DMAPC=1: the
                 // recording's carrier power (mean |z|^2 of the reads with |z| >= 8 that are not repeats, DC removed), on
                 // stderr every 1000 frames: S for a C/N is sqrt(P / 10^(C/N / 10) / 2) (C/N per read; the narrow filter's
                 // reads see 2.5 dB less noise than the wide filter's 20 MHz)
-                static int8_t *nz; static int ns = -1; static uint32_t nr = 1; enum { NZN = 65536 };
+                static int8_t *nz, *nzn; static int ns = -1; static uint32_t nr = 1; enum { NZN = 65536 };
                 if (ns < 0) {
                     const double s = getenv("RX_DMANOISE") ? atof(getenv("RX_DMANOISE")) : 0; ns = s > 0;
-                    if (ns && (nz = malloc(NZN + 2 * 8192 + 16))) {
+                    const double nb = getenv("RX_DMANOISE_NB") ? atof(getenv("RX_DMANOISE_NB")) : 2.5;
+                    if (ns && (nz = malloc(NZN + 2 * 8192 + 16)) && (nzn = malloc(NZN + 2 * 8192 + 16))) {
                         if (getenv("RX_DMANOISE_SEED")) nr = (uint32_t)atoi(getenv("RX_DMANOISE_SEED"));
-                        uint64_t r = 0x9e3779b97f4a7c15ull;
-                        for (int i = 0; i < NZN + 2 * 8192 + 16; i += 2) {
-                            double u[2]; for (int k = 0; k < 2; k++) { r ^= r << 13; r ^= r >> 7; r ^= r << 17; u[k] = ((double)(r >> 11) + 0.5) / 9007199254740992.0; }
-                            const double m = sqrt(-2.0 * log(u[0])) * s, a = 6.283185307179586 * u[1];
-                            for (int k = 0; k < 2; k++) { const double v = lrint(m * (k ? sin(a) : cos(a))); nz[i + k] = (int8_t)(v < -127 ? -127 : v > 127 ? 127 : v); }
+                        for (int t_ = 0; t_ < 2; t_++) {
+                            uint64_t r = 0x9e3779b97f4a7c15ull; int8_t *tb_ = t_ ? nzn : nz; const double sg = t_ ? s * pow(10.0, -nb / 20.0) : s;
+                            for (int i = 0; i < NZN + 2 * 8192 + 16; i += 2) {
+                                double u[2]; for (int k = 0; k < 2; k++) { r ^= r << 13; r ^= r >> 7; r ^= r << 17; u[k] = ((double)(r >> 11) + 0.5) / 9007199254740992.0; }
+                                const double m = sqrt(-2.0 * log(u[0])) * sg, a = 6.283185307179586 * u[1];
+                                for (int k = 0; k < 2; k++) { const double v = lrint(m * (k ? sin(a) : cos(a))); tb_[i + k] = (int8_t)(v < -127 ? -127 : v > 127 ? 127 : v); }
+                            }
                         }
                     } else ns = 0;
                 }
@@ -283,15 +288,18 @@ int main(int argc, char **argv) {
                     if (!(fno % 1000)) fprintf(stderr, "rxfile: carrier power %.1f, DC %.2f %.2f, reads %llu\n", sp / np_ - (si / np_) * (si / np_) - (sq / np_) * (sq / np_), si / np_, sq / np_, (unsigned long long)np_); }
                 if (ns && dh.k <= 8192) {
                     static uint16_t o_[8192]; uint16_t *s_ = (uint16_t *)ds; const int k_ = (int)dh.k;
+                    int nrep_ = 0, non_ = 0; for (int i = 1; i < k_; i++) { non_ += s_[i] != 0; nrep_ += s_[i] != 0 && s_[i] == s_[i - 1]; }
                     nr = nr * 1664525u + 1013904223u;
-                    const int8_t *z = nz + 2 + ((nr >> 8) % (NZN / 2)) * 2;
+                    const int8_t *z = (non_ > 200 && nrep_ * 100 > non_ * 15 ? nzn : nz) + 2 + ((nr >> 8) % (NZN / 2)) * 2;
                     memcpy(o_, s_, 2 * (size_t)k_);
                     static int old_ = -1; if (old_ < 0) old_ = getenv("RX_DMANOISE_OLD") && atoi(getenv("RX_DMANOISE_OLD"));
+                    static int nzoff_ = -1; if (nzoff_ < 0) nzoff_ = getenv("RX_DMANOISE_OFF") && atoi(getenv("RX_DMANOISE_OFF"));
                     for (int i = 0, jp = 0; i < k_; i++) {
                         const uint16_t w = o_[i]; const int rp = i > 0 && w == o_[i - 1], j = rp ? (old_ ? 2 * i - 2 : jp) : 2 * i; jp = j;
                         int lo = (int8_t)(w & 0xff) + z[j], hi = (int8_t)(w >> 8) + z[j + 1];
                         lo = lo < -128 ? -128 : lo > 127 ? 127 : lo; hi = hi < -128 ? -128 : hi > 127 ? 127 : hi;
-                        s_[i] = w ? (uint16_t)((uint8_t)lo | ((uint16_t)(uint8_t)hi << 8)) : 0;
+                        const int wi = (int8_t)(w & 0xff), wq = (int8_t)(w >> 8);
+                        s_[i] = wi * wi + wq * wq >= 64 || (nzoff_ && w) ? (uint16_t)((uint8_t)lo | ((uint16_t)(uint8_t)hi << 8)) : w;
                     }
                 }
             }

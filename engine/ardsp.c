@@ -120,6 +120,7 @@ struct ardsp {
     // the plan has seen it, -1 before)
     volatile int rf_hole_want; volatile int64_t rf_hole_at;
     int nprof, ncol, nosdc, nosde; float ncore, nsat, ncoh, nhue;               // (the narrow filter's chroma profile: see ardsp_new)
+    int ncol_low; float ncol_rip_on, ncol_rip_off;                              // (the narrow filter's colour killed below ARDSP_NCOL_CN: see ardsp_new)
     int rf_seen, rf_cnt, rf_old, rf_lines, rf_pass, rf_need; int64_t rf_n0; uint64_t rf_moves; const char *rf_how;
     int64_t rf_at_n; int rf_pull;   // (the sample count at the last filter change; ARDSP_RFPULL, see acquire)
     volatile float amp_ch[2];                    // mean amplitude per receive chain (plan, every other stream line)
@@ -586,6 +587,16 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->nosde = getenv("ARDSP_NOSDC_EDGE") ? atoi(getenv("ARDSP_NOSDC_EDGE")) : 50;
     d->nhue = (float)((getenv("ARDSP_NHUE") ? atof(getenv("ARDSP_NHUE")) : -38.0) * M_PI / 180.0);
     d->ncol = getenv("ARDSP_NCOLOUR") && atoi(getenv("ARDSP_NCOLOUR")) != 0;
+    // The narrow filter's colour at a weak signal: the burst outlives the picture's chroma there (the killer wants the
+    // averaged burst only half as long as its lines' mean: a burst at a third of the noise's power per line), so the
+    // narrow picture filled with rainbow streaks of noise (box, test noise 22, status 8 dB, 2026-12-05), where the wide
+    // filter's went grey. Its error against black and white is larger from 10 dB down anyway (13.3 / 16.5 / 20.9 against
+    // 13.2 / 13.3 / 13.3 clean / 10 / 7 dB, above). So below ARDSP_NCOL_CN dB of the envelope's C/N (12; it is measured
+    // behind the narrow filter) the narrow picture is black and white, back above 1.5 dB more. 0: off (the burst alone).
+    {
+        const double cn = getenv("ARDSP_NCOL_CN") ? atof(getenv("ARDSP_NCOL_CN")) : 12.0;
+        d->ncol_rip_on = cn > 0 ? (float)pow(10.0, -(cn + 3.0) / 20.0) : 1e9f; d->ncol_rip_off = cn > 0 ? (float)pow(10.0, -(cn + 4.5) / 20.0) : 1e9f;
+    }
     d->hue_legacy = getenv("ARDSP_HUE") ? atof(getenv("ARDSP_HUE")) : d->sweep ? -8.5 : -6.5;
     d->burst_us = getenv("ARDSP_BURST") ? atof(getenv("ARDSP_BURST")) : 5.3;
     d->bw0 = 5.75f; d->bw1 = 7.1f;                              // standard decode's burst window until the burst's envelope is known
@@ -3559,7 +3570,8 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             // (colour killer: a real burst has the same phase on every line, so the averaged phasor is as long as the
             // averaged length; on noise or a black-and-white camera it is a fifth of it. No colour then: grey.)
             const int nch = d->narrow && d->nprof;                          // (the narrow filter's chroma profile)
-            use = !(row & 1) && bn > 1e-4f && d->bur_amp > 0.04f && bn > (nch ? d->ncoh : 0.25f) * d->bur_amp * d->bur_amp && (!nch || d->ncol);
+            if (nch) { if (d->ripple > d->ncol_rip_on) d->ncol_low = 1; else if (d->ripple < d->ncol_rip_off) d->ncol_low = 0; }
+            use = !(row & 1) && bn > 1e-4f && d->bur_amp > 0.04f && bn > (nch ? d->ncoh : 0.25f) * d->bur_amp * d->bur_amp && (!nch || (d->ncol && !d->ncol_low));
             if (use) {
                 // C / B, rotated by the hue setting; Cb = 128 - 51.4 Re, Cr = 128 - 36.4 Im (burst amplitude = 20 IRE),
                 // times 255/219 because the luma is written full range
@@ -3571,7 +3583,8 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             use = burst_lock(d, a, us, synced, (a0 + 0.5 * w) / us, w / us, &kr, &ki, &dk) && !(row & 1);
             gu = d->cg_u; gv = d->cg_v * (float)(pal_dec ? d->pal_sw : d->vsign);
             if (d->narrow && d->nprof) {
-                if (!d->ncol || d->bl_A * d->bl_A < d->ncoh * d->bur_amp * d->bur_amp) use = 0;
+                if (d->ripple > d->ncol_rip_on) d->ncol_low = 1; else if (d->ripple < d->ncol_rip_off) d->ncol_low = 0;
+                if (!d->ncol || d->ncol_low || d->bl_A * d->bl_A < d->ncoh * d->bur_amp * d->bur_amp) use = 0;
                 gu *= d->nsat; gv *= d->nsat;
             }   // (the narrow filter's chroma profile)
         }

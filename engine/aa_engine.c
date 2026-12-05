@@ -437,21 +437,39 @@ static void *planner(void *arg) {
     }
     return NULL;
 }
-// (test only, AA_DMA_NOISE=S: complex Gaussian noise of S LSB rms a component added to every read (a zero read, none,
-// is left alone), saturating, from a table at a random place a frame: a weak signal on a strong one, to time the
-// receiver at a C/N the day does not give (the status line's C/N shows the result). ~15 us a frame on the reader.)
-static int8_t *dma_nz; static uint32_t dma_nz_rng = 1;
+// (test only, AA_DMA_NOISE=S: complex Gaussian noise of S LSB rms a component added to every read of the receiver on
+// (|z| >= 8; the radio's off time at a sweep hole, near zero, is left alone), saturating, from a table at a random place a
+// frame: a weak signal on a strong one, to time the receiver at a C/N the day does not give (the status line's C/N shows
+// the result). ~15 us a frame on the reader.) Two corrections (2026-12-05) make it act like noise on the air, which
+// enters ahead of the radio's channel filter and only while its receiver is on:
+//   - the off time's reads (|z| < 8, the DC offset of a receiver that is off) get none. With noise they had looked like
+//     a receiver on, so the sweep hole's line was decoded from noise: the broken line ~70 % down at weak test noise
+//     (the field line of the radio's sweep step; 0 of 720 pixels bad instead of ~450 on zi43_w4). AA_DMA_NOISE_OFF=1:
+//     noise on every read but a zero one, as before.
+//   - a narrow filter frame (its reads repeat, > 15 %) gets AA_DMA_NOISE_NB dB (2.5) less: the narrow filter passes
+//     2.1 - 2.9 dB less of the air's noise than the wide one, so the same S had made the narrow filter's picture as weak
+//     as the wide one's at 2.5 dB less signal. 0: as before.
+static int8_t *dma_nz, *dma_nz_n; static uint32_t dma_nz_rng = 1; static int dma_nz_old;
 #define DMA_NZN 65536
-static void dma_noise_init(void) {
-    const char *e = getenv("AA_DMA_NOISE"); const double s = e ? atof(e) : 0;
-    if (s <= 0 || !(dma_nz = malloc(DMA_NZN + 2 * 8192 + 16))) return;
+static int8_t *dma_noise_table(double s) {
+    int8_t *t = malloc(DMA_NZN + 2 * 8192 + 16); if (!t) return NULL;
     uint64_t r = 0x9e3779b97f4a7c15ull;
     for (int i = 0; i < DMA_NZN + 2 * 8192 + 16; i += 2) {           // (Box-Muller from xorshift)
         double u[2]; for (int k = 0; k < 2; k++) { r ^= r << 13; r ^= r >> 7; r ^= r << 17; u[k] = ((double)(r >> 11) + 0.5) / 9007199254740992.0; }
         const double m = sqrt(-2.0 * log(u[0])) * s, a = 2 * M_PI * u[1];
-        for (int k = 0; k < 2; k++) { const double v = lrint(m * (k ? sin(a) : cos(a))); dma_nz[i + k] = (int8_t)(v < -127 ? -127 : v > 127 ? 127 : v); }
+        for (int k = 0; k < 2; k++) { const double v = lrint(m * (k ? sin(a) : cos(a))); t[i + k] = (int8_t)(v < -127 ? -127 : v > 127 ? 127 : v); }
     }
-    fprintf(stderr, "aa: test noise AA_DMA_NOISE=%.1f LSB rms added to every DMA read\n", s);
+    return t;
+}
+static void dma_noise_init(void) {
+    const char *e = getenv("AA_DMA_NOISE"); const double s = e ? atof(e) : 0;
+    if (s <= 0 || !(dma_nz = dma_noise_table(s))) return;
+    const double nb = getenv("AA_DMA_NOISE_NB") ? atof(getenv("AA_DMA_NOISE_NB")) : 2.5;
+    dma_nz_n = nb != 0 ? dma_noise_table(s * pow(10.0, -nb / 20.0)) : NULL;
+    if (!dma_nz_n) dma_nz_n = dma_nz;
+    dma_nz_old = getenv("AA_DMA_NOISE_OFF") && atoi(getenv("AA_DMA_NOISE_OFF"));
+    fprintf(stderr, "aa: test noise AA_DMA_NOISE=%.1f LSB rms added to every DMA read of the receiver on (narrow filter frames %.1f dB less)%s\n",
+            s, dma_nz_n != dma_nz ? nb : 0.0, dma_nz_old ? "; AA_DMA_NOISE_OFF: also the off time's" : "");
 }
 // A read equal to the one before takes that one's noise: the narrow filter's codes hold each sample for ~1.5 reads (at
 // most two: the hold is 250/7 cycles, the reads 24 or more apart), and the plan tells narrow frames by those repeats;
@@ -468,11 +486,26 @@ static void dma_noise_add(uint16_t *s, int k) {
     // frame against 109). The scalar loop of before, with its copy and per-read select, cost the reader ~50 us a frame,
     // a fifth of its core, and so took that from the third worker: the test made the receiver slower than a real weak
     // signal does. The runs of three: marked on the way down (r3), then each takes the read before's result, upwards.)
+    int nrep = 0, non = 0;                                            // (narrow: the plan's rule, > 15 % of the reads on repeat)
+    {
+        int i0 = 1;
+#ifdef __ARM_NEON
+        uint16x8_t ar = vdupq_n_u16(0), an = vdupq_n_u16(0);
+        for (; i0 + 8 <= k; i0 += 8) {
+            const uint16x8_t w = vld1q_u16(s + i0), p = vld1q_u16(s + i0 - 1), on = vtstq_u16(w, w);
+            ar = vsubq_u16(ar, vandq_u16(vceqq_u16(w, p), on)); an = vsubq_u16(an, on);
+        }
+        nrep = (int)vaddvq_u16(ar); non = (int)vaddvq_u16(an);
+#endif
+        for (; i0 < k; i0++) { non += s[i0] != 0; nrep += s[i0] != 0 && s[i0] == s[i0 - 1]; }
+    }
     dma_nz_rng = dma_nz_rng * 1664525u + 1013904223u;
-    const int8_t *z = dma_nz + 2 + ((dma_nz_rng >> 8) % (DMA_NZN / 2)) * 2;   // (z[-2], z[-1]: read 0's "read before")
+    const int8_t *z = (non > 200 && nrep * 100 > non * 15 ? dma_nz_n : dma_nz) + 2 + ((dma_nz_rng >> 8) % (DMA_NZN / 2)) * 2;   // (z[-2], z[-1]: read 0's "read before")
     static uint8_t r3[8192 + 16];                                     // read i equal to the two before it
+    const int old = dma_nz_old;
     int i = k;
 #ifdef __ARM_NEON
+    const uint16x8_t old_v = vdupq_n_u16(old ? 0xffff : 0);
     for (; i >= 10; i -= 8) {                                         // reads i-8 .. i-1, their reads before i-9 .. i-2
         const uint16x8_t w = vld1q_u16(s + i - 8), p = vld1q_u16(s + i - 9), pp = vld1q_u16(s + i - 10);
         const int8x16_t za = vld1q_s8(z + 2 * (i - 8)), zb = vld1q_s8(z + 2 * (i - 8) - 2);
@@ -480,16 +513,20 @@ static void dma_noise_add(uint16_t *s, int k) {
         const int8x16_t n = vbslq_s8(vreinterpretq_u8_u16(e1), zb, za);
         const uint16x8_t o = vreinterpretq_u16_s8(vqaddq_s8(vreinterpretq_s8_u16(w), n));
         vst1_u8(r3 + i - 8, vmovn_u16(vandq_u16(e1, vceqq_u16(p, pp))));
-        vst1q_u16(s + i - 8, vandq_u16(o, vtstq_u16(w, w)));
+        const int16x8_t wi = vshrq_n_s16(vshlq_n_s16(vreinterpretq_s16_u16(w), 8), 8), wq = vshrq_n_s16(vreinterpretq_s16_u16(w), 8);
+        const uint16x8_t a2 = vreinterpretq_u16_s16(vmlaq_s16(vmulq_s16(wi, wi), wq, wq));   // (<= 32768: fits as unsigned)
+        const uint16x8_t on = vorrq_u16(vcgeq_u16(a2, vdupq_n_u16(64)), vandq_u16(old_v, vtstq_u16(w, w)));
+        vst1q_u16(s + i - 8, vbslq_u16(on, o, w));
     }
 #endif
     while (--i >= 0) {
         const uint16_t w = s[i]; const int e1 = i > 0 && w == s[i > 0 ? i - 1 : 0], j = e1 ? 2 * i - 2 : 2 * i;
         r3[i] = (uint8_t)(e1 && i > 1 && s[i - 1] == s[i > 1 ? i - 2 : 0]);
-        int lo = (int8_t)(w & 0xff) + z[j], hi = (int8_t)(w >> 8) + z[j + 1];
+        const int wi = (int8_t)(w & 0xff), wq = (int8_t)(w >> 8);
+        int lo = wi + z[j], hi = wq + z[j + 1];
         lo = lo < -128 ? -128 : lo > 127 ? 127 : lo; hi = hi < -128 ? -128 : hi > 127 ? 127 : hi;
         const uint16_t o = (uint16_t)((uint8_t)lo | ((uint16_t)(uint8_t)hi << 8));
-        s[i] = w ? o : 0;
+        s[i] = wi * wi + wq * wq >= 64 || (old && w) ? o : w;
     }
     int q = 2;
 #ifdef __ARM_NEON
@@ -1254,6 +1291,17 @@ static void rx_tick(const ardsp_stats_t *st) {
 // The switch: rx_set_narrow (after the next sweep hole, taken by the radio at the one after). Logged: the reason, the
 // takeover, the first picture after it, and the switches of the last minute.
 static double narrow_q = 0.3, narrow_q_ms = 20, narrow_fade_floor = 0.0, narrow_strong_db = 15.0;
+// On the DMA wide path (2026-12-05, RESUME 27) the narrow filter is the better picture only at a lower level than on the
+// standard path, and the rule above kept it far too long. Real clip zi43_w4 / zi43_n3 (same scene) with noise per read at
+// equal RF C/N (narrow 2.5 dB less noise), luma PSNR / sparkle against the clean decode: wide 16.3 / 7.7 % against narrow
+// 18.8 / 4.7 % at 3 dB; 20.6 / 2.6 % against 18.4 / 5.0 % at 5 dB; 25.7 / 0.6 % against 21.0 / 3.2 % at 7 dB (the
+// narrow filter's LO notch sits on the levels just above black: white specks in every dark area). So narrow below ~4 dB,
+// wide again from ~5 dB. The level near there: the envelope C/N floors at 7 dB and is compressed below ~10 (wide 7.1 /
+// 7.3 / 7.8 / 9.1 at 3 / 4 / 5 / 7 dB; narrow, behind its filter, 8.0 / 8.7 / 9.4 / 10.8), so narrow reads 1.5 dB less
+// for the wide filter's (not 2.5), back to wide above max(7.5 dB, the level wide failed at + 0.6); and "sync edges
+// failing" means edgeq < 0.25 for 60 ms (wide's median 0.28 / 0.37 / 0.57 at 3 / 4 / 6 dB). AA_NARROW_DMA=0: the
+// standard path's numbers on DMA too; AA_NARROW_NOFF_DMA / _UP_DMA / _MARGIN_DMA / _Q_DMA / _Q_MS_DMA: these.
+static int narrow_dma_on = 1; static double narrow_noff_dma = 1.5, narrow_up_dma = 7.5, narrow_margin_dma = 0.6, narrow_q_dma = 0.25, narrow_q_ms_dma = 60;
 static double nsw_t[64]; static int nsw_n;                           // (the last switches' times: the count per minute)
 static int rx_switches_minute(double now) {
     int n = 0; for (int i = 0; i < 64 && i < nsw_n; i++) n += now - nsw_t[i] < 60.0;
@@ -1278,7 +1326,10 @@ static void rx_fast(const ardsp_stats_t *st) {
     // not see noise the receiver adds after its gain (a carrier sunk into the radio's own floor: the box's gain-held
     // fades read 16 dB there); the envelope's ripple (ardsp, ~20 ms) sees every noise but cannot go below ~7 dB. In the
     // narrow filter the envelope is measured behind it: 2.5 dB less noise, taken back to the wide filter's 20 MHz.
-    const double cn_rip = st->cn_db > 0 ? st->cn_db - (rx_narrow ? 2.5 : 0.0) : 99, cl = rx_cn(st), cn = cl < cn_rip ? cl : cn_rip;
+    const int dmaw = narrow_dma_on && sample_dma && !dma_narrow_only();
+    const double n_off = dmaw ? narrow_noff_dma : 2.5, n_up = dmaw ? narrow_up_dma : narrow_up_db, n_mg = dmaw ? narrow_margin_dma : narrow_margin_db;
+    const double n_q = dmaw ? narrow_q_dma : narrow_q, n_qms = dmaw ? narrow_q_ms_dma : narrow_q_ms;
+    const double cn_rip = st->cn_db > 0 ? st->cn_db - (rx_narrow ? n_off : 0.0) : 99, cl = rx_cn(st), cn = cl < cn_rip ? cl : cn_rip;
     cnf += 0.35 * (cn - cnf);                                         // (~25 ms)
     const double ago = hist[hi]; hist[hi] = cnf; hi = (hi + 1) % 25;   // (0.25 s ago)
     const int mode = dma_narrow_only() ? 2 : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
@@ -1291,11 +1342,11 @@ static void rx_fast(const ardsp_stats_t *st) {
     if (now - t_sw < 0.1) { t_bad0 = t_up0 = t_dn0 = -1; return; }
     if (!rx_narrow) {
         const int tracking = st->stage == 3, recent = now - t_pic < 5.0;
-        int bad; const char *why; double need_s = narrow_q_ms * 1e-3;
+        int bad; const char *why; double need_s = n_qms * 1e-3;
         if (st->fade) { bad = cnf > narrow_fade_floor; why = "coasts through a fade with a carrier there"; }
         else if (!tracking) { bad = 1; why = "lost the lock"; }
         else if (!pic) { bad = 1; why = "lost the picture"; need_s = narrow_loss_s; }
-        else { bad = st->edgeq < narrow_q; why = "sync edges failing"; }
+        else { bad = st->edgeq < n_q; why = "sync edges failing"; }
         if (!recent) need_s = 1.0;                                    // (no picture in the last 5 s: a slow first acquisition
                                                                       // on a moderate signal is not the wide filter's failure)
         if (!bad) t_bad0 = -1; else if (t_bad0 < 0) t_bad0 = now;
@@ -1303,7 +1354,7 @@ static void rx_fast(const ardsp_stats_t *st) {
         const int lost_long = bad && bad_s >= need_s;
         const int strong = cnf >= narrow_strong_db;
         const int lost = lost_long && !strong;
-        const int drop = narrow_drop_db > 0 && pic && ago < 90 && ago - cnf >= narrow_drop_db && cnf < narrow_up_db;
+        const int drop = narrow_drop_db > 0 && pic && ago < 90 && ago - cnf >= narrow_drop_db && cnf < n_up;
         if (cnf < narrow_dn_db) { if (t_dn0 < 0) t_dn0 = now; } else t_dn0 = -1;
         const int deep = t_dn0 >= 0 && now - t_dn0 >= 0.02 && !(st->fade && cnf <= narrow_fade_floor);
         if (lost_long && strong && !told_strong) { fprintf(stderr, "aa: AUTO: wide %s at a level of %.1f dB (envelope %.1f dB): kept (strong)\n", why, cnf, st->cn_db); told_strong = 1; }
@@ -1316,7 +1367,7 @@ static void rx_fast(const ardsp_stats_t *st) {
             t_bad0 = t_up0 = t_dn0 = -1;
         }
     } else {
-        const double need = narrow_up_db > fail_cn + narrow_margin_db ? narrow_up_db : fail_cn + narrow_margin_db;
+        const double need = n_up > fail_cn + n_mg ? n_up : fail_cn + n_mg;
         if (cnf > need) { if (t_up0 < 0) t_up0 = now; } else t_up0 = -1;
         if (t_up0 >= 0 && now - t_up0 >= 0.03) {
             fprintf(stderr, "aa: AUTO: level %.1f dB over %.1f: wide (t %.3f)\n", cnf, need, now);
@@ -1548,13 +1599,13 @@ static void *tracker(void *arg) {
             double dt = now - tl;
             unsigned depth = (unsigned)(head_seq - tail_seq);
             ardsp_colour_t ci_; ardsp_colour_info(dsp, &ci_);       // (subcarrier against our clock, burst against the sync)
-            fprintf(stderr, "%6.1fs %s %s | %.2f MS/s, lost %llu drop %llu q %u | hsync %.0f%% fields/s %.1f (%d) line %.3f us | sync %.2f 40IRE %.2f wrap %.2f lev %d | hlost %llu vresync %llu vshift %llu | amp %.0f clip %.0f%% gain %d C/N %.0f dB burst %.2f sc %+.0f Hz cg %.2f | holes %d at %+.2f pokes %d len %d | gaps %llu (%llu us) | chain B %.0f%% | lsync %d\n",
+            fprintf(stderr, "%6.1fs %s %s | %.2f MS/s, lost %llu drop %llu q %u | hsync %.0f%% fields/s %.1f (%d) line %.3f us | sync %.2f 40IRE %.2f wrap %.2f lev %d | hlost %llu vresync %llu vshift %llu | amp %.0f clip %.0f%% gain %d C/N %.0f dB burst %.2f sc %+.0f Hz cg %.2f | holes %d at %+.2f pokes %d len %d | gaps %llu (%llu us) | chain B %.0f%% | lsync %d | level %.1f dB\n",
                     now - t0, st.locked ? "LOCK" : "----", st.pal ? "PAL " : "NTSC",
                     (st.samples - prev.samples) / dt / 1e6, (unsigned long long)r_lost,
                     (unsigned long long)r_dropped, depth,
                     st.lines > prev.lines ? 100.0 * (st.hsyncs - prev.hsyncs) / (double)(st.lines - prev.lines) : 0,
                     (st.fields - prev.fields) / dt, st.last_field_lines, st.line_us, st.sync_mhz, st.gap_mhz, st.wrap_mhz,
-                    st.lev_ok, (unsigned long long)st.hlost, (unsigned long long)st.vresync, (unsigned long long)st.vshift, st.amp, st.clip_pct, cur_gain, st.cn_db, st.burst_mhz, ci_.sc_hz, ci_.chroma_gain, sweep_holes, sweep_err, sweep_pokes, sweep_cur, (unsigned long long)r_gaps, (unsigned long long)r_gap_us, r_lines > pv_lines ? 100.0 * (double)(r_linesb - pv_linesb) / (double)(r_lines - pv_lines) : 0.0, lsync_sent);
+                    st.lev_ok, (unsigned long long)st.hlost, (unsigned long long)st.vresync, (unsigned long long)st.vshift, st.amp, st.clip_pct, cur_gain, st.cn_db, st.burst_mhz, ci_.sc_hz, ci_.chroma_gain, sweep_holes, sweep_err, sweep_pokes, sweep_cur, (unsigned long long)r_gaps, (unsigned long long)r_gap_us, r_lines > pv_lines ? 100.0 * (double)(r_linesb - pv_linesb) / (double)(r_lines - pv_lines) : 0.0, lsync_sent, rx_cn(&st));
             if (sample_dma) {                                       // (sample path DMA: its own line)
                 static uint64_t p_reads, p_kept;
                 fprintf(stderr, "%6.1fs dma | chain %c | %.2f MS/s read, %.2f kept (%s) | flagged %llu bad %llu err %llu lost(radio) %llu | switches %llu (probes %llu, back %llu) lead %.0f us landed %+.1f lines | drop at the plan queue %llu | warm-up drops %llu\n",
@@ -1723,6 +1774,12 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_NARROW_Q_MS")) narrow_q_ms = atof(getenv("AA_NARROW_Q_MS"));
     if (getenv("AA_NARROW_FADE_FLOOR")) narrow_fade_floor = atof(getenv("AA_NARROW_FADE_FLOOR"));
     if (getenv("AA_NARROW_STRONG")) narrow_strong_db = atof(getenv("AA_NARROW_STRONG"));
+    if (getenv("AA_NARROW_DMA")) narrow_dma_on = atoi(getenv("AA_NARROW_DMA")) != 0;
+    if (getenv("AA_NARROW_NOFF_DMA")) narrow_noff_dma = atof(getenv("AA_NARROW_NOFF_DMA"));
+    if (getenv("AA_NARROW_UP_DMA")) narrow_up_dma = atof(getenv("AA_NARROW_UP_DMA"));
+    if (getenv("AA_NARROW_MARGIN_DMA")) narrow_margin_dma = atof(getenv("AA_NARROW_MARGIN_DMA"));
+    if (getenv("AA_NARROW_Q_DMA")) narrow_q_dma = atof(getenv("AA_NARROW_Q_DMA"));
+    if (getenv("AA_NARROW_Q_MS_DMA")) narrow_q_ms_dma = atof(getenv("AA_NARROW_Q_MS_DMA"));
     sw_t0 = 0;
     if (getenv("AA_NARROW_NREF")) nref[0] = nref[1] = atof(getenv("AA_NARROW_NREF"));
     nref_cal = !getenv("AA_NREF_CAL") || atoi(getenv("AA_NREF_CAL")) != 0;
