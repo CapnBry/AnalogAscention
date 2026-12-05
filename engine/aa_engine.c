@@ -523,6 +523,7 @@ static void *planner(void *arg) {
 //   - a narrow filter frame (its reads repeat, > 15 %) gets AA_DMA_NOISE_NB dB (2.5) less: the narrow filter passes
 //     2.1 - 2.9 dB less of the air's noise than the wide one, so the same S had made the narrow filter's picture as weak
 //     as the wide one's at 2.5 dB less signal. 0: as before.
+static double dma_fade_p, dma_fade_d, dma_fade_r, dma_fade_h, dma_fade_f, dma_fade_t0; static uint32_t dma_fade_rng = 7;
 static int8_t *dma_nz, *dma_nz_n; static uint32_t dma_nz_rng = 1; static int dma_nz_old;
 #define DMA_NZN 65536
 static int8_t *dma_noise_table(double s) {
@@ -543,8 +544,7 @@ static void dma_noise_init(void) {
     if (!dma_nz_n) dma_nz_n = dma_nz;
     dma_nz_old = getenv("AA_DMA_NOISE_OFF") && atoi(getenv("AA_DMA_NOISE_OFF"));
     if (getenv("AA_DMA_FADE") && sscanf(getenv("AA_DMA_FADE"), "%lf:%lf:%lf:%lf:%lf", &dma_fade_p, &dma_fade_d, &dma_fade_r, &dma_fade_h, &dma_fade_f) >= 4)
-        fprintf(stderr, "aa: test fade AA_DMA_FADE: every %.1f s the signal %.0f dB down over %.0f ms, %.0f ms held (dips %.0f dB)
-", dma_fade_p, dma_fade_d, dma_fade_r, dma_fade_h, dma_fade_f);
+        fprintf(stderr, "aa: test fade AA_DMA_FADE: every %.1f s the signal %.0f dB down over %.0f ms, %.0f ms held (dips %.0f dB)\n", dma_fade_p, dma_fade_d, dma_fade_r, dma_fade_h, dma_fade_f);
     else dma_fade_p = 0;
     fprintf(stderr, "aa: test noise AA_DMA_NOISE=%.1f LSB rms added to every DMA read of the receiver on (narrow filter frames %.1f dB less)%s\n",
             s, dma_nz_n != dma_nz ? nb : 0.0, dma_nz_old ? "; AA_DMA_NOISE_OFF: also the off time's" : "");
@@ -563,7 +563,6 @@ static void dma_noise_init(void) {
 // ms; F > 0: during the hold, dips of a further F dB, 1 - 8 ms long, every 20 - 80 ms (the hand moving). Hold the gain
 // (-g, the gain hook) so that the AGC does not lift the signal over the test noise. A faded frame takes its noise here,
 // read by read as dma_noise_add does (a repeat the read before's result), the off time left alone.)
-static double dma_fade_p, dma_fade_d, dma_fade_r, dma_fade_h, dma_fade_f, dma_fade_t0; static uint32_t dma_fade_rng = 7;
 static double dma_fade_dip_t, dma_fade_dip_e;
 static double dma_fade_gain(void) {
     if (dma_fade_p <= 0) return 1.0;
