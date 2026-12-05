@@ -38,6 +38,7 @@
 #define CAPQ 48                        // cost cap: 3 sigma (Q4)
 #define LAG 64                         // reads held back at a frame's end (decided with the next frame)
 #define XH (8192 + HB)                 // (level 5) reads kept for the output: a frame's lag (L5LAG) and more
+#define XR 16384                       // (the ring they are kept in: a power of two, at least XH)
 #define LA 27                          // reads after an event that are weighed before its branches are cut
 #define COLDF 2                        // frames with every phase kept after a cold start
 #define EVN 4096
@@ -97,7 +98,7 @@ struct dtl4 {
     const int8_t *dcb, *dc3b;                      // dc, dc3 of reads b0 .. (the HB reads before the frame, the frame): the frame's evidence
     int8_t hdc[HB], hdc3[HB];                      // the last HB reads' for the next frame's history room
     uint16_t *xo; int xcap;                        // (dtl4_out_to: the next push's reads there)
-    uint16_t xt[XH]; int16_t at[XH]; int xhn;      // the reads xg0 - xhn .. xg0 - 1, their rotations (xhn: HB; level 5 with its lag XH)
+    uint16_t xt[XR]; int16_t at[XR]; int xhn;      // the reads not given out yet (ej .. xg0 - 1, at most xhn: HB; level 5 XH) and their rotations, read j at j & (XR - 1)
     const uint16_t *xf; const int16_t *af;         // the same from xg0 on (the frame being pushed; NULL: none)
     int64_t b0, xg0;
     hyp_t *h, *h2; int nh;
@@ -125,6 +126,8 @@ struct dtl4 {
     int bwb[2], bwopen; uint8_t bwi[2], bwn;       // their budgets (48s), ids; the last stamp spacing opened one; ids given
     uint32_t qa[2], qb[2]; uint8_t qq[2];          // the last two stamp spacings' reads [qa, qb) and whether quiet (quiet_in)
     double qthr; int qmarg;
+    uint32_t q5a[3], q5b[3]; uint8_t q5q[3];       // (level 5) the last three unit-stamp spacings' reads (q5a, q5b) and whether quiet (quiet_in5)
+    uint32_t q5_it, q5_mc; int q5_have, q5_b, q5_n, q5on; double q5_e[9];   // (level 5) the stamp before (read, mcycle, in a B unit); spacings seen; DTL4_L5Q
     int angles;                                    // the records' ang written (dtl4_angles)
     int prev_b;                                    // (level 4) the frame before's last unit read chain B
     int64_t l5_us; int l5_retro, l8retro, l8tgt, l8cap, l8sl, l8fit;                   // (level 5) the first read of the last unit without a stamp (-1: the last unit had one); DTL4_L5RETRO
@@ -187,6 +190,7 @@ dtl4_t *dtl4_new(void) {
     e = getenv("DTL4_BUSYP"); t->bpr = e ? atoi(e) : 3 * QC;   // the price of a burst's first 48 inside a window
     e = getenv("DTL4_QUIET"); t->qthr = e ? atof(e) : 2.5;  // stamp spacings within this of the median are quiet (quiet_in); 0: off
     e = getenv("DTL4_QUIETM"); t->qmarg = e ? atoi(e) : 32; // reads at a quiet spacing's start that need the one before quiet too
+    e = getenv("DTL4_L5Q"); t->q5on = e ? atoi(e) : 1;      // (level 5) unit-stamp spacings within qthr of the median are quiet too (quiet_in5); 0: off
     e = getenv("DTL4_L5"); t->l5on = e ? atoi(e) : 1;
     e = getenv("DTL4_THB"); t->thb = e ? atoi(e) : 0; e = getenv("DTL4_MBU"); t->mbu = e ? atoi(e) : 0; e = getenv("TL4_BSZ"); t->bsz = e ? atoi(e) : 1;
     e = getenv("TL4_BCOAST"); t->bcoast = (e ? atoi(e) : 0) * QC;
@@ -235,7 +239,7 @@ dtl4_t *dtl4_new(void) {
     dtl4_reset(t); return t;
 }
 void dtl4_free(dtl4_t *t) { if (t) { free(t->h); free(t->h2); free(t->pool); free(t->ev); free(t->evf); free(t->dpb_v); free(t->dpb_bp); free(t); } }
-void dtl4_reset(dtl4_t *t) { t->nh = 0; t->prev_b = 0; t->have_first = 0; t->prev_guard = 0; t->st_have = 0; t->st_n = 0; t->bwb[0] = t->bwb[1] = 0; t->bwopen = 0; t->qq[0] = t->qq[1] = 0; dl5_reset(&t->l5); dl5_reset(&t->c7); t->c7_have = 0; t->c7off = 0; dtl4_ev_reset(t->ev); }
+void dtl4_reset(dtl4_t *t) { t->nh = 0; t->prev_b = 0; t->have_first = 0; t->prev_guard = 0; t->st_have = 0; t->st_n = 0; t->bwb[0] = t->bwb[1] = 0; t->bwopen = 0; t->qq[0] = t->qq[1] = 0; t->q5_have = t->q5_n = 0; t->q5q[0] = t->q5q[1] = t->q5q[2] = 0; dl5_reset(&t->l5); dl5_reset(&t->c7); t->c7_have = 0; t->c7off = 0; dtl4_ev_reset(t->ev); }
 void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s) { *s = t->st; s->sigma = t->sig / 65536.0; }
 void dtl4_timing(dtl4_t *t, int on) { t->timing = on; }
 void dtl4_angles(dtl4_t *t, int on) { t->angles = on; }
@@ -694,8 +698,12 @@ void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f) {
 // the reads j .. j+cnt-1 into dst
 static void xcopy(const dtl4_t *t, uint16_t *dst, int16_t *dang, int64_t j, int cnt) {
     if (j < t->xg0) {
-        const int c1 = (int)(t->xg0 - j) < cnt ? (int)(t->xg0 - j) : cnt; const int64_t i = j - (t->xg0 - t->xhn);
-        memcpy(dst, t->xt + i, 2 * (size_t)c1); if (t->angles && t->af) memcpy(dang, t->at + i, 2 * (size_t)c1); dst += c1; dang += c1; j += c1; cnt -= c1;
+        const int c1 = (int)(t->xg0 - j) < cnt ? (int)(t->xg0 - j) : cnt;
+        for (int r = 0; r < c1; ) {                      // (from the ring: one or two pieces)
+            const int i = (int)(j & (XR - 1)), c = XR - i < c1 - r ? XR - i : c1 - r;
+            memcpy(dst + r, t->xt + i, 2 * (size_t)c); if (t->angles && t->af) memcpy(dang + r, t->at + i, 2 * (size_t)c); r += c; j += c;
+        }
+        dst += c1; dang += c1; cnt -= c1;
     }
     if (cnt > 0) { memcpy(dst, t->xf + (j - t->xg0), 2 * (size_t)cnt); if (t->angles && t->af) memcpy(dang, t->af + (j - t->xg0), 2 * (size_t)cnt); }
 }
@@ -879,6 +887,38 @@ static inline int quiet_in(const dtl4_t *t, uint32_t r) {
     }
     return 0;
 }
+// (level 5, mode 53) the unit stamps (the first read after the CPU's slot at a unit's start, exact to the read, its
+// mcycle to 2 cycles) as the frame stamps above: a spacing of one A unit to the next (2016 reads, the unit change and
+// the stamp's slot in it) whose cycles are the median's of the last nine is quiet: the long spacings in it are the usual
+// 34, but for the probes in the guard window (auto: none or two 48s, 60 - 100 reads before the unit's end; 14 cycles
+// each, so the spacing is the median or 28 off it, live rec_apref 55 / 39 %, 6 % neither), which the search keeps
+// looking for (pw53 is never quiet). Spacings touching a B unit or not one unit apart: not quiet. Only spacings whose
+// end stamp has come are known, i.e. a frame's unit 0 after its stamp (its unit 1 waits for the next frame's stamp).
+static inline int quiet_in5(const dtl4_t *t, uint32_t r) {
+    for (int i = 2; i >= 0; i--) {
+        const int32_t a = (int32_t)(r - t->q5a[i]), b = (int32_t)(r - t->q5b[i]);
+        if (a > 0 && b < 0) return t->q5q[i];
+    }
+    return 0;
+}
+static void l5_quiet_add(dtl4_t *t, uint32_t it, uint32_t mc, int isb, int probes) {
+    if (t->q5_have && !isb && !t->q5_b) {
+        const uint32_t dR = it - t->q5_it, dM = mc - t->q5_mc;
+        if (dR >= 1900 && dR <= 2150) {
+            const double E = (double)dM - 24.3527 * (double)dR;
+            double m[9]; const int n = t->q5_n < 9 ? t->q5_n : 9;
+            memcpy(m, t->q5_e, sizeof m);
+            for (int i = 1; i < n; i++) for (int j = i; j > 0 && m[j] < m[j - 1]; j--) { const double x = m[j]; m[j] = m[j - 1]; m[j - 1] = x; }
+            const double x = n >= 5 ? E - m[n / 2] : 1e9;
+            const int q = t->qthr > 0 && (fabs(x) <= t->qthr || (probes && (fabs(x - 28.0) <= t->qthr || fabs(x + 28.0) <= t->qthr)));
+            for (int i = 0; i < 2; i++) { t->q5a[i] = t->q5a[i + 1]; t->q5b[i] = t->q5b[i + 1]; t->q5q[i] = t->q5q[i + 1]; }
+            t->q5a[2] = t->q5_it; t->q5b[2] = it; t->q5q[2] = (uint8_t)q;
+            t->q5_e[t->q5_n % 9] = E; t->q5_n++;
+        }
+    }
+    t->q5_it = it; t->q5_mc = mc; t->q5_b = isb; t->q5_have = 1;
+}
+static void l5_quiet_reset(dtl4_t *t) { t->q5_have = 0; t->q5_n = 0; for (int i = 0; i < 3; i++) t->q5q[i] = 0; }
 // The frame stamps (format level 3, modes 37 / 41 / 43): mcycle when the radio wrote `items`, i.e. at read items - 1.
 // Between two stamps the reads take their count x the mean spacing to +-4 cycles (+-10 where the stamped read moves
 // within its group); the radio's CPU taking slots adds 14 (48) - 18 (52 on the counter) cycles a slot (zi43_e90
@@ -1184,6 +1224,14 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
             sf0[sg] = i; while (i < nstv && stS[i] < segb[sg + 1]) i++; sf1[sg] = i;
         }
     }
+    if (t->lv5 && t->q5on) {                        // (level 5: the unit stamps' spacings, quiet or not (quiet_in5))
+        if (cold) l5_quiet_reset(t);
+        for (int i = 0, sg = 0; i < in->nst && i < DTL_NST; i++) {
+            const int64_t S = g0 + in->st_j[i];
+            while (sg + 1 < nseg && S >= segb[sg + 1]) sg++;
+            l5_quiet_add(t, in->first + (uint32_t)in->st_j[i], in->st_mc[i], segB[sg], p53);
+        }
+    }
     if (cold) t->coldn = COLDF;
     const int all = t->coldn > 0; if (all) t->coldn--;
     // the beam: wider in noise (rotation noise over 0.045 turn: under about 12 dB C/N), where 8 lose the path
@@ -1415,7 +1463,8 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
         const int pw53 = p53 && J >= segE[sg] - 170 && J < segE[sg] - 45;
         const int u0g = (probes && J - g0 < 126) || pw53 ? 48 : 34, palt = pw53 ? QC : 13 * QC / 2;
         const int gw = busy_in(t, in->first + (uint32_t)(J - g0)), wid = gw ? t->bwi[gw - 1] : 0, bud = gw ? t->bwb[gw - 1] : 0;
-        const int qz = !gw && quiet_in(t, in->first + (uint32_t)(J - g0));   // (quiet: the usual spacing only)
+        const int qz = !gw && (quiet_in(t, in->first + (uint32_t)(J - g0))   // (quiet: the usual spacing only)
+                               || (t->lv5 && t->q5on && !isB && !pw53 && quiet_in5(t, in->first + (uint32_t)(J - g0))));
         t->st.qsp += qz;
         t->st.bwin += gw != 0;
 #define BUSY(p_) (gw && busy_cnt(p_, wid) < bud ? t->busy : 0)
@@ -1621,9 +1670,12 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
     {   // the last xhn reads for the next frame's output (HB; level 5: XH)
         const int ha = in->has_ang, xh = l5x ? XH : HB;
         if (xh != t->xhn) { memset(t->xt, 0, sizeof t->xt); memset(t->at, 0, sizeof t->at); t->xhn = xh; }
-        if (n >= xh) { memcpy(t->xt, in->x + n - xh, 2 * (size_t)xh); if (ha) memcpy(t->at, in->ang + n - xh, 2 * (size_t)xh); }
-        else { memmove(t->xt, t->xt + n, 2 * (size_t)(xh - n)); memcpy(t->xt + xh - n, in->x, 2 * (size_t)n);
-               if (ha) { memmove(t->at, t->at + n, 2 * (size_t)(xh - n)); memcpy(t->at + xh - n, in->ang, 2 * (size_t)n); } }
+        // (only the frame's reads not given out: emit takes no read before ej)
+        int64_t j = gend - xh; if (j < g0) j = g0; if (j < t->ej) j = t->ej;
+        while (j < gend) {
+            const int i = (int)(j & (XR - 1)); const int c = XR - i < gend - j ? XR - i : (int)(gend - j);
+            memcpy(t->xt + i, in->x + (j - g0), 2 * (size_t)c); if (ha) memcpy(t->at + i, in->ang + (j - g0), 2 * (size_t)c); j += c;
+        }
         t->xg0 = gend; t->xf = NULL; t->af = NULL;
         memcpy(t->hdc, t->dcb + n, HB); memcpy(t->hdc3, t->dc3b + n, HB);   // (the HB reads before the next frame)
     }
