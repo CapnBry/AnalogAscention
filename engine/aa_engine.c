@@ -71,7 +71,8 @@ static volatile int fw_level;                      // the radio image's feature 
 static aa_config_t cfg; static aa_sink_t sink;
 static int debug_hooks;                            // AA_DEBUG_HOOKS=1: the /tmp files below are looked for (aa_engine.h)
 
-// Wake-on-work (AA_WAKE=1; off by default, as measured in docs/LATENCY.md "Further reductions"). Without it an idle
+// Wake-on-work (AA_WAKE=1; on by default on the sample path DMA (aa_start), off on the standard path, as measured in
+// docs/LATENCY.md "Further reductions"). Without it an idle
 // worker polls the queue every 100 us and the tracking thread naps 600 us when its next block is not demodulated
 // yet: with a signal that is 0.3 ms of the 2.4 ms from capture to the picture buffer (median; the nap also makes
 // blocks pile up, so each then waits for the tracker to finish the ones before it). With it the idle threads sleep
@@ -195,6 +196,16 @@ static void pin(int core) {
     if (nc < 2 || getenv("ANALOGRX_NOPIN")) return;
     cpu_set_t set; CPU_ZERO(&set); CPU_SET((unsigned)(core % nc), &set);
     pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+}
+// the same on the cores named by the digits of cs ("01": cores 0 and 1); 0 = done, -1 = none named (nothing changed)
+static int pin_list(const char *cs) {
+    long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nc < 2 || getenv("ANALOGRX_NOPIN")) return 0;
+    cpu_set_t set; CPU_ZERO(&set); int n = 0;
+    for (const char *c = cs; *c && *c != ','; c++) if (*c >= '0' && *c - '0' < nc) { CPU_SET((unsigned)(*c - '0'), &set); n++; }
+    if (!n) return -1;
+    pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    return 0;
 }
 // Real-time priority for the threads that must not wait (USB reader, display flips): they share core 3 with the
 // third demod worker, which then simply gets what is left of that core.
@@ -580,7 +591,11 @@ static void *worker(void *arg) {
     // by it, would hold up the frames after its own; that worker goes to core 0, with the tracker. With the plan in its
     // own thread (the timeline modes) core 3 has only the reader left: the worker stays there. AA_DMA_W3CORE3=0 / 1.)
     { const int c = 1 + (int)(intptr_t)arg; const char *e = getenv("AA_DMA_W3CORE3"); const int w3c3 = e ? atoi(e) != 0 : plan_thread;
-      pin(sample_dma && c == 3 && !w3c3 ? 0 : c); }
+      // (AA_DMA_WCORES=a,b,c (sample path DMA): worker 1's, 2's and 3's cores as digit lists, e.g. "01,2,3"; an empty
+      // or missing entry: the placement above)
+      const char *wc = sample_dma ? getenv("AA_DMA_WCORES") : NULL;
+      for (int i = 1; wc && i < c; i++) { wc = strchr(wc, ','); if (wc) wc++; }
+      if (!wc || pin_list(wc)) pin(sample_dma && c == 3 && !w3c3 ? 0 : c); }
     // ahead of everything ordinary on the box (shells, loggers, network): a worker that loses its core for a few
     // milliseconds means dropped blocks. Not real-time: a worker may use its whole core, and the kernel stops
     // real-time threads that do for 50 ms in every second.
@@ -1574,7 +1589,10 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     // 40 lines (2.4 kB) a second (measured), locked about 8 (0.75 kB, from the code): only when asked for.
     if (cfg.verbose && !getenv("ARDSP_DEBUG")) { setenv("ARDSP_DEBUG", "1", 0); set_env_debug = 1; }
     debug_hooks = getenv("AA_DEBUG_HOOKS") && atoi(getenv("AA_DEBUG_HOOKS")) > 0;
-    wake_on_work = getenv("AA_WAKE") && atoi(getenv("AA_WAKE")) > 0;
+    // (sample path DMA: on by default. Offline on the box (the engine's threads on a 35 dB recording at the radio's pace,
+    // tools harness dreplay): capture -> consumed 1.88 -> 1.60 ms median, 2.33 -> 1.95 p90, CPU the same; overloaded
+    // (test noise to ~12 dB) 472 -> 337 dropped frames a second. AA_WAKE=0 / 1 over it; the standard path as before.)
+    wake_on_work = getenv("AA_WAKE") ? atoi(getenv("AA_WAKE")) > 0 : sample_dma;
     if (getenv("AA_PMQOS") && atoi(getenv("AA_PMQOS")) > 0) {
         const int32_t us = 0;
         pmqos_fd = open("/dev/cpu_dma_latency", O_WRONLY | O_CLOEXEC);
@@ -1662,7 +1680,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         }
         fprintf(stderr, "aa: sample path DMA (STREAM mode %d, chain %c) -> %d%s\n", dma_mode, dma_chain ? 'B' : 'A', r,
                 r ? ": this radio image has no DMA stream (the DMA-stream variant is needed); sample path CPU" : "");
-        if (r) { sample_dma = 0; stream(0); }                        // (an image without it: the CPU path, as always)
+        if (r) { sample_dma = 0; stream(0); if (!getenv("AA_WAKE")) wake_on_work = 0; }   // (an image without it: the CPU path, as always)
         else streaming = 1;
         // (the wide filter: on the 16-bit modes by default, on the timeline; on mode 29 narrow only, as before)
         dma_wide_ok = getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : dma_base != 29;
