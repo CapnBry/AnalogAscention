@@ -199,3 +199,53 @@ void fo_line(fo_t *f, int mode, const fo_view_t *v, uint8_t *y, uint8_t *uv, siz
     put_chroma_row(uv + (size_t)(flp ? vis - 1 - r : r) * pitch, crow, mir);
 #undef OUT
 }
+
+// ---- flip mode, STEADY, the rows as they come (fieldout.h) ----
+int fo_inc_init(fo_inc_t *s) {
+    memset(s, 0, sizeof *s);
+    s->cc = malloc((size_t)FO_MAXVIS * FO_COLS);
+    return s->cc ? 0 : -1;
+}
+void fo_inc_free(fo_inc_t *s) { free(s->cc); s->cc = NULL; s->on = 0; }
+void fo_inc_begin(fo_inc_t *s, const fo_t *f, const fo_view_t *v, uint8_t *y, uint8_t *uv, size_t pitch, int vis, int odd, int pal) {
+    if (vis > FO_MAXVIS) vis = FO_MAXVIS;
+    s->on = 1; s->mode = FO_STEADY; s->odd = odd; s->pal = pal; s->vis = vis; s->v = *v; s->y = y; s->uv = uv; s->pitch = pitch;
+    s->ok = prev_fits(f, vis, odd, pal, 0, 0);
+    memset(s->got, 0, sizeof s->got);
+}
+void fo_inc_line(fo_inc_t *s, fo_t *f, const uint8_t *px, const uint8_t *above, const uint8_t *crow, int r) {
+    if (!s->on || r < 0 || r >= s->vis) return;
+    // (the row above as it was kept, which the end compares; one not handed out is done again with this one)
+    if (r > 0 && s->got[r - 1]) above = f->cur + (size_t)(r - 1) * FO_COLS;
+    fo_line(f, s->mode, &s->v, s->y, s->uv, s->pitch, px, above, crow, r, s->vis, s->odd, s->pal);
+    memcpy(f->cur + (size_t)r * FO_COLS, px, FO_COLS);
+    if (crow) memcpy(s->cc + (size_t)r * FO_COLS, crow, FO_COLS); else memset(s->cc + (size_t)r * FO_COLS, 128, FO_COLS);
+    s->got[r] = 1;
+}
+int fo_inc_end(fo_inc_t *s, fo_t *f, const fo_view_t *v, const uint8_t *l, const uint8_t *c, int lines, int fa, int vis, int odd, int pal, uint64_t no) {
+    if (vis > FO_MAXVIS) vis = FO_MAXVIS;
+    s->on = 0; s->fields++;
+    if (s->odd != odd || s->pal != pal || s->vis != vis || s->v.mirror != v->mirror || s->v.flip != v->flip || s->v.invert != v->invert ||
+        s->ok != prev_fits(f, vis, odd, pal, no, 1) || !c || fa < 0 || fa + vis > lines) {
+        s->full++;
+        return fo_field(f, FO_STEADY, v, s->y, s->uv, s->pitch, l, c, lines, fa, vis, odd, pal, no);
+    }
+    // rows not as they were written: done again, with the row below them (it is woven with them)
+    uint8_t need[FO_MAXVIS + 1]; memset(need, 0, sizeof need);
+    for (int r = 0; r < vis; r++) {
+        const uint8_t *src = l + (size_t)(fa + r) * FO_COLS, *cs = c + (size_t)((fa + r) & ~1) * FO_COLS;
+        uint8_t *kp = f->cur + (size_t)r * FO_COLS, *kc = s->cc + (size_t)r * FO_COLS;
+        if (s->got[r] && !memcmp(src, kp, FO_COLS) && !memcmp(cs, kc, FO_COLS)) continue;
+        memcpy(kp, src, FO_COLS); memcpy(kc, cs, FO_COLS);
+        need[r] = need[r + 1] = 1;
+    }
+    for (int r = 0; r < vis; r++) {
+        if (!need[r]) continue;
+        fo_line(f, FO_STEADY, v, s->y, s->uv, s->pitch, f->cur + (size_t)r * FO_COLS, r ? f->cur + (size_t)(r - 1) * FO_COLS : NULL,
+                s->cc + (size_t)r * FO_COLS, r, vis, odd, pal);
+        s->rows_redone++;
+    }
+    uint8_t *sw = f->prev; f->prev = f->cur; f->cur = sw;
+    f->have = 1; f->vis = vis; f->odd = odd; f->pal = pal; f->no = no;
+    return 2 * vis;
+}

@@ -78,7 +78,8 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_OUT_W]           = { "out_w",           "Resolution",      0,    NUM(0, 16384),        0, 0, NULL, 0, 0 },
     [UI_SET_OUT_H]           = { "out_h",           "Resolution",      0,    NUM(0, 16384),        0, 0, NULL, 0, 0 },
     [UI_SET_OUT_MILLIHZ]     = { "out_millihz",     "Refresh rate",    0,    NUM(0, 1000000),      0, 0, NULL, 0, 0 },
-    [UI_SET_VSYNC_LOCK]      = { "vsync_lock",      "Refresh Sync",    0, 0, 0, CH(c_offon),    1, 0, NULL, 0, 0 },
+    /* (Refresh Sync: ON since settings version 7; the row was hidden before, so a stored OFF was nobody's choice) */
+    [UI_SET_VSYNC_LOCK]      = { "vsync_lock",      "Refresh Sync",    1, 0, 0, CH(c_offon),    1, 0, NULL, 0, 0 },
     [UI_SET_BLACK_LEVEL]     = { "black_level",     "Black level",     UI_AUTO, NUM(-50, 200),     0, 1, " IRE", 0, 1, STEP(5), BIG(25), DEC(1) },
     [UI_SET_GAMMA]           = { "gamma",           "Gamma",           100,  NUM(30, 300),         0, 0, NULL, 0, 1, STEP(5), BIG(25), DEC(2) },
     [UI_SET_HIGHLIGHTS]      = { "highlights",      "Highlights",      1, 0, 0, CH(c_hilite),   1, 0, NULL, 0, 1 },
@@ -200,6 +201,9 @@ static const int gamma_v3[11] = { 70, 75, 80, 85, 95, 100, 105, 115, 125, 130, 1
  *   "fade_hold_ms" at 0 (OFF, the default then, written to every file) move to the new defaults of version 6
  *   (0.1.0-beta4: AUTO, AUTO, 1 s, the settings the owner flew with, 2026-12-04); another choice is kept.
  *   "narrow_colour", "robust_levels", "click_repair" and "low_signal_sync" are no settings any more (always on).
+ * - version 6 (0.1.0-beta4 and the development builds after it): "vsync_lock" 0 (Refresh Sync OFF, the default then,
+ *   written to every file while the row was hidden from the menu) moves to the new default of version 7 (ON: the
+ *   display held in step with the camera, 13 ms less delay); ON is kept.
  * Preset slots: "slotN_<key>" (N = 1..3) for each picture setting a slot holds, "slotN_used: 1". */
 static int conv_v3(int id, long v)
 {
@@ -243,6 +247,7 @@ int set_load(const char *path, int *val, ui_slots_t *sl)
             if (ui_setdesc[i].key && strcmp(ui_setdesc[i].key, k) == 0) {
                 if (ver < 5 && i == UI_SET_FIELD_DISPLAY) break;
                 if (ver < 6 && v == 0 && (i == UI_SET_NARROW || i == UI_SET_WEAK_ASSIST || i == UI_SET_FADE_HOLD)) break;
+                if (ver < 7 && v == 0 && i == UI_SET_VSYNC_LOCK) break;
                 if (ver < 4) v = conv_v3(i, v);
                 if (set_valid(i, (int)v)) dst[i] = (int)v;
                 if (slot < 0) for (int m = 0; m < 4; m++) if (i == id4[m]) have_new[m] = 1;
@@ -278,7 +283,7 @@ int set_save(const char *path, const int *val, const ui_slots_t *sl)
         free(tmp);
         return -1;
     }
-    fprintf(f, "# AnalogAscention settings\nsettings_version: 6\n");
+    fprintf(f, "# AnalogAscention settings\nsettings_version: 7\n");
     for (int i = 0; i < UI_SET_COUNT; i++)
         if (ui_setdesc[i].key) fprintf(f, "%s: %d\n", ui_setdesc[i].key, val[i]);
     for (int n = 0; sl && n < UI_SLOTS; n++) {

@@ -58,4 +58,24 @@ void fo_line(fo_t *f, int mode, const fo_view_t *v, uint8_t *y, uint8_t *uv, siz
 void fo_keep(fo_t *f, const uint8_t *l, int lines, int fa, int vis, int odd, int pal, uint64_t no);
 // STEADY's row between two rows of the newest field (a above, b below) from the field before's row p (n pixels)
 void fo_weave_row(uint8_t *d, const uint8_t *a, const uint8_t *b, const uint8_t *p, int n, int t0);
+
+// Flip mode, STEADY, the rows as they come (AA_FLIP_ROWS): the field is written into the buffer being filled while
+// it comes in (fo_line's rows, a copy of each kept), so that at its end only what is not as it was is done again: a
+// row never handed out (the decoder skips a row with too little data), one changed since, the rows woven next to it;
+// the whole field (fo_field) when the parity guessed at its first row was wrong, the field before is not the one to
+// weave (a field lost), or the standard / setting / view changed. The plane is then byte for byte fo_field's.
+typedef struct {
+    int on;                   // a field's rows are being written
+    int mode, odd, pal, vis, ok;   // as used at the rows (odd guessed: the one before's other)
+    fo_view_t v; uint8_t *y, *uv; size_t pitch;
+    uint8_t *cc;              // the chroma each row was written with (FO_MAXVIS rows)
+    uint8_t got[FO_MAXVIS];   // row written
+    unsigned long fields, full, rows_redone;   // (counts: fields ended, done whole again, rows done again)
+} fo_inc_t;
+int  fo_inc_init(fo_inc_t *s);
+void fo_inc_free(fo_inc_t *s);
+void fo_inc_begin(fo_inc_t *s, const fo_t *f, const fo_view_t *v, uint8_t *y, uint8_t *uv, size_t pitch, int vis, int odd, int pal);
+void fo_inc_line(fo_inc_t *s, fo_t *f, const uint8_t *px, const uint8_t *above, const uint8_t *crow, int r);
+// the field's end: what fo_field(f, FO_STEADY, v, s->y, s->uv, ...) returns, with the plane as it would leave it
+int  fo_inc_end(fo_inc_t *s, fo_t *f, const fo_view_t *v, const uint8_t *l, const uint8_t *c, int lines, int fa, int vis, int odd, int pal, uint64_t no);
 #endif
