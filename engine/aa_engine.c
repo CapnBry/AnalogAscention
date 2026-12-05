@@ -1650,6 +1650,11 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     ardsp_set_weak_decoder(dsp, ws_rlev, ws_cr, ws_lowsync); ardsp_set_narrow_colour(dsp, ncol_want);
     if (getenv("AA_DIVERSITY")) div_want = atoi(getenv("AA_DIVERSITY"));   // (test switch: 0 / 1 / 2, as aa_set_diversity)
     if (sample_dma) {
+        // (the wide stage's timeline: set before the prewarm, which reads ARDSP_DMAW once for the process; on mode 29,
+        // where the fallback below may land, it changes nothing: that stream is decoded narrow only)
+        if ((getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : 1) && dma_base != 29 && !getenv("ARDSP_DMAW")) {
+            setenv("ARDSP_DMAW", "1", 0); set_env_dmaw = 1;
+        }
         ardsp_dma_prewarm(dsp);                                      // (the wide stage's filters, before any frame comes)
         int r = stream(1);
         if (!r) r = dma_probe();
@@ -1665,7 +1670,6 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         else streaming = 1;
         // (the wide filter: on the 16-bit modes by default, on the timeline; on mode 29 narrow only, as before)
         dma_wide_ok = getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : dma_base != 29;
-        if (!r && dma_wide_ok && dma_base != 29 && !getenv("ARDSP_DMAW")) { setenv("ARDSP_DMAW", "1", 0); set_env_dmaw = 1; }   // (the wide stage's timeline)
         if (!r) fprintf(stderr, "aa: sample path DMA: receive filter %s; antenna %s\n",
                         dma_wide_ok ? "as the Narrow filter setting (wide on the timeline)" : "NARROW (code 3) whatever the Narrow filter setting",
                         dma_base == 29 ? "A / B / AUTO (per field) on the 32-bit stream" : "A in this stream; B held = mode 29 with the narrow filter; AUTO = A");
