@@ -211,10 +211,29 @@ static int dma_send(int mode, int chain) {
     pthread_mutex_unlock(&req_mu);
     return r;
 }
+// AA_DMA_RATE (test switch, sample path DMA wide on the timeline, modes 37 / 41 / 43, chain A): the radio's receive
+// resampler ratio BB+0x20c set so that the tap's native rate is the DMA's own read rate (fwlive, 2026-12-05: at code 4
+// the native rate is 200 / (4 (1 + w / 2^29)) MS/s, live and without a glitch). "match": w = 0x4162018f, 16.43 MS/s at
+// code 4, almost every native sample read once (1.3 % read twice) where the tap's default 22.4 MS/s leaves 27 % unread;
+// the channel filter narrows with it (+-8.85 -> +-6.5 MHz). With AA_BWCODE=3, "match" is 0x10b100c7 (code 3 sped up:
+// 200 / (8 (1 + w / 2^29)), +-7.3 MHz). A hex word: that ratio. The demodulator takes the native period (ardsp_set_dma_native,
+// dma_wide.inc's own timeline); written once the stream runs and again after each stream request, RAM only; aa_stop
+// writes the default back (as does every radio image load). The narrow filter is off with it (its layer is the
+// default rate's).
+static uint32_t dma_rate_w, dma_rate_old = 0x276db6dcu; static int dma_rate_on;   // (old: the radio's own, read before the first write; 0x276db6dc: code 4's 22.4 MS/s)
+static int poke(int flags, int n, const uint32_t *triples, uint32_t *back);
+static int peek_word(uint32_t off, uint32_t *v);
+static int dma_rate_write(uint32_t w, int reply) {
+    const uint32_t t[3] = {0x20c, w, 0xffffffffu}; uint32_t back[1] = {0};
+    const int r = poke(reply ? 1 : 2, 1, t, reply ? back : NULL);
+    if (reply) fprintf(stderr, "aa: DMA native rate: BB+0x20c <- 0x%08x -> %d, read back 0x%08x\n", w, r, back[0]);
+    return r;
+}
 static int dma_request(int chain) {
     if (dma_base == 53) chain = 0;                                    // (mode 53: the radio picks the chain; tap A in the request)
     const int mode = dma_base == 29 || chain ? 29 : dma_base;          // (chain B: mode 29 of the same image, above)
     const int r = dma_send(mode, chain);
+    if (!r && dma_rate_on && !chain) dma_rate_write(dma_rate_w, 0);   // (AA_DMA_RATE: again after each request)
     if (!r) { dma_mode = mode; dma_chain = chain; }
     else if (mode != dma_mode && running) {                            // (a mode the image refused: the stream as it was)
         const int r2 = dma_send(dma_mode, dma_chain);
@@ -1893,6 +1912,21 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (sample_dma && (getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : 1) && dma_base != 29 && !getenv("ARDSP_DMAW")) {
         setenv("ARDSP_DMAW", "1", 0); set_env_dmaw = 1;
     }
+    dma_rate_on = 0;
+    {   // AA_DMA_RATE (above dma_rate_write): the native period before ardsp_new and the prewarm (the filters are designed for it)
+        const char *e = sample_dma ? getenv("AA_DMA_RATE") : NULL;
+        if (e && *e && strcmp(e, "0") && strcmp(e, "off")) {
+            const int c3 = wide_code == 3;
+            const uint32_t w = !strcmp(e, "match") ? (c3 ? 0x10b100c7u : 0x4162018fu) : (uint32_t)strtoul(e, NULL, 16);
+            const double tn = (c3 ? 16.0 : 8.0) * (1.0 + (double)w / 536870912.0);
+            if (dma_base == 29 || dma_base == 53 || (wide_code != 3 && wide_code != 4) || !(tn > 15.0 && tn < 40.0) || (getenv("AA_DMA_WIDE") && atoi(getenv("AA_DMA_WIDE")) != 1))
+                fprintf(stderr, "aa: AA_DMA_RATE=%s not taken (stream mode %d, code %d: wide modes 37 / 41 / 43, code 3 or 4 only)\n", e, dma_base, wide_code);
+            else {
+                dma_rate_w = w; dma_rate_on = 1; narrow_env = 0; ardsp_set_dma_native(tn);
+                fprintf(stderr, "aa: DMA native rate %.4f MS/s (BB+0x20c 0x%08x, code %d: native period %.4f cycles); narrow filter off\n", 400.0 / tn, w, wide_code, tn);
+            }
+        }
+    }
     dsp = ardsp_new(FS_OUT, aa_eng_field, (ardsp_line_cb)sink.line, sink.user);
     if (!dsp) return start_failed();
     if (weak_want) ardsp_set_weak_assist(dsp, 1);                    // (reception options set before the start: kept)
@@ -1901,6 +1935,10 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_DIVERSITY")) div_want = atoi(getenv("AA_DIVERSITY"));   // (test switch: 0 / 1 / 2, as aa_set_diversity)
     if (sample_dma) {
         ardsp_dma_prewarm(dsp);                                      // (the wide stage's filters, before any frame comes)
+        if (dma_rate_on) {                                             // (AA_DMA_RATE: the radio's own word, read before the stream request writes ours)
+            uint32_t v = 0; if (!peek_word(0x20c, &v) && v) dma_rate_old = v;
+            fprintf(stderr, "aa: DMA native rate: BB+0x20c was 0x%08x\n", v);
+        }
         int r = stream(1);
         if (!r) r = dma_probe();
         if (r && dma_base != 29 && !dma_fixed) {                     // (the older DMA-stream image: mode 29, narrow only)
@@ -1913,6 +1951,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
                 r ? ": this radio image has no DMA stream (the DMA-stream variant is needed); sample path CPU" : "");
         if (r) { sample_dma = 0; stream(0); if (!getenv("AA_WAKE")) wake_on_work = 0; }   // (an image without it: the CPU path, as always)
         else streaming = 1;
+        if (!r && dma_rate_on) dma_rate_write(dma_rate_w, 1);           // (AA_DMA_RATE: the ratio word, read back)
         // (the wide filter: on the 16-bit modes by default, on the timeline; on mode 29 narrow only, as before)
         dma_wide_ok = getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : dma_base != 29;
         if (!r) fprintf(stderr, "aa: sample path DMA: receive filter %s; antenna %s\n",
@@ -1956,6 +1995,7 @@ void aa_stop(void) {
     running = 0;
     join(th_track, &have_track);
     if (streaming) { stream(0); streaming = 0; }
+    if (dma_rate_on) { dma_rate_write(dma_rate_old, 1); dma_rate_on = 0; ardsp_set_dma_native(0); }   // (AA_DMA_RATE: the radio's own ratio back)
     join(th_reader, &have_reader); for (int i = 0; i < 4; i++) join(th_worker[i], &have_worker[i]);
     join(th_agc, &have_agc); join(th_scan, &have_scan); join(th_sweep, &have_sweep_th); join(th_lsync, &have_lsync_th); join(th_dmadiv, &have_dmadiv); join(th_plan, &have_plan);
     // (no engine thread from here on)

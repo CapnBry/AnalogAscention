@@ -23,6 +23,12 @@ static int ardsp_bigcap(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_
 
 enum { ST_BOOT, ST_SETTLE, ST_ACQ, ST_TRACK };
 
+// DMA wide's native sample (dma_wide.inc): the tap's own 22.4 MS/s, or the matched rate (ardsp_set_dma_native: the
+// engine set the radio's ratio word BB+0x20c so that the tap runs at the DMA's read rate, ~16.43 MS/s; AA_DMA_RATE).
+// Its period in cycles (float, as V3_NATIVE_CYC below) and its rate in MHz (float and double, as the literals 22.4f / 22.4
+// they replace: the default's arithmetic is unchanged). dmaw_mt: matched (dma_wide.inc's own timeline, dmaw_mrec).
+static float dmaw_tnf = 125.0f / 7.0f, dmaw_fsf = 22.4f; static double dmaw_fsd = 22.4, dmaw_tnd = 125.0 / 7.0; static int dmaw_mt;
+
 // DMA wide, detail mode 5 (dma_wide.inc dmaw_cmb_t, cmb_line): the line comb's ring (two int16 a grid sample: the
 // subcarrier band's envelope against the ring's reference, -32768 without; written by the workers as the samples) and
 // the tracker's last lines (per pixel: the envelope, the luma, the chroma, data), made on the first request for mode 5
@@ -320,8 +326,15 @@ static int burst_kq(ardsp_t *d, int64_t a, double us, int synced) {
             const float br = (float)(sr / bc), bi = (float)(si / bc), am = sqrtf(br * br + bi * bi);
             if (am > 0.5f * d->bur_amp) {
                 const double e = remainder(atan2(bi, br) - (d->bl_ph + d->bl_om * (double)(n - d->bl_line)), 2 * M_PI);
-                int kn = (int)lrint(e / BKQ_DN); kn = kn < -3 ? -3 : kn > 3 ? 3 : kn;
-                const double rn = e - kn * BKQ_DN, rk = e - k * BKQ_DN;
+                int kn; double rn, rk;
+                if (dmaw_mt) {   // (the matched native rate: dn = 2 pi fsc / fs, 1.37 rad at 16.43 MS/s, so |k| <= 2 is unique)
+                    const double dn = 2.0 * M_PI * 3.579545 / dmaw_fsd; const int km = (int)(M_PI / dn);
+                    kn = (int)lrint(e / dn); kn = kn < -km ? -km : kn > km ? km : kn;
+                    rn = e - kn * dn; rk = e - k * dn;
+                } else {
+                    kn = (int)lrint(e / BKQ_DN); kn = kn < -3 ? -3 : kn > 3 ? 3 : kn;
+                    rn = e - kn * BKQ_DN; rk = e - k * BKQ_DN;
+                }
                 if (kn != k && (fabs(rn) < 0.35 || fabs(rk) > 0.75)) k = kn;
                 const float r2 = (float)(rn * rn);
                 d->bkq_v += 0.02f * ((r2 < 1.0f ? r2 : 1.0f) - d->bkq_v);
@@ -332,13 +345,13 @@ static int burst_kq(ardsp_t *d, int64_t a, double us, int synced) {
     // (a k held for 20 lines is no miscount the stamps will put right: the count has moved for good, or was put right
     // after the loop had settled on the wrong one. The loop takes it as its phase, k is 0 from here)
     d->bkq_run = k && k == d->bkq_prev ? d->bkq_run + 1 : 0;
-    if (d->bkq_run >= 20) { d->bl_ph = remainder(d->bl_ph + k * BKQ_DN, 2 * M_PI); k = 0; d->bkq_run = 0; }
+    if (d->bkq_run >= 20) { if (dmaw_mt) d->bl_ph = remainder(d->bl_ph + k * (2.0 * M_PI * 3.579545 / dmaw_fsd), 2 * M_PI); else d->bl_ph = remainder(d->bl_ph + k * BKQ_DN, 2 * M_PI); k = 0; d->bkq_run = 0; }
     d->bkq = k; d->bkq_line = n;
     // (the picture's k: k and k -+ 6 turn the burst alike to 0.26 rad (6 dn = 2 pi + 0.26), so a k 4 or more from the
     // line before's picture k is taken for its twin on the other side. Live at 36 dB the count went -1, -2, -3, -4,
     // and -4 reads as +2: the picture moved 3.7 px the wrong way. The colour takes k as it is: the same turn)
     int kl = k;
-    if (k && abs(k - d->bkq_l) >= 4) { const int ka = k - (k > 0 ? 6 : -6); if (abs(ka) <= 4) kl = ka; }
+    if (k && abs(k - d->bkq_l) >= 4 && !dmaw_mt) { const int ka = k - (k > 0 ? 6 : -6); if (abs(ka) <= 4) kl = ka; }   // (the matched rate: |k| <= 2, no twin)
     d->bkq_l = kl;
     return kl;
 }
@@ -397,7 +410,7 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
                     if ((float)d->pal_ph * d->pal_vote < -0.25f) { d->pal_ph = -d->pal_ph; d->pal_sw = -d->pal_sw; }
                     e += d->pal_sw * (M_PI / 4);
                 } else if (d->pal) { d->pal_sw = e > 0 ? -1 : 1; e += d->pal_sw * (M_PI / 4); }   // (burst at -45 deg: V not inverted)
-                else if (d->bkq_line == n && d->bkq) e -= d->bkq * BKQ_DN;       // (DMA wide: the line's miscount, burst_kq)
+                else if (d->bkq_line == n && d->bkq) { if (dmaw_mt) e -= d->bkq * (2.0 * M_PI * 3.579545 / dmaw_fsd); else e -= d->bkq * BKQ_DN; }       // (DMA wide: the line's miscount, burst_kq)
                 // gains: phase 0.06 a line (as the 0.1.0 mean), turn critically damped; noise of 5 degrees a line in the
                 // recordings leaves about 1 degree on the reference
                 d->bl_ph = remainder(pred + 0.06 * e, 2 * M_PI); d->bl_om += 0.0009 * e;
@@ -448,7 +461,7 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
     // middle (the turn from the burst to there): the reference is turned the same way
     const double L = d->line_len / us, tb = 0.5 * (d->bw0 + d->bw1);
     const double phu = d->bl_ph + d->bl_om * ((pic_mid_us - tb) / L - 0.5) - d->hue_user - (d->narrow && d->nprof ? d->nhue : 0.0)
-                     + (d->bkq_line == n ? d->bkq * BKQ_DN : 0.0);
+                     + (d->bkq_line == n ? (dmaw_mt ? d->bkq * (2.0 * M_PI * 3.579545 / dmaw_fsd) : d->bkq * BKQ_DN) : 0.0);
     *kr = (float)(cos(phu) / d->bl_A); *ki = (float)(sin(phu) / d->bl_A);
     *dk = (float)(d->bl_om * 0.25 * pic_w_us / L);                    // (the turn over a quarter of the picture's width)
     return 1;
@@ -471,6 +484,7 @@ static void cmb_alloc(ardsp_t *d) {                                     // (deta
 ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user) {
     ardsp_t *d = calloc(1, sizeof *d);
     if (!d) return NULL;
+    if (getenv("ARDSP_DMAW_TN")) ardsp_set_dma_native(atof(getenv("ARDSP_DMAW_TN")));   // (replays of the matched rate: its native period)
     if (dmaw_on() && dmaw_lmode() == 5) cmb_alloc(d);
     d->cmb_bur = getenv("ARDSP_DMAW_CMBB") ? atoi(getenv("ARDSP_DMAW_CMBB")) : 0;
     for (int i = 0; i < 1024; i++) CL[i] = (float)cos(2 * M_PI * i / 1024.0);
@@ -3380,7 +3394,8 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     double scale = Lx / d->line_len;
     double a0 = (d->hofs > 0 ? d->hofs : d->pal ? 10.1 : 9.0) * us * scale + frac - 0.5;   // matched to a reference receiver
     if (d->w4live && d->bkq_on && d->colour && !d->legacy && !d->pal) {   // (DMA wide: this line's miscount, from its burst)
-        a0 -= burst_kq(d, a, us, synced) * (125.0 / 7.0 / 400.0) * us;     // (k native samples, in samples of the grid)
+        if (dmaw_mt) a0 -= burst_kq(d, a, us, synced) * (dmaw_tnd / 400.0) * us;   // (the matched rate's native samples)
+        else a0 -= burst_kq(d, a, us, synced) * (125.0 / 7.0 / 400.0) * us;     // (k native samples, in samples of the grid)
     }
     if (d->tedge_ok && d->useedge) a0 += d->tedge - d->edge_nom;
     if (d->edge_cur_ok) {                                         // statistics only: where the sync's 50% point sits
@@ -4785,6 +4800,13 @@ void ardsp_set_dma_detail(ardsp_t *d, int mode) {
     if (dmaw_on() && v3_l5c != 0) { dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, mode, 0); if (mode == 2 || mode == 5) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0); }
     (void)dmaw_lmode(); __atomic_store_n(&dmaw_lmode_v, mode, __ATOMIC_RELEASE);
 }
+// DMA wide at the matched native rate (above dmaw_tnf): the native period in radio cycles (0: the tap's 22.4 MS/s).
+// Before the stream starts (the plan and the workers read it without a lock). ARDSP_DMAW_TN=cycles: the same (replays).
+void ardsp_set_dma_native(double tn) {
+    if (tn > 15.0 && tn < 40.0) { dmaw_tnd = tn; dmaw_tnf = (float)tn; dmaw_fsd = 400.0 / tn; dmaw_fsf = (float)dmaw_fsd; dmaw_mt = 1; }
+    else { dmaw_tnd = 125.0 / 7.0; dmaw_tnf = V3_NATIVE_CYC; dmaw_fsd = 22.4; dmaw_fsf = 22.4f; dmaw_mt = 0; }
+}
+double ardsp_dma_native(void) { return dmaw_mt ? dmaw_tnd : 0; }
 // The colour gate's thresholds on DMA wide (dma_wide.inc dmaw_gate_set; lo / hi in hundredths, default 20 / 35)
 void ardsp_set_dma_chroma_gate(ardsp_t *d, int lo, int hi) { (void)d; dmaw_gate_init(); dmaw_gate_set((float)lo / 100.0f, (float)hi / 100.0f); }
 void ardsp_set_noise_reduction(ardsp_t *d, int on) { d->tnr_on = on != 0; }
