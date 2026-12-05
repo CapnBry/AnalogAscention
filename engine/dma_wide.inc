@@ -559,6 +559,136 @@ static int dmaw_mrec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, 
 #undef MT_END
 #undef MT_S
 }
+// ---- the handshake grid's timeline (STREAM mode 55, radio image g1: sessions/2026-12-05/grid) at the matched rate.
+// Two DMA channels read the tap in strict turns of four, exactly 24 cycles a read (div2 NOTES 5), in A and B units
+// alike; the frame parse put each unit's reads in time order. The tap's native period P is a little longer (24.3457
+// cycles at 0x4162018f), so a read's phase u in its native sample (cycles from its start) goes down by d = P - 24 a read
+// and, where u < d, the next read falls in the same native sample: read twice, exact equal values (1.4 % of the reads,
+// every 70 or 71). Each unit's phase comes from where its equal pairs fall: pair j says u at the unit's first read lies
+// in [-24 j, -24 j + d) mod P; the point most pairs agree on is the phase (a pair equal by chance, ~0.15 % of reads,
+// falls elsewhere), to a small fraction of d. Then read by read: a read twice is left out (the same native sample),
+// everything else is the next native sample. The phase carried across a unit change gives the native samples there: the
+// change adds 0 .. 16 cycles (the channels' LLI fetch, measured in steps of 2 / 4) and the radio's CPU reads of the tap
+// (its stamp, its probes) take one 24-cycle slot each: the count is the one whose extra time is nearest such a sum. A
+// pair that should be there and is not (a CPU read inside the unit) starts the phase afresh there, its extra slots
+// counted the same way. No search, no beam: the cost of a B unit is an A unit's.
+typedef struct {
+    int have; uint32_t next; int64_t nat; double ulo, uhi;           // the last read: its native index, its phase interval
+    uint64_t frames, units, restarts, fits, nofit, refit, chance, twice, xsum[24], xbad, xopen;
+} dmaw_gt_t;
+static dmaw_gt_t dmaw_G;
+static int dmaw_gdbg(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW_GDBG") ? atoi(getenv("ARDSP_DMAW_GDBG")) : 0; return v; }
+// (the phase at read a of s[a .. b) from its equal pairs: 1 and [*lo, *hi] (cycles), or 0 (fewer than two agree))
+static int dmaw_gfit(const uint16_t *s, int a, int b, double P, double d, double *lo, double *hi) {
+    enum { NE = 64 }; double c[NE]; int m = 0;
+    for (int j = a; j + 1 < b && m < NE; j++) {
+        if (s[j + 1] != s[j]) continue;
+        if ((j + 2 < b && s[j + 2] == s[j]) || (j > a && s[j - 1] == s[j])) continue;   // (frozen: says nothing)
+        const int I = (int8_t)(s[j] & 0xff), Q = (int8_t)(s[j] >> 8); if (abs(I) + abs(Q) < 6) continue;
+        double x = fmod(-24.0 * (double)(j - a), P); if (x < 0) x += P;
+        c[m++] = x;
+    }
+    if (m < 2) return 0;
+    int best = 0; double bl = 0, bh = 0;
+    for (int i = 0; i < m; i++) {                                     // (each pair's arc start as the candidate's low end)
+        int n = 0; double l = c[i], h = c[i] + d;
+        for (int q = 0; q < m; q++) {
+            double x = c[q] - c[i]; if (x < 0) x += P; if (x >= P - d) x -= P;   // (arc q's start relative to i's, in (-d, P - d))
+            if (x < d && x > -d) { n++; if (c[i] + x > l) l = c[i] + x; if (c[i] + x + d < h) h = c[i] + x + d; }
+        }
+        if (n > best && l < h) { best = n; bl = l; bh = h; }
+    }
+    if (best < 2) return 0;
+    *lo = bl >= P ? bl - P : bl; *hi = *lo + (bh - bl);
+    return 1;
+}
+static int dmaw_grec(const ardsp_dmahdr_t *h, const uint16_t *s, dtl4_out_t *o, uint16_t *xo, int xcap, int fresh) {
+    dmaw_gt_t *G = &dmaw_G;
+    const double P = dmaw_tnd, d = P - 24.0;
+    const int k = (int)h->k;
+    if (fresh) G->have = 0;
+    o->n = 0; o->xp = xo; o->src0 = h->first; o->nat0 = 0;
+    if (k < 16 || k > 4096 || xcap < k || h->nu != 2 || d <= 0.05) return 0;
+    G->frames++;
+    if (!(G->have && h->first == G->next)) { G->restarts++; G->have = 0; }
+    G->next = h->first + (uint32_t)k;
+    int64_t nat = G->nat; double ulo = G->ulo, uhi = G->uhi; int nr = 0, have = G->have;
+    for (int u = 0; u < 2; u++) {
+        const int a = u ? h->u0n : 0, b = u ? k : h->u0n;
+        if (b - a < 8) continue;
+        G->units++;
+        double flo, fhi; const int fit = dmaw_gfit(s, a, b, P, d, &flo, &fhi);
+        if (fit) G->fits++; else G->nofit++;
+        // (the native samples from the last read to read a: 1 + the extra time's, from the phases either side)
+        int N = 1;
+        if (have) {
+            if (fit && uhi - ulo < 0.12 && fhi - flo < 0.12) {
+                const double ub = 0.5 * (ulo + uhi), ua = 0.5 * (flo + fhi);
+                double bd = 1e9; int bn = -1, bx = 0;
+                for (int n = 1; n <= 6; n++) {                         // (extra = n P + ua - ub - 24: nearest 24 m + 2 i, i 0 .. 8)
+                    const double x = n * P + ua - ub - 24.0; if (x < -1.0 || x > 120.0) continue;
+                    const int m = (int)floor((x + 1.0) / 24.0); const double r = x - 24.0 * m, ri = r - 2.0 * lrint(r / 2.0);
+                    if (r > 17.0) continue;
+                    if (fabs(ri) < bd) { bd = fabs(ri); bn = n; bx = (int)lrint(x); }
+                }
+                if (bn > 0) { N = bn; if (bx >= 0 && bx < 24 * 4) G->xsum[bx / 4 < 24 ? bx / 4 : 23]++; if (bd > 0.25) G->xbad++; }
+                else { G->xopen++; N = (int)lrint((ub + 24.0 - ua) / P); if (N < 1) N = 1; }
+            } else {                                                   // (a phase open: the least count, the change's 0 .. 16 cycles)
+                G->xopen++;
+                const double ub = 0.5 * (ulo + uhi), ua = fit ? 0.5 * (flo + fhi) : ub + 24.0 - P;
+                N = (int)ceil((ub + 24.0 - ua) / P - 1e-9); if (N < 1) N = 1;
+            }
+        }
+        if (fit) { ulo = flo; uhi = fhi; } else if (have) { ulo = 0; uhi = P; } else { ulo = 0; uhi = P; }
+        // (the unit's reads: a read twice left out; a pair missing where the phase is sure: the phase afresh from there.
+        // The interval [ulo, uhi] is read j's phase, ulo in [0, P); "twice" where it is in [0, d) or [P, P + d))
+        int first = 1;
+        for (int j = a; j < b; j++) {
+            if (nr >= xcap) break;
+            if (first) {
+                if (!have) { o->nat0 = nat = 0; o->conf[nr] = 0; o->gap[nr] = 0; }
+                else { nat += N; if (nr == 0) o->nat0 = nat; o->gap[nr] = (uint8_t)(N - 1 > 255 ? 255 : N - 1); o->conf[nr] = 255; }
+                first = 0; have = 1;
+            } else { nat += 1; o->gap[nr] = 0; o->conf[nr] = 255; }
+            xo[nr] = s[j]; dmaw_mrq[nr] = (int16_t)j; dmaw_mru[nr] = (float)(0.5 * (ulo + uhi)); nr++;
+            if (j + 1 >= b) break;
+            const int eq = s[j + 1] == s[j];
+            int tw;                                                    // (read j + 1 the same native sample)
+            if (uhi < d) {                                             // (sure: read twice)
+                if (!eq) {                                             // (not equal: a CPU read took a slot before here: the phase afresh)
+                    G->refit++;
+                    double l2, h2;
+                    if (dmaw_gfit(s, j + 1, b, P, d, &l2, &h2)) {
+                        const double ub = 0.5 * (ulo + uhi), ua = 0.5 * (l2 + h2); double bd = 1e9; int bn = 1;
+                        for (int n = 1; n <= 6; n++) { const double x = n * P + ua - ub - 24.0; if (x < -1.0) continue; const double r = x - 24.0 * floor((x + 1.0) / 24.0); if (fabs(r) < bd) { bd = fabs(r); bn = n; } }
+                        nat += bn - 1; ulo = l2 + d; uhi = h2 + d;     // (read j + 1's phase less the step below)
+                    } else { ulo = d; uhi = P + d; }
+                    tw = 0;
+                } else tw = 1;
+            } else if (ulo >= d && uhi <= P) { tw = 0; G->chance += eq; }   // (sure: the next native sample; equal by chance)
+            else if (eq) {                                             // (open: the pair tells)
+                tw = 1;
+                if (uhi > P) { ulo = 0; uhi = uhi - P < d ? uhi - P : d; } else uhi = d;
+            } else { tw = 0; if (ulo < d) ulo = d; if (uhi > P) uhi = P; }
+            if (tw) {                                                  // (read j + 1 left out; its phase u + 24, then the next read's)
+                j++; G->twice++; ulo += 24.0 - d; uhi += 24.0 - d;
+                if (j + 1 >= b) { ulo += d; uhi += d; break; }        // (the unit's last read was the one left out: its phase)
+            } else { ulo -= d; uhi -= d; }
+            if (ulo < 0) { ulo += P; uhi += P; }
+        }
+        // (the phase at the unit's last read: as the loop left it, before its step)
+    }
+    G->have = have; G->nat = nat; G->ulo = ulo; G->uhi = uhi;
+    o->n = nr;
+    if (dmaw_gdbg() > 0 && G->frames % (uint64_t)dmaw_gdbg() == 0) {
+        fprintf(stderr, "dmaw grid: frames %llu restarts %llu units %llu fit %llu none %llu refits %llu twice %llu chance %llu; change counts open %llu off-grid %llu; extra (4-cycle bins)",
+                (unsigned long long)G->frames, (unsigned long long)G->restarts, (unsigned long long)G->units, (unsigned long long)G->fits, (unsigned long long)G->nofit,
+                (unsigned long long)G->refit, (unsigned long long)G->twice, (unsigned long long)G->chance, (unsigned long long)G->xopen, (unsigned long long)G->xbad);
+        for (int i = 0; i < 24; i++) if (G->xsum[i]) fprintf(stderr, " %d:%llu", 4 * i, (unsigned long long)G->xsum[i]);
+        fprintf(stderr, "\n");
+    }
+    return nr;
+}
 // (the two-call form: the evidence made in another thread, in frame order)
 struct ardsp_dmaev { int have; dtl4_evf_t f; };
 ardsp_dmaev_t *ardsp_dmaev_new(void) { return calloc(1, sizeof(ardsp_dmaev_t)); }
@@ -588,6 +718,7 @@ static int dmaw_records(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_
     static int src = -1; static dtl4_t *t4;
     if (src < 0) src = getenv("ARDSP_DMAW_TRUTH") ? 1 : 0;
     if (src) { const int r = dmaw_oracle(h, s, s0, o); o->xp = o->x; return r; }
+    if (dmaw_mt && h->mode == 55) return dmaw_grec(h, s, o, xo, xcap, fresh);   // (the handshake grid's, mode 55)
     if (dmaw_mt) return dmaw_mrec(h, s, o, xo, xcap, fresh);        // (the matched rate's own timeline)
     // (test, ARDSP_DMA_WDTEST=F: from the F-th frame here on the timeline gives out nothing, as the node count's wrap did
     // (dma_tl4.c new_node), until the watchdog's restart: ardsp_dma_plan_ev's watchdog)

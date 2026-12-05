@@ -220,8 +220,19 @@ static int d53_apref(void) { static int v = -1; if (v < 0) v = !getenv("AA_D53_A
 // take the bit as something else: unset, not sent)
 static uint32_t d53_ds(void) { static int v = -1; if (v < 0) { const int d = getenv("AA_D53_DS") ? atoi(getenv("AA_D53_DS")) : 0, f = getenv("AA_D53_DFER") ? atoi(getenv("AA_D53_DFER")) : 0, x = getenv("AA_D53_TRL") ? atoi(getenv("AA_D53_TRL")) : 0; v = (d >= 1 && d <= 4 ? d << 21 : 0) | (f == 1 ? 1 << 24 : 0) | (x == 1 ? 1 << 25 : 0); } return (uint32_t)v; }
 static uint32_t d53_bv(void) { static int v = -2; if (v == -2) v = getenv("AA_D53_BV") ? atoi(getenv("AA_D53_BV")) & 7 : -1; return v < 0 ? 0u : (uint32_t)v << 12; }
+// AA_DMA_MODE=55 (radio image g1, sessions/2026-12-05/grid; test): mode 53 on the "handshake grid": the radio's two DMA
+// channels, paced by the UART TX request that is always asserted, read the tap in strict turns of four, exactly 24
+// cycles a read, chain A and B units alike (B's 32-bit reads too). The engine runs it as mode 53 (dma_base 53: the
+// same diversity, guards, patterns), the request goes out as 55; with AA_DMA_RATE the tap's native period is just
+// over 24 cycles and the wide stage's grid timeline (dma_wide.inc dmaw_grec) takes A and B units at one cost.
+static int dma_grid;
+// AA_DMA_TAPS="off:val,off:val,..." (test, hex BB offsets and words): written (RAM, no reply) after every stream request
+// and the rate word, the radio's own values read first and written back at the end: a receive filter (block 0x200's
+// taps) other than the radio's, for the matched rate (its channel filter is the default rate's, too narrow there).
+// "@file": the same pairs from a file (whitespace or commas between them).
+static uint32_t dma_taps[2 * 48], dma_taps_old[48]; static int dma_ntaps, dma_taps_have_old;
 static int dma_send(int mode, int chain) {
-    uint8_t in[12] = {0}; in[0] = (uint8_t)mode;
+    uint8_t in[12] = {0}; in[0] = (uint8_t)(mode == 53 && dma_grid ? 55 : mode);
     const uint32_t tap = chain ? 0x0a110e74u : 0x0a110e78u;
     in[4] = (uint8_t)tap; in[5] = (uint8_t)(tap >> 8); in[6] = (uint8_t)(tap >> 16); in[7] = (uint8_t)(tap >> 24);
     if (mode == 53) {
@@ -252,11 +263,32 @@ static int dma_rate_write(uint32_t w, int reply) {
     if (reply) fprintf(stderr, "aa: DMA native rate: BB+0x20c <- 0x%08x -> %d, read back 0x%08x\n", w, r, back[0]);
     return r;
 }
+static int dma_taps_write(int old) {   // (AA_DMA_TAPS, above dma_send: ours, or (old) the radio's own back)
+    uint32_t t[3 * 48]; int n = 0;
+    for (int i = 0; i < dma_ntaps; i++) { t[3 * n] = dma_taps[2 * i]; t[3 * n + 1] = old ? dma_taps_old[i] : dma_taps[2 * i + 1]; t[3 * n + 2] = 0xffffffffu; n++; }
+    return n ? poke(2, n, t, NULL) : 0;
+}
+static void dma_taps_init(void) {
+    dma_ntaps = 0; dma_taps_have_old = 0;
+    const char *e = getenv("AA_DMA_TAPS"); if (!e || !*e) return;
+    char buf[4096]; const char *src = e;
+    if (*e == '@') { FILE *f = fopen(e + 1, "r"); size_t m = f ? fread(buf, 1, sizeof buf - 1, f) : 0; if (f) fclose(f); buf[m] = 0; src = buf; }
+    for (const char *c = src; *c && dma_ntaps < 48;) {
+        char *x; const unsigned long o = strtoul(c, &x, 16); if (x == c || *x != ':') { c++; continue; }
+        const char *y = x + 1; char *z; const unsigned long v = strtoul(y, &z, 16); if (z == y) break;
+        dma_taps[2 * dma_ntaps] = (uint32_t)o & 0xfffcu; dma_taps[2 * dma_ntaps + 1] = (uint32_t)v; dma_ntaps++; c = z;
+    }
+    int ok = 1; for (int i = 0; i < dma_ntaps; i++) if (peek_word(dma_taps[2 * i], &dma_taps_old[i])) ok = 0;
+    if (!ok) { fprintf(stderr, "aa: AA_DMA_TAPS: the radio's own words not read: not taken\n"); dma_ntaps = 0; return; }
+    dma_taps_have_old = 1;
+    fprintf(stderr, "aa: AA_DMA_TAPS: %d words from BB+0x%03x (radio's 0x%08x -> 0x%08x ...)\n", dma_ntaps, dma_ntaps ? dma_taps[0] : 0, dma_ntaps ? dma_taps_old[0] : 0, dma_ntaps ? dma_taps[1] : 0);
+}
 static int dma_request(int chain) {
     if (dma_base == 53) chain = 0;                                    // (mode 53: the radio picks the chain; tap A in the request)
     const int mode = dma_base == 29 || chain ? 29 : dma_base;          // (chain B: mode 29 of the same image, above)
     const int r = dma_send(mode, chain);
     if (!r && dma_rate_on && !chain) dma_rate_write(dma_rate_w, 0);   // (AA_DMA_RATE: again after each request)
+    if (!r && dma_ntaps) dma_taps_write(0);                           // (AA_DMA_TAPS: the same)
     if (!r) { dma_mode = mode; dma_chain = chain; }
     else if (mode != dma_mode && running) {                            // (a mode the image refused: the stream as it was)
         const int r2 = dma_send(dma_mode, dma_chain);
@@ -1945,7 +1977,8 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_SAMPLE_PATH")) sample_dma = !strcmp(getenv("AA_SAMPLE_PATH"), "dma");
     int dma_fixed = 0;                                                // (AA_DMA_MODE: that mode only, test)
     dma_base = 43;
-    if (getenv("AA_DMA_MODE")) { const int m = atoi(getenv("AA_DMA_MODE")); if (m == 29 || m == 37 || m == 41 || m == 43 || m == 53) { dma_base = m; dma_fixed = 1; } }
+    dma_grid = 0;
+    if (getenv("AA_DMA_MODE")) { const int m = atoi(getenv("AA_DMA_MODE")); if (m == 29 || m == 37 || m == 41 || m == 43 || m == 53) { dma_base = m; dma_fixed = 1; } else if (m == 55) { dma_base = 53; dma_grid = 1; dma_fixed = 1; } }
     dma_mode = dma_base; dma_b_narrow = 0; dma_b_fail = 0;
     dma_chain = dma_base == 29 && ant_want == 2; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;
     n_workers = cfg.workers < 1 ? 1 : cfg.workers > 4 ? 4 : cfg.workers; fixed_gain = cfg.fixed_gain; lo_off_khz = cfg.lo_offset_khz;
@@ -2043,8 +2076,8 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
             const int c3 = wide_code == 3;
             const uint32_t w = !strcmp(e, "match") ? (c3 ? 0x10b100c7u : 0x4162018fu) : (uint32_t)strtoul(e, NULL, 16);
             const double tn = (c3 ? 16.0 : 8.0) * (1.0 + (double)w / 536870912.0);
-            if (dma_base == 29 || dma_base == 53 || (wide_code != 3 && wide_code != 4) || !(tn > 15.0 && tn < 40.0) || (getenv("AA_DMA_WIDE") && atoi(getenv("AA_DMA_WIDE")) != 1))
-                fprintf(stderr, "aa: AA_DMA_RATE=%s not taken (stream mode %d, code %d: wide modes 37 / 41 / 43, code 3 or 4 only)\n", e, dma_base, wide_code);
+            if (dma_base == 29 || (dma_base == 53 && !dma_grid) || (wide_code != 3 && wide_code != 4) || !(tn > 15.0 && tn < 40.0) || (getenv("AA_DMA_WIDE") && atoi(getenv("AA_DMA_WIDE")) != 1))
+                fprintf(stderr, "aa: AA_DMA_RATE=%s not taken (stream mode %d, code %d: wide modes 37 / 41 / 43, code 3 or 4 only; 53 on the grid: AA_DMA_MODE=55)\n", e, dma_base, wide_code);
             else {
                 dma_rate_w = w; dma_rate_on = 1; narrow_env = 0; ardsp_set_dma_native(tn);
                 fprintf(stderr, "aa: DMA native rate %.4f MS/s (BB+0x20c 0x%08x, code %d: native period %.4f cycles); narrow filter off\n", 400.0 / tn, w, wide_code, tn);
@@ -2063,6 +2096,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
             uint32_t v = 0; if (!peek_word(0x20c, &v) && v) dma_rate_old = v;
             fprintf(stderr, "aa: DMA native rate: BB+0x20c was 0x%08x\n", v);
         }
+        if (dma_rate_on || getenv("AA_DMA_TAPS")) dma_taps_init();   // (AA_DMA_TAPS: the radio's own words, before ours)
         int r = stream(1);
         if (!r) r = dma_probe();
         if (r && dma_base != 29 && !dma_fixed) {                     // (the older DMA-stream image: mode 29, narrow only)
@@ -2120,6 +2154,7 @@ void aa_stop(void) {
     join(th_track, &have_track);
     if (streaming) { stream(0); streaming = 0; }
     if (dma_rate_on) { dma_rate_write(dma_rate_old, 1); dma_rate_on = 0; ardsp_set_dma_native(0); }   // (AA_DMA_RATE: the radio's own ratio back)
+    if (dma_ntaps && dma_taps_have_old) { dma_taps_write(1); fprintf(stderr, "aa: AA_DMA_TAPS: the radio's own %d words back\n", dma_ntaps); dma_ntaps = 0; }
     join(th_reader, &have_reader); for (int i = 0; i < 4; i++) join(th_worker[i], &have_worker[i]);
     join(th_agc, &have_agc); join(th_scan, &have_scan); join(th_sweep, &have_sweep_th); join(th_lsync, &have_lsync_th); join(th_dmadiv, &have_dmadiv); join(th_plan, &have_plan);
     // (no engine thread from here on)

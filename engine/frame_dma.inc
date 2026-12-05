@@ -101,6 +101,22 @@ static inline dma_v4 dma_scan4(dma_v4 x) {                              // runni
 }
 static inline uint32_t dma_u32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 #include "dma_l45.inc"                            // (format levels 4 / 5, mode 53: unit stamps, the read count)
+// Mode 55 (radio image g1, sessions/2026-12-05/grid): mode 53 on the handshake grid. Two DMA channels read the tap in
+// strict turns of four reads, 24 cycles a read; each unit's first half of samples is channel 0's, the second channel
+// 1's. Here, in place (the caller's frame buffer, once: byte 25 bit 6 says it is done, so a frame parsed again or recorded
+// after the parse is read the same way): each unit's reads in time order, channel 0's four, then channel 1's.
+static void dma_grid_order(const uint8_t *pc, const ardsp_dmahdr_t *h) {
+    uint8_t *p = (uint8_t *)(uintptr_t)pc;
+    if (p[25] & 0x40) return;
+    uint16_t *s = (uint16_t *)(void *)(p + 78), t[2016];
+    for (int u = 0, o = 0; u < 2; o += u ? 0 : h->u0n, u++) {
+        const int n = u ? (int)h->k - h->u0n : h->u0n, hn = n / 2, g = hn / 4;
+        if (n > 2016 || (n & 7)) continue;
+        memcpy(t, s + o, 2 * (size_t)n);
+        for (int q = 0; q < g; q++) { memcpy(s + o + 8 * q, t + 4 * q, 8); memcpy(s + o + 8 * q + 4, t + hn + 4 * q, 8); }
+    }
+    p[25] |= 0x40;
+}
 int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t **smp) {
     if (len < 46 || memcmp(p, "AAD1", 4)) return 0;
     h->seq = dma_u32(p + 4); h->k = dma_u32(p + 8); h->first = dma_u32(p + 12); h->mcycle = dma_u32(p + 16); h->items = dma_u32(p + 20);
@@ -114,13 +130,14 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
     h->b_level = hl == 78 && len >= 78 ? p[72] | p[73] << 8 : 0; h->a_level = hl == 78 && len >= 78 ? p[74] | p[75] << 8 : 0;
     if (h->k > 8192 || hl + 2 * (int)h->k > len) return 0;
     h->nu = 0; h->u0n = 0; h->ub[0] = h->ub[1] = 0; h->raw_first = h->first; h->raw_items = h->items; h->raw_mcycle = h->mcycle; h->stamp = 1; h->nst = 0; h->sg.n = 0; h->nx_ok = 0;
-    if (h->level >= 4 && h->mode == 53) {
+    if (h->level >= 4 && (h->mode == 53 || (h->mode == 55 && h->level == 5))) {
         // (two units a frame: chain A n0 / 2 samples, chain B n0 / 4; B compacted to 16-bit samples (bit 2) by the radio)
         const int n0 = DMA_L4N0, b0 = h->chain & 1, b1 = (h->chain >> 1) & 1;
         if ((b0 || b1) && !(h->chain & 4)) return 0;                  // (uncompacted B words: not taken)
         h->nu = 2; h->ub[0] = (uint8_t)b0; h->ub[1] = (uint8_t)b1; h->u0n = b0 ? n0 / 4 : n0 / 2;
         if (h->u0n + (b1 ? n0 / 4 : n0 / 2) != (int)h->k) return 0;
         h->stamp = 0;
+        if (h->mode == 55) dma_grid_order(p, h);                      // (the handshake grid: each unit's reads in time order)
         if (h->level == 7 && !dma_parse_l7(p, h)) return 0;           // (dma_l45.inc: the counters out of the samples)
         if (h->level >= 5) dma_parse_l5(p, len, h);                         // (dma_l45.inc: the unit stamps)
     }
