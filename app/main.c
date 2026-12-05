@@ -161,6 +161,7 @@ static struct { int have, late; double x; int64_t last_t; unsigned long held; } 
 static volatile int64_t vl_ref[VL_REFS]; static volatile unsigned vl_ref_w, vl_kind_from; static volatile int vl_kind = -1;   // 0 lowest-delay, 1 flip
 static vlock_t vk; static unsigned vl_ref_r; static int vl_ready;
 static volatile int vl_mode;                       // 0 off, 1 while a picture is locked, 2 also on the snow
+static volatile int vl_style_req = -1, vl_pull_req;   // debug hook "lockstyle S [PULL]": a style (and pulling-in span) for the lock, from the next refresh
 static int vl_env = -1, can_lock;                  // AA_VSYNC_LOCK as given (-1: not given); the board can do it
 // Refresh Sync is on by default and in the menu (since 2026-12-05): without it the display's vblank sits at whatever
 // phase the camera's fields happen to have against it (59.94 Hz both: it moves by a few ms a minute), and a field
@@ -190,6 +191,18 @@ static void vl_init(void) {
     vk.adapt = !getenv("AA_VSYNC_MARGIN_US") && !getenv("AA_VSYNC_FLIP_MARGIN_US") && !(getenv("AA_VSYNC_ADAPT") && atoi(getenv("AA_VSYNC_ADAPT")) == 0);
     if (vk.maxl_env < 0) vk.maxl_env = 0;
     if (vk.maxl_env > 20) vk.maxl_env = 20;
+    // how the lines move (vlock.c "the style", 2026-12-05 evening: an Adaptive-Sync screen flickered with the classic
+    // one): AA_VSYNC_STYLE 0 classic, 1 gentle (the default), 2 smooth; their limits AA_VSYNC_SLEW (lines of change from
+    // one refresh to the next, 0 = any), AA_VSYNC_STEPLINES / AA_VSYNC_PULLLINES (around the rate's own frame, in step /
+    // pulling in), AA_VSYNC_HOLD_MS (the rate kept with nothing to follow), AA_VSYNC_BAND_US (gentle's band)
+#define VL_ENV_I(name, field, lo, hi) do { const char *x_ = getenv(name); if (x_) { const int v_ = atoi(x_); vk.field = v_ < (lo) ? (lo) : v_ > (hi) ? (hi) : v_; } } while (0)
+    VL_ENV_I("AA_VSYNC_STYLE", style, 0, 2);
+    VL_ENV_I("AA_VSYNC_SLEW", slew, 0, 20);
+    VL_ENV_I("AA_VSYNC_STEPLINES", span_step, 0, 20);
+    VL_ENV_I("AA_VSYNC_PULLLINES", span_pull, 1, 20);
+#undef VL_ENV_I
+    if (getenv("AA_VSYNC_HOLD_MS")) vk.hold_ns = fmin(fmax(atof(getenv("AA_VSYNC_HOLD_MS")), 0), 60000) * 1e6;
+    if (getenv("AA_VSYNC_BAND_US")) vk.band_ns = fmin(fmax(atof(getenv("AA_VSYNC_BAND_US")), 50), 3000) * 1e3;
     if (out_open && aa_board.frame_length && aa_board.frame_length->open(out.crtc_index) == 0) { can_lock = 1; vk.hw = aa_board.frame_length; }
     else if (vl_env > 0) fprintf(stderr, "app: display lock: %s: off\n", aa_board.frame_length ? "not available" : "this board has no frame length control");
     if (vl_env >= 0) vl_mode = can_lock ? vl_env : 0;
@@ -201,10 +214,18 @@ static void vl_init(void) {
 static void vl_tick(uint32_t seq, int64_t v0) {
     static int mode_was;
     if (!can_lock) return;
+    if (vl_style_req >= 0) {                       // (let go in the old style's way, then on in the new one)
+        vlk_release(&vk, 0); vk.style = vl_style_req; if (vl_pull_req > 0) vk.span_pull = vl_pull_req;
+        vl_style_req = -1; mode_was = -1;         // (the "on" lines again, with the style)
+    }
     if (vl_mode != mode_was) {
         if (!vl_mode) { vlk_release(&vk, 0); fprintf(stderr, "app: display lock off\n"); }
         else fprintf(stderr, "app: display lock on (%s), margins %.0f us (lowest delay) / %.0f us (flip)%s, at most +%d / -%d lines a frame\n", vl_mode == 2 ? "also on the snow" : "while a picture is locked",
                      vk.margin_ns / 1e3, vk.margin_flip_ns / 1e3, vk.adapt ? " to start, then as late as the fields come" : "", vk.dmax, vk.dmin);
+        if (vl_mode && vk.style)
+            fprintf(stderr, "app: display lock style %s: the rate's own lines +-%d in step%s, +-%d pulling in, at most %d line%s of change a refresh, the rate kept %.1f s with nothing to follow, let go a line a refresh\n",
+                    vk.style == 1 ? "gentle" : "smooth", vk.span_step, vk.style == 1 ? " (none while the error is in its band)" : "", vk.span_pull, vk.slew, vk.slew == 1 ? "" : "s", vk.hold_ns / 1e9);
+        else if (vl_mode) fprintf(stderr, "app: display lock style classic (AA_VSYNC_STYLE=0)\n");
         mode_was = vl_mode;
     }
     aa_status_t st; aa_get_status(&st);
@@ -1209,7 +1230,8 @@ static void osd_dump(void) {
     fclose(f); rename(AA_HOOK "osd.tmp", AA_HOOK "osd.argb");
 }
 // debug hook "cmd", /tmp/analogascention-cmd holding one line:  tune MHZ | rate MILLIHERTZ (display refresh, same size) | fields N |
-// mode W H MILLIHERTZ (0 = automatic) | modes (the menu's list) | probe (a hot-plug) | redetect | lock 0/1/2 | display
+// mode W H MILLIHERTZ (0 = automatic) | modes (the menu's list) | probe (a hot-plug) | redetect | lock 0/1/2 |
+// lockstyle 0/1/2 [PULL] (the lock's style, vlock.c; PULL: its pulling-in span in lines) | display
 // (its figures) | aspect 0..2 | antenna 0..2 | prop NAME VALUE |
 // osddump | scan | scanprint | keys | rec (start / stop) | list | play [N] | playstop | pause 0/1 | seek SECONDS | pos |
 // diag (SYSTEM > Diagnostic capture, as from the menu; the settings part is then taken on this, the menu's, thread too)
@@ -1232,6 +1254,7 @@ static void cmd_if_asked(void) {
     }
     else if (!strncmp(ln, "probe", 5)) { hp_from_event = 1; hp_pending = 1; fprintf(stderr, "app: display: probe asked\n"); }
     else if (!strncmp(ln, "redetect", 8)) { redetect_req = 1; fprintf(stderr, "app: display: re-detect asked\n"); }
+    else if (sscanf(ln, "lockstyle %d %d", &a, &b) >= 1) { if (a >= 0 && a <= 2) { vl_pull_req = b > 0 && b <= 20 ? b : 0; vl_style_req = a; } fprintf(stderr, "app: display lock style %d asked\n", a); }
     else if (sscanf(ln, "lock %d", &a) == 1) { if (can_lock) vl_mode = a; fprintf(stderr, "app: display lock %d asked (available: %d)\n", a, can_lock); }
     else if (!strncmp(ln, "display", 7)) display_report("app: display");
     else if (sscanf(ln, "aspect %d", &a) == 1) { drmout_aspect(&out, a); fprintf(stderr, "app: aspect %d\n", a); }
@@ -1412,9 +1435,9 @@ static void display_report(const char *what) {
         copy_ms_sum = 0; copy_ms_max = 0; copy_n = 0;
     }
     if (finc.fields) fprintf(stderr, "; rows as they come: %lu fields, %lu done whole at the end, %lu rows again", finc.fields, finc.full, finc.rows_redone);
-    if (vl_mode) fprintf(stderr, "; lock %s, error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes"
+    if (vl_mode) fprintf(stderr, "; lock %s (%s), error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes, %lu frame length changes"
                          "; margin %.2f ms (%s, fields late p%g %.2f ms)",
-                         vlk_state_name(&vk), vk.e_med / 1e6, vk.d, vk.dmax, vk.dmin, vk.Fh / 1e3, vk.N, vk.N > 1 ? "es" : "", vk.p0 / 1e3, vk.writes,
+                         vlk_state_name(&vk), vk.style == 1 ? "gentle" : vk.style == 2 ? "smooth" : "classic", vk.e_med / 1e6, vk.d, vk.dmax, vk.dmin, vk.Fh / 1e3, vk.N, vk.N > 1 ? "es" : "", vk.p0 / 1e3, vk.writes, vk.changes,
                          (vk.kind == 0 ? vk.margin_ns : vk.margin_flip_ns) / 1e6, vk.adapt ? "following" : "fixed", vk.adapt_q[vk.kind ? 1 : 0] * 100, vk.late_q / 1e6);
     fprintf(stderr, "\n");
 }

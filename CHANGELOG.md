@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Refresh Sync is gentle with the screen** (docs/LATENCY.md "the lock's styles"). An Adaptive-Sync monitor (ASUS
+  VG27AQ5A) flickered over its whole screen with it: the lock changed the frame length on ~15-18 % of refreshes, by up
+  to 4 lines and in jumps of up to 8 when pulling in, and let go at once. Now (style gentle, AA_VSYNC_STYLE=1, the
+  default): in step the frame is the rate's own whole lines (at 1080p59.94 the mode's own) while the phase error is
+  within a 0.45 ms band, then one line more or less until it is back (model: ~40 changes a minute instead of ~900);
+  never more than one line of change from one refresh to the next; pulling in within +-2 lines of the rate's frame;
+  with nothing to follow the rate is kept 3 s (a channel change is not a release and a new start); letting go is a
+  line a refresh. The vblank sits ~0.15 ms later on average. AA_VSYNC_STYLE=0: the classic lock; 2: smooth (every
+  refresh, one-line steps). AA_VSYNC_SLEW / _STEPLINES / _PULLLINES / _HOLD_MS / _BAND_US; debug hook `lockstyle`.
 - **No display mode change after lock on NTSC, and the DMA picture bridges a stall** (sessions/2026-12-04/dma16/NOTES.md,
   RESUME 29).
   - The menu's stored mode (rate automatic), applied ~1 s after the start, picked 60.000 Hz from an early camera-rate

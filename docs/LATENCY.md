@@ -351,6 +351,65 @@ its lines out later (row 259 p50 1.48 -> 1.62 ms, p99 3.5 -> 5.0 ms) and fields 
 **Not measured: the screen.** All of this is inside the box. The frame length moves by up to 4 lines a refresh; one
 VRR monitor flickered with that on 2026-11-28. A capture card or another monitor has to be checked by eye.
 
+## Refresh Sync and the screen: the lock's styles (2026-12-05 evening)
+
+The owner's ASUS VG27AQ5A (Adaptive-Sync, up to 210 Hz; behind an HDMI splitter / capture card whose EDID the box
+reads) flickered over the whole screen, the box's menu included, with Refresh Sync on: after each display rate change
+(120 / 119.88 / 60 / 59.94 / automatic), then now and then, also back on automatic. The capture card showed no shift
+(the menu banner steady to 0.01 px), so the screen itself reacts to the frame-time changes.
+
+**What the lock does to the HDMI signal.** Only the vertical total: VOP2 DSP_VTOTAL_VS_END with the immediate bit,
+the frame being scanned out gets vtotal + d lines (front porch); pixel clock, htotal, active area and sync unchanged,
+no modeset. The classic lock (style 0) recomputes d every refresh: in step (box, DMA wide, 1080p59.94, AA_LATDBG) the
+frame length changes on 15-18 % of refreshes (~630-830 a minute), mostly by one line (14.8 us), several times a
+minute by 2-4; pulling in it jumps 0 -> +4 lines in one refresh and turns +4 -> -1 -> -4 when it picks the other
+way; with nothing to follow for 0.5 s it lets go at once (back to the mode's frame), and every channel change is a new
+pull-in at +-4. A rate change in the menu is a modeset: released before, set up anew after, nothing kept that could
+stay wrong.
+
+**Styles** (`AA_VSYNC_STYLE`, vlock.c "the style"; for a test also at run time with the debug hook
+`lockstyle S [PULL]`):
+
+| style | in step | pulling in | channel change / loss | letting go |
+|---|---|---|---|---|
+| 0 classic | proportional-integral every refresh, +4 / -4 lines (1080p) | +-4, any step | released after 0.5 s, new pull-in | at once |
+| 1 gentle (default) | the rate's own whole lines (at 1080p59.94: the mode's frame) while the error's mean is within -300 .. +150 us (`AA_VSYNC_BAND_US`); outside, one line more or less until back at -75 us | proportional, whole lines by a sigma-delta, the rate's own +-2 (`AA_VSYNC_PULLLINES`) | the rate kept 3 s (`AA_VSYNC_HOLD_MS`), then let go; a picture back within that is a pull-in from where it was | a line a refresh |
+| 2 smooth | proportional-integral, sigma-delta, the rate's own +-1 (`AA_VSYNC_STEPLINES`) | as gentle | as gentle | as gentle |
+
+All gentle / smooth lines change by at most 1 from one refresh to the next (`AA_VSYNC_SLEW`).
+
+Model (`app/tests/vlock_sim.c`, "the screen's view": DMA wide's lateness, 90 s, 3 runs; changes = frames whose length
+differs from the one before; step = the largest such; in step = frames within 0.5 ms of the wanted phase):
+
+| 1080p59.94 flip | classic | gentle | smooth |
+|---|---|---|---|
+| steady: changes a minute | 940 | 43 | 1655 |
+| steady: largest step / offset (lines) | 4 / 4 | 1 / 2 | 1 / 2 |
+| steady: frames within 0.5 ms | 99.1 % | 98.0 % | 96.7 % |
+| a channel change every 8 s: changes a minute | 780 | 142 | 1142 |
+| ... largest step / offset (lines) | 8 / 4 | 1 / 3 | 1 / 3 |
+| ... frames within 0.5 ms | 84.6 % | 67.2 % | 70.3 % |
+
+Gentle's price: its vblank sits ~0.15 ms later on average (the error mostly -300 .. 0 us), and a pull-in after a
+channel change takes about twice as long (+-2 lines instead of +-4: up to ~4.7 s from the worst phase at 1080p59.94,
+~2.3 s on average; `AA_VSYNC_PULLLINES=4`: nearly as quick as classic, 80.7 against 85.8 % of frames within 0.5 ms in the model, still a line a refresh).
+
+Box (2026-12-05 17:13-17:26, 1080p59.94 flip STEADY, DMA wide, `AA_LATDBG`, ~95 s each; the frame lengths from the
+lock's own records, the kernel's vblank times agreeing to 0.3 line sd; `H:\AscentAnalog-scratch\dma16\rsflicker`):
+
+| | classic | gentle | smooth |
+|---|---|---|---|
+| frame length changes a minute | 952 | 110 | 1602 |
+| largest change from one refresh to the next / offset from the mode (lines) | 8 / 4 | 1 / 2 | 1 / 2 |
+| field ready -> its vblank, p50 / p99 (in step + 2 s) | 5.04 / 6.65 ms | 5.31 / 6.48 ms | 5.15 / 5.68 ms |
+| fields shown a refresh late | 7 of 5142 | 6 of 5458 | 3 of 5493 |
+| capture card: menu banner shift, sd (300 frames) | 0.02 px | 0.01 px | 0.02 px |
+
+With 4 channel blips (1.5 s away, back) and a 60 / 59.94 Hz change and back: classic 763 changes a minute, jumps up to
+8 lines, released and pulled in again at every blip; gentle 159, one line at a time (a 3-line difference only across a
+modeset), the rate held through blips up to 3 s. DMA wide's field times wander by 0.3-0.5 ms, so gentle corrects
+1-3 times a second on the box (0.4 in the model). Whether the ASUS still flickers is for the owner's eyes.
+
 ## Further reductions: candidates (2026-11-27)
 
 Where the remaining time goes, what could still come off it, and what was built to find out. Nothing here was run

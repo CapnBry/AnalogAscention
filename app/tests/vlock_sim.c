@@ -61,7 +61,13 @@ static void old_step(old_t *o, const vlk_mode_t *m, double margin_flip, double l
     if (d != o->d && (double)(now - v0) < Pm / 2) { hw_set(m->vtotal + (int)d); o->d = (int)d; }
 }
 
-typedef struct { const char *name; int clock, htotal, vtotal, vss, vse; double cam_us; int kind, pal, fault, old; double fh0_us, snow_s; } scen_t;
+typedef struct { const char *name; int clock, htotal, vtotal, vss, vse; double cam_us; int kind, pal, fault, old; double fh0_us, snow_s, chan_s; } scen_t;
+// the screen's view (2026-12-05 evening): frames whose length differs from the one before, the largest such step, the
+// largest distance from the mode's frame, over the whole run (pull-ins included); the picture's start and every channel
+// change (chan_s: every chan_s seconds the picture is lost for chan_gap and comes back at another phase)
+static int sim_style = -1, sim_span_pull = 0; static double chan_gap = 0.3;
+static FILE *trace;                                  // (a frame-by-frame trace of one run, for a look)
+static long scr_changes, scr_frames; static int scr_maxstep, scr_maxd; static double scr_e_sum; static long scr_e_n, scr_ok_frames;
 static double last_fh, last_e;                      // (the last run's camera period estimate and phase error)
 // the margin (vlock.c): off in the runs above (their error is against the fixed margins); jit_model 1 / 2: the
 // standard path's / DMA wide's lateness as measured on the box (2026-12-05: p99.9 1.4 / 2.6 .. 3.6 ms), misses: flip
@@ -69,7 +75,11 @@ static double last_fh, last_e;                      // (the last run's camera pe
 static int adapt_on, jit_model; static long n_miss, n_fld; static double last_margin, last_q;
 static int cmpd(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 static double run(const scen_t *s, double secs) {
-    vlock_t v; vlk_setup(&v, &hw, logf_); v.adapt = adapt_on;
+    static vlock_t v; vlk_setup(&v, &hw, logf_); v.adapt = adapt_on;
+    if (sim_style >= 0) v.style = sim_style;
+    if (sim_span_pull > 0) v.span_pull = sim_span_pull;
+    scr_changes = scr_frames = scr_e_n = scr_ok_frames = 0; scr_maxstep = scr_maxd = 0; scr_e_sum = 0; int reg_prev = s->vtotal;
+    double tn = 0, tc = s->chan_s > 0 ? 1e9 + s->snow_s * 1e9 + s->chan_s * 1e9 : 1e300, gap_end = 0;
     const vlk_mode_t m = {s->clock, s->htotal, s->vtotal, s->vss, s->vse, 0};
     vlk_set_mode(&v, &m);
     old_t o; memset(&o, 0, sizeof o); if (s->fh0_us > 0) o.Fh = s->fh0_us * 1e3;
@@ -82,7 +92,7 @@ static double run(const scen_t *s, double secs) {
     double tv = 1e9, tfield0 = tsw + (0.2 + 0.6 * urand()) * F, tsnow0 = 1e9 + urand() * Fsnow;
     long j = 0, js = 0; int64_t prev_step = 0;
     double last_out = -1; int nst = 0; static double est[20000]; long nwr = 0, wr0 = 0; int dmin = 99, dmax = -99, d_prev = 0; uint32_t seq = 0;
-    double tvp = 0; n_miss = n_fld = 0;
+    double tvp = 0; n_miss = n_fld = 0; tn = tfield0;
     const double lead = 700e3, mflip = 1800e3, mlow = 1300e3, A = (s->vtotal - s->vss) * Lt;
     while (tv < 1e9 + secs * 1e9) {
         const int64_t now = (int64_t)(tv + 150e3 + 100e3 * urand());
@@ -93,8 +103,9 @@ static double run(const scen_t *s, double secs) {
             if (ts > (double)prev_step && nr < 8) refs[nr++] = (int64_t)ts;
             js++;
         }
+        if (s->chan_s > 0 && tv >= tc) { gap_end = tc + chan_gap * 1e9; tn = gap_end + urand() * F; tc += s->chan_s * 1e9; }
         for (;;) {                                    // the references that came since the last step
-            double tj = tfield0 + j * F, jit;
+            double tj = s->chan_s > 0 ? tn : tfield0 + j * F, jit;
             if (jit_model == 1) { jit = 0.25e6 * grand(); if (urand() < 0.004) jit += 0.5e6 + 0.7e6 * urand(); }
             else if (jit_model == 2) { jit = 0.35e6 * grand(); if (urand() < 0.015) jit += 1.5e6 + 2.5e6 * urand(); }
             else { jit = 0.3e6 * grand(); if (urand() < 0.005) jit += 2e6; }
@@ -105,11 +116,12 @@ static double run(const scen_t *s, double secs) {
                 n_fld++; n_miss += tj + jit > nx - lead;
             }
             if (tj + jit > (double)prev_step && nr < 8) refs[nr++] = (int64_t)(tj + jit);
-            j++;
+            j++; tn += F;
         }
         prev_step = now;
         // true phase: the wanted vblank instants recur every F / N
-        const double vw = s->kind == 1 ? tfield0 + mflip + lead : tfield0 + mlow - A, Fs = F / Ns;
+        const double tph = s->chan_s > 0 ? tn : tfield0;
+        const double vw = s->kind == 1 ? tph + mflip + lead : tph + mlow - A, Fs = F / Ns;
         double et = fmod(vw - tv, Fs); if (et >= Fs / 2) et -= Fs; if (et < -Fs / 2) et += Fs;
         if (s->old) {
             for (int i = 0; i < nr; i++) { o.ref[o.w % 128] = refs[i]; o.w++; }
@@ -117,7 +129,7 @@ static double run(const scen_t *s, double secs) {
             else o.r = o.w;
             if (o.d != d_prev) { nwr++; d_prev = o.d; }
         } else {
-            const vlk_in_t in = {seq, (int64_t)tv, now, refs, nr, s->kind, tv >= tsw, s->pal};
+            const vlk_in_t in = {seq, (int64_t)tv, now, refs, nr, s->kind, tv >= tsw && tv >= gap_end + 0.1e9, s->pal};
             vlk_step(&v, &in);
             nwr = (long)v.writes;
         }
@@ -125,6 +137,14 @@ static double run(const scen_t *s, double secs) {
         if (fabs(et) > 0.5e6) last_out = tv;
         if (tv >= 1e9 + (secs - 30) * 1e9) { if (nst < 20000) est[nst++] = fabs(et); if (dnow < dmin) dmin = dnow; if (dnow > dmax) dmax = dnow; }
         else wr0 = nwr;
+        if (tv >= tsw) {
+            scr_frames++;
+            if (reg_total != reg_prev) { scr_changes++; if (abs(reg_total - reg_prev) > scr_maxstep) scr_maxstep = abs(reg_total - reg_prev); }
+            if (abs(reg_total - s->vtotal) > scr_maxd) scr_maxd = abs(reg_total - s->vtotal);
+            if (tv >= gap_end + 0.1e9) { scr_e_sum += et; scr_e_n++; if (fabs(et) < 0.5e6) scr_ok_frames++; }
+        }
+        reg_prev = reg_total;
+        if (trace && !s->old) fprintf(trace, "%.4f %d %.1f %.1f %d %d %.3f %.1f %d\n", (tv - 1e9) / 1e9, reg_total - s->vtotal, et / 1e3, v.e_med / 1e3, v.state, v.fix, v.I / Lt, v.es / 1e3, tv >= gap_end + 0.1e9);
         tvp = tv; tv += reg_total * Lt; seq++;
     }
     last_margin = s->kind == 1 ? v.margin_flip_ns : v.margin_ns; last_q = v.late_q;
@@ -156,30 +176,30 @@ int main(void) {
     const double cam = 16682.3, pal = 20000.0;
     const scen_t sc[] = {
         // name                                        clock   htot vtot  vss   vse  camera kind pal fault old fh0
-        {"720p59.94 flip (display slower)",            74176, 1650, 750,  725,  730, cam,   1,   0,  0,   0,  0, 0},
-        {"720p59.94 lowest delay",                     74176, 1650, 750,  725,  730, cam,   0,   0,  0,   0,  0, 0},
-        {"720p60 flip (display faster)",               74250, 1650, 750,  725,  730, cam,   1,   0,  0,   0,  0, 0},
-        {"1080p59.94 flip",                           148352, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   0,  0, 0},
-        {"1080p60 flip (faster, +1.1 lines)",         148500, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   0,  0, 0},
-        {"1080p60 lowest delay",                      148500, 2200, 1125, 1084, 1089, cam,  0,   0,  0,   0,  0, 0},
-        {"1080p120 flip (2 refreshes a field)",       297000, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   0,  0, 0},
-        {"1080p120 lowest delay (refused)",           297000, 2200, 1125, 1084, 1089, cam,  0,   0,  0,   0,  0, 0},
-        {"1440p59.951 flip (display faster)",         241500, 2720, 1481, 1443, 1448, cam,  1,   0,  0,   0,  0, 0},
-        {"1440p59.951 lowest delay",                  241500, 2720, 1481, 1443, 1448, cam,  0,   0,  0,   0,  0, 0},
-        {"1080p50 flip, PAL camera",                  148500, 2640, 1125, 1084, 1089, pal,  1,   1,  0,   0,  0, 0},
-        {"1080p59.94 flip, PAL camera (refused)",     148352, 2200, 1125, 1084, 1089, pal,  1,   1,  0,   0,  0, 0},
-        {"1440p59.951 flip, writes ignored",          241500, 2720, 1481, 1443, 1448, cam,  1,   0,  1,   0,  0, 0},
-        {"1440p59.951 flip, lengthening ignored",     241500, 2720, 1481, 1443, 1448, cam,  1,   0,  2,   0,  0, 0},
+        {"720p59.94 flip (display slower)",            74176, 1650, 750,  725,  730, cam,   1,   0,  0,   0,  0, 0, 0},
+        {"720p59.94 lowest delay",                     74176, 1650, 750,  725,  730, cam,   0,   0,  0,   0,  0, 0, 0},
+        {"720p60 flip (display faster)",               74250, 1650, 750,  725,  730, cam,   1,   0,  0,   0,  0, 0, 0},
+        {"1080p59.94 flip",                           148352, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   0,  0, 0, 0},
+        {"1080p60 flip (faster, +1.1 lines)",         148500, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   0,  0, 0, 0},
+        {"1080p60 lowest delay",                      148500, 2200, 1125, 1084, 1089, cam,  0,   0,  0,   0,  0, 0, 0},
+        {"1080p120 flip (2 refreshes a field)",       297000, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   0,  0, 0, 0},
+        {"1080p120 lowest delay (refused)",           297000, 2200, 1125, 1084, 1089, cam,  0,   0,  0,   0,  0, 0, 0},
+        {"1440p59.951 flip (display faster)",         241500, 2720, 1481, 1443, 1448, cam,  1,   0,  0,   0,  0, 0, 0},
+        {"1440p59.951 lowest delay",                  241500, 2720, 1481, 1443, 1448, cam,  0,   0,  0,   0,  0, 0, 0},
+        {"1080p50 flip, PAL camera",                  148500, 2640, 1125, 1084, 1089, pal,  1,   1,  0,   0,  0, 0, 0},
+        {"1080p59.94 flip, PAL camera (refused)",     148352, 2200, 1125, 1084, 1089, pal,  1,   1,  0,   0,  0, 0, 0},
+        {"1440p59.951 flip, writes ignored",          241500, 2720, 1481, 1443, 1448, cam,  1,   0,  1,   0,  0, 0, 0},
+        {"1440p59.951 flip, lengthening ignored",     241500, 2720, 1481, 1443, 1448, cam,  1,   0,  2,   0,  0, 0, 0},
     };
     const scen_t so[] = {
-        {"720p59.94 flip",                             74176, 1650, 750,  725,  730, cam,   1,   0,  0,   1,  0, 0},
-        {"720p59.94 lowest delay",                     74176, 1650, 750,  725,  730, cam,   0,   0,  0,   1,  0, 0},
-        {"1080p60 flip",                              148500, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   1,  0, 0},
-        {"1080p120 flip",                             297000, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   1,  0, 0},
-        {"1440p59.951 flip",                          241500, 2720, 1481, 1443, 1448, cam,  1,   0,  0,   1,  0, 0},
-        {"1440p59.951 flip, period estimate 16.25 ms", 241500, 2720, 1481, 1443, 1448, cam,  1,   0,  0,   1,  16250, 0},
-        {"720p59.94 flip, period estimate 16.25 ms",   74176, 1650, 750,  725,  730, cam,   1,   0,  0,   1,  16250, 0},
-        {"1440p59.951 flip, period estimate 16.60 ms", 241500, 2720, 1481, 1443, 1448, cam,  1,   0,  0,   1,  16600, 0},
+        {"720p59.94 flip",                             74176, 1650, 750,  725,  730, cam,   1,   0,  0,   1,  0, 0, 0},
+        {"720p59.94 lowest delay",                     74176, 1650, 750,  725,  730, cam,   0,   0,  0,   1,  0, 0, 0},
+        {"1080p60 flip",                              148500, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   1,  0, 0, 0},
+        {"1080p120 flip",                             297000, 2200, 1125, 1084, 1089, cam,  1,   0,  0,   1,  0, 0, 0},
+        {"1440p59.951 flip",                          241500, 2720, 1481, 1443, 1448, cam,  1,   0,  0,   1,  0, 0, 0},
+        {"1440p59.951 flip, period estimate 16.25 ms", 241500, 2720, 1481, 1443, 1448, cam,  1,   0,  0,   1,  16250, 0, 0},
+        {"720p59.94 flip, period estimate 16.25 ms",   74176, 1650, 750,  725,  730, cam,   1,   0,  0,   1,  16250, 0, 0},
+        {"1440p59.951 flip, period estimate 16.60 ms", 241500, 2720, 1481, 1443, 1448, cam,  1,   0,  0,   1,  16600, 0, 0},
     };
     printf("display lock, app/vlock.c (60 s each; camera field %.1f us NTSC, %.1f PAL):\n", cam, pal);
     for (unsigned i = 0; i < sizeof sc / sizeof sc[0]; i++) run(&sc[i], 60);
@@ -187,7 +207,7 @@ int main(void) {
     quiet_log = 1;
     for (unsigned i = 0; i < sizeof so / sizeof so[0]; i++) run(&so[i], 60);
     printf("\nstarting on the snow, then a picture (40 runs of 45 s each, random phases):\n");
-    const scen_t t1 = {"", 241500, 2720, 1481, 1443, 1448, cam, 1, 0, 0, 1, 0, 3}, t2 = {"", 74176, 1650, 750, 725, 730, cam, 1, 0, 0, 1, 0, 3};
+    const scen_t t1 = {"", 241500, 2720, 1481, 1443, 1448, cam, 1, 0, 0, 1, 0, 3, 0}, t2 = {"", 74176, 1650, 750, 725, 730, cam, 1, 0, 0, 1, 0, 3, 0};
     count_runs("before: 1440p59.951 flip", t1, 40);
     count_runs("before: 720p59.94 flip", t2, 40);
     scen_t n1 = t1, n2 = t2; n1.old = n2.old = 0;
@@ -196,7 +216,7 @@ int main(void) {
     count_runs("now: 720p59.94 flip", n2, 40);
     // the margin: fixed 1.8 ms against following the lateness, with the box's two kinds of lateness (120 s each)
     printf("\nthe margin (1080p59.94 flip, 120 s; missed: fields complete after their commit deadline, last 60 s):\n");
-    const scen_t m1 = {"-margin", 148352, 2200, 1125, 1084, 1089, cam, 1, 0, 0, 0, 0, 0};
+    const scen_t m1 = {"-margin", 148352, 2200, 1125, 1084, 1089, cam, 1, 0, 0, 0, 0, 0, 0};
     static const char *const jn[3] = {"", "standard path's lateness", "DMA wide's lateness"};
     int bad = 0; double mm[3][2], miss[3][2];
     quiet_log = 1;
@@ -208,7 +228,7 @@ int main(void) {
                    last_margin / 1e6, last_q / 1e6, miss[jit_model][adapt_on], n_fld);
         }
     // the picture locking after 3 s of snow (a phase jump in the references): the margin 37 s later, as without it
-    const scen_t m2 = {"-margin after the snow", 148352, 2200, 1125, 1084, 1089, cam, 1, 0, 0, 0, 0, 3};
+    const scen_t m2 = {"-margin after the snow", 148352, 2200, 1125, 1084, 1089, cam, 1, 0, 0, 0, 0, 3, 0};
     jit_model = 1; adapt_on = 1;
     double after_snow = 0;
     for (int k = 0; k < 10; k++) { run(&m2, 40); if (last_margin > after_snow) after_snow = last_margin; }
@@ -221,5 +241,33 @@ int main(void) {
         bad = 1;
     }
     if (bad) printf("  FAIL: the margin does not follow the lateness\n");
+    // the screen's view of each style (vlock.c "the style"), DMA wide's lateness: steady, and a channel change every 8 s
+    // (the picture gone for 0.3 s, back at a random phase); 90 s each, 3 seeds
+    printf("\nthe screen's view (90 s, 3 runs; changes: frames whose length differs from the one before, a minute; step: the\n"
+           "largest such; off: the largest distance from the mode's frame; in step: frames within 0.5 ms of the wanted phase;\n"
+           "e: the error at the end, + = the vblank earlier than wanted):\n");
+    static const char *const stn[3] = {"classic", "gentle", "smooth"};
+    const scen_t vs[] = {
+        {"-1080p59.94 flip steady",            148352, 2200, 1125, 1084, 1089, cam, 1, 0, 0, 0, 0, 0, 0},
+        {"-1080p59.94 flip, channel / 8 s",    148352, 2200, 1125, 1084, 1089, cam, 1, 0, 0, 0, 0, 0, 8},
+        {"-1080p60 flip, channel / 8 s",       148500, 2200, 1125, 1084, 1089, cam, 1, 0, 0, 0, 0, 0, 8},
+        {"-1080p120 flip, channel / 8 s",      297000, 2200, 1125, 1084, 1089, cam, 1, 0, 0, 0, 0, 0, 8},
+        {"-1440p59.951 flip, channel / 8 s",   241500, 2720, 1481, 1443, 1448, cam, 1, 0, 0, 0, 0, 0, 8},
+        {"-1080p59.94 lowest delay, ch / 8 s", 148352, 2200, 1125, 1084, 1089, cam, 0, 0, 0, 0, 0, 0, 8},
+    };
+    jit_model = 2; quiet_log = 1;
+    for (unsigned i = 0; i < sizeof vs / sizeof vs[0]; i++)
+        for (sim_style = 0; sim_style <= 2; sim_style++) {
+            double ch = 0, ins = 0, em = 0; int st = 0, off = 0;
+            for (int k = 0; k < 3; k++) {
+                run(&vs[i], 90);
+                ch += (double)scr_changes / (double)scr_frames * 3600 / 3; ins += 100.0 * (double)scr_ok_frames / (double)(scr_e_n ? scr_e_n : 1) / 3;
+                if (scr_maxstep > st) st = scr_maxstep;
+                if (scr_maxd > off) off = scr_maxd;
+                em += last_e / 1e3 / 3;
+            }
+            printf("  %-34s %-8s changes %6.1f /min, step %d, off %d lines, in step %5.1f %% of frames, e %+4.0f us\n", vs[i].name + 1, stn[sim_style], ch, st, off, ins, em);
+        }
+    sim_style = -1; jit_model = 0;
     return bad;
 }
