@@ -162,6 +162,40 @@ static void synthetic(void) {
         CHECK(bad == 0, "lowest delay differs from the whole field in %d pixels", bad);
         fo_free(&f); fo_free(&g);
     }
+    // flip mode, STEADY, the rows as they come (fo_inc): the plane byte for byte the whole field's, also with rows not
+    // handed out, rows and colour changed after they were, the parity guessed wrong, a field lost, the view changed
+    {
+        static uint8_t ref[PITCH * 576 * 3 / 2], l2[320 * FO_COLS], c2[320 * FO_COLS];
+        fo_t f, g; fo_init(&f); fo_init(&g); fo_inc_t s; fo_inc_init(&s);
+        int bad = 0, badr = 0; uint64_t no = 0;
+        for (int vw = 0; vw < 3; vw++)
+            for (int t = 0; t < 12; t++) {
+                // (views: plain; mirrored + upside down; upside down + negative, which at t 9 stops being upside down)
+                const fo_view_t v = {vw == 1, vw >= 1, vw == 2}, vb = {vw == 1, vw == 1, vw == 2};
+                const int odd = t & 1, pal = t >= 7, fa = pal ? 22 : 20, vis = pal ? 286 : 240, lines = (pal ? 312 : 262) + odd;
+                no += t == 5 ? 2 : 1;                                           // (t 5: a field lost before it)
+                synth_field(l, lines, fa, vis, odd, pal, t + 3 * vw);
+                for (int i = 0; i < 320 * FO_COLS; i++) c[i] = (uint8_t)(i * 7 + t * 31);
+                memcpy(l2, l, sizeof l2); memcpy(c2, c, sizeof c2);
+                for (int i = 0; i < FO_COLS; i++) { l2[(size_t)(fa + 50) * FO_COLS + i] ^= 0x55; c2[(size_t)((fa + 120) & ~1) * FO_COLS + i] ^= 0x33; }   // (changed after)
+                const fo_view_t *ve = t == 9 ? &vb : &v;
+                const int rr = fo_field(&f, FO_STEADY, ve, ref, ref + (size_t)PITCH * 576, PITCH, l, c, lines, fa, vis, odd, pal, no);
+                memset(plane, 0xa5, sizeof plane);
+                fo_inc_begin(&s, &g, &v, plane, plane + (size_t)PITCH * 576, PITCH, vis, t == 3 ? !odd : odd, pal);   // (t 3: parity guessed wrong)
+                for (int r = 0; r < vis; r++) {
+                    if (r % 37 == 5 || r == vis - 1) continue;                  // (not handed out)
+                    const uint8_t *src = (r == 50 ? l2 : l) + (size_t)(fa + r) * FO_COLS;
+                    fo_inc_line(&s, &g, src, r ? src - FO_COLS : NULL, (r == 120 || r == 121 ? c2 : c) + (size_t)((fa + r) & ~1) * FO_COLS, r);
+                }
+                const int ri = fo_inc_end(&s, &g, ve, l, c, lines, fa, vis, odd, pal, no);
+                badr += ri != rr;
+                for (int yy = 0; yy < 2 * vis; yy++) for (int x = 0; x < FO_COLS; x++) bad += plane[(size_t)yy * PITCH + x] != ref[(size_t)yy * PITCH + x];
+                for (int j = 0; j < vis; j++) for (int x = 0; x < FO_COLS; x++) bad += plane[(size_t)PITCH * 576 + (size_t)j * PITCH + x] != ref[(size_t)PITCH * 576 + (size_t)j * PITCH + x];
+            }
+        CHECK(bad == 0 && badr == 0, "rows as they come differ from the whole field in %d bytes (%d row counts)", bad, badr);
+        CHECK(s.fields == 36 && s.full == 7 && s.rows_redone > 0, "rows as they come: %lu fields, %lu done whole (7 expected), %lu rows again", s.fields, s.full, s.rows_redone);
+        fo_free(&f); fo_free(&g); fo_inc_free(&s);
+    }
     // the woven row: every input combination of a few values against the formula
     {
         static uint8_t a[4096], b[4096], p[4096], d[4096];

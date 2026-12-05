@@ -1412,7 +1412,9 @@ int main(int argc, char **argv) {
                 for (const char *q = getenv("RXB_NARROW_AT"); q && *q && nsw_n < 64; ) {
                     const double tr = (double)rd[0].t + atof(q) * 400e3; int k_ = 0;
                     while (k_ < nh_ && ((double)h_[k_][0] < tr || h_[k_][1] - h_[k_][0] < 6000)) k_++;   // (a sweep hole: 15 us or more, not a dip of a few reads)
-                    nsw_t[nsw_n++] = k_ < nh_ ? (double)h_[k_][0] + 2 : tr;
+                    // (RXB_NARROW_NOSNAP=1: at the time asked, not at a sweep hole: a radio whose step restarts anywhere
+                    // in the field, as DMA wide's at a weak signal)
+                    nsw_t[nsw_n++] = k_ < nh_ && !getenv("RXB_NARROW_NOSNAP") ? (double)h_[k_][0] + 2 : tr;
                     fprintf(stderr, "rxbench syn: switch %d asked at %.1f ms, at the hole %.3f ms\n", nsw_n, atof(q), (nsw_t[nsw_n - 1] - (double)rd[0].t) / 400e3);
                     q = strchr(q, ','); if (q) q++;
                 }

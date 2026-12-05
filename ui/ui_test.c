@@ -888,7 +888,7 @@ static void test_behaviour(const char *dir)
         char buf[4096] = { 0 };
         size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
         if (f) fclose(f);
-        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 6\n") && strstr(buf, "field_display: 2\n") && strstr(buf, "slot2_used: 1\n") &&
+        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 7\n") && strstr(buf, "field_display: 2\n") && strstr(buf, "slot2_used: 1\n") &&
               strstr(buf, "slot2_brightness_levels: 5\n") && !strstr(buf, "slot3_used") && !strstr(buf, "slot1_used") &&
               strstr(buf, "frequency_mhz: 5658\n"), "file content");
     }
@@ -1134,6 +1134,10 @@ static void test_display(const char *dir)
     st.can_vsync_lock = 1; tick(ui);
     menu_goto(ui, 2, ROW_SET, UI_SET_VSYNC_LOCK);
     CHECK(ui_tabs[2].rows[ui->sel[2]].id == UI_SET_VSYNC_LOCK, "Refresh Sync shown with can_vsync_lock");
+    CHECK(ui_get(ui, UI_SET_VSYNC_LOCK) == 1, "Refresh Sync ON by default");
+    clear_calls();
+    key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+    CHECK(ui_get(ui, UI_SET_VSYNC_LOCK) == 0 && last_set(UI_SET_VSYNC_LOCK) == 0, "Refresh Sync OFF through ops->setting");
     clear_calls();
     key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
     CHECK(ui_get(ui, UI_SET_VSYNC_LOCK) == 1 && last_set(UI_SET_VSYNC_LOCK) == 1, "Refresh Sync ON through ops->setting");
@@ -1502,6 +1506,19 @@ static void test_followups(void)
             int back[UI_SET_COUNT]; set_defaults(back);
             CHECK(set_save(tp, v, NULL) == 0 && set_load(tp, back, NULL) == 0 && back[UI_SET_SAMPLE_PATH] == 1 && back[UI_SET_NARROW] == 2 &&
                   back[UI_SET_WEAK_ASSIST] == 0 && back[UI_SET_FADE_HOLD] == 0, "version 6: OFF choices saved and read back as they are");
+            /* Refresh Sync: version 7 keeps OFF; version 6 wrote OFF (its default, the row hidden) into every file: ON now */
+            v[UI_SET_VSYNC_LOCK] = 0; set_defaults(back);
+            CHECK(set_save(tp, v, NULL) == 0 && set_load(tp, back, NULL) == 0 && back[UI_SET_VSYNC_LOCK] == 0, "version 7: Refresh Sync OFF kept");
+            {
+                FILE *f6 = fopen(tp, "w");
+                if (f6) { fputs("# AnalogAscention settings\nsettings_version: 6\nvsync_lock: 0\naspect: 1\n", f6); fclose(f6); }
+                set_defaults(back);
+                CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_VSYNC_LOCK] == 1 && back[UI_SET_ASPECT] == 1, "version 6 file: Refresh Sync OFF moves to ON");
+                f6 = fopen(tp, "w");
+                if (f6) { fputs("# AnalogAscention settings\nsettings_version: 6\nvsync_lock: 1\n", f6); fclose(f6); }
+                set_defaults(back);
+                CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_VSYNC_LOCK] == 1, "version 6 file: Refresh Sync ON kept");
+            }
             /* version 5 wrote OFF (its default) for narrow, assist and hold into every file: those move to the new defaults;
                other choices and the sample path are kept; the four decoder keys of version 5 are ignored */
             FILE *f = fopen(tp, "w");

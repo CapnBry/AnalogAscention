@@ -1009,6 +1009,7 @@ static int dmaw_fir_cmb(const dmaw_fir_t *F, float *cg);
 //     12.5 - 17.5: those are blanking lines) and the time between is filled as after a lost frame;
 //   - the radio's filter delays may differ: ARDSP_DMA_NDLY = narrow less wide, cycles (0; measured live).
 static int dma_nsw_on(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMANSW") || atoi(getenv("ARDSP_DMANSW")) != 0; return v; }
+static int dma_swpos_on(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMASWPOS") || atoi(getenv("ARDSP_DMASWPOS")) != 0; return v; }   // (a switch's place for the tracker: below, "A filter change's place")
 static double dma_ndly(void) { static int o; static double v; if (!o) { v = getenv("ARDSP_DMA_NDLY") ? atof(getenv("ARDSP_DMA_NDLY")) : 0; o = 1; } return v; }
 static int dma_nsw_dbg(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMANSW_DBG") ? atoi(getenv("ARDSP_DMANSW_DBG")) : 0; return v; }
 // Where in the frame the new filter's reads start: each 32-read piece is narrow (5 or more of its receiver-on reads
@@ -1035,6 +1036,22 @@ static int dma_switch_at(const uint16_t *s, int k, int old_narrow) {
     if (bq >= np || best - tot < 6) return -1;                      // (3 pieces: the score moves by 2 a piece)
     for (int q = bq; q < np; q++) nnew += c[q] < 0;
     return nnew >= 3 ? bq * P : -1;
+}
+// (cold, out of line: the plan's own code as before; see "A filter change's place" in ardsp_dma_plan_ev)
+static __attribute__((noinline, cold)) int dma_sw_toward(ardsp_t *d, int narrow) {
+    return narrow == (__atomic_load_n(&d->rf_narrow_req, __ATOMIC_ACQUIRE) != 0) &&
+           __atomic_load_n(&d->rf_gen, __ATOMIC_ACQUIRE) != __atomic_load_n(&d->rf_done, __ATOMIC_ACQUIRE);
+}
+static __attribute__((noinline, cold)) void dma_sw_place(ardsp_t *d, ardsp_tbd_t *tb, double at) {
+    tb->sw_rf = 0;
+    const int64_t e = (int64_t)floor(at);
+    if (dma_swpos_on()) { d->rf_hole_want = 0; d->rf_at_rd = 1; d->rf_hole_at = e; }
+    if (d->dbg) {
+        double p = -1;
+        if (d->state == ST_TRACK && d->vlock && d->line_len > 100) p = fmod(((double)e - d->pub_ls) / d->line_len + d->pub_fl, d->pal ? 312.5 : 262.5);
+        fprintf(stderr, "dbg: the %s filter's reads start in the stream at sample %lld (field line ~%.0f)%s" NL, tb->narrow ? "narrow" : "wide", (long long)e, p,
+                dma_swpos_on() ? "" : " (not used: ARDSP_DMASWPOS=0)");
+    }
 }
 // A narrow frame for the reader's evidence (ardsp_dma_evidence, dma_wide.inc), with narrow AUTO on: the plan's rule (a
 // repeated value in more than 15 % of the receiver-on reads) on every other read pair; the plan never takes evidence
@@ -1175,6 +1192,9 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         tb->nsw_n++;
         if (dma_nsw_dbg()) fprintf(stderr, "dma switch %d: %s, reads %d .. %d of the frame at %lld, offset %.1f cycles\n", tb->nsw_n, narrow ? "narrow" : "wide", ks, ke, (long long)s0,
                                    narrow ? tb->n_off : -tb->w4_seed_off);
+        // (toward the filter asked, the change not yet taken over: this frame's first sample is where the tracker's
+        // levels move, below at the frame's ring index)
+        tb->sw_rf = dma_sw_toward(d, narrow);
     }
     if (narrow != tb->narrow) contig = 0, tb->npre = 0;
     tb->narrow = narrow; pl->wide = !narrow;
@@ -1413,6 +1433,14 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
             if (pl->cmb) { cm_->cg = cg_; cm_->kap = pl->kap; }
         }
     }
+    // A filter change's place, from the reads' own class (the switch above: narrow codes repeat, wide reads do not), so at
+    // any C/N: the tracker moves its levels at the line after this frame's first sample (rf_step, "at its sweep hole").
+    // Before, with no sweep hole seen (DMA wide at a weak signal: the hole count stood still from the first fade on, live
+    // 2026-12-05) and the levels too noisy to tell (rlev: only the samples near the old level count), the tracker took
+    // the change at field line 24 or after 800 lines whatever the radio did, and every line between the radio's change
+    // and that was drawn on levels 2 MHz off (~43 IRE: black or white streaks across the picture, the sync slicer off
+    // with them: torn lines). ARDSP_DMASWPOS=0: as before.
+    if (tb->sw_rf) dma_sw_place(d, tb, (double)d->w_n + pl->fill + m_pre);
     // sweep holes found above: their place in the field (ardsp_hole), with v3's rule for the broad pulses
     for (int q = 0; q < d->hole_qk; q++) {
         const int64_t ht = d->hole_qt[q];

@@ -542,6 +542,7 @@ static void *planner(void *arg) {
 //   - a narrow filter frame (its reads repeat, > 15 %) gets AA_DMA_NOISE_NB dB (2.5) less: the narrow filter passes
 //     2.1 - 2.9 dB less of the air's noise than the wide one, so the same S had made the narrow filter's picture as weak
 //     as the wide one's at 2.5 dB less signal. 0: as before.
+static double dma_fade_p, dma_fade_d, dma_fade_r, dma_fade_h, dma_fade_f, dma_fade_t0; static uint32_t dma_fade_rng = 7;
 static int8_t *dma_nz, *dma_nz_n; static uint32_t dma_nz_rng = 1; static int dma_nz_old;
 #define DMA_NZN 65536
 static int8_t *dma_noise_table(double s) {
@@ -561,6 +562,9 @@ static void dma_noise_init(void) {
     dma_nz_n = nb != 0 ? dma_noise_table(s * pow(10.0, -nb / 20.0)) : NULL;
     if (!dma_nz_n) dma_nz_n = dma_nz;
     dma_nz_old = getenv("AA_DMA_NOISE_OFF") && atoi(getenv("AA_DMA_NOISE_OFF"));
+    if (getenv("AA_DMA_FADE") && sscanf(getenv("AA_DMA_FADE"), "%lf:%lf:%lf:%lf:%lf", &dma_fade_p, &dma_fade_d, &dma_fade_r, &dma_fade_h, &dma_fade_f) >= 4)
+        fprintf(stderr, "aa: test fade AA_DMA_FADE: every %.1f s the signal %.0f dB down over %.0f ms, %.0f ms held (dips %.0f dB)\n", dma_fade_p, dma_fade_d, dma_fade_r, dma_fade_h, dma_fade_f);
+    else dma_fade_p = 0;
     fprintf(stderr, "aa: test noise AA_DMA_NOISE=%.1f LSB rms added to every DMA read of the receiver on (narrow filter frames %.1f dB less)%s\n",
             s, dma_nz_n != dma_nz ? nb : 0.0, dma_nz_old ? "; AA_DMA_NOISE_OFF: also the off time's" : "");
 }
@@ -573,7 +577,51 @@ static void dma_noise_init(void) {
 // extra native samples a read there, 12 - 36 at a sweep hole, the picture stepped by ~1 us at every hole and the
 // stamps put it back: at AA_DMA_NOISE=22 the tracker re-acquired ~6.5 times a second in narrow (live, nw2 N22; the
 // live recording replayed: 13 in 2 s), against 0 with the noise as it is now. It was the test, not the receiver.)
+// (test only, AA_DMA_FADE=P:D:R:H[:F], with AA_DMA_NOISE as the air's noise floor: a hand over the antenna every P s -
+// the signal (not the off time, not the noise) falls by D dB over R ms (linear in dB), stays H ms, comes back over R
+// ms; F > 0: during the hold, dips of a further F dB, 1 - 8 ms long, every 20 - 80 ms (the hand moving). Hold the gain
+// (-g, the gain hook) so that the AGC does not lift the signal over the test noise. A faded frame takes its noise here,
+// read by read as dma_noise_add does (a repeat the read before's result), the off time left alone.)
+static double dma_fade_dip_t, dma_fade_dip_e;
+static double dma_fade_gain(void) {
+    if (dma_fade_p <= 0) return 1.0;
+    const double t = now_s(); if (dma_fade_t0 == 0) dma_fade_t0 = t;
+    const double u = fmod(t - dma_fade_t0, dma_fade_p) * 1e3, r = dma_fade_r > 0 ? dma_fade_r : 1;
+    double db = 0;
+    if (u < r) db = dma_fade_d * u / r; else if (u < r + dma_fade_h) db = dma_fade_d; else if (u < 2 * r + dma_fade_h) db = dma_fade_d * (2 * r + dma_fade_h - u) / r;
+    if (dma_fade_f > 0 && u >= r && u < r + dma_fade_h) {
+        if (t >= dma_fade_dip_e && t >= dma_fade_dip_t) {                // (the next dip: 20 - 80 ms on, 1 - 8 ms long)
+            dma_fade_rng = dma_fade_rng * 1664525u + 1013904223u; dma_fade_dip_t = t + 0.020 + 0.060 * (double)(dma_fade_rng >> 8) / 16777216.0;
+            dma_fade_rng = dma_fade_rng * 1664525u + 1013904223u; dma_fade_dip_e = dma_fade_dip_t + 0.001 + 0.007 * (double)(dma_fade_rng >> 8) / 16777216.0;
+        }
+        if (t >= dma_fade_dip_t && t < dma_fade_dip_e) db += dma_fade_f;
+    }
+    return db > 0 ? pow(10.0, -db / 20.0) : 1.0;
+}
 static void dma_noise_add(uint16_t *s, int k) {
+    {   // (AA_DMA_FADE: a faded frame, scaled and its noise added here)
+        const double g = dma_fade_gain();
+        if (g < 1.0) {
+            int nrep = 0, non = 0;
+            for (int i = 1; i < k; i++) { non += s[i] != 0; nrep += s[i] != 0 && s[i] == s[i - 1]; }
+            dma_nz_rng = dma_nz_rng * 1664525u + 1013904223u;
+            const int8_t *z = (non > 200 && nrep * 100 > non * 15 ? dma_nz_n : dma_nz) + 2 + ((dma_nz_rng >> 8) % (DMA_NZN / 2)) * 2;
+            uint16_t prev = 0, prev_o = 0;
+            for (int i = 0; i < k; i++) {
+                const uint16_t w = s[i];
+                if (i > 0 && w == prev) { s[i] = prev_o; continue; }
+                const int wi = (int8_t)(w & 0xff), wq = (int8_t)(w >> 8);
+                uint16_t o = w;
+                if (wi * wi + wq * wq >= 64) {
+                    int lo = (int)lrint(wi * g) + z[2 * i], hi = (int)lrint(wq * g) + z[2 * i + 1];
+                    lo = lo < -128 ? -128 : lo > 127 ? 127 : lo; hi = hi < -128 ? -128 : hi > 127 ? 127 : hi;
+                    o = (uint16_t)((uint8_t)lo | ((uint16_t)(uint8_t)hi << 8));
+                }
+                prev = w; prev_o = o; s[i] = o;
+            }
+            return;
+        }
+    }
     // (In place from the end down: read i's "read before" is still the radio's when i is done. The noise is a signed
     // saturating byte add, I and Q as the table's byte pairs: on NEON 8 reads a step (box, receiver running: 15 us a
     // frame against 109). The scalar loop of before, with its copy and per-read select, cost the reader ~50 us a frame,

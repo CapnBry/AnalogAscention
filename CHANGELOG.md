@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Refresh Sync is gentle with the screen** (docs/LATENCY.md "the lock's styles"). An Adaptive-Sync monitor (ASUS
+  VG27AQ5A) flickered over its whole screen with it: the lock changed the frame length on ~15-18 % of refreshes, by up
+  to 4 lines and in jumps of up to 8 when pulling in, and let go at once. Now (style gentle, AA_VSYNC_STYLE=1, the
+  default): in step the frame is the rate's own whole lines (at 1080p59.94 the mode's own) while the phase error is
+  within a 0.45 ms band, then one line more or less until it is back (model: ~40 changes a minute instead of ~900);
+  never more than one line of change from one refresh to the next; pulling in within +-2 lines of the rate's frame;
+  with nothing to follow the rate is kept 3 s (a channel change is not a release and a new start); letting go is a
+  line a refresh. The vblank sits ~0.15 ms later on average. AA_VSYNC_STYLE=0: the classic lock; 2: smooth (every
+  refresh, one-line steps). AA_VSYNC_SLEW / _STEPLINES / _PULLLINES / _HOLD_MS / _BAND_US; debug hook `lockstyle`.
 - **No display mode change after lock on NTSC, and the DMA picture bridges a stall** (sessions/2026-12-04/dma16/NOTES.md,
   RESUME 29).
   - The menu's stored mode (rate automatic), applied ~1 s after the start, picked 60.000 Hz from an early camera-rate
@@ -13,6 +22,16 @@
   - DMA: after lost frames the tracker coasts the hole at its measured line spacing (ARDSP_GAPLL) and the wide
     timeline keeps its offset (ARDSP_DMAW_GAPKEEP); narrow came back ~52 samples off after 400 lost frames and
     re-acquired. The app logs each modeset with its time, the camera's rate and the frames the receiver dropped.
+- **Refresh Sync on by default and in the menu again** (docs/LATENCY.md, 2026-12-05). Without it a field waited
+  p50 15.6 ms for its vblank on the box (1080p59.94, DMA wide): the slow 59.94 beat left the phase at its worst. With
+  it: about 2.5-4.5 ms, capture -> HDMI out about 21-23 ms instead of 34. A settings file of version 6 or older with
+  Refresh Sync OFF is turned ON once (version 7); `AA_VSYNC_LOCK_MENU=0` keeps it hidden and off. If a screen
+  flickers or blanks with it, turn it OFF in SIGNAL > Display.
+- The lock's margin follows how late the fields come (99.9th percentile over the last minute + 0.25 ms; lowest
+  delay the 99th): DMA wide dropped 1.1 % of its fields with the fixed 1.8 ms. `AA_VSYNC_ADAPT=0` or a given
+  `AA_VSYNC_MARGIN_US` / `AA_VSYNC_FLIP_MARGIN_US`: fixed margins.
+- `AA_FLIP_ROWS=1` (off): flip mode STEADY writes a field's rows as they come; no net gain on DMA wide.
+
 - **Sample path DMA from the menu is the 16 MHz wide stream** (sessions/2026-12-04/dma16/NOTES.md, RESUME 14).
   - SIGNAL > Sample path DMA makes `analogascention-ctl` load `analogascention-dmawide.img` (new:
     `firmware/open8030-analog-dmawide.patch`, image `3a295a1c...`, the development image "zi"; reproducible with
