@@ -903,7 +903,7 @@ static void dmaw_g4an(dmaw_g4a_t *G, const ardsp_dmahdr_t *h, const int8_t *dc, 
     const int vprev = cont ? G->vl : -1;
     for (int u = 0; u < 2; u++) {
         const int a = u ? (int)h->u0n : 0, b = u ? k : (int)h->u0n, n = b - a; ua[u] = a; un[u] = n;
-        const int seg = h->ub[u] ? g4_segb : g4_seg; sg[u] = seg;
+        const int seg = h->ub[u] && n <= 1008 ? g4_segb : g4_seg; sg[u] = seg;   // (n: a chain-B unit of 32-bit reads; by the tap swap (image g9) B's units are A's)
         if (n < 1) continue;
         for (int g0 = 0; g0 < n && ns < G4_MAXS; g0 += seg) {
             const int g1 = g0 + seg < n ? g0 + seg : n;
@@ -1097,13 +1097,48 @@ static void dmaw_g4an(dmaw_g4a_t *G, const ardsp_dmahdr_t *h, const int8_t *dc, 
                 (unsigned long long)G->ijump[1], (unsigned long long)G->ijump[2], (unsigned long long)G->ijump[3], (unsigned long long)G->ijump[4]);
 }
 // (the plan's side: the records from a frame's timeline; the native count and its remainder kept from frame to frame)
-typedef struct { int have, lastm; uint32_t next; int64_t pref, natl; uint64_t restarts; } dmaw_g4e_t;
+// The radio's unit stamps (image g9, STREAM n bits 26 / 27; gridw2, 2026-12-06): read r of a unit at mcycle ts (the first
+// read after the burst gap the radio CPU's bus read was served in; in AUTO that read is the probe of the other chain,
+// every 8th unit). The read clock and mcycle are one clock, so 7 ts less the stamped read's place here (bins) is a
+// constant; where it moves by a multiple of 126 bins (18 cycles = one native sample and a bin: a stretch the read-phase
+// evidence takes for none, or for 9 x 2 cycles less) the count here is whole native samples off, and is put right at
+// the stamped read (the stretched gap is the one before it): 125 k bins, the phase stays the evidence's. A stamp more
+// than G4STTOL bins from a multiple is left out; four of those in a row start the reference afresh.
+// ARDSP_DMAW_G4ST=0: the stamps not used; ARDSP_DMAW_G4STTOL: bins (50); ARDSP_DMAW_G4STB: a chain-B unit's stamp
+// against a chain-A unit's, bins (0).
+typedef struct { int have, lastm; uint32_t next; int64_t pref, natl; uint64_t restarts;
+                 int sh, sbad; uint32_t sts; int64_t spos, sacc; double se, sw, sr1, sr2; uint64_t sn, sfix, sfixn, sout, sref, sdf; } dmaw_g4e_t;
 static dmaw_g4e_t dmaw_G4e;
+static int g4_st = -1, g4_sttol, g4_stb;
+// (the stamped read at pos (bins), a unit of chain ub: the native samples to add there)
+static int dmaw_g4_stamp(dmaw_g4e_t *E, int64_t pos, uint32_t ts, int ub) {
+    if (ub) pos += g4_stb;
+    const uint32_t dts = ts - E->sts;
+    // (mcycle runs 0.29 ppm from the reads' clock (lab l2: ~800 bins a second): the reference follows with its own rate,
+    // and a stamp more than 0.1 s after the last one starts it afresh)
+    if (!E->sh || dts > 40000000u) { E->sh = 1; E->sts = ts; E->spos = pos; E->sacc = 0; E->se = 0; E->sbad = 0; E->sref++; return 0; }
+    E->sacc += 7 * (int64_t)dts - (pos - E->spos); E->sts = ts; E->spos = pos; E->sn++;
+    const double pred = E->se + E->sw * (double)dts, d = (double)E->sacc - pred; const int k = (int)lrint(d / 126.0); const double r = d - 126.0 * k;
+    if (fabs(r) > (double)g4_sttol || k > 64 || k < -64) {
+        E->sout++; E->se = pred;
+        if (++E->sbad >= 4) { E->se = (double)E->sacc; E->sbad = 0; E->sref++; }
+        return 0;
+    }
+    E->sbad = 0; E->sr1 += r; E->sr2 += r * r;
+    E->se = pred + 0.125 * r; E->sw += (1.0 / 256) * r / (double)dts;
+    if (E->sw > 4e-6) E->sw = 4e-6; else if (E->sw < -4e-6) E->sw = -4e-6;   // (within 0.6 ppm)
+    if (k) { E->sacc -= 125 * (int64_t)k; E->spos += 125 * (int64_t)k; E->se += k; E->sfix++; E->sfixn += (uint64_t)(k < 0 ? -k : k); }
+    return k;
+}
 static int dmaw_g4out(const ardsp_dmahdr_t *h, const uint16_t *s, const dmaw_g4r_t *R, dtl4_out_t *o, uint16_t *xo, int fresh) {
     dmaw_g4e_t *E = &dmaw_G4e;
     const int k = R->k, B = h->mode == 57 ? 16 : 8;
     const int cont = !fresh && E->have && R->cont && h->first == E->next;
-    if (!cont) E->restarts++;
+    if (!cont) { E->restarts++; E->sh = 0; }
+    if (g4_st < 0) {
+        g4_sttol = getenv("ARDSP_DMAW_G4STTOL") ? atoi(getenv("ARDSP_DMAW_G4STTOL")) : 50; g4_stb = getenv("ARDSP_DMAW_G4STB") ? atoi(getenv("ARDSP_DMAW_G4STB")) : 0;
+        g4_st = getenv("ARDSP_DMAW_G4ST") ? atoi(getenv("ARDSP_DMAW_G4ST")) != 0 : 1;
+    }
     int64_t pref = E->pref, nl = E->natl; int nr = 0, lm = E->lastm, first = 1;
     for (int u = 0; u < 2; u++) {
         const int a = u ? R->u0n : 0, n = u ? k - R->u0n : R->u0n;
@@ -1115,6 +1150,8 @@ static int dmaw_g4out(const ardsp_dmahdr_t *h, const uint16_t *s, const dmaw_g4r
             pref = G4_NV * nb + R->v0;
         } else pref += 168 * (int64_t)(lm + 4) + 14 * (int64_t)R->uc[u];
         const int nj = R->nj[u]; const int16_t *jq = R->jq[u], *jd = R->jd[u];
+        int sq = -1; uint32_t sm = 0;                                  // (the unit's stamp: its read in the unit, mcycle)
+        if (g4_st) for (int i = 0; i < h->nst; i++) if (h->st_j[i] > a && h->st_j[i] < a + n) { sq = h->st_j[i] - a; sm = h->st_mc[i]; }
         // (the position as native + remainder (bins), stepped: 168 a slot, 336 over a burst gap, the jumps' 14 c)
         int64_t nat = pref / G4_NV; int rem = (int)(pref - nat * G4_NV), nx = 0;
         memcpy(xo + nr, s + a, sizeof(uint16_t) * (size_t)n); memset(o->conf + nr, 255, (size_t)n);
@@ -1126,16 +1163,26 @@ static int dmaw_g4out(const ardsp_dmahdr_t *h, const uint16_t *s, const dmaw_g4r
             nl = nat; nr++;
         }
         for (int q = 1; q < n; ) {
-            if (B == 8 && !(q & 7) && q + 8 <= n && (nx >= nj || jq[nx] >= q + 8 || jq[nx] == q)) {   // (a whole burst, a jump at most at its start)
-                int r = rem; if (nx < nj && jq[nx] == q) r += jd[nx++];
+            int sf = 0;                                                // (the stamp's native samples, at its read)
+            if (q == sq) {
+                int64_t ps = nat * G4_NV + rem + (q % B ? 168 : 336);
+                for (int i = nx; i < nj && jq[i] == q; i++) ps += jd[i];
+                sf = G4_NV * dmaw_g4_stamp(E, ps, sm, h->ub[u] && n <= 1008);
+            }
+            if (B == 8 && !(q & 7) && q + 8 <= n && (nx >= nj || jq[nx] >= q + 8 || jq[nx] == q) && !(sq > q && sq < q + 8)) {   // (a whole burst, a jump at most at its start)
+                int r = rem + sf; if (nx < nj && jq[nx] == q) r += jd[nx++];
                 int ex = 0; while (r >= G4_NV) { r -= G4_NV; ex++; }
+                while (r < 0) { r += G4_NV; ex--; }
+                if (ex < -(int)g4_tbg[r][0]) ex = -(int)g4_tbg[r][0];  // (no further back than the read before's next sample)
                 memcpy(o->gap + nr, g4_tbg[r], 8); o->gap[nr] = (uint8_t)(o->gap[nr] + ex);
                 nat += ex + g4_tbn[r]; rem = g4_tbr[r]; nr += 8; q += 8;
             } else {
-                rem += q % B ? 168 : 336;
+                rem += (q % B ? 168 : 336) + sf;
                 while (nx < nj && jq[nx] == q) { rem += jd[nx++]; }
                 int ad = 0; while (rem >= G4_NV) { rem -= G4_NV; ad++; }
-                o->gap[nr] = (uint8_t)(ad > 0 ? (ad - 1 > 255 ? 255 : ad - 1) : 0); nat += ad; nr++; q++;
+                while (rem < 0) { rem += G4_NV; ad--; }
+                if (ad < 1) ad = 1;
+                o->gap[nr] = (uint8_t)(ad - 1 > 255 ? 255 : ad - 1); nat += ad; nr++; q++;
             }
         }
         nl = nat;
@@ -1144,6 +1191,11 @@ static int dmaw_g4out(const ardsp_dmahdr_t *h, const uint16_t *s, const dmaw_g4r
         first = 0;
     }
     E->have = 1; E->pref = pref; E->natl = nl; E->lastm = lm; E->next = h->first + (uint32_t)k;
+    if (g4_dbg > 0 && E->sn && ++E->sdf % (uint64_t)g4_dbg == 0) {
+        const double m = E->sn > E->sout ? E->sr1 / (double)(E->sn - E->sout) : 0, v = E->sn > E->sout ? E->sr2 / (double)(E->sn - E->sout) - m * m : 0;
+        fprintf(stderr, "dmaw g4 stamps: %llu taken, %llu out of tolerance, %llu fresh references; count put right %llu times, %llu native samples; residual mean %.1f sd %.1f bins\n",
+                (unsigned long long)E->sn, (unsigned long long)E->sout, (unsigned long long)E->sref, (unsigned long long)E->sfix, (unsigned long long)E->sfixn, m, sqrt(v > 0 ? v : 0));
+    }
     o->n = nr;
     return nr;
 }

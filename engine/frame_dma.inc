@@ -134,9 +134,12 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
     if (h->level >= 4 && (h->mode == 53 || ((h->mode == 55 || h->mode == 57 || h->mode == 59) && h->level == 5))) {
         // (two units a frame: chain A n0 / 2 samples, chain B n0 / 4; B compacted to 16-bit samples (bit 2) by the radio)
         const int n0 = DMA_L4N0, b0 = h->chain & 1, b1 = (h->chain >> 1) & 1;
-        if ((b0 || b1) && !(h->chain & 4)) return 0;                  // (uncompacted B words: not taken)
-        h->nu = 2; h->ub[0] = (uint8_t)b0; h->ub[1] = (uint8_t)b1; h->u0n = b0 ? n0 / 4 : n0 / 2;
-        if (h->u0n + (b1 ? n0 / 4 : n0 / 2) != (int)h->k) return 0;
+        // (image g9, modes 57 / 59, byte 25 bit 3: the units' antennas by the tap swap (BB+0x208 bit 2, gridw2): every
+        // unit n0 / 2 16-bit reads of the one tap; ub[] says which antenna it carried)
+        const int sw = (h->mode == 57 || h->mode == 59) && (h->chain & 8);
+        if ((b0 || b1) && !(h->chain & 4) && !sw) return 0;           // (uncompacted B words: not taken)
+        h->nu = 2; h->ub[0] = (uint8_t)b0; h->ub[1] = (uint8_t)b1; h->u0n = b0 && !sw ? n0 / 4 : n0 / 2;
+        if (h->u0n + (b1 && !sw ? n0 / 4 : n0 / 2) != (int)h->k) return 0;
         h->stamp = 0;
         if (h->mode == 55) dma_grid_order(p, h);                      // (the handshake grid: each unit's reads in time order)
         if (h->level == 7 && !dma_parse_l7(p, h)) return 0;           // (dma_l45.inc: the counters out of the samples)
@@ -1113,7 +1116,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     const int64_t mc = dma_unwrap(&tb->mc_hi, &tb->mc_last, &tb->mc_have, h->mcycle);
     const int64_t it = s0 + (int64_t)(uint32_t)(h->items - h->first);      // (items written, on the same 64-bit count)
     int contig = tb->have && s0 == tb->s_next && !(h->flags & 8) && (h->nu || h->chain == tb->chain);   // (level 4: a chain change is no break)
-    if (h->nu) for (int u = 0; u < h->nu; u++) { const int q = tb->ub_n++ & 7; tb->ub_r[q] = s0 + (u ? h->u0n : 0); tb->ub_c[q] = h->ub[u]; }
+    if (h->nu) for (int u = 0; u < h->nu; u++) { const int q = tb->ub_n++ & 7; tb->ub_r[q] = s0 + (u ? h->u0n : 0) + ((h->mode == 57 || h->mode == 59) && (h->chain & 8) ? 30 : 0); tb->ub_c[q] = h->ub[u]; }   // (the tap swap, image g9: the other antenna reaches the tap 29 - 30 reads after the write at the unit change, combine 2026-12-06)
     tb->w4_lost = tb->have && s0 > tb->s_next && s0 - tb->s_next < 4000000 && (h->nu || h->chain == tb->chain);   // (frames lost before this one: dma_wide.inc)
     // (the stamps: mcycle is when `items` samples were written; the rate from consecutive stamps, smoothed; the anchor
     // follows each stamp a quarter of the way: the stamps jitter by the packing's delay, the reads themselves wander)

@@ -66,7 +66,7 @@ int ardsp_dma_l4(ardsp_dmal4_t *st, ardsp_dmahdr_t *h) {
         // (level 5: first is the read count; items / mcycle = the frame's last stamp, as level 3's (mcycle at read
         // items - 1) for the plan's read-time model. Without one: the one before carried on at the reads' mean spacing)
         h->first = h->raw_first;
-        if (h->nst) {
+        if (h->nst && h->mode != 57 && h->mode != 59) {             // (the one-channel grid's stamps, image g9: for its timeline only, dmaw_g4out; the read-time model as without them)
             h->items = h->first + (uint32_t)h->st_j[h->nst - 1] + 1; h->mcycle = h->st_mc[h->nst - 1]; h->stamp = 1;
             st->l5_it = h->items; st->l5_mc = h->mcycle; st->l5_have = 1;
         } else {
