@@ -68,6 +68,7 @@ struct ardsp {
     int64_t ev_n0; const char *ev_why; double ev_lock; uint64_t ev_f0;   // acquisition timing for the log (ardsp: picture ... after ...)
     // fade flywheel (track_fade): the carrier gone under a lock; the last good levels and template (snapshot)
     int fade, fade_on, fd_n, fd_good; uint32_t fd_hist; int64_t fade_n0, fade_max, fd_acq_from; uint64_t s_fades, s_fade_back;
+    int fd_pull, fd_conf, fd_oth; double fd_oth_dp; uint64_t s_fd_pull, s_fd_oth;   // (ARDSP_FADEPULL / ARDSP_FADECONF, see acquire)
     // sync quality (ardsp_stats_t.syncq): the share of the last ~64 voting lines with their sync pulse where the lock says
     float sq, eq; uint64_t sq_n;   // (eq: the share of the last ~64 picture lines whose sync edge was measured in place)
     struct { double Sc, g, line_len, toff, tedge, tip_avg, ldc; float S, B, cref; int TL, TPRE, ok; float T[TMAX]; } fsnap;   // the boot's circular mean; stale-window check (acquire())
@@ -481,6 +482,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->nozone = getenv("ARDSP_NOZONE") != NULL;
     d->linedbg = getenv("ARDSP_LINEDBG") != NULL;
     d->rf_pull = getenv("ARDSP_RFPULL") ? atoi(getenv("ARDSP_RFPULL")) : 2; d->rf_at_n = -1000000000;
+    d->fd_pull = getenv("ARDSP_FADEPULL") ? atoi(getenv("ARDSP_FADEPULL")) : 2; d->fd_conf = getenv("ARDSP_FADECONF") ? atoi(getenv("ARDSP_FADECONF")) : 2;
     d->blankstale = getenv("ARDSP_BLANKSTALE") != NULL;
     // Highlights of the LEGACY look: straight up to 160, then a soft knee (white, 250, comes out near 222; 150 IRE
     // near 232), as the reference receiver showed them. ARDSP_KNEE=0: straight, clipped at 255. (The curve itself is
@@ -4012,7 +4014,12 @@ static void track(ardsp_t *d) {
             }
             if (!invbi && (!d->ll_ok || (e_ok && fabs(e_use) < 2.5))) d->toff += 0.05 * (err - d->toff);
         }
-        use = fast || (e_ok && !invbi && (fabs(e_use) < 2.5 || d->pll_age < 30));   // a far-off reading is not followed, only counted
+        // (the first 30 lines on the edge go where it is measured; below ARDSP_FADECN of C/N (ARDSP_EDGEGO, 1 = the default; 0:
+        // as before) not to a reading over 1 us off: noise passed the edge test there. Seen at 7 dB in narrow: the loop
+        // jumped 16 samples off the pulse in a line, the votes failed, a fade, a lock lost)
+        static int edgego = -1; if (edgego < 0) edgego = getenv("ARDSP_EDGEGO") ? atoi(getenv("ARDSP_EDGEGO")) : 1;
+        const int gofar = d->pll_age < 30 && !(edgego && fabs(e_use) > 1.0 * us && d->ripple > d->fade_rip);
+        use = fast || (e_ok && !invbi && (fabs(e_use) < 2.5 || gofar));   // a far-off reading is not followed, only counted
         // Sync tip on the LO notch. The picture's mean level moves the carrier (the transmitter is AC-coupled): a lens
         // cover takes the sync tip 0.8 MHz down, from +0.55 to -0.23 MHz, and on the way, or with a darker scene, it
         // sits on the receiver's notch at 0. There the radio passes next to nothing of the tip, and what comes through
@@ -4305,14 +4312,14 @@ static void fade_vote(ardsp_t *d, int v) {
         if (!(d->s_lines & 31)) fade_snap(d, 1);
         d->fd_good = 1;
     } else if (pc <= 6 && d->fd_good && d->lev_good >= 30 && fade_signal_gone(d)) {
-        d->fade = 1; d->fade_n0 = d->n; d->fd_acq_from = d->n; d->s_fades++;
+        d->fade = 1; d->fade_n0 = d->n; d->fd_acq_from = d->n; d->s_fades++; d->fd_oth = 0;
         fade_snap(d, 0);
         if (d->dbg) fprintf(stderr, "dbg: fade: no sync pulses at line %llu, coasting" NL, (unsigned long long)d->s_lines);
     }
 }
 static void acquire(ardsp_t *d);
 static void fade_back(ardsp_t *d, const char *how) {
-    d->fade = 0; d->s_fade_back++;
+    d->fade = 0; d->s_fade_back++; d->fd_oth = 0;
     d->misses = 0; d->lev_bad = 0; d->ne_lines = d->ne_ok = d->ne_bad = 0; d->wd_lines = d->wd_found = 0;
     d->pll_noedge = 0; d->pll_big = 0; d->steady = 0; d->tmpl_e = 0; d->fd_hist = ~0u; d->fd_n = 32;
     fprintf(stderr, "ardsp: fade of %.0f ms bridged (%s; lock, fields and colour kept)" NL, (double)(d->n - d->fade_n0) / d->fs * 1e3, how);
@@ -4339,6 +4346,15 @@ static void track_fade(ardsp_t *d) {
     }
 }
 
+// (the end of a fade by the acquisition test: the loop back onto the pulse the fold found dp samples before the flywheel's
+// place (dp < 0: after). ARDSP_FADEPULL 2 (default): the flywheel moved by dp, when over 0.5 us (the fold puts a tracked pulse within 2 - 3
+// samples, at 7 dB of C/N too); 1: the template's fast loop from where it is (150 lines); 3: both. Replays at 4 - 7 dB, 30
+// noise runs a step: losses 1 + 4 + 2 + 3 (1) against 0 (2) in narrow; 3: 4 and the picture flag 1 - 2 % lower.)
+static void fade_pull(ardsp_t *d, double dp, double us) {
+    if ((d->fd_pull & 2) && fabs(dp) > 0.5 * us) { d->next_sync -= dp; d->track_at = (int64_t)(d->next_sync + 0.03 * d->line_len) + (d->TL - d->TPRE) + 4; }
+    if (d->fd_pull & 1) { d->pll_fast = 150; d->pll_big = 0; }
+    d->s_fd_pull++;
+}
 // Fold NFOLD lines at the NTSC and PAL periods, take the stronger; the blanking interval (~9.5 us, the
 // highest stretch of every line) locates the sync, the 4.7 us maximum inside it is the sync pulse.
 static void acquire(ardsp_t *d) {
@@ -4506,7 +4522,36 @@ static void acquire(ardsp_t *d) {
             // off, 1: only here, 2 (default): at every filter change too, rf_apply. Box, narrow <-> wide every 1.5 s at a good
             // signal, 14 - 15 changes: 0 / 1 / 2 = lock lost 23 / 17 / 3, fades 344 / 42 / 10; HDMI frames disturbed 148 / - / 92)
             if (d->rf_pull && d->n - d->rf_at_n < (int64_t)d->fs) { d->pll_fast = 150; d->pll_age = 0; d->pll_big = 0; }
+            // Otherwise too (ARDSP_FADEPULL, 2 = the default; 0: as before; see fade_pull): a fade on a signal that is still
+            // there is the loop gone off its sync pulses, not the carrier gone. At low C/N the loop can sit 1 - 2 us off the
+            // edge (a reading over 2.5 samples is not followed, only counted, and a run of them falls back to the template
+            // only after 60 net); its votes then fail at the flywheel's place, the fade starts, and the fold finds the pulse
+            // 9 - 17 samples away (nearly all such fades in the noisy replays; with the loop in place the same fold says
+            // 0 +- 2, at 7 dB of C/N 0 +- 3). The fade's end restarted the counters, the loop stayed off, the next fade
+            // came within ~80 lines, and so on until the fold put the pulse past 2 us: "another signal", a lock lost and
+            // acquired afresh (all the losses at 4 - 7 dB of C/N in the DMA narrow and wide replays). Now the flywheel is
+            // put where the fold found the pulse. Only in a fade, and a fade starts only below ARDSP_FADECN (16 dB).
+            else if (d->fd_pull) fade_pull(d, dp, us);
             return;
+        }
+        // A pulse elsewhere (ARDSP_FADECONF, 2 = the default; 0: acquired afresh at once, as before): looked at again on
+        // the next test (~57 lines on, ~3.6 ms). Found there again within 1 us: within 4 us of the flywheel's place it is
+        // the same signal with the flywheel slipped (the loop jumped on a noisy edge reading; at 5 - 7 dB of C/N 17 - 23
+        // samples off, confirmed): the flywheel moved there, lock, fields and colour kept. Further off, or the other
+        // standard: another signal, acquired afresh (1: always so). One fold of noisy lines alone does not decide.
+        if (d->fd_conf) {
+            double dd = dp - d->fd_oth_dp; dd -= L * floor(dd / L + 0.5);
+            if (!d->fd_oth || fabs(dd) > 1.0 * us) {
+                d->fd_oth = 1; d->fd_oth_dp = dp; d->s_fd_oth++;
+                if (d->dbg) fprintf(stderr, "dbg: fade: a sync pulse %.1f samples from the flywheel's (%s): look again" NL, dp, bs ? "PAL" : "NTSC");
+                return;
+            }
+            if (d->fd_conf >= 2 && bs == d->pal && fabs(dp) <= 4.0 * us) {
+                if (d->dbg) fprintf(stderr, "dbg: fade: the pulse %.1f samples from the flywheel's twice: the flywheel moved there" NL, dp);
+                fade_back(d, "acquisition test, moved");
+                fade_pull(d, dp, us);
+                return;
+            }
         }
         fprintf(stderr, "ardsp: fade: a sync pulse %.1f samples from the flywheel's (%s): acquired afresh" NL, dp, bs ? "PAL" : "NTSC");
         d->fade = 0; lose_lock(d, "another signal");
