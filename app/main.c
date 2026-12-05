@@ -85,6 +85,16 @@ static volatile unsigned long flips, fields_in, fields_dropped, refr_repeat, dea
 static volatile int64_t last_field_t;              // (a field came recently: a refresh without one is a repeat)
 static volatile int show_req, show_req_vis;        // put buffer scr up again with this many rows (lowest-delay mode)
 static void display_report(const char *what);
+// Flip mode, STEADY: the rows as they come (AA_FLIP_ROWS=1; off by default: the whole field at its end). The field
+// goes into the buffer being filled while it comes in (fieldout.h fo_inc_*: the rows as the lowest-delay mode writes
+// them, into a hidden buffer), so that at its end only what is not as it was written is done again (a row the decoder
+// did not hand out, the parity guessed wrong, a field lost: the whole field). The plane is the same byte for byte. The
+// buffer is taken at the field's first row (buf_begin): with three buffers one is free then (on screen, the field
+// before waiting for its vblank, this one). Measured on the box (DMA wide, 1080p59.94, the lock on, 60 s each,
+// 2026-12-05): the field's end -> ready 0.62 -> 0.35 ms (the compare), but the tracking thread, busy at ~80 % of its
+// core on DMA wide, then hands its lines out later (capture -> line in the buffer, row 259: p50 1.48 -> 1.62 ms, p99
+// 3.5 -> 5.0 ms): the field complete no sooner in the median and later in the tail. Hence off.
+static fo_inc_t finc; static int finc_ok, finc_b = -1, flip_rows;
 
 // ---- the display mode ---------------------------------------------------------------------------------------------
 // Chosen automatically (app/modepick.c: the screen's native size where it has the camera's rate, else 1920x1080, else
@@ -152,10 +162,13 @@ static volatile int64_t vl_ref[VL_REFS]; static volatile unsigned vl_ref_w, vl_k
 static vlock_t vk; static unsigned vl_ref_r; static int vl_ready;
 static volatile int vl_mode;                       // 0 off, 1 while a picture is locked, 2 also on the snow
 static int vl_env = -1, can_lock;                  // AA_VSYNC_LOCK as given (-1: not given); the board can do it
-// Refresh Sync in the menu only with AA_VSYNC_LOCK_MENU=1 (a developer option): on the one monitor it was looked at
-// (ASUS VG27AQ5A, 2026-11-28) it made the picture and the menu flicker. Without it the row is hidden and a stored
-// "vsync_lock: 1" is not applied; AA_VSYNC_LOCK in the environment still turns the lock on for a run.
-static int lock_menu(void) { const char *e = getenv("AA_VSYNC_LOCK_MENU"); return e && atoi(e) == 1; }
+// Refresh Sync is on by default and in the menu (since 2026-12-05): without it the display's vblank sits at whatever
+// phase the camera's fields happen to have against it (59.94 Hz both: it moves by a few ms a minute), and a field
+// waited 15.6 ms (median) for the vblank that showed it in the morning's run, against ~2.5 ms in step. On the one
+// monitor it was looked at before (ASUS VG27AQ5A, 2026-11-28) it made the picture and the menu flicker: the row's help
+// says to turn it off then. AA_VSYNC_LOCK_MENU=0: as before 2026-12-05 (the row hidden, a stored "vsync_lock" not
+// applied, the lock off unless AA_VSYNC_LOCK); AA_VSYNC_LOCK in the environment wins over the menu for a run.
+static int lock_menu(void) { const char *e = getenv("AA_VSYNC_LOCK_MENU"); return !e || atoi(e) != 0; }
 static void vl_ref_push(int kind, int64_t t) {
     if (kind != vl_kind) { vl_kind = kind; vl_ref_w += VL_REFS; vl_kind_from = vl_ref_w; }   // (a jump of a whole ring: the step starts over)
     vl_ref[vl_ref_w % VL_REFS] = t; __atomic_store_n(&vl_ref_w, vl_ref_w + 1, __ATOMIC_RELEASE);
@@ -173,11 +186,14 @@ static void vl_init(void) {
     vk.margin_ns = (getenv("AA_VSYNC_MARGIN_US") ? atof(getenv("AA_VSYNC_MARGIN_US")) : 1300.0) * 1e3;
     vk.margin_flip_ns = (getenv("AA_VSYNC_FLIP_MARGIN_US") ? atof(getenv("AA_VSYNC_FLIP_MARGIN_US")) : 1800.0) * 1e3;
     vk.maxl_env = getenv("AA_VSYNC_MAXLINES") ? atoi(getenv("AA_VSYNC_MAXLINES")) : 0;
+    // the margins follow the fields' lateness (vlock.c "the margin"), unless given; AA_VSYNC_ADAPT=0: the fixed ones
+    vk.adapt = !getenv("AA_VSYNC_MARGIN_US") && !getenv("AA_VSYNC_FLIP_MARGIN_US") && !(getenv("AA_VSYNC_ADAPT") && atoi(getenv("AA_VSYNC_ADAPT")) == 0);
     if (vk.maxl_env < 0) vk.maxl_env = 0;
     if (vk.maxl_env > 20) vk.maxl_env = 20;
     if (out_open && aa_board.frame_length && aa_board.frame_length->open(out.crtc_index) == 0) { can_lock = 1; vk.hw = aa_board.frame_length; }
     else if (vl_env > 0) fprintf(stderr, "app: display lock: %s: off\n", aa_board.frame_length ? "not available" : "this board has no frame length control");
     if (vl_env >= 0) vl_mode = can_lock ? vl_env : 0;
+    else if (can_lock && lock_menu()) vl_mode = 1;     // (the menu's default; its stored setting follows when the menu starts)
     vl_ready = 1;
     if (have_out) vl_mode_to_lock();
 }
@@ -187,7 +203,8 @@ static void vl_tick(uint32_t seq, int64_t v0) {
     if (!can_lock) return;
     if (vl_mode != mode_was) {
         if (!vl_mode) { vlk_release(&vk, 0); fprintf(stderr, "app: display lock off\n"); }
-        else fprintf(stderr, "app: display lock on (%s), margin %.0f us, at most +%d / -%d lines a frame\n", vl_mode == 2 ? "also on the snow" : "while a picture is locked", vk.margin_ns / 1e3, vk.dmax, vk.dmin);
+        else fprintf(stderr, "app: display lock on (%s), margins %.0f us (lowest delay) / %.0f us (flip)%s, at most +%d / -%d lines a frame\n", vl_mode == 2 ? "also on the snow" : "while a picture is locked",
+                     vk.margin_ns / 1e3, vk.margin_flip_ns / 1e3, vk.adapt ? " to start, then as late as the fields come" : "", vk.dmax, vk.dmin);
         mode_was = vl_mode;
     }
     aa_status_t st; aa_get_status(&st);
@@ -554,6 +571,22 @@ static void *lat_vblthread(void *arg) {
 // The picture rows into the plane: app/fieldout.c, as the Field display wants them (fieldout.h: where each field's
 // rows lie, and why STEADY weaves). Lowest delay: each row as it comes, into the buffer on screen; the field's parity
 // is not known before its end - the fields alternate, so it is the last one's other.
+// (tracking thread) a row of the field coming in, into the hidden buffer (AA_FLIP_ROWS: see above)
+static void flip_row(int row, int r, const uint8_t *px, int pal, int vis) {
+    if (finc.on && (finc.got[r] || finc.pal != pal)) finc.on = 0;     // (a field without an end: the buffer kept, begun anew)
+    if (!finc.on) {
+        if (finc_b < 0 && (finc_b = buf_begin()) < 0) return;
+        const fo_view_t v = {pic_mirror, pic_flip, invert};
+        uint8_t *const d = out.ppxn[finc_b];
+        fo_inc_begin(&finc, &fo, &v, d, d + (size_t)out.ppitch * (size_t)out.ph, out.ppitch, vis, !last_field_odd, pal);
+    }
+    fo_inc_line(&finc, &fo, px, r > 0 ? px - AA_COLS : NULL, aa_field_chroma() + (size_t)(row & ~1) * AA_COLS, r);
+}
+static void flip_rows_drop(void) {                 // (tracking thread) rows written for a field that is not shown after all
+    if (finc_b < 0) return;
+    pthread_mutex_lock(&disp_m); if (writing == finc_b) writing = -1; pthread_mutex_unlock(&disp_m);
+    finc_b = -1; finc.on = 0;
+}
 static void on_line(void *u, int row, const uint8_t *px, int pal) {
     (void)u;
     if (!have_out || playing) return;
@@ -561,7 +594,10 @@ static void on_line(void *u, int row, const uint8_t *px, int pal) {
     int r = row - fa;
     if (r < 0 || r >= vis) return;
     if (use_plane) {
-        if (!lowlat && out.nbuf > 1) return;                 // flip mode: whole fields are copied at field end
+        if (!lowlat && out.nbuf > 1) {                       // flip mode: whole fields at their end, or STEADY's rows as they come
+            if (flip_rows && finc_ok && fo_ok && out.pfmt == 0 && field_mode == FO_STEADY) flip_row(row, r, px, pal, vis);
+            return;
+        }
         const int mode = fo_ok ? field_mode : FO_SAME_ROWS, pv = fo_rows(mode, vis);
         if (plane_vis != pv && !show_req) { show_req_vis = pv; show_req = 1; }    // (the display thread puts it up)
         uint8_t *const base = out.ppxn[scr];
@@ -601,20 +637,25 @@ static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_
     if (dvr_rec_active() && lines >= fa + vis && (sig_locked || !dvr_pause_on_loss))
         dvr_rec_field(l + (size_t)(fa - dsh) * AA_COLS, AA_COLS, aa_field_chroma() + (size_t)fa * AA_COLS, AA_COLS, vis);
     if (aa_lat_on && lowlat) { aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FIELD); if (lr) { lr->v[0] = tf0; lr->v[3] = (int64_t)no; lr->v[4] = lines; lr->v[5] = 1; lr->v[7] = scr; } }
-    if (!have_out || !use_plane || out.pfmt != 0 || playing) return;
+    if (!have_out || !use_plane || out.pfmt != 0 || playing) { flip_rows_drop(); return; }
     if (lowlat || out.nbuf < 2) {                    // (lowest delay: the rows are up already; STEADY keeps the field)
+        flip_rows_drop();
         if (mode == FO_STEADY) fo_keep(&fo, l, lines, fa, vis, odd, pal, no);
         return;
     }
     last_field_t = now_ns(); fields_in++;
-    const int back = buf_begin();
+    const int inc = finc_b >= 0;                     // (AA_FLIP_ROWS: the rows are in finc_b already, as far as they came)
+    const int back = inc ? finc_b : buf_begin();
+    finc_b = -1;
     if (back < 0) return;
     uint8_t *dst = out.ppxn[back];
     // the offsets and the weave follow this field's own parity and go into its own buffer, so they follow the field
     // that is shown, also when a field is repeated or dropped
     const fo_view_t v = {pic_mirror, pic_flip, invert};
     const int64_t tc0 = now_ns();
-    const int rows = fo_field(&fo, mode, &v, dst, dst + (size_t)out.ppitch * (size_t)out.ph, out.ppitch, l, aa_field_chroma(), lines, fa, vis, odd, pal, no);
+    int rows;
+    if (inc && finc.on && mode == FO_STEADY) rows = fo_inc_end(&finc, &fo, &v, l, aa_field_chroma(), lines, fa, vis, odd, pal, no);
+    else { finc.on = 0; rows = fo_field(&fo, mode, &v, dst, dst + (size_t)out.ppitch * (size_t)out.ph, out.ppitch, l, aa_field_chroma(), lines, fa, vis, odd, pal, no); }
     const double cms = (double)(now_ns() - tc0) / 1e6;
     copy_ms_sum += cms; copy_n++; if (cms > copy_ms_max) copy_ms_max = cms;
     const int64_t tf1 = aa_lat_on ? aa_lat_ns() : 0;
@@ -1370,8 +1411,11 @@ static void display_report(const char *what) {
         fprintf(stderr, "; field copy (%s) %.3f ms mean, %.3f max", field_name(field_mode), copy_ms_sum / (double)copy_n, copy_ms_max);
         copy_ms_sum = 0; copy_ms_max = 0; copy_n = 0;
     }
-    if (vl_mode) fprintf(stderr, "; lock %s, error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes",
-                         vlk_state_name(&vk), vk.e_med / 1e6, vk.d, vk.dmax, vk.dmin, vk.Fh / 1e3, vk.N, vk.N > 1 ? "es" : "", vk.p0 / 1e3, vk.writes);
+    if (finc.fields) fprintf(stderr, "; rows as they come: %lu fields, %lu done whole at the end, %lu rows again", finc.fields, finc.full, finc.rows_redone);
+    if (vl_mode) fprintf(stderr, "; lock %s, error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes"
+                         "; margin %.2f ms (%s, fields late p%g %.2f ms)",
+                         vlk_state_name(&vk), vk.e_med / 1e6, vk.d, vk.dmax, vk.dmin, vk.Fh / 1e3, vk.N, vk.N > 1 ? "es" : "", vk.p0 / 1e3, vk.writes,
+                         (vk.kind == 0 ? vk.margin_ns : vk.margin_flip_ns) / 1e6, vk.adapt ? "following" : "fixed", vk.adapt_q[vk.kind ? 1 : 0] * 100, vk.late_q / 1e6);
     fprintf(stderr, "\n");
 }
 static void app_poll(void *u) {
@@ -1521,6 +1565,8 @@ int main(int argc, char **argv) {
     } else fprintf(stderr, "app: no display output, running headless\n");
     dvr_init(aa_board.dvr_path);
     fo_ok = fo_init(&fo) == 0;                        // (without its buffers: STEADY OSD)
+    finc_ok = fo_inc_init(&finc) == 0;
+    if (getenv("AA_FLIP_ROWS")) flip_rows = atoi(getenv("AA_FLIP_ROWS")) != 0;   // (off by default: see finc)
     if (getenv("AA_STEADY_T0")) fo.t0 = atoi(getenv("AA_STEADY_T0"));     // (STEADY's tolerance in levels, for tests: fieldout.h)
     cfg.poll = app_poll;
     const aa_sink_t sink = {on_field, on_line, NULL};

@@ -305,8 +305,51 @@ is not master.
   Sync "adds some flicker to the view, and the flicker has the UI's part like glitching". The monitor has variable
   refresh, which may react to the frame length moving line by line; not looked into. So Refresh Sync is experimental:
   off by default and out of the menu (`AA_VSYNC_LOCK_MENU=1` shows the row again, `AA_VSYNC_LOCK=1` turns it on for a
-  run). All the lock's numbers in this document are inside-the-box measurements (time stamps and vblank times), not
+  run). (2026-12-05: on by default and in the menu again; next section.) All the lock's numbers in this document are inside-the-box measurements (time stamps and vblank times), not
   what a screen shows.
+
+## Refresh Sync on by default, and its margin (2026-12-05, DMA wide and the standard path, 1080p59.94)
+
+Box, 5740 MHz, transmitter on (~30 dB C/N), 1920x1080 at 59.940 Hz (2200 x 1125, plane 720x576 -> 1440x1080), flip
+mode, STEADY field display, `AA_LATDBG=1`; **measured** (time stamps and vblank times inside the box). Reports:
+`H:\AscentAnalog-scratch\boxtest\morning1` (before), `H:\AscentAnalog-scratch\lat\bt\s1` .. `s3` (after).
+
+**The cause.** In the morning's run (build a3dcb6f) a field waited p50 15.6 ms (p1 13.5, max 16.8) from ready to the
+vblank that showed it: nearly a whole refresh. Refresh Sync (the lock, `app/vlock.c`) was off: hidden and off by
+default since 2026-11-28 (one VRR monitor flickered, above), and the owner's settings file says `vsync_lock 0`. A
+59.94 Hz camera against a 59.940 Hz display beats very slowly, so the phase sits wherever it started for minutes; this
+morning, at the worst place (the field complete just after a commit deadline).
+
+**The change.** Refresh Sync is on by default and back in the menu (SIGNAL > Display > Refresh Sync; settings file
+version 7 turns a version-6 `vsync_lock 0` on once; `AA_VSYNC_LOCK_MENU=0` hides it and keeps it off, as before).
+The lock puts the vblank a margin after the field is complete. With the fixed 1.8 ms flip margin DMA wide dropped
+1.1 % of its fields (its fields come irregularly: lateness against the 15 around it, p99.9 3.3-3.6 ms, against 1.4 ms
+on the standard path), so the margin now follows the fields' own lateness over the last minute: flip the 99.9th
+percentile + 0.25 ms (1 .. 6 ms), lowest delay the 99th + 0.25 ms (0.6 .. 3 ms); `AA_VSYNC_ADAPT=0` or a given
+`AA_VSYNC_MARGIN_US` / `AA_VSYNC_FLIP_MARGIN_US` keeps the fixed margins.
+
+| Stage (p50 unless said) | before (lock off) | lock, fixed margin (s1) | lock, margin follows (s3) |
+|---|---|---|---|
+| DMA wide: field ready -> its vblank | 15.6 ms (max 16.8) | 2.5 ms | 4.4 ms (p99 5.6) |
+| DMA wide: fields dropped | 0 % | 1.16 % | 0.21 % |
+| DMA wide: model capture -> HDMI out, top / bottom row | 33.7 / 34.5 ms | 21.0 / 21.8 ms | 22.4 / 23.2 ms |
+| standard: field ready -> its vblank | (phase-dependent, up to a refresh) | 2.5 ms | 2.35 ms (p99 2.8) |
+| standard: fields dropped | - | 0.06 % | 0.03 % |
+| DMA wide lowest delay: top row written -> scanned out | - | 1.3 ms, torn 0.8-2.2 % | 1.65 ms (row 259: 2.6), torn 0.4-0.8 % |
+| field copy at the field's end (STEADY) | 0.62 ms | 0.61 ms | 0.61 ms |
+
+Standard path, model capture -> HDMI out: 21.0 / 21.8 ms (s3; s1 21.4 / 22.1). The margins at the end of s3: DMA wide
+flip 3.25 ms (lateness p99.9 3.0 ms), standard 1.70 ms (1.45 ms), DMA wide lowest delay 1.60 ms (p99 1.35 ms). So DMA
+wide pays ~1.9 ms over the fixed margin for a fifth of its dropped fields; the standard path gains ~0.2 ms. The lock
+is in step 0.1-2.3 s after the picture locks; |phase error| p50 0.04-0.06 ms. The other stages do not
+change: read -> consumed p50 1.25 ms, a line's capture -> in the buffer p50 1.7 ms.
+
+**Tried and left off:** writing a STEADY field's rows as they come (`AA_FLIP_ROWS=1`, byte-identical; fieldout.c
+`fo_inc_*`): the field's end -> ready 0.62 -> 0.35 ms, but on DMA wide the tracking thread (~80 % of core 0) then hands
+its lines out later (row 259 p50 1.48 -> 1.62 ms, p99 3.5 -> 5.0 ms) and fields were late more often; no net gain.
+
+**Not measured: the screen.** All of this is inside the box. The frame length moves by up to 4 lines a refresh; one
+VRR monitor flickered with that on 2026-11-28. A capture card or another monitor has to be checked by eye.
 
 ## Further reductions: candidates (2026-11-27)
 

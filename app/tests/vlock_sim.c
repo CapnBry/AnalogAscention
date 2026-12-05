@@ -63,9 +63,13 @@ static void old_step(old_t *o, const vlk_mode_t *m, double margin_flip, double l
 
 typedef struct { const char *name; int clock, htotal, vtotal, vss, vse; double cam_us; int kind, pal, fault, old; double fh0_us, snow_s; } scen_t;
 static double last_fh, last_e;                      // (the last run's camera period estimate and phase error)
+// the margin (vlock.c): off in the runs above (their error is against the fixed margins); jit_model 1 / 2: the
+// standard path's / DMA wide's lateness as measured on the box (2026-12-05: p99.9 1.4 / 2.6 .. 3.6 ms), misses: flip
+// fields complete after their commit deadline (in the last half of the run)
+static int adapt_on, jit_model; static long n_miss, n_fld; static double last_margin, last_q;
 static int cmpd(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 static double run(const scen_t *s, double secs) {
-    vlock_t v; vlk_setup(&v, &hw, logf_);
+    vlock_t v; vlk_setup(&v, &hw, logf_); v.adapt = adapt_on;
     const vlk_mode_t m = {s->clock, s->htotal, s->vtotal, s->vss, s->vse, 0};
     vlk_set_mode(&v, &m);
     old_t o; memset(&o, 0, sizeof o); if (s->fh0_us > 0) o.Fh = s->fh0_us * 1e3;
@@ -78,6 +82,7 @@ static double run(const scen_t *s, double secs) {
     double tv = 1e9, tfield0 = tsw + (0.2 + 0.6 * urand()) * F, tsnow0 = 1e9 + urand() * Fsnow;
     long j = 0, js = 0; int64_t prev_step = 0;
     double last_out = -1; int nst = 0; static double est[20000]; long nwr = 0, wr0 = 0; int dmin = 99, dmax = -99, d_prev = 0; uint32_t seq = 0;
+    double tvp = 0; n_miss = n_fld = 0;
     const double lead = 700e3, mflip = 1800e3, mlow = 1300e3, A = (s->vtotal - s->vss) * Lt;
     while (tv < 1e9 + secs * 1e9) {
         const int64_t now = (int64_t)(tv + 150e3 + 100e3 * urand());
@@ -89,8 +94,16 @@ static double run(const scen_t *s, double secs) {
             js++;
         }
         for (;;) {                                    // the references that came since the last step
-            double tj = tfield0 + j * F; double jit = 0.3e6 * grand(); if (urand() < 0.005) jit += 2e6; if (jit < -0.6e6) jit = -0.6e6;
+            double tj = tfield0 + j * F, jit;
+            if (jit_model == 1) { jit = 0.25e6 * grand(); if (urand() < 0.004) jit += 0.5e6 + 0.7e6 * urand(); }
+            else if (jit_model == 2) { jit = 0.35e6 * grand(); if (urand() < 0.015) jit += 1.5e6 + 2.5e6 * urand(); }
+            else { jit = 0.3e6 * grand(); if (urand() < 0.005) jit += 2e6; }
+            if (jit < -0.6e6) jit = -0.6e6;
             if (tj + jit > (double)now) break;
+            if (s->kind == 1 && tj >= tsw && tv >= 1e9 + secs / 2 * 1e9) {   // (missed: complete after its vblank's deadline)
+                const double nx = tj > tv ? tv + reg_total * Lt : tj > tvp ? tv : tvp;
+                n_fld++; n_miss += tj + jit > nx - lead;
+            }
             if (tj + jit > (double)prev_step && nr < 8) refs[nr++] = (int64_t)(tj + jit);
             j++;
         }
@@ -112,8 +125,9 @@ static double run(const scen_t *s, double secs) {
         if (fabs(et) > 0.5e6) last_out = tv;
         if (tv >= 1e9 + (secs - 30) * 1e9) { if (nst < 20000) est[nst++] = fabs(et); if (dnow < dmin) dmin = dnow; if (dnow > dmax) dmax = dnow; }
         else wr0 = nwr;
-        tv += reg_total * Lt; seq++;
+        tvp = tv; tv += reg_total * Lt; seq++;
     }
+    last_margin = s->kind == 1 ? v.margin_flip_ns : v.margin_ns; last_q = v.late_q;
     qsort(est, (size_t)nst, sizeof est[0], cmpd);
     double mean = 0; for (int i = 0; i < nst; i++) mean += est[i]; mean /= nst ? nst : 1;
     const double pin = last_out < tsw ? 0 : (last_out - tsw) / 1e9;
@@ -180,5 +194,32 @@ int main(void) {
     quiet_log = 1;
     count_runs("now: 1440p59.951 flip", n1, 40);
     count_runs("now: 720p59.94 flip", n2, 40);
-    return 0;
+    // the margin: fixed 1.8 ms against following the lateness, with the box's two kinds of lateness (120 s each)
+    printf("\nthe margin (1080p59.94 flip, 120 s; missed: fields complete after their commit deadline, last 60 s):\n");
+    const scen_t m1 = {"-margin", 148352, 2200, 1125, 1084, 1089, cam, 1, 0, 0, 0, 0, 0};
+    static const char *const jn[3] = {"", "standard path's lateness", "DMA wide's lateness"};
+    int bad = 0; double mm[3][2], miss[3][2];
+    quiet_log = 1;
+    for (jit_model = 1; jit_model <= 2; jit_model++)
+        for (adapt_on = 0; adapt_on <= 1; adapt_on++) {
+            run(&m1, 120);
+            mm[jit_model][adapt_on] = last_margin; miss[jit_model][adapt_on] = n_fld ? 100.0 * (double)n_miss / (double)n_fld : 100;
+            printf("  %-26s margin %s %.2f ms (lateness p99.9 %.2f ms), missed %.2f %% of %ld fields\n", jn[jit_model], adapt_on ? "followed" : "fixed   ",
+                   last_margin / 1e6, last_q / 1e6, miss[jit_model][adapt_on], n_fld);
+        }
+    // the picture locking after 3 s of snow (a phase jump in the references): the margin 37 s later, as without it
+    const scen_t m2 = {"-margin after the snow", 148352, 2200, 1125, 1084, 1089, cam, 1, 0, 0, 0, 0, 3};
+    jit_model = 1; adapt_on = 1;
+    double after_snow = 0;
+    for (int k = 0; k < 10; k++) { run(&m2, 40); if (last_margin > after_snow) after_snow = last_margin; }
+    printf("  standard path's lateness, 3 s of snow first: margin 37 s after the picture at most %.2f ms (10 runs)\n", after_snow / 1e6);
+    if (after_snow > 1.85e6) bad = 1;
+    adapt_on = 0; jit_model = 0;
+    // (expected: the standard path's margin no larger than the fixed one, its misses as few; DMA wide's misses below
+    // 0.2 % and a fifth of the fixed margin's or fewer, its margin within 6 ms)
+    if (mm[1][1] > 1.85e6 || miss[1][1] > miss[1][0] + 0.1 || miss[2][1] > 0.2 || miss[2][1] > miss[2][0] / 5 || mm[2][1] > 6e6) {
+        bad = 1;
+    }
+    if (bad) printf("  FAIL: the margin does not follow the lateness\n");
+    return bad;
 }
