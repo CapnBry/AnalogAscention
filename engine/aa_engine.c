@@ -985,10 +985,6 @@ static int narrow_switches, afc_moves, g1_kicks;
 // move, +-1.5 MHz in all; each move is a level shift for the demodulator too (no visible step). AA_AFC=0: off.
 static int afc_on = 1, afc_khz; static double afc_err, afc_wide = 0.65, afc_narrow = 2.65;
 static int rx_lo_off(void) { return lo_off_khz + (rx_narrow ? narrow_lo_khz + 3000 : 0) + afc_khz; }
-// code_sent: the filter code last written with the tuning (-1: none yet this run, SETBW's). A change back to the wide
-// code is written even where the two-word tune would do otherwise (Narrow filter OFF after ALWAYS / AUTO, or after
-// antenna B on DMA: the radio stayed at code 3 with the LO at the wide place).
-static int code_sent = -1;
 static int rx_tune_code(int khz) {
     if (khz < 4900000 || khz > 6100000 || !dsp) return -1;            // (!dsp: not running, no radio to tell)
     const uint64_t n = (uint64_t)(khz + rx_lo_off()) * 16777216ull / 20000ull;
@@ -1567,7 +1563,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     int dma_fixed = 0;                                                // (AA_DMA_MODE: that mode only, test)
     dma_base = 43;
     if (getenv("AA_DMA_MODE")) { const int m = atoi(getenv("AA_DMA_MODE")); if (m == 29 || m == 37 || m == 41 || m == 43) { dma_base = m; dma_fixed = 1; } }
-    dma_mode = dma_base; dma_b_narrow = 0; dma_b_fail = 0; code_sent = -1;
+    dma_mode = dma_base; dma_b_narrow = 0; dma_b_fail = 0;
     dma_chain = dma_base == 29 && ant_want == 2; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;
     n_workers = cfg.workers < 1 ? 1 : cfg.workers > 4 ? 4 : cfg.workers; fixed_gain = cfg.fixed_gain; lo_off_khz = cfg.lo_offset_khz;
     if (getenv("AA_LO_OFF")) lo_off_khz = atoi(getenv("AA_LO_OFF"));   // (test switch: the wide LO against the channel, kHz)
