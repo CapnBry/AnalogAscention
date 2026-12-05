@@ -4535,16 +4535,17 @@ static void acquire(ardsp_t *d) {
             return;
         }
         // A pulse elsewhere but near (ARDSP_FADECONF, 2 = the default; 0: acquired afresh at once, as before): looked at
-        // again on the next test (~57 lines on, ~3.6 ms). Found there again within 1 us, within 4 us of the flywheel's
+        // again on the next test (~57 lines on, ~3.6 ms). Found there again within 1.5 us, within 6 us of the flywheel's
         // place and the same standard, it is the same signal with the flywheel slipped (the loop jumped on a noisy edge
-        // reading; at 5 - 7 dB of C/N 17 - 23 samples off, confirmed): the flywheel moved there, lock, fields and colour
+        // reading; replays at 5 - 7 dB 17 - 23 samples off, the box at AA_DMA_NOISE 22 up to 30 - 40 (4 - 5 us), the
+        // second look up to 10 samples on from the first): the flywheel moved there, lock, fields and colour
         // kept. Further off, or the other standard: another signal, acquired afresh at once as before - a signal back
         // after a drop, a channel change, must lock as fast as ever (3: those looked at again too: P2 rp.bin, drop
         // 300:20, the picture 215 - 482 ms after the drop became 582 ms or none; 1: everything looked at again, then afresh).
-        const int near = bs == d->pal && fabs(dp) <= 4.0 * us;
+        const int near = bs == d->pal && fabs(dp) <= 6.0 * us;
         if (d->fd_conf && (near || d->fd_conf != 2)) {
             double dd = dp - d->fd_oth_dp; dd -= L * floor(dd / L + 0.5);
-            if (!d->fd_oth || fabs(dd) > 1.0 * us) {
+            if (!d->fd_oth || fabs(dd) > 1.5 * us) {
                 d->fd_oth = 1; d->fd_oth_dp = dp; d->s_fd_oth++;
                 if (d->dbg) fprintf(stderr, "dbg: fade: a sync pulse %.1f samples from the flywheel's (%s): look again" NL, dp, bs ? "PAL" : "NTSC");
                 return;
