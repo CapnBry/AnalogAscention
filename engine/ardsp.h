@@ -108,6 +108,7 @@ typedef struct {
     // the wide timeline and its offset (pl->w4e); w4_seed / w4_seed_off, the wide timeline's next start on the narrow axis
     double n_off, tl_e, w4e_last, w4_seed_off; int w4_have, w4_seed, nsw_n, rf_gen_seen, scan_left;
     double tl_r; int tl_fr; int64_t tl_src_p, tl_nat_p;    // narrow: native samples not counted a frame (cycles, smoothed), the frame before's first output
+    int tl_nfr, cls_against;                               // narrow: frames out since the stint's start; frames whose class is against the filter asked
 } ardsp_tbd_t;
 typedef struct {
     int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg;

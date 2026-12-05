@@ -84,7 +84,7 @@ static void dpmu_mark(int k) { uint64_t v[5]; if (ardsp_pmu_read(v)) { if (k >= 
 #endif
 // ARDSP_DMATL=0: not the timeline layer (dma_tl.c; docs/DECODER_INTERFACE.md) for the narrow hold count, the counts below
 static int dma_tl_on(void) { static int v = -1; if (v < 0) v = !getenv("ARDSP_DMATL") || atoi(getenv("ARDSP_DMATL")) != 0; return v; }
-static int dmaw_on(void); static int dma_nsw_on(void);
+static int dmaw_on(void); static int dma_nsw_on(void); static int dma_nsw_dbg(void);
 static FILE *dma_dumpf(void) { static int o = -1; static FILE *f; if (o < 0) { f = getenv("ARDSP_DMATLDUMP") ? fopen(getenv("ARDSP_DMATLDUMP"), "w") : NULL; o = f != NULL; } return f; }
 // four floats as one value (gcc's generic vectors: NEON on the box, the same operations everywhere)
 typedef float dma_v4 __attribute__((vector_size(16)));
@@ -495,7 +495,24 @@ static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_
     static int gapmask = -1; if (gapmask < 0) gapmask = !getenv("ARDSP_DMAGAPMASK") || atoi(getenv("ARDSP_DMAGAPMASK")) != 0;
     pl->ngap = 0;
     FILE *df = dma_dumpf();
+    // (reads lost before the layer (frames dropped at a full queue, the decoder behind): the layer's count goes on over
+    // them by the reads' mean rate, 0.6906 native samples a read, which is ~13 samples (460 cycles, 10 grid samples) off
+    // over one lost DMA frame and on the wrong side of the block changes it cannot count. Live, the narrow stints drop a
+    // few frames a second and the tracker lost the lock every ~0.7 s (pulses ~50 samples off; offline, zi43_n3 with 1 %
+    // of its frames dropped: 29 lock losses in 2 s, wide 0). So with the switches on, the native index after lost reads
+    // is put where the read-time model says, at the layer's offset from it (tl_e; the tl_r step added below counted in).)
+    const int gfix = dmaw_on() && dma_nsw_on(); int gapped = -1;
+    int64_t src_prev = gfix && tb->tl_fr ? tb->pre_i[63] : -1;
     for (int q = 0; q < o.n && n < cap; q++) {
+        if (gfix) {
+            if (src_prev >= 0 && o.src[q] - src_prev > 64) {
+                const double want = rd + (double)o.src[q] * T - tb->tl_e, have = tb->tl_t0 + (double)(o.nat[q] - tb->tl_nat0) * Th + tb->tl_r;
+                if (dma_nsw_dbg() > 1) fprintf(stderr, "dma narrow: %lld reads lost before read %lld, count moved %+.1f cycles\n", (long long)(o.src[q] - src_prev - 1), (long long)o.src[q], want - have);
+                tb->tl_t0 += want - have; gapped = q;
+                nat_next = o.nat[q] + 65;                                           // (and the frame's samples start here)
+            }
+            src_prev = o.src[q];
+        }
         const int64_t gl = o.nat[q] - nat_next;                                     // (native samples missing before this one)
         if (df && o.conf[q] != 255 && o.conf[q] != 128) fprintf(df, "%lld %lld %d\n", (long long)o.src[q], (long long)(gl + 1), o.conf[q]);
         if (gl > 64 || gl < 0 || n == 0) {
@@ -529,15 +546,20 @@ static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_
     // frame's reads took less the native samples counted, a frame (tl_r, smoothed; kept across stints), goes in at
     // each frame as well.)
     if (dmaw_on() && dma_nsw_on()) {
-        if (tb->tl_fr && o.src[0] > tb->tl_src_p) {
+        if (tb->tl_fr && gapped < 0 && o.src[0] > tb->tl_src_p) {
             const double df = (double)(o.src[0] - tb->tl_src_p) * T - (double)(o.nat[0] - tb->tl_nat_p) * Th;
             if (fabs(df) < 1000.0) tb->tl_r += (df - tb->tl_r) / 16.0;
         }
-        tb->tl_fr = 1; tb->tl_src_p = o.src[0]; tb->tl_nat_p = o.nat[0];
+        const int q0 = gapped > 0 ? gapped : 0;                                    // (not across lost reads)
+        tb->tl_fr = 1; tb->tl_src_p = o.src[q0]; tb->tl_nat_p = o.nat[q0];
         tb->tl_t0 += tb->tl_r;
     }
     { double e = 0; int c = 0; for (int q = 0; q < o.n; q += 64) { e += rd + (double)o.src[q] * T - (tb->tl_t0 + (double)(o.nat[q] - tb->tl_nat0) * Th); c++; }
       if (c) { tb->tl_e = e / c; tb->tl_t0 += (e / c + tb->n_off) / 256.0; } }   // (n_off: on the wide axis after a switch, else 0)
+    if (dma_nsw_dbg() > 2) fprintf(stderr, "dma ntl: frame at %lld e %.1f n_off %.1f r %.1f n %d gapped %d src0 %lld\n", (long long)s0, tb->tl_e, tb->n_off, tb->tl_r, o.n, gapped, (long long)o.src[0]);
+    // (the axis's offset from the model goes back to 0 as the wide timeline's does, g1 = 1/16384 a frame: a narrow stint
+    // then hands the wide timeline the offset it would have had, and the switches cannot pile it up)
+    if (dmaw_on() && dma_nsw_on()) { tb->n_off -= tb->n_off / 16384.0; tb->tl_nfr++; }
     const double tc = tb->tl_t0 + (double)(nat_first - tb->tl_nat0) * Th;           // (time of the first new sample)
     const int nn0 = pl->npre ? n0 : 0;
     pl->unif = 1; pl->tu0 = (float)(tc - (double)t0 - (double)nn0 * Th);
@@ -1020,8 +1042,18 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     if (nsw && tb->have) {
         // (a filter change asked, or the class changed: for 300 frames from then (4.4 fields) each frame is looked at for the
         // place the new filter's reads start; the layers take only one filter's reads)
-        const int gen = __atomic_load_n(&d->rf_gen, __ATOMIC_ACQUIRE);
+        const int gen = __atomic_load_n(&d->rf_gen, __ATOMIC_ACQUIRE), want = __atomic_load_n(&d->rf_narrow_req, __ATOMIC_ACQUIRE) != 0;
+        // (the filter the engine last asked for (ardsp_set_rxfilter_at, before its POKE): live, frames of the wide filter
+        // came out narrow now and then, a frame at a time (a run of held values, mostly after the AFC's LO steps): each a
+        // one-frame narrow stint, whose layer had a frame of wide reads to count and put the wide timeline back 10 - 12k
+        // cycles off (L3, 2026-12-05: offset 9 -> 56679 cycles in 16 switches, 4 lock losses). So a class against the
+        // filter asked is taken only after 8 frames of it in a row (2 ms; a radio the engine did not tell), and the
+        // place of a switch is looked for only toward the filter asked.)
+        if (narrow != tb->narrow && narrow != want) {
+            if (++tb->cls_against < 8) narrow = tb->narrow;
+        } else tb->cls_against = 0;
         if (gen != tb->rf_gen_seen || narrow != tb->narrow) { tb->rf_gen_seen = gen; tb->scan_left = 300; }
+        if (tb->scan_left > 0 && want == tb->narrow) tb->scan_left = 0;
         if (tb->scan_left > 0) {
             tb->scan_left--;
             const int q = dma_switch_at(s, k, tb->narrow);
@@ -1037,8 +1069,15 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         // one time axis across the switch (above dma_nsw_on)
         if (narrow) {
             tb->n_off = tb->w4_have ? -tb->w4e_last - dma_ndly() : 0;
-            tb->tl_have = 0; tb->hc_have = 0; if (tb->tl) dtl_reset(tb->tl);
-        } else if (tb->tl_have) { tb->w4_seed = 1; tb->w4_seed_off = tb->tl_e - dma_ndly(); }
+            tb->tl_have = 0; tb->hc_have = 0; tb->tl_nfr = 0; if (tb->tl) dtl_reset(tb->tl);
+        } else {
+            // (the wide timeline on the narrow axis: its offset from the read-time model as the layer measured it. Not
+            // where that has no settled measure: a stint of fewer than 16 frames out, or a last frame 1000 cycles or more
+            // from the layer's target, -n_off (wide reads counted as narrow ones: the switch's frame where its place was
+            // not found, 2000+ cycles off); then the offset the stint started with, which the layer follows)
+            const int ok = tb->tl_have && tb->tl_nfr >= 16 && fabs(tb->tl_e + tb->n_off) < 1000.0;
+            tb->w4_seed = 1; tb->w4_seed_off = (ok ? tb->tl_e : -tb->n_off) - dma_ndly();
+        }
         tb->nsw_n++;
         if (dma_nsw_dbg()) fprintf(stderr, "dma switch %d: %s, reads %d .. %d of the frame at %lld, offset %.1f cycles\n", tb->nsw_n, narrow ? "narrow" : "wide", ks, ke, (long long)s0,
                                    narrow ? tb->n_off : -tb->w4_seed_off);

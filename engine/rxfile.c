@@ -243,7 +243,7 @@ int main(int argc, char **argv) {
                 // is full (an overloaded decoder); RX_DMADROP_SEED
                 static int dp = -1; static uint32_t rs;
                 if (dp < 0) { dp = getenv("RX_DMADROP") ? atoi(getenv("RX_DMADROP")) : 0; rs = getenv("RX_DMADROP_SEED") ? (uint32_t)atoi(getenv("RX_DMADROP_SEED")) : 1; }
-                if (dp > 0) { rs = rs * 1664525u + 1013904223u; if ((int)((rs >> 8) % 100u) < dp) continue; }
+                if (dp > 0) { rs = rs * 1664525u + 1013904223u; if ((int)((rs >> 8) % 100u) < dp) { fno++; continue; } }   // (counted: RX_SWITCH's frames stay the stream's)
             }
             if (fno == retune_at) ardsp_retune(d);
             if (getenv("RX_SWITCH")) {                 // (as the v3 records: ardsp_set_rxfilter at those frames)
