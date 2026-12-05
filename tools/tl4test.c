@@ -57,8 +57,24 @@ int main(int argc, char **argv) {
                 if (getenv("TL4_NOST")) in.nst = 0;
             } else { const uint32_t raw = in.first; in.first = hv && raw - lastraw == 4032 ? Rn : Rn + 1000000; Rn = in.first + in.k; lastraw = raw; hv = 1; }
             in.items = 0;
+            if (in.level >= 7) {                       // (level 7: the counters out of the samples, as ardsp_dma_parse)
+                static dtl_seg_t sg7; const int ma = a[62], mb = a[63];
+                if (!(ma == 1 || ma == 2 || ma == 4 || ma == 8) || !(mb == 4 || mb == 6 || mb == 8 || mb == 12)) continue;
+                const int na = 2016 / ma - 2, nb = 1008 / mb - 2, done = (a[25] & 0x40) != 0; const unsigned char *s = a + hl; int wi = 0, ri = 0, ns = 0;
+                for (int u = 0; u < 2; u++) {
+                    const int isb = in.ub[u], m = isb ? mb : ma, nn = isb ? nb : na;
+                    if (u) in.u0n = wi;
+                    for (int q = 0; q < m; q++) {
+                        if (!done) { memcpy(&sg7.c[ns], s + 2 * ri, 4); memcpy(al + wi, s + 2 * (ri + 2), 2 * (size_t)nn); } else memcpy(al + wi, s + 2 * wi, 2 * (size_t)nn);
+                        sg7.j[ns] = wi; sg7.f[ns] = (unsigned char)(isb | (q == 0) << 1); ns++; wi += nn; ri += nn + 2;
+                    }
+                }
+                if (done) memcpy(sg7.c, s + 2 * wi, 4 * (size_t)ns);
+                sg7.n = ns; in.k = (uint32_t)wi; in.sg = &sg7; in.nst = 0;
+            }
         }
-        memcpy(al, a + hl, 2 * (size_t)in.k); in.s = al;
+        if (!in.sg) memcpy(al, a + hl, 2 * (size_t)in.k);
+        in.s = al;
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
         const int n = dtl4_push(t, &in, &o);
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1); sec += (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9; reads += n;
@@ -80,6 +96,8 @@ int main(int argc, char **argv) {
     printf("per read: evidence %.1f ns, search %.1f ns, output %.1f ns; hypotheses at a frame end %.1f, long spacings without a search %.0f %%\n", s.ns_ev / (double)s.reads, s.ns_beam / (double)s.reads, s.ns_out / (double)s.reads, (double)s.hyps / (double)s.frames, 100.0 * (double)s.coast / (double)(s.groups ? s.groups : 1));
     if (s.l5_st) printf("level-5 stamps %llu: count put right %llu, odd slot %llu, line anchored %llu, dropped %llu; units started from a stamp %llu, unstamped units put right after %llu; last residual %.2f cycles\n",
                         (unsigned long long)s.l5_st, (unsigned long long)s.l5_fix, (unsigned long long)s.l5_odd, (unsigned long long)s.l5_anc, (unsigned long long)s.l5_lost, (unsigned long long)s.l5_bc, (unsigned long long)s.l5_retro, s.l5_res);
+    if (s.c7_bc || s.c7_anc) printf("level-7 counters: segment starts placed %llu, count put right %llu, no candidate %llu, line anchored %llu, dropped %llu; last first read %.2f cycles after its counter\n",
+                        (unsigned long long)s.c7_bc, (unsigned long long)s.c7_fix, (unsigned long long)s.c7_fb, (unsigned long long)s.c7_anc, (unsigned long long)s.c7_lost, s.c7_res);
     printf("busy windows (frame stamps) %llu, long spacings searched in them %llu\n", (unsigned long long)s.bwins, (unsigned long long)s.bwin);
     { const double ns = (double)(s.coast + s.search[0] + s.search[1] + s.search[2] + s.search[3]); printf("long spacings: without a search %.1f %%, searched: several hypotheses %.1f %%, noise / start %.1f %%, usual spacing did not fit %.1f %%, 28 group possible %.1f %%\n",
       100.0 * (double)s.coast / ns, 100.0 * (double)s.search[0] / ns, 100.0 * (double)s.search[1] / ns, 100.0 * (double)s.search[2] / ns, 100.0 * (double)s.search[3] / ns); }

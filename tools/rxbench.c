@@ -779,7 +779,7 @@ static void syn_dma53(FILE *o) {
     if (l5) {
         size_t r0 = 0; uint64_t rs_ = 0x9E3779B97F4A7C15ull ^ (uint64_t)(getenv("RXB_DMA4_SEED") ? atol(getenv("RXB_DMA4_SEED")) : 1);
         for (size_t f = 0; f < nf; r0 += fk[f], f++) {
-            if (fs[f] != 0xffffffffu) continue;                   // (the schedule's own)
+            if (fs[f] != 0xffffffffu || (fc[f] & 0x200u)) continue;   // (the schedule's own; level 7: none)
             const uint32_t cb = fc[f] & 3u, un0 = cb & 1 ? 1008u : 2016u; uint32_t sw = 0;
             for (int u = 0; u < 2; u++) {
                 const uint32_t a = u ? un0 : 0, n = u ? fk[f] - un0 : un0, isb = (cb >> u) & 1; uint32_t r = 0xffff;
@@ -814,9 +814,53 @@ static void syn_dma53(FILE *o) {
     const double swk = getenv("RXB_D53_WALK") ? atof(getenv("RXB_D53_WALK")) : 0;
     for (size_t i = 0; i < nr; i++) { tb += 0.5 * sd[i]; w = w * (1.0 - 1.0 / 200.0) + swk * grand(); if (sd[i] > 2 * 60) w = 0; tr[i] = tb + w; }
     FILE *truth = getenv("RXB_TRUTH") ? fopen(getenv("RXB_TRUTH"), "wb") : NULL; int64_t tr_last = -1;
-    static uint8_t buf[78 + 2 * 4096]; uint32_t seq = 0; size_t r0 = 0; uint32_t nsw = 0; int lastb = 0;
+    static uint8_t buf[78 + 2 * 4096]; uint32_t seq = 0; size_t r0 = 0; uint32_t nsw = 0; int lastb = 0; uint32_t R7 = 1000;
+    const double c7off = getenv("RXB_D53_C7OFF") ? atof(getenv("RXB_D53_C7OFF")) : 1234567.0;
     for (size_t f = 0; f + 1 < nf && tr[r0 + fk[f] - 1] < t1; r0 += fk[f], f++) {
         const uint32_t cb = alla || l3 ? 0u : fc[f] & 3u, k = fk[f];
+        if (fc[f] & 0x200u) {
+            // format level 7 (image dd6, d7sched.py schedules: bit 9, MA in bits 16-23, MB 24-31): each unit MA / MB
+            // segments of [the counter BB+0xe90 (100 MHz, wraps at 1703937) read as two 16-bit items][the data reads]
+            const uint32_t ma = (fc[f] >> 16) & 255u, mb = fc[f] >> 24; uint32_t i = 0, w = 0, nd = 0;
+            if (!ma || !mb) { fprintf(stderr, "rxbench syn dma53: level-7 frame without MA / MB\n"); exit(2); }
+            for (int u = 0; u < 2; u++) {
+                const int isb = (cb >> u) & 1; const uint32_t m = isb ? mb : ma, n = (isb ? 1008u : 2016u) / m - 2;
+                nsw += isb != lastb; lastb = isb;
+                for (uint32_t q = 0; q < m && i < k; q++) {
+                    const double tc = tr[r0 + i++] * (1.0 + drift) + c7off;
+                    const uint32_t c = (uint32_t)((uint64_t)floor(tc / 4.0) % 1703937u);
+                    buf[78 + 2 * w] = (uint8_t)c; buf[79 + 2 * w] = (uint8_t)(c >> 8); buf[80 + 2 * w] = (uint8_t)(c >> 16); buf[81 + 2 * w] = (uint8_t)(c >> 24); w += 2;
+                    for (uint32_t r = 0; r < n && i < k; r++, i++, w++, nd++) {
+                        const double t = tr[r0 + i]; float a, b; uint16_t y;
+                        if (!isb || same) { nat_at(t, 0, &a, &b); y = in_hole(t) ? 0 : mk_iq(nat_gain * a + dca[0], nat_gain * b + dca[1]); }
+                        else {
+                            float *ki = nat_i, *kq = nat_q; nat_i = nat_bi; nat_q = nat_bq; nat_at(t, 0, &a, &b); nat_i = ki; nat_q = kq;
+                            const double ph = ph0 + 2 * M_PI * phhz * t / 400e6, cs = cos(ph), sn = sin(ph), g = gb * nat_bgain;
+                            y = in_hole(t) ? 0 : mk_iq(g * (cs * a - sn * b) + dcb[0], g * (sn * a + cs * b) + dcb[1]);
+                        }
+                        if (!y && !in_hole(t)) y = 1;
+                        const int64_t nn = (int64_t)floor(t * 7.0 / 125.0);
+                        if (truth) { const int64_t kq_ = tr_last < 0 ? 0 : nn - tr_last; fputc((int)(kq_ > 255 ? 255 : kq_ < 0 ? 0 : kq_), truth); }
+                        tr_last = nn;
+                        buf[78 + 2 * w] = (uint8_t)y; buf[79 + 2 * w] = (uint8_t)(y >> 8);
+                    }
+                }
+            }
+            if (i != k) { fprintf(stderr, "rxbench syn dma53: level-7 frame %zu: %u items, the layout says %u\n", f, k, i); exit(2); }
+            const uint32_t mcf = (uint32_t)(int64_t)(tr[r0 + k - 1] * (1.0 + drift) + 123456.0);
+            const uint32_t hv[5] = {seq++, w, R7, mcf, 0};
+            memcpy(buf, "AAD1", 4); memcpy(buf + 4, hv, 20);
+            buf[24] = 53; buf[25] = (uint8_t)(cb | 4 | 0x20); buf[26] = 0; buf[27] = 7;
+            memset(buf + 28, 0, 50);
+            buf[44] = buf[45] = buf[54] = buf[55] = 0xff;                 // (no CPU stamps)
+            buf[66] = 0x40; buf[67] = 0; buf[76] = (uint8_t)nsw; buf[77] = (uint8_t)(nsw >> 8);
+            { const uint32_t b = (uint32_t)f; memcpy(buf + 58, &b, 4); } buf[62] = (uint8_t)ma; buf[63] = (uint8_t)mb;
+            if (lev) { buf[72] = buf[74] = (uint8_t)lev; }
+            R7 += nd;
+            const uint32_t len = 78 + 2 * w; const uint64_t ns = (uint64_t)(tr[r0 + k - 1] / 0.4);
+            fwrite("AADR", 1, 4, o); fwrite(&len, 4, 1, o); fwrite(&ns, 8, 1, o); fwrite(buf, 1, len, o);
+            continue;
+        }
         for (uint32_t i = 0; i < k; i++) {
             const double t = tr[r0 + i]; const int isb = l3 ? 0 : (cb >> (i < (cb & 1 ? 1008u : 2016u) ? 0 : 1)) & 1;
             float a, b; uint16_t y;

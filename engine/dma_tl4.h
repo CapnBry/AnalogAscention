@@ -50,6 +50,9 @@ typedef struct {
     uint64_t l5_st, l5_fix, l5_odd, l5_anc, l5_lost, l5_bc;   // (format level 5) unit stamps used; of them with the count put right;
                                        // with a CPU slot not 48 / 50; line anchored; dropped (a run of odd slots, a time jump); units started from a stamp
     double l5_res;                     // (level 5) the chosen path against the line at the last stamp (cycles)
+    uint64_t c7_bc, c7_fix, c7_fb, c7_anc, c7_lost;   // (format level 7) segment starts placed from their counter; of them with
+                                       // the count before put right; with no candidate there (the gap search instead); line anchored; dropped
+    double c7_res;                     // (level 7) the chosen first read after the last counter (cycles)
 } dtl4_stats_t;
 
 typedef struct {
@@ -74,6 +77,7 @@ typedef struct {
     uint32_t mcycle, items;                                 // the frame's stamp (level 3: mcycle at read items - 1)
     int nu, u0n, probes; uint8_t ub[2];                     // (format level 4) units, unit 0's reads, chain B each; the radio probes (auto)
     int nst; int32_t st_j[2]; uint32_t st_mc[2];            // (format level 5) the exact unit stamps: read st_j of the frame at mcycle st_mc
+    dtl_seg_t sg;                                           // (format level 7) the counter segments (sg.n 0: none)
     double sig;                                             // the rotation noise after this frame (1/65536 turn)
     const uint16_t *x;                                      // the reads: the caller's (dtl_in_t.s), kept until dtl4_push_ev has returned
     int has_ang; int16_t ang[4096];                         // rotation against the read before (as dtl4_out_t); not made after dtl4_ev_angles(e, 0)

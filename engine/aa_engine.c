@@ -181,12 +181,16 @@ static uint64_t d53_units, d53_unitsb, d53_sw, d53_st; static int d53_swlast = -
 // (3 s, doubled each time it comes back within 30 s, up to 60 s), then AUTO again. AA_D53_GUARD=0: off)
 static volatile int d53_guard; static uint64_t d53_guards;
 static int d53_pat(void) { return ant_want == 1 ? 4 : ant_want == 2 ? 5 : d53_guard ? 4 : 0; }
+// (AA_D53_APREF=1, radio image dd6 and later (dualdma NOTES 11): request bit 3, the A-preferring rule in AUTO: to B only
+// when B is 4 dB the stronger, back to A as soon as A is (default: 2 dB either way). On noise: B 5 % of the units and
+// 285 switches a second against 41 % and 1965. Older images ignore the bit)
+static int d53_apref(void) { static int v = -1; if (v < 0) v = getenv("AA_D53_APREF") && atoi(getenv("AA_D53_APREF")) == 1; return v; }
 static int dma_send(int mode, int chain) {
     uint8_t in[12] = {0}; in[0] = (uint8_t)mode;
     const uint32_t tap = chain ? 0x0a110e74u : 0x0a110e78u;
     in[4] = (uint8_t)tap; in[5] = (uint8_t)(tap >> 8); in[6] = (uint8_t)(tap >> 16); in[7] = (uint8_t)(tap >> 24);
     if (mode == 53) {
-        const int pat = d53_pat(); const uint32_t n = 4032u | (uint32_t)pat;
+        const int pat = d53_pat(); const uint32_t n = 4032u | (uint32_t)pat | (pat == 0 && d53_apref() ? 8u : 0u);
         in[8] = (uint8_t)n; in[9] = (uint8_t)(n >> 8); dma_pat53 = pat;
     }
     uint8_t o[16]; uint32_t got = 0;

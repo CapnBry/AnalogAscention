@@ -17,6 +17,18 @@
 #define DTL_TH (250.0 / 7.0)           // radio cycles per native sample, codes 0-3 (11.2 MS/s)
 #define DTL_LAG 48                     // reads held back
 #define DTL_MAXOUT (8192 + 2 * DTL_LAG)
+// Format level 7 (STREAM mode 53 with counter segments, radio image dd6; sessions/2026-12-04/dualdma NOTES 11): every
+// DMA block of samples (a "segment": a unit, or a part of one) starts right after a DMA read of the radio's 100 MHz
+// counter BB+0xe90 (1 tick = 4 radio cycles, wraps at DTL_E90P). The parser takes the counters out of the samples;
+// per segment: its first read (index in the frame's samples), the counter read before it, flags.
+#define DTL_NSG 40
+#define DTL_E90P 1703937u              // the counter's period (ticks)
+typedef struct {
+    int n;                             // segments in the frame (0: not level 7)
+    int32_t j[DTL_NSG];                // first read of segment g (index in the frame's samples)
+    uint32_t c[DTL_NSG];               // the counter read just before it (ticks)
+    uint8_t f[DTL_NSG];                // bit 0: chain B (32-bit reads), bit 1: a unit's first segment
+} dtl_seg_t;
 
 typedef struct {                       // one AAD1 frame's fields the layer uses (ardsp_dma_parse gives them)
     uint32_t first, k;                 // index of the first item, items
@@ -27,6 +39,7 @@ typedef struct {                       // one AAD1 frame's fields the layer uses
     uint32_t mcycle, items;            // wide layer: the frame's stamp (mcycle when the radio wrote items; 0: none)
     int nu, u0n, probes; uint8_t ub[2]; // wide layer, format level 4 (mode 53): units (0: one, chain A), unit 0's reads, chain B each; auto (probes)
     int nst; int32_t st_j[2]; uint32_t st_mc[2];   // wide layer, format level 5: exact unit stamps (read st_j of the frame at mcycle st_mc)
+    const dtl_seg_t *sg;               // wide layer, format level 7: the counter segments (NULL or n 0: none)
 } dtl_in_t;
 
 typedef struct {

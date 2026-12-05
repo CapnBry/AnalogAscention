@@ -16,6 +16,31 @@ static void dma_parse_l5(const uint8_t *p, ardsp_dmahdr_t *h) {
         if (r[u] != 0xffff && r[u] >= 1 && r[u] < un[u]) { h->st_j[h->nst] = (u ? h->u0n : 0) + r[u]; h->st_mc[h->nst] = t[u]; h->nst++; }
 }
 
+// level 7 (image dd6, sessions/2026-12-04/dualdma NOTES 11): each unit is MA (chain A, byte 62) or MB (B, byte 63)
+// segments of [the counter BB+0xe90 as two 16-bit words][NA = 2016 / MA - 2 or NB = 1008 / MB - 2 reads]. The counters
+// come out of the samples here, in place: the reads close up, the counters (u32) go after them, and byte 25 bit 6 says
+// so (a frame parsed again, or recorded after the parse, is read the same way). k and u0n become read counts; sg the
+// segments. The level-5 stamps' r is a read index in the unit's first segment, so it stays right. 0: not a frame.
+static int dma_parse_l7(const uint8_t *pc, ardsp_dmahdr_t *h) {
+    uint8_t *p = (uint8_t *)(uintptr_t)pc;                             // (the caller's frame buffer: written once)
+    const int ma = p[62], mb = p[63];
+    if (!(ma == 1 || ma == 2 || ma == 4 || ma == 8) || !(mb == 4 || mb == 6 || mb == 8 || mb == 12)) return 0;
+    const int na = 2016 / ma - 2, nb = 1008 / mb - 2, done = (p[25] & 0x40) != 0;
+    uint16_t *s = (uint16_t *)(void *)(p + 78); int wi = 0, ri = 0, ns = 0; uint32_t c[DTL_NSG];
+    for (int u = 0; u < 2; u++) {
+        const int isb = h->ub[u], m = isb ? mb : ma, n = isb ? nb : na;
+        if (u) h->u0n = wi;
+        for (int q = 0; q < m; q++) {
+            if (!done) { c[ns] = (uint32_t)s[ri] | (uint32_t)s[ri + 1] << 16; memmove(s + wi, s + ri + 2, 2 * (size_t)n); }
+            h->sg.j[ns] = wi; h->sg.f[ns] = (uint8_t)(isb | (q == 0) << 1); ns++; wi += n; ri += n + 2;
+        }
+    }
+    if (done) memcpy(c, s + wi, 4 * (size_t)ns); else { memcpy(s + wi, c, 4 * (size_t)ns); p[25] |= 0x40; }
+    for (int g = 0; g < ns; g++) h->sg.c[g] = c[g];
+    h->sg.n = ns; h->k = (uint32_t)wi;
+    return 1;
+}
+
 int ardsp_dma_l4(ardsp_dmal4_t *st, ardsp_dmahdr_t *h) {
     if (!h->nu) return 1;
     if (h->level >= 5) {
