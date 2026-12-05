@@ -95,7 +95,7 @@ struct ardsp {
     // its burst (burst_kq): on (ARDSP_BKQ), this line's (bkq, for line bkq_line), the line before's, the bursts' rest
     // a line against the loop (mean square, rad^2)
     volatile uint64_t s_dmawd;                   // the DMA plan's watchdog: restarts (ardsp_dma_plan_ev; ardsp_stats_t.dma_restarts)
-    volatile int w4live, w4cg; int bkq_on, bkq, bkq_prev, bkq_run, bkq_l; uint64_t bkq_line; float bkq_v;
+    volatile int w4live, w4cg; int bkq_on, bkq, bkq_prev, bkq_run, bkq_l, bkq_edge, edge_use; uint64_t bkq_line; float bkq_v; double bkq_er;
     // stats / options
     uint64_t s_samples, s_lines, s_hsync, s_coast, s_broad, s_hlost, s_vresync, s_vshift; int last_field_lines;
     int rlev; float rlev_x, rlev_rip;            // low-C/N level estimation (rlev_mean, rlev_on)
@@ -338,7 +338,19 @@ static int burst_kq(ardsp_t *d, int64_t a, double us, int synced) {
     // line before's picture k is taken for its twin on the other side. Live at 36 dB the count went -1, -2, -3, -4,
     // and -4 reads as +2: the picture moved 3.7 px the wrong way. The colour takes k as it is: the same turn)
     int kl = k;
-    if (k && abs(k - d->bkq_l) >= 4) { const int ka = k - (k > 0 ? 6 : -6); if (abs(ka) <= 4) kl = ka; }
+    // (the twin by the line's sync edge, where it was measured: a count k natives off moves the edge by ~0.85 k natives
+    // against the loop (live36_fix: -0.09 - 0.317 k grid samples at 8.4 MS/s, sd 0.13 - 0.17), and the twins lie 6
+    // natives apart (2.25 samples). Taken from the line before's picture k instead, the rule above chained: a k of 3 at
+    // the first line after the sweep step made the next lines' -3 / -2 into +3 / +4, the top lines of the picture 3.5
+    // px aside in ~8 % of the fields. k itself is kept unless the edge is clearly off it (1.5 natives) and on its twin
+    // (within 1): a line where the count fix lands mid-line reads its end's edge. ARDSP_BKQ_EDGE=0: the rule above)
+    if (d->bkq_edge && synced && d->edge_use && !d->fullline) {
+        const double D = 0.85 * (125.0 / 7.0 / 400.0) * us, e = d->last_err;
+        if (k == 0 && fabs(e - d->bkq_er) < 2.0 * D) d->bkq_er += 0.02 * (e - d->bkq_er);   // (the edge's own place on a right count)
+        const double ek = fabs(e - (d->bkq_er - k * D));
+        if (k && ek > 1.5 * D)                                     // (k 0: no twin taken, as before - nor in noise)
+            for (int c = k - 6; c <= k + 6; c += 12) if (abs(c) <= 6 && fabs(e - (d->bkq_er - c * D)) < 1.0 * D) kl = c;
+    } else if (k && abs(k - d->bkq_l) >= 4) { const int ka = k - (k > 0 ? 6 : -6); if (abs(ka) <= 4) kl = ka; }
     d->bkq_l = kl;
     return kl;
 }
@@ -562,6 +574,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->edgedir = getenv("ARDSP_EDGEDIR") ? atoi(getenv("ARDSP_EDGEDIR")) : 1;
     d->csm = getenv("ARDSP_CSM") ? atoi(getenv("ARDSP_CSM")) : 1;
     d->bkq_on = getenv("ARDSP_BKQ") ? atoi(getenv("ARDSP_BKQ")) : 1; d->bkq_v = 1.0f;
+    d->bkq_edge = getenv("ARDSP_BKQ_EDGE") ? atoi(getenv("ARDSP_BKQ_EDGE")) : 1;
     d->despeck = getenv("ARDSP_DESPECK") ? atoi(getenv("ARDSP_DESPECK")) : 0;    // off: with line-synchronous capture it took more thin strokes than specks (40 places per field against 18)
     d->iqbal = getenv("ARDSP_IQBAL") ? atoi(getenv("ARDSP_IQBAL")) : 2;
     d->iq_r = 1.0733; d->iq_x = 0.0738;                         // measured: I/Q power ratio, correlation
@@ -4101,7 +4114,7 @@ static void track(ardsp_t *d) {
                 if (use && (fast || fabs(e_use) < 1.5)) { double ce = e_use, lim = 0.3 * us; if (ce > lim) ce = lim; if (ce < -lim) ce = -lim; d->line_len += ki * ce; }
             }
         }
-        d->last_err = use ? e_use : 0; d->hl_flags = use | e_ok << 1 | tok << 2 | lows << 3;
+        d->last_err = use ? e_use : 0; d->edge_use = use && !fast; d->hl_flags = use | e_ok << 1 | tok << 2 | lows << 3;
         if (!fast && !invbi && !d->hd_pre) { d->ne_lines++; d->ne_ok += e_ok; d->eq += ((float)(e_ok && fabs(e_use) <= 2.5) - d->eq) * (1.0f / 64.0f); }
         if (fast) d->pll_fast--;
         else if (!invbi) {
