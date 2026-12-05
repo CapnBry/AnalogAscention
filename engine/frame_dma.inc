@@ -100,6 +100,7 @@ static inline dma_v4 dma_scan4(dma_v4 x) {                              // runni
     return x;
 }
 static inline uint32_t dma_u32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+#include "dma_l45.inc"                            // (format levels 4 / 5, mode 53: unit stamps, the read count)
 int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t **smp) {
     if (len < 46 || memcmp(p, "AAD1", 4)) return 0;
     h->seq = dma_u32(p + 4); h->k = dma_u32(p + 8); h->first = dma_u32(p + 12); h->mcycle = dma_u32(p + 16); h->items = dma_u32(p + 20);
@@ -112,7 +113,7 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
     h->guard = hl == 78 && len >= 78 ? p[66] | p[67] << 8 : 0xffff;
     h->b_level = hl == 78 && len >= 78 ? p[72] | p[73] << 8 : 0; h->a_level = hl == 78 && len >= 78 ? p[74] | p[75] << 8 : 0;
     if (h->k > 8192 || hl + 2 * (int)h->k > len) return 0;
-    h->nu = 0; h->u0n = 0; h->ub[0] = h->ub[1] = 0; h->raw_first = h->first; h->raw_items = h->items; h->raw_mcycle = h->mcycle; h->stamp = 1;
+    h->nu = 0; h->u0n = 0; h->ub[0] = h->ub[1] = 0; h->raw_first = h->first; h->raw_items = h->items; h->raw_mcycle = h->mcycle; h->stamp = 1; h->nst = 0;
     if (h->level >= 4 && h->mode == 53) {
         // (two units a frame: chain A n0 / 2 samples, chain B n0 / 4; B compacted to 16-bit samples (bit 2) by the radio)
         const int n0 = DMA_L4N0, b0 = h->chain & 1, b1 = (h->chain >> 1) & 1;
@@ -120,32 +121,9 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
         h->nu = 2; h->ub[0] = (uint8_t)b0; h->ub[1] = (uint8_t)b1; h->u0n = b0 ? n0 / 4 : n0 / 2;
         if (h->u0n + (b1 ? n0 / 4 : n0 / 2) != (int)h->k) return 0;
         h->stamp = 0;
+        if (h->level >= 5) dma_parse_l5(p, h);                         // (dma_l45.inc: the unit stamps)
     }
     *smp = (const uint16_t *)(const void *)(p + hl);                 // (little-endian hosts; 2-aligned when p is)
-    return 1;
-}
-int ardsp_dma_l4(ardsp_dmal4_t *st, ardsp_dmahdr_t *h) {
-    if (!h->nu) return 1;
-    const uint32_t n0 = DMA_L4N0, step = h->raw_first - st->last_raw;
-    uint32_t R;
-    if (st->have && step == n0) R = st->R_next;
-    else if (st->have && step % n0 == 0 && step / n0 < 1000000) R = st->R_next + (step / n0 - 1) * n0 + 1;   // (lost slots: about as many reads; a count jump all the same)
-    else R = st->have ? st->R_next + 1000000 : 0x40000000u;
-    h->stamp = 0;
-    const uint32_t mc_raw = h->raw_mcycle, off = h->raw_items - h->raw_first;
-    if (st->have && st->pend && step == n0) {
-        // (the frame before's stamp, in this slot: its units' reads up to the stamped byte)
-        uint32_t o = st->p_off, r = 0;
-        for (int u = 0; u < 2; u++) {
-            const uint32_t ui = n0 / 2, ur = h->ub[u] ? n0 / 4 : n0 / 2;
-            if (o < ui) { r += h->ub[u] ? (o >= 4 ? o / 2 - 1 : 1) : o; break; }   // (B: one read earlier than o / 2, measured on w53r)
-            r += ur; o -= ui;
-        }
-        h->items = R + r; h->mcycle = st->p_mc; h->stamp = 1;
-    } else { h->items = R + h->k + (off > n0 ? off - n0 : 0); h->mcycle = mc_raw; }   // (an estimate: chain A after the frame)
-    st->pend = off >= n0 && off < 2 * n0; st->p_off = off - n0; st->p_mc = mc_raw;
-    st->last_raw = h->raw_first; st->R_next = R + h->k; st->have = 1;
-    h->first = R;
     return 1;
 }
 ardsp_dscratch_t *ardsp_dma_scratch_new(void) { return calloc(1, sizeof(struct ardsp_dscratch)); }
@@ -564,7 +542,8 @@ static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_
     static dtl_out_t o; (void)s0;
     if (!tb->tl) { tb->tl = dtl_new(); tb->tl_have = 0; }
     if (!tb->tl) return n0;
-    const dtl_in_t in = {h->first, h->k, s, h->level, h->chain, h->flags, h->st_idx, h->st_e90, h->mode, h->guard, h->mcycle, h->items, 0, 0, 0, {0, 0}};
+    const dtl_in_t in = {.first = h->first, .k = h->k, .s = s, .level = h->level, .chain = h->chain, .flags = h->flags, .st_idx = h->st_idx,
+                         .st_e90 = h->st_e90, .mode = h->mode, .guard = h->guard, .mcycle = h->mcycle, .items = h->items};
     static double tl_ns; static uint64_t tl_rd; struct timespec c0, c1; clock_gettime(CLOCK_MONOTONIC, &c0);
     dtl_push(tb->tl, &in, &o);
     clock_gettime(CLOCK_MONOTONIC, &c1); tl_ns += (double)(c1.tv_sec - c0.tv_sec) * 1e9 + (double)(c1.tv_nsec - c0.tv_nsec); tl_rd += (uint64_t)h->k;

@@ -22,6 +22,7 @@
 #include <emmintrin.h>
 #endif
 #include "dma_tl4.h"
+#include "dma_l5.h"
 
 #define T DTL4_T
 #define S24 168
@@ -36,12 +37,13 @@
 #define QC 16                          // cost units per log unit
 #define CAPQ 48                        // cost cap: 3 sigma (Q4)
 #define LAG 64                         // reads held back at a frame's end (decided with the next frame)
+#define XH (8192 + HB)                 // (level 5) reads kept for the output: a frame's lag (L5LAG) and more
 #define LA 27                          // reads after an event that are weighed before its branches are cut
 #define COLDF 2                        // frames with every phase kept after a cold start
 #define EVN 4096
 #define HB DTL4_HB                      // reads of the frames before kept in front of the frame's own (search, output)
 
-typedef struct { int64_t nat; int64_t j0; int32_t cost; int32_t cj; int32_t node; int32_t par; int16_t ph; int16_t ev; int8_t L, sh, nb; uint8_t bw, wid, bc; } hyp_t;   // node -2: not made yet (parent par)
+typedef struct { int64_t nat; int64_t j0; int32_t cost; int32_t cj; int32_t node; int32_t par; int16_t ph; int16_t ev; int8_t L, sh, nb; uint8_t bw, wid, bc; int8_t kf; } hyp_t;   // node -2: not made yet (parent par)
 typedef struct { int64_t nat; int64_t j0; int32_t parent; int16_t L; int16_t ev; int16_t sh; int16_t ph; int8_t bc; } node_t;   // ev: the spacing before j0 (cycles; 0 cold)
 
 #define NSZ 5
@@ -81,7 +83,7 @@ struct dtl4 {
     const int8_t *dcb, *dc3b;                      // dc, dc3 of reads b0 .. (the HB reads before the frame, the frame): the frame's evidence
     int8_t hdc[HB], hdc3[HB];                      // the last HB reads' for the next frame's history room
     uint16_t *xo; int xcap;                        // (dtl4_out_to: the next push's reads there)
-    uint16_t xt[HB]; int16_t at[HB];               // the reads xg0 - HB .. xg0 - 1, their rotations
+    uint16_t xt[XH]; int16_t at[XH]; int xhn;      // the reads xg0 - xhn .. xg0 - 1, their rotations (xhn: HB; level 5 with its lag XH)
     const uint16_t *xf; const int16_t *af;         // the same from xg0 on (the frame being pushed; NULL: none)
     int64_t b0, xg0;
     hyp_t *h, *h2; int nh;
@@ -110,7 +112,9 @@ struct dtl4 {
     double qthr; int qmarg;
     int angles;                                    // the records' ang written (dtl4_angles)
     int prev_b;                                    // (level 4) the frame before's last unit read chain B
+    int64_t l5_us; int l5_retro;                   // (level 5) the first read of the last unit without a stamp (-1: the last unit had one); DTL4_L5RETRO
     int16_t gpa53[G53MAX], gpb53[G53MAX], lbpr[5];  // (level 4) gap priors after an A / a B unit; a B group d reads short
+    dl5_line_t l5; int l5on, l5lag, l5k;           // (level 5) the unit stamps' line (dma_l5.h); DTL4_L5=0: stamps not used; the output's lag; a count's price
     dtl4_stats_t st;
 };
 
@@ -161,12 +165,16 @@ dtl4_t *dtl4_new(void) {
     e = getenv("DTL4_BUSYP"); t->bpr = e ? atoi(e) : 3 * QC;   // the price of a burst's first 48 inside a window
     e = getenv("DTL4_QUIET"); t->qthr = e ? atof(e) : 2.5;  // stamp spacings within this of the median are quiet (quiet_in); 0: off
     e = getenv("DTL4_QUIETM"); t->qmarg = e ? atoi(e) : 32; // reads at a quiet spacing's start that need the one before quiet too
+    e = getenv("DTL4_L5"); t->l5on = e ? atoi(e) : 1;
+    e = getenv("DTL4_L5LAG"); t->l5lag = e ? atoi(e) : 4096; if (t->l5lag < LAG) t->l5lag = LAG; if (t->l5lag > XH - HB) t->l5lag = XH - HB;
+    e = getenv("DTL4_L5K"); t->l5k = (e ? atoi(e) : 4) * QC;
+    t->xhn = HB; t->l5_us = -1; e = getenv("DTL4_L5RETRO"); t->l5_retro = e ? atoi(e) : 1;
     t->b0 = -HB; t->angles = 1;
     e = getenv("DTL4_PN0"); t->pn = e ? (int32_t)(strtoll(e, NULL, 0) & INT32_MAX) : 0;   // (test: the node count's start; 2^31 - 39e6: its wrap after ~60 s live)
     dtl4_reset(t); return t;
 }
 void dtl4_free(dtl4_t *t) { if (t) { free(t->h); free(t->h2); free(t->pool); free(t->ev); free(t->evf); free(t); } }
-void dtl4_reset(dtl4_t *t) { t->nh = 0; t->prev_b = 0; t->have_first = 0; t->prev_guard = 0; t->st_have = 0; t->st_n = 0; t->bwb[0] = t->bwb[1] = 0; t->bwopen = 0; t->qq[0] = t->qq[1] = 0; dtl4_ev_reset(t->ev); }
+void dtl4_reset(dtl4_t *t) { t->nh = 0; t->prev_b = 0; t->have_first = 0; t->prev_guard = 0; t->st_have = 0; t->st_n = 0; t->bwb[0] = t->bwb[1] = 0; t->bwopen = 0; t->qq[0] = t->qq[1] = 0; dl5_reset(&t->l5); dtl4_ev_reset(t->ev); }
 void dtl4_get_stats(const dtl4_t *t, dtl4_stats_t *s) { *s = t->st; s->sigma = t->sig / 65536.0; }
 void dtl4_timing(dtl4_t *t, int on) { t->timing = on; }
 void dtl4_angles(dtl4_t *t, int on) { t->angles = on; }
@@ -611,6 +619,7 @@ void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f) {
     f->mcycle = in->mcycle; f->items = in->items;
     f->first = in->first; f->k = in->k; f->flags = in->flags; f->level = in->level; f->chain = in->chain; f->mode = in->mode; f->guard = in->guard;
     f->nu = in->nu; f->u0n = in->u0n; f->ub[0] = in->ub[0]; f->ub[1] = in->ub[1]; f->probes = in->probes;
+    f->nst = in->nst; for (int i = 0; i < 2; i++) { f->st_j[i] = in->st_j[i]; f->st_mc[i] = in->st_mc[i]; }
     const int n = (int)in->k;
     if (n < 64 || n > EVN || (in->flags & 4)) { f->k = 0; return; }
     for (int pass = e->warm; pass < 2; pass++) {      // first frame: the noise and DC from itself, then again
@@ -623,7 +632,7 @@ void dtl4_evidence(dtl4_ev_t *e, const dtl_in_t *in, dtl4_evf_t *f) {
 // the reads j .. j+cnt-1 into dst
 static void xcopy(const dtl4_t *t, uint16_t *dst, int16_t *dang, int64_t j, int cnt) {
     if (j < t->xg0) {
-        const int c1 = (int)(t->xg0 - j) < cnt ? (int)(t->xg0 - j) : cnt; const int64_t i = j - (t->xg0 - HB);
+        const int c1 = (int)(t->xg0 - j) < cnt ? (int)(t->xg0 - j) : cnt; const int64_t i = j - (t->xg0 - t->xhn);
         memcpy(dst, t->xt + i, 2 * (size_t)c1); if (t->angles && t->af) memcpy(dang, t->at + i, 2 * (size_t)c1); dst += c1; dang += c1; j += c1; cnt -= c1;
     }
     if (cnt > 0) { memcpy(dst, t->xf + (j - t->xg0), 2 * (size_t)cnt); if (t->angles && t->af) memcpy(dang, t->af + (j - t->xg0), 2 * (size_t)cnt); }
@@ -722,6 +731,25 @@ extern int ardsp_pmu_read(uint64_t *v); extern double ardsp_dma_pmu[32][5];
 #define SPLIT(k, nm) ((void)0)
 #endif
 void dtl4_out_to(dtl4_t *t, uint16_t *x, int cap) { t->xo = x; t->xcap = cap; }
+// ---- format level 5 (image dd3): the exact unit stamps (dma_l5.h). Where a unit has one, the unit's first read is put
+// where the stamp says (its time less the cycles to the stamped read on the unit's cadence, a few cadence offsets: a
+// B unit's groups may be short), whatever the hypotheses before had counted: the count comes from the line, and the
+// gap after the unit before follows from it (each start takes the parent for which that gap is likeliest, the prior
+// as measured, gaps up to G53MAX; a parent that needs its count put right pays L5_KPEN). Then at the stamped read
+// every hypothesis ends its group (the read follows the CPU's slot): the slot's length is what puts the read at the
+// stamp's time (48 cycles in 99.8 %, 52 - 60 rare), each within 2 cycles, and a count that had slipped is put right
+// there. Units without a stamp: the search as before.
+#define L5_KPEN (t->l5k)                                       // a count put right at a stamp (DTL4_L5K log units, 8)
+#define L5_SIG 1.5                                             // the stamp against the read, cycles (lab: sd 1.2)
+static inline int l5_slot_pr(int s) { return s == 48 ? 0 : s == 50 ? QC : s == 52 ? 3 * QC : 5 * QC; }
+static inline int l5_res_pr(double r) { const double c = QC * r * r / (2.0 * L5_SIG * L5_SIG); return c > 40 * QC ? 40 * QC : (int)lrint(c); }
+// (the unit's first read o cycles from where the stamp puts it on the regular cadence: the stamp's error, or (B) one or
+// two more long spacings before the stamped read (short groups), 10 cycles each)
+static inline int l5_off_cost(double o, int isB) {
+    int c = l5_res_pr(o);
+    if (isB) { const int c1 = 2 * QC + l5_res_pr(o + 10), c2 = 4 * QC + l5_res_pr(o + 20); if (c1 < c) c = c1; if (c2 < c) c = c2; }
+    return c;
+}
 // read r (32-bit item index) inside a window where the frame stamps say the radio's CPU took slots
 static inline int busy_in(const dtl4_t *t, uint32_t r) {   // 0: none, else 1 + the window's slot (the later one first)
     for (int i = 1; i >= 0; i--) if (t->bwb[i] > 0 && (int32_t)(r - t->bw0[i]) >= 0 && (int32_t)(r - t->bw1[i]) < 0) return 1 + i;
@@ -826,6 +854,14 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
     segb[0] = g0; segb[1] = gend; segB[0] = l4 && in->ub[0]; segB[1] = 0;
     if (l4 && in->nu == 2 && in->u0n > 0 && in->u0n < n) { nseg = 2; segb[1] = g0 + in->u0n; segb[2] = gend; segB[1] = in->ub[1] != 0; }
     const int p53 = l4 && in->probes;               // (auto: the radio probes the other chain in each unit's guard window)
+    // (level 5: the unit stamps, mcycle unwrapped in frame order; per segment its stamped read (global) or -1)
+    int64_t l5S[2] = {-1, -1}, l5T[2] = {0, 0};
+    if (l4 && in->nst > 0 && t->l5on) {
+        for (int i = 0; i < in->nst && i < 2; i++) {
+            const int64_t tu = dl5_unwrap(&t->l5, in->st_mc[i]), S = g0 + in->st_j[i];
+            for (int sg = 0; sg < nseg; sg++) if (S > segb[sg] && S < segb[sg + 1]) { l5S[sg] = S; l5T[sg] = tu; }
+        }
+    }
     if (cold) t->coldn = COLDF;
     const int all = t->coldn > 0; if (all) t->coldn--;
     // the beam: wider in noise (rotation noise over 0.045 turn: under about 12 dB C/N), where 8 lose the path
@@ -835,9 +871,22 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
     for (int sg = 0; sg < nseg; sg++) {
     const int64_t jb = segb[sg], se = segb[sg + 1]; const int isB = segB[sg], gl = isB ? GLB : GL, gf = isB ? GFIRSTB : GFIRST;
     const int afterB = sg ? segB[0] : t->prev_b, lab = isB ? GFIRSTB - 1 : LA;   // (the look-ahead stays inside the first group)
+    const int64_t sS = l5S[sg], sT = l5T[sg]; int spend = sS >= 0;   // (level 5: this unit's stamped read, its mcycle; pending)
+    const int anch = spend && t->l5.have;          // (the unit's start from the stamp)
     H = t->h2; nh = 0; nv = 0;
     // ---- the unit's first read: the block change (or a cold start)
-    if (cold && sg == 0) {
+    if (cold && sg == 0 && anch) {
+        // (level 5: a cold start (lost frames, a restart) in a stamped unit: the line says where its first read is, to a
+        // few cycles; every phase there (the reads after it tell which))
+        t->st.resets++; t->st.l5_bc++;
+        const double Pj = dl5_pred(&t->l5, sT) - 7.0 * dl5_cyc_to((int)(sS - jb), isB);
+        const int ulo = isB ? -7 * 24 : -21;
+        for (int u = ulo; u <= 21 && nh < MAXH; u++) {
+            const int64_t P = (int64_t)llround(Pj) + u; hyp_t *q = &H[nh++];
+            q->nat = P / T; q->ph = (int16_t)(P % T); q->j0 = jb; q->L = (int8_t)gf; q->cost = l5_off_cost(u / 7.0, isB); q->cj = q->cost + mask_sum(t, jb, lab, q->ph);
+            q->ev = 0; q->sh = 0; q->nb = 0; q->bw = 0; q->wid = 0; q->bc = 1; q->node = -2; q->par = -1;
+        }
+    } else if (cold && sg == 0) {
         t->st.resets++;
         // (time goes on by the reads lost at the mean spacing, so the native index stays near the truth)
         const int64_t base = (t->have ? (t->last_nat + 1) * T : 0) + (int64_t)((double)skipped * 24.353 * 7.0) + 8 * T;
@@ -855,6 +904,36 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
             cpre[i] = p->cost + (cnt > 0 ? mask_sum(t, p->j0, cnt, p->ph) : 0); if (cpre[i] < cmin) cmin = cpre[i];
         }
         const int ccut = l4 && bccut > 0 ? cmin + (int)((int64_t)t->thr * bccut / 100) : INT32_MAX;
+        if (anch) {
+            // (level 5: the unit's first read where its stamp says, less the cadence's uncertainty; from each parent the
+            // gaps on its own 2-cycle lattice (its phase is the evidence's, finer than the stamp's), a count put right
+            // where that is likelier)
+            t->st.l5_bc++;
+            const double Pj = dl5_pred(&t->l5, sT) - 7.0 * dl5_cyc_to((int)(sS - jb), isB);
+            const int glo = isB ? -24 : -4;
+            // (a count put right by up to 3 native samples first; if no parent reaches the stamp so, any count from the
+            // parents near the best: a B unit without a stamp before can slip by more)
+            for (int pass = 0; pass < 2 && nh == 0; pass++)
+            for (int i = 0; i < t->nh; i++) {
+                const hyp_t *p = &t->h[i]; const int c = cpre[i]; if (c > (pass ? cmin + t->thr : ccut)) continue;
+                int64_t nl = p->nat; int pl = p->ph; ADV(nl, pl, (uint32_t)(S24 * (jb - 1 - p->j0)));
+                const double x0 = (Pj - ((double)nl * T + pl)) / 7.0;   // (the gap the stamp says, cycles, for this parent's count)
+                const int k0 = (int)floor((x0 - (double)(Gmax - 2)) * 7.0 / T), k1 = (int)ceil((x0 - 92.0 - glo) * 7.0 / T);
+                for (int k = k0; k <= k1 && k <= k0 + 40; k++) {
+                    const double xk = x0 - (double)k * T / 7.0; if (!pass && (k < -3 || k > 3)) continue;
+                    for (int G = 2 * (int)ceil((xk + glo) / 2); G <= xk + 4.0 && nh + nv < MAXH; G += 2) {
+                        if (G < 92 || G >= Gmax || (l4 && gpr[G] >= G53OFF)) continue;
+                        hyp_t *q = &H[nh++]; int64_t nn = nl + k; int pp = pl; ADV(nn, pp, 7 * G); q->nat = nn; q->ph = (int16_t)pp; q->j0 = jb; q->L = (int8_t)gf;
+                        q->cost = c + gpr[G] + l5_off_cost(G - xk, isB) + (k ? L5_KPEN + (pass ? QC * (k < 0 ? -k : k) / 2 : 0) : 0);
+                        if (la0[pp] == INT16_MIN) la0[pp] = (int16_t)mask_sum(t, jb, lab, pp);
+                        q->cj = q->cost + la0[pp]; q->ev = (int16_t)G; q->sh = (int8_t)(k ? 99 : 0); q->kf = (int8_t)(k < -100 ? -100 : k > 100 ? 100 : k); q->nb = 0; q->bw = p->bw; q->wid = p->wid; q->bc = 1;
+                        q->node = -2; q->par = p->node;
+                        if (q->cj > rb + t->thr) { nh--; nv++; } else if (q->cj < rb) rb = q->cj;
+                    }
+                }
+                if (t->dbg == 9 && c == cmin) fprintf(stderr, "anch jb %lld B %d aB %d x0 %.2f k0 %d k1 %d nh %d nv %d\n", (long long)(t->src0 + jb), isB, afterB, x0, k0, k1, nh, nv);
+            }
+        } else
         for (int i = 0; i < t->nh; i++) {
             const hyp_t *p = &t->h[i]; const int cnt = (int)(jb - 1 - p->j0);
             const int c = cpre[i]; if (c > ccut) continue;
@@ -880,11 +959,29 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
         }
     }
     nh = prune(t, nh, all ? T : Mb, jb, nh + nv);
+    if (anch && !cold && nh && t->l5_us >= 0 && t->l5_retro) {
+        // (level 5: the unit before had no stamp, so its count came from the gap the search took at its start (after a
+        // B unit 96 cycles in only ~40 %), and this unit's stamp says it was k native samples off: the unit before's
+        // nodes are put right too (its reads are still held back: DTL4_L5LAG))
+        int bi = 0; for (int i = 1; i < nh; i++) if (t->h[i].cj < t->h[bi].cj) bi = i;
+        const hyp_t *b = &t->h[bi];
+        if (b->sh == 99 && b->kf) {
+            int nn = 0;
+            for (int32_t id = b->par; id >= 0 && t->pn - id < NPOOL && nn < 2048; nn++) {
+                node_t *nd = &t->pool[id & (NPOOL - 1)];
+                if (nd->j0 < t->l5_us || nd->j0 < t->ej) break;
+                nd->nat += b->kf; id = nd->parent;
+            }
+            t->st.l5_retro++;
+        }
+    }
+    if (l4 && in->level >= 5) t->l5_us = sS >= 0 ? -1 : jb;
     SPLIT(22, "tl4 block change");
     // ---- the long spacings
     for (;;) {
         int64_t J = INT64_MAX;
         for (int i = 0; i < nh; i++) { const int64_t e = t->h[i].j0 + t->h[i].L; if (e < J) J = e; }
+        const int sev = spend && sS <= J; if (sev) J = sS;   // (level 5: the stamped read is an event of its own)
         if (J >= se) break;
         int n2 = 0; H = t->h2; nv = 0; int32_t rb = INT32_MAX - 1000000;
         // every branch is weighed with the reads that follow it (LA of them, or to the unit's end; a B unit: up to its
@@ -907,6 +1004,49 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
 #define SPENT(p_) (t->bhard && gw && u0g == 34 && busy_cnt(p_, wid) >= bud)
 #define P48(p_) (gw && busy_cnt(p_, wid) < bud ? t->bpr : 13 * QC / 2)   // (the price of 48 where 34 is the usual)
 #define PZ(z_, ux_, p_) ((z_) == 4 ? ((ux_) == 34 ? P48(p_) : palt) : sz_pr(z_))
+        if (sev) {
+            // (level 5: every hypothesis' group ends before the stamped read: the CPU's slot; its length from the stamp)
+            spend = 0; t->st.l5_st++;
+            const int lh = t->l5.have; const double Pp = lh ? dl5_pred(&t->l5, sT) : 0;
+            static const int16_t SL0[5] = {48, 50, 52, 56, 60};
+            for (int i = 0; i < nh; i++) {
+                const hyp_t *p = &t->h[i]; const int cnt = (int)(J - 1 - p->j0);
+                const int c = p->cost + (cnt > 0 ? mask_sum(t, p->j0, cnt, p->ph) : 0);
+                int64_t nl = p->nat; int pl = p->ph; ADV(nl, pl, (uint32_t)(S24 * cnt));
+                const double x = lh ? (Pp - ((double)nl * T + pl)) / 7.0 : 0;   // (cycles from read J - 1 to the stamp)
+                const int k0 = lh ? (int)lrint((x - 49.0) * 7.0 / T) : 0;
+                for (int k = k0 - (lh ? 1 : 0); k <= k0 + (lh ? 1 : 0); k++) {
+                    const double sz = x - (double)k * T / 7.0; const int sze = 2 * (int)lrint(sz / 2);
+                    for (int d = 0; d < (lh ? 3 : 5); d++) {
+                        const int s2 = lh ? sze + 2 * d - 2 : SL0[d]; if (s2 < 44 || s2 > 62) continue;
+                        const uint32_t qn = (uint32_t)pl + 7u * (uint32_t)s2; const int kk = (int)(qn / T), phn = (int)(qn % T);
+                        const int cs = c + l5_slot_pr(s2) + ev_cost(t, J, kk) + (lh ? l5_res_pr(sz - s2) + (k ? L5_KPEN : 0) : 0);
+                        const int cj = cs + LOOK(J, lx, phn);
+                        if (cj > rb + t->thr) { nv++; continue; }
+                        if (cj < rb) rb = cj;
+                        hyp_t *q = &H[n2++]; q->nat = nl + kk + k; q->ph = (int16_t)phn; q->j0 = J; q->L = (int8_t)gl; q->cost = cs; q->cj = cj;
+                        q->ev = (int16_t)s2; q->sh = (int8_t)(k ? 99 : 0); q->bc = 0; q->nb = 0; q->bw = p->bw; q->wid = p->wid; q->node = -2; q->par = p->node;
+                        if (n2 + nv + 4 >= MAXH) break;
+                    }
+                }
+            }
+            if (!n2) continue;                            // (nothing reached it: as without the stamp)
+            nh = prune(t, n2, all ? T : M, J, n2 + nv);
+            {   // the line follows the path chosen here
+                int bi = 0; for (int i = 1; i < nh; i++) if (t->h[i].cj < t->h[bi].cj) bi = i;
+                const hyp_t *b = &t->h[bi]; const double P = (double)b->nat * T + b->ph;
+                if (lh) {
+                    t->st.l5_res = (P - Pp) / 7.0; t->st.l5_fix += b->sh == 99;
+                    if (t->dbg == 8) fprintf(stderr, "l5 S %lld B %d r %d res %.2f slot %d fix %d nh %d best cj %d\n", (long long)(t->src0 + J), isB, (int)(J - jb), (P - Pp) / 7.0, b->ev, b->sh == 99, nh, b->cj);
+                    const int odd = b->ev != 48 && b->ev != 50; t->st.l5_odd += odd;
+                    t->l5.off = odd ? t->l5.off + 1 : 0;
+                    if (t->l5.off >= 6) { dl5_reset(&t->l5); t->st.l5_lost++; }
+                    else dl5_update(&t->l5, sT, P);
+                } else { dl5_update(&t->l5, sT, P); t->st.l5_anc++; }
+            }
+            wide -= gl;
+            continue;
+        }
         const int nfloor = neg_sum(t, J, lx + 1);        // no path costs less than this over reads J .. J + la
         // one hypothesis left and the usual spacing fits: no search. In a quiet stamp spacing (qz) also in noise and
         // whether it fits or not: the search would try the usual spacing and the 28-read group only (nothing else is
@@ -1037,13 +1177,17 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
     if (cold) t->ej = g0;                                // (the reads held back from before the break are dropped)
     SPLIT(23, "tl4 search");
     const double c2 = t->timing ? cpu_ns() : 0;
-    const int m = emit(t, gend - LAG, o, xo, xcap);
+    // (level 5 with stamps: the reads are given out a frame late (DTL4_L5LAG, 4096 reads, ~0.25 ms): a unit without a
+    // stamp is decided with the next unit's, which says what the gap before it and its count were)
+    const int l5x = l4 && in->level >= 5 && t->l5on;
+    const int m = emit(t, gend - (l5x ? t->l5lag : LAG), o, xo, xcap);
     SPLIT(24, "tl4 emit");
-    {   // the last HB reads for the next frame's output
-        const int ha = in->has_ang;
-        if (n >= HB) { memcpy(t->xt, in->x + n - HB, 2 * HB); if (ha) memcpy(t->at, in->ang + n - HB, 2 * HB); }
-        else { memmove(t->xt, t->xt + n, 2 * (size_t)(HB - n)); memcpy(t->xt + HB - n, in->x, 2 * (size_t)n);
-               if (ha) { memmove(t->at, t->at + n, 2 * (size_t)(HB - n)); memcpy(t->at + HB - n, in->ang, 2 * (size_t)n); } }
+    {   // the last xhn reads for the next frame's output (HB; level 5: XH)
+        const int ha = in->has_ang, xh = l5x ? XH : HB;
+        if (xh != t->xhn) { memset(t->xt, 0, sizeof t->xt); memset(t->at, 0, sizeof t->at); t->xhn = xh; }
+        if (n >= xh) { memcpy(t->xt, in->x + n - xh, 2 * (size_t)xh); if (ha) memcpy(t->at, in->ang + n - xh, 2 * (size_t)xh); }
+        else { memmove(t->xt, t->xt + n, 2 * (size_t)(xh - n)); memcpy(t->xt + xh - n, in->x, 2 * (size_t)n);
+               if (ha) { memmove(t->at, t->at + n, 2 * (size_t)(xh - n)); memcpy(t->at + xh - n, in->ang, 2 * (size_t)n); } }
         t->xg0 = gend; t->xf = NULL; t->af = NULL;
         memcpy(t->hdc, t->dcb + n, HB); memcpy(t->hdc3, t->dc3b + n, HB);   // (the HB reads before the next frame)
     }

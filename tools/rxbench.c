@@ -757,14 +757,43 @@ static float *nat_bi, *nat_bq; static double nat_bgain;
 static void syn_dma53(FILE *o) {
     const char *sp = getenv("RXB_D53_SCHED"); if (!sp) { fprintf(stderr, "rxbench syn dma53: RXB_D53_SCHED\n"); exit(2); }
     FILE *sf = fopen(sp, "rb"); if (!sf) { perror(sp); exit(1); }
-    size_t cap = 1 << 16, nf = 0, nr = 0, rcap = 1 << 22; uint32_t *fc = malloc(cap * 4), *fk = malloc(cap * 4); uint16_t *sd = malloc(rcap * 2);
+    size_t cap = 1 << 16, nf = 0, nr = 0, rcap = 1 << 22; uint32_t *fc = malloc(cap * 4), *fk = malloc(cap * 4), *fs = malloc(cap * 4); uint16_t *sd = malloc(rcap * 2);
     for (uint32_t hd[2]; fread(hd, 4, 2, sf) == 2; ) {
-        if (nf == cap) { cap *= 2; fc = realloc(fc, cap * 4); fk = realloc(fk, cap * 4); }
+        if (nf == cap) { cap *= 2; fc = realloc(fc, cap * 4); fk = realloc(fk, cap * 4); fs = realloc(fs, cap * 4); }
         if (nr + hd[1] > rcap) { while (nr + hd[1] > rcap) rcap *= 2; sd = realloc(sd, rcap * 2); }
+        // (bit 8 of the chain word: the frame's unit stamps follow, u32 r0 | r1 << 16, 0xffff none: d53mk.py's schedules)
+        uint32_t sw = 0xffffffffu; if (hd[0] & 0x100u) { if (fread(&sw, 4, 1, sf) != 1) break; }
         if (fread(sd + nr, 2, hd[1], sf) != hd[1]) break;
-        fc[nf] = hd[0]; fk[nf] = hd[1]; nf++; nr += hd[1];
+        fc[nf] = hd[0]; fk[nf] = hd[1]; fs[nf] = sw; nf++; nr += hd[1];
     }
     fclose(sf);
+    // RXB_D53_L5=1: format level 5 (image dd3): R, the unit stamps (r, mcycle), the block number. A schedule without
+    // stamps (a d53sched.py replay) gets them here: unit u stamped with probability RXB_D53_COV "c0,c1" (default 1,0.79:
+    // dd3's random pattern; auto 0.97-0.98, all-A 0.997), at the read after the unit's first (A) / second (B) long
+    // spacing, which becomes the CPU's slot (48 cycles if it was shorter). mcycle = the read's time x (1 + RXB_D53_DRIFT
+    // ppm, default 0.3) + an offset, + the stamp's own error (sd 1.2 cycles, within +-2 as measured)
+    const int l5 = getenv("RXB_D53_L5") && atoi(getenv("RXB_D53_L5"));
+    double cov[2] = {1.0, 0.79}; if (getenv("RXB_D53_COV")) sscanf(getenv("RXB_D53_COV"), "%lf,%lf", &cov[0], &cov[1]);
+    const double drift = (getenv("RXB_D53_DRIFT") ? atof(getenv("RXB_D53_DRIFT")) : 0.3) * 1e-6;
+    const int lev = getenv("RXB_D53_LEV") ? atoi(getenv("RXB_D53_LEV")) : 0;   // (chain levels at 72 / 74: nonzero = auto, probes)
+    if (l5) {
+        size_t r0 = 0; uint64_t rs_ = 0x9E3779B97F4A7C15ull ^ (uint64_t)(getenv("RXB_DMA4_SEED") ? atol(getenv("RXB_DMA4_SEED")) : 1);
+        for (size_t f = 0; f < nf; r0 += fk[f], f++) {
+            if (fs[f] != 0xffffffffu) continue;                   // (the schedule's own)
+            const uint32_t cb = fc[f] & 3u, un0 = cb & 1 ? 1008u : 2016u; uint32_t sw = 0;
+            for (int u = 0; u < 2; u++) {
+                const uint32_t a = u ? un0 : 0, n = u ? fk[f] - un0 : un0, isb = (cb >> u) & 1; uint32_t r = 0xffff;
+                rs_ ^= rs_ << 13; rs_ ^= rs_ >> 7; rs_ ^= rs_ << 17;
+                if ((double)(rs_ >> 11) * (1.0 / 9007199254740992.0) < cov[u]) {
+                    int nl = 0;
+                    for (uint32_t i = 1; i < n && i < 200; i++) if (sd[r0 + a + i] > 2 * 28 && ++nl == (isb ? 2 : 1)) { r = i; break; }
+                    if (r != 0xffff && sd[r0 + a + r] < 2 * 48) sd[r0 + a + r] = 2 * 48;
+                }
+                sw |= r << (16 * u);
+            }
+            fs[f] = sw;
+        }
+    }
     const int same = getenv("RXB_D53_BSAME") && atoi(getenv("RXB_D53_BSAME"));
     const double sjit = getenv("RXB_D53_SJIT") ? atof(getenv("RXB_D53_SJIT")) : 0;   // (dd2's stamps: +-20 cycles IQR)
     // RXB_D53_L3=1: a one-chain schedule (a zero-copy level-3 counter recording, e.g. dma16 zn_e90q: one unit of 4032
@@ -813,12 +842,27 @@ static void syn_dma53(FILE *o) {
         memset(buf + 28, 0, 50);
         buf[66] = 0x40; buf[67] = 0;                                   // (guarded)
         buf[76] = (uint8_t)nsw; buf[77] = (uint8_t)(nsw >> 8);
+        if (l5) {
+            // (level 5: R, the unit stamps, the block number; the frame's mcycle at its last read)
+            const uint32_t R = (uint32_t)(r0 + 1000u), un0 = cb & 1 ? 1008u : 2016u, mcf = (uint32_t)(int64_t)(tr[r0 + k - 1] * (1.0 + drift) + 123456.0);
+            memcpy(buf + 12, &R, 4); memcpy(buf + 16, &mcf, 4); memset(buf + 20, 0, 4); buf[27] = 5;
+            for (int u = 0; u < 2; u++) {
+                const uint32_t r = (fs[f] >> (16 * u)) & 0xffffu; uint32_t mc = 0;
+                if (r != 0xffff) {
+                    double e = 1.2 * grand(); e = e > 2 ? 2 : e < -2 ? -2 : e;
+                    mc = (uint32_t)(int64_t)llround(tr[r0 + (u ? un0 : 0) + r] * (1.0 + drift) + 123456.0 + e);
+                }
+                buf[u ? 54 : 44] = (uint8_t)r; buf[u ? 55 : 45] = (uint8_t)(r >> 8); memcpy(buf + (u ? 50 : 46), &mc, 4);
+            }
+            const uint32_t b = (uint32_t)f; memcpy(buf + 58, &b, 4);
+            if (lev) { buf[72] = buf[74] = (uint8_t)lev; }
+        }
         const uint32_t len = 78 + 2 * k; const uint64_t ns = (uint64_t)(tr[r0 + k - 1] / 0.4);
         fwrite("AADR", 1, 4, o); fwrite(&len, 4, 1, o); fwrite(&ns, 8, 1, o); fwrite(buf, 1, len, o);
     }
     if (truth) fclose(truth);
     fprintf(stderr, "rxbench syn dma53: %zu schedule frames, %u chain changes\n", nf, nsw);
-    free(tr); free(fc); free(fk); free(sd); rng_s = rng_keep;
+    free(tr); free(fc); free(fk); free(fs); free(sd); rng_s = rng_keep;
 }
 // DMA recordings (AADR records of AAD1 frames) for decode
 typedef struct { uint8_t *p; uint32_t len; } dfr_t;

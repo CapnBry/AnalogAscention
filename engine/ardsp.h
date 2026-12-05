@@ -81,7 +81,8 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
 // de-duplication, levels), work() in any worker.
 typedef struct { uint32_t seq, k, first, mcycle, items, lost, busy, r9f8; int mode, chain, flags, level, maxgap, maxfill, bad; uint32_t st_idx, st_e90;
                  int guard, a_level, b_level;
-                 int nu, u0n; uint8_t ub[2]; uint32_t raw_first, raw_items, raw_mcycle; int stamp; } ardsp_dmahdr_t;   // the AAD1 header's fields (st_: format level 2's block stamp, 0 without; level 3: the u16s at 66 (guarded block change, 0xffff none), 74 / 72 (chain A / B level, mean I^2 + Q^2 of the radio's probes), else 0xffff / 0 / 0)
+                 int nu, u0n; uint8_t ub[2]; uint32_t raw_first, raw_items, raw_mcycle; int stamp;
+                 int nst; int32_t st_j[2]; uint32_t st_mc[2]; } ardsp_dmahdr_t;   // the AAD1 header's fields (st_: format level 2's block stamp, 0 without; level 3: the u16s at 66 (guarded block change, 0xffff none), 74 / 72 (chain A / B level, mean I^2 + Q^2 of the radio's probes), else 0xffff / 0 / 0)
 // parse one AAD1 frame (len bytes at p): 1 and the header, *smp = its k samples (I low byte, Q high); 0 if it is not one
 int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t **smp);
 // Format level 4 (STREAM mode 53, radio image dd2: the radio picks the chain per unit, two units a frame): ardsp_dma_parse
@@ -90,7 +91,10 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
 // items / mcycle = the stamp in reads (the radio's is in slot bytes / 2; it lies in the next slot, so it is converted
 // one frame late, when that slot's units are known; stamp = 1 then, else an estimate). One state per stream, called
 // on every frame in order (also on frames the caller drops).
-typedef struct { int have, pend; uint32_t last_raw, R_next, p_off, p_mc; } ardsp_dmal4_t;
+// Level 5 (image dd3): first is the radio's read count R already; the unit stamps (exact, up to two a frame) are nst /
+// st_j (read index in the frame) / st_mc (mcycle), and ardsp_dma_l4 makes items / mcycle the frame's last stamp (an
+// estimate from the one before where it has none: stamp 0).
+typedef struct { int have, pend; uint32_t last_raw, R_next, p_off, p_mc; int l5_have; uint32_t l5_it, l5_mc; } ardsp_dmal4_t;
 int ardsp_dma_l4(ardsp_dmal4_t *st, ardsp_dmahdr_t *h);
 typedef struct {                                           // narrow codes' block-aware count (frame_dma.inc, dma_narrow_blk)
     int B, bc_n[4], bc_e[4];                               // the DMA's block (0: not known yet); per candidate, boundary reads and equal ones

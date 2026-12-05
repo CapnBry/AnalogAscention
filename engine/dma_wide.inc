@@ -361,7 +361,8 @@ void ardsp_dmaev_free(ardsp_dmaev_t *e) { free(e); }
 static dtl_in_t dmaw_in(const ardsp_dmahdr_t *h, const uint16_t *s) {
     const dtl_in_t in = {.first = h->first, .k = h->k, .s = s, .level = h->level, .chain = h->chain, .flags = h->flags, .st_idx = h->st_idx,
                          .st_e90 = h->st_e90, .mode = h->mode, .guard = h->guard, .mcycle = h->mcycle, .items = h->items,
-                         .nu = h->nu, .u0n = h->u0n, .probes = h->nu && (h->a_level || h->b_level), .ub = {h->ub[0], h->ub[1]}};
+                         .nu = h->nu, .u0n = h->u0n, .probes = h->nu && (h->a_level || h->b_level), .ub = {h->ub[0], h->ub[1]},
+                         .nst = h->nst, .st_j = {h->st_j[0], h->st_j[1]}, .st_mc = {h->st_mc[0], h->st_mc[1]}};
     return in;
 }
 int ardsp_dma_evidence(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t *e) {

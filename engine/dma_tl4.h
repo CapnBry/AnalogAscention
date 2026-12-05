@@ -45,6 +45,10 @@ typedef struct {
                                        // did not fit, a group of 28 was possible (coast + these = groups seen by the search)
     uint64_t bwins, bwin;              // windows the frame stamps opened for the radio CPU's bursts; long spacings searched in them
     uint64_t qsp;                      // long spacings in quiet stamp spacings (the usual spacing only there)
+    uint64_t l5_retro;                 // (level 5) units without a stamp whose count the next unit's stamp put right
+    uint64_t l5_st, l5_fix, l5_odd, l5_anc, l5_lost, l5_bc;   // (format level 5) unit stamps used; of them with the count put right;
+                                       // with a CPU slot not 48 / 50; line anchored; dropped (a run of odd slots, a time jump); units started from a stamp
+    double l5_res;                     // (level 5) the chosen path against the line at the last stamp (cycles)
 } dtl4_stats_t;
 
 typedef struct {
@@ -68,6 +72,7 @@ typedef struct {
     uint32_t first, k; int flags, level, chain, mode, guard; // as the frame's (k = 0: nothing to push)
     uint32_t mcycle, items;                                 // the frame's stamp (level 3: mcycle at read items - 1)
     int nu, u0n, probes; uint8_t ub[2];                     // (format level 4) units, unit 0's reads, chain B each; the radio probes (auto)
+    int nst; int32_t st_j[2]; uint32_t st_mc[2];            // (format level 5) the exact unit stamps: read st_j of the frame at mcycle st_mc
     double sig;                                             // the rotation noise after this frame (1/65536 turn)
     const uint16_t *x;                                      // the reads: the caller's (dtl_in_t.s), kept until dtl4_push_ev has returned
     int has_ang; int16_t ang[4096];                         // rotation against the read before (as dtl4_out_t); not made after dtl4_ev_angles(e, 0)

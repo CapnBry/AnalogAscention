@@ -51,7 +51,11 @@ int main(int argc, char **argv) {
             const int b0 = in.chain & 1, b1 = (in.chain >> 1) & 1; if ((b0 || b1) && !(in.chain & 4)) continue;
             in.nu = 2; in.ub[0] = (unsigned char)b0; in.ub[1] = (unsigned char)b1; in.u0n = b0 ? 1008 : 2016;
             in.probes = a[72] | a[73] | a[74] | a[75];
-            const uint32_t raw = in.first; in.first = hv && raw - lastraw == 4032 ? Rn : Rn + 1000000; Rn = in.first + in.k; lastraw = raw; hv = 1;
+            if (in.level >= 5) {                       // (level 5: first is the read count R; the unit stamps as ardsp_dma_parse)
+                const int r[2] = {a[44] | a[45] << 8, a[54] | a[55] << 8}, un[2] = {in.u0n, (int)in.k - in.u0n};
+                for (int u = 0; u < 2; u++) if (r[u] != 0xffff && r[u] >= 1 && r[u] < un[u]) { in.st_j[in.nst] = (u ? in.u0n : 0) + r[u]; memcpy(&in.st_mc[in.nst], a + (u ? 50 : 46), 4); in.nst++; }
+                if (getenv("TL4_NOST")) in.nst = 0;
+            } else { const uint32_t raw = in.first; in.first = hv && raw - lastraw == 4032 ? Rn : Rn + 1000000; Rn = in.first + in.k; lastraw = raw; hv = 1; }
             in.items = 0;
         }
         memcpy(al, a + hl, 2 * (size_t)in.k); in.s = al;
@@ -74,6 +78,8 @@ int main(int argc, char **argv) {
     if (badsrc || badgap) printf("RECORD ERRORS: reads not consecutive %ld, gap[0] wrong %ld\n", badsrc, badgap);
     printf("speed (CPU time): %.2f ns a read (%.1f M reads/s)\n", sec * 1e9 / (double)(reads ? reads : 1), (double)reads / sec / 1e6);
     printf("per read: evidence %.1f ns, search %.1f ns, output %.1f ns; hypotheses at a frame end %.1f, long spacings without a search %.0f %%\n", s.ns_ev / (double)s.reads, s.ns_beam / (double)s.reads, s.ns_out / (double)s.reads, (double)s.hyps / (double)s.frames, 100.0 * (double)s.coast / (double)(s.groups ? s.groups : 1));
+    if (s.l5_st) printf("level-5 stamps %llu: count put right %llu, odd slot %llu, line anchored %llu, dropped %llu; units started from a stamp %llu, unstamped units put right after %llu; last residual %.2f cycles\n",
+                        (unsigned long long)s.l5_st, (unsigned long long)s.l5_fix, (unsigned long long)s.l5_odd, (unsigned long long)s.l5_anc, (unsigned long long)s.l5_lost, (unsigned long long)s.l5_bc, (unsigned long long)s.l5_retro, s.l5_res);
     printf("busy windows (frame stamps) %llu, long spacings searched in them %llu\n", (unsigned long long)s.bwins, (unsigned long long)s.bwin);
     { const double ns = (double)(s.coast + s.search[0] + s.search[1] + s.search[2] + s.search[3]); printf("long spacings: without a search %.1f %%, searched: several hypotheses %.1f %%, noise / start %.1f %%, usual spacing did not fit %.1f %%, 28 group possible %.1f %%\n",
       100.0 * (double)s.coast / ns, 100.0 * (double)s.search[0] / ns, 100.0 * (double)s.search[1] / ns, 100.0 * (double)s.search[2] / ns, 100.0 * (double)s.search[3] / ns); }
