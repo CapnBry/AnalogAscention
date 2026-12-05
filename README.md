@@ -123,13 +123,15 @@ measurement has not been made yet.
 
 | SIGNAL > Display | Capture to HDMI out |
 |---|---|
-| TEAR-FREE (default) | 19 to 36 ms, depending on the phase between camera and screen, which drifts slowly |
-| LOWEST DELAY | about 10 ms on average; a tear line wanders through the picture |
-| TEAR-FREE with Refresh Sync (experimental, hidden) | 21.7 ms |
-| LOWEST DELAY with Refresh Sync (experimental, hidden) | 4.4 ms mean, tears in about 0.3 % of refreshes |
+| TEAR-FREE, Refresh Sync OFF | 19 to 36 ms, depending on the phase between camera and screen, which drifts slowly |
+| LOWEST DELAY, Refresh Sync OFF | about 10 ms on average; a tear line wanders through the picture |
+| TEAR-FREE with Refresh Sync (default since 2026-12-05) | 21.7 ms (1080p59.94, DMA wide 2026-12-05: about 21-23 ms) |
+| LOWEST DELAY with Refresh Sync | 4.4 ms mean, tears in about 0.3 % of refreshes |
 
 The receiver's own processing is about 2 ms of it; the rest is waiting for the display. Refresh Sync holds the
-screen's refresh in step with the camera; it made one monitor flicker, so it stays off and out of the menu for now.
+screen's refresh in step with the camera, a few ms after each field is ready (without it a field can wait up to a
+whole refresh: 15.6 ms on 2026-12-05). It made one variable-refresh monitor flicker (2026-11-28): if your screen
+flickers or blanks, turn SIGNAL > Display > Refresh Sync OFF.
 
 ### On-screen menu and OSD
 
@@ -201,7 +203,7 @@ receiver, except the colour look.
 |---|---|---|
 | How it receives | an FM video demodulator chip; composite video out | the AR8030 radio's raw samples, demodulated in software on the box's processor |
 | Video output | composite (analog), straight into goggles or a screen | **HDMI**, up to 1080p (AUTO) at the camera's rate; any HDMI screen, goggles with HDMI in, capture devices |
-| Receiver latency | **practically none**: composite passes straight through; the screen adds its own | **measured** inside the box, capture to HDMI out: 19 to 36 ms tear-free (default), about 10 ms lowest delay; the screen adds its own. **The standard VRX is better here.** |
+| Receiver latency | **practically none**: composite passes straight through; the screen adds its own | **measured** inside the box, capture to HDMI out: about 21 to 23 ms tear-free with Refresh Sync (default; 19 to 36 ms without), 4 to 10 ms lowest delay; the screen adds its own. **The standard VRX is better here.** |
 | Time to a picture | **seconds from power-on** | 14 s from HD to the analog picture (**measured**; radio firmware reload); about 12 to 13 s from power-on with Start-up REMEMBER (**measured once**). **The standard VRX is better here.** |
 | Back after a drop-out | the screen re-syncs on its own as the signal returns | picture back in the first frame after a 0.3 to 3 s drop-out, in place and in colour (**measured** on the box, HDMI capture at 60 fps) |
 | Channel change | near-instant tuning | picture 79 and 110 ms after the retune (**measured**, two hops on the box) |
@@ -287,7 +289,7 @@ Open work, roughly in order. None of it is promised by a date.
 - AnalogAscention in an fpvOS release; the integration inside kestrel-gnd (gehee/kestrel-gnd#21).
 - Field range tests against standard receivers, and a glass-to-glass latency measurement.
 - DVR: full-range recordings.
-- Refresh Sync (lower, steady latency) on more monitors, then in the menu.
+- Refresh Sync (lower, steady latency; on by default) checked on more monitors.
 - The DMA sample path (an experimental way of reading the radio) made fast enough for the box.
 - Reports from more units and other AR8030 boxes.
 
