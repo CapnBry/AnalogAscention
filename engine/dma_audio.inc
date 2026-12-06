@@ -10,20 +10,21 @@
 // two-native steps at 0.53 x 1.22: an amplitude ripple, which FM does not hear).
 //   1. workers (dmau_add, per frame, where g is made): g times the subcarrier's conjugate from a table (the table's
 //      phase is the native sample's absolute index, so it runs on across frames; 224 natives = 100 kHz steps: 6.5, 6.0,
-//      5.5, 4.5 MHz all fit), summed under Hann windows of 224 natives every 112 (200 kHz, complex; each native goes
-//      into two windows, the window is in the table). The windows lie on the absolute native count; the plan gives
-//      each frame its own stretch [au_a, au_b) of it (the frames' buffers overlap), the sums of a window that two
+//      5.5, 4.5 MHz all fit), summed over blocks of 112 natives. The blocks lie on the absolute native count; the plan
+//      gives each frame its own stretch [au_a, au_b) of it (the frames' buffers overlap), the sums of a block that two
 //      frames share add up (atomic adds into a ring of blocks). Integers: the same sums on NEON, x86 and ARDSP_SCALAR.
-//      (Why a window: plain sums of 112 let the picture through at -39 dB, and a 6.5 MHz table makes 32.5 turns in 112
-//      natives, so the picture's mean level came out as a steady line 100 kHz beside the subcarrier, as strong as a
-//      sound carrier: the fine tuning's search took it for one. Taking the block's mean out instead cost 1.7 dB of
-//      sound noise: the correction is itself a 100 kHz square wave that mixes the picture's 55 - 145 kHz in.)
 //   2. whoever plays the sound (ardsp_audio_read: one thread, the application's sound thread) takes the blocks below
-//      the in-order mark (ardsp_audio_done, the tracker after it consumed the frame): a 31-tap channel filter (+-45 kHz)
+//      the in-order mark (ardsp_audio_done, the tracker after it consumed the frame; 200 kHz, complex) through a
+//      notch at 100 kHz (why: a 6.5 MHz table makes 32.5 turns in 112 natives, so the picture's mean level leaves
+//      +-1.3 of itself in the blocks, alternating: a steady line 100 kHz beside the subcarrier, as strong as a sound
+//      carrier, which the fine tuning's search took for one. Tried instead: each block's mean taken out - 1.7 dB more
+//      sound noise, that correction is a 100 kHz square wave that mixes the picture's 55 - 145 kHz in; Hann windows of
+//      224 in the workers - as good, twice the workers' time; plain sums of pairs - a tilt over the channel, a
+//      subcarrier 50 kHz off lost 6 dB), then the fine tuning (NCO), a 31-tap channel filter (+-45 kHz)
 //      to 100 kHz, the squelch (the amplitude's spread: a carrier's is steady, noise's is not), the discriminator, a
 //      polyphase low pass to 48 kHz whose ratio the player trims (the radio's clock against the HDMI sink's), the
 //      de-emphasis, a DC stop.
-// Cost: 1. four multiply-adds a native sample (22.4 M a second over the workers); 2. about 8 M multiply-adds and 100 k
+// Cost: 1. two multiply-adds a native sample (22.4 M a second over the workers); 2. about 8 M multiply-adds and 100 k
 // arctangents a second on the reader's thread. Delay: 0.25 ms of filters (the frames' way to the tracker comes first).
 #define AU_D 112                                    // native samples a block (200 kHz)
 #define AU_P 224                                    // the subcarrier table's period, natives (steps of 100 kHz)
@@ -33,8 +34,8 @@
 #define AU_RP 64                                    // its phases
 #define AU_TL (AU_P + AU_D + 16)
 static struct {
-    const int16_t *tab;                             // (atomic) NULL: off; else four tables of AU_TL, Q15: cos and -sin times the window's
-    int16_t tb[2][4 * AU_TL]; int cur, khz;         // falling half (the native's own block), then times its rising half (the block after)
+    const int16_t *tab;                             // (atomic) NULL: off; else cos [0, AU_TL), -sin [AU_TL, 2 AU_TL), Q15
+    int16_t tb[2][2 * AU_TL]; int cur, khz;
     int32_t re[AU_RB], im[AU_RB];                   // (atomic adds: workers; taken and cleared: the reader)
     int64_t mark;                                   // (atomic) native samples below it are summed (in frame order)
     int64_t p_end; int p_have;                      // the plan's: where the last frame's stretch ended
@@ -43,6 +44,7 @@ static struct {
     int r_have; uint32_t r_gen; int64_t rd;         // next block to take
     float ch[AU_CT]; float hr[2 * AU_CT], hi[2 * AU_CT]; int hp, odd;
     float pr, pi;                                   // the sample before (discriminator)
+    float qr, qi, zr, zi;                           // the notch: the block before, its output before
     float rt[AU_RP + 1][AU_RT]; float fh[2 * AU_RT]; int fp; double pos, step, trim;
     float de_a, de_y, dc_x, dc_y, gain;
     double sm, sm2; int sn; int open, hang; float ramp, sq_open, sq_close; float cv, lvl;
@@ -57,12 +59,7 @@ void ardsp_audio_set(int khz) {
     if (m < 1 || m >= AU_P / 2) return;
     if (dmau.khz == m * 100 && __atomic_load_n(&dmau.tab, __ATOMIC_ACQUIRE)) return;
     int16_t *t = dmau.tb[dmau.cur ^ 1];
-    for (int i = 0; i < AU_TL; i++) {
-        // (native i mod 112 of its block: at 112 + that in its own block's window, at that in the next block's; the two weights sum to 1)
-        const double a = 2 * M_PI * (double)((i * m) % AU_P) / AU_P, w = 0.5 - 0.5 * cos(2 * M_PI * ((i % AU_D) + 0.5) / AU_P);
-        t[i] = (int16_t)lrint(32767.0 * cos(a) * (1 - w)); t[AU_TL + i] = (int16_t)lrint(-32767.0 * sin(a) * (1 - w));
-        t[2 * AU_TL + i] = (int16_t)lrint(32767.0 * cos(a) * w); t[3 * AU_TL + i] = (int16_t)lrint(-32767.0 * sin(a) * w);
-    }
+    for (int i = 0; i < AU_TL; i++) { const double a = 2 * M_PI * (double)((i * m) % AU_P) / AU_P; t[i] = (int16_t)lrint(32767.0 * cos(a)); t[AU_TL + i] = (int16_t)lrint(-32767.0 * sin(a)); }
     dmau.cur ^= 1; dmau.khz = m * 100;
     __atomic_store_n(&dmau.tab, t, __ATOMIC_RELEASE); __atomic_add_fetch(&dmau.gen, 1, __ATOMIC_RELEASE);
 }
@@ -88,14 +85,10 @@ static inline void dmau_add(const int16_t *lo, const int16_t *restrict g, int64_
     while (cnt > 0) {
         const int64_t blk = abs / AU_D; const int off = (int)(abs - blk * AU_D), ph = (int)(abs % AU_P);
         const int m = AU_D - off < cnt ? AU_D - off : cnt;
-        const int16_t *restrict c = lo + ph, *restrict s = lo + AU_TL + ph, *restrict c2 = lo + 2 * AU_TL + ph, *restrict s2 = lo + 3 * AU_TL + ph;
-        int32_t sr = 0, si = 0, tr = 0, ti = 0;
-        for (int i = 0; i < m; i++) {
-            sr += ((int32_t)g[i] * c[i] + 16384) >> 15; si += ((int32_t)g[i] * s[i] + 16384) >> 15;
-            tr += ((int32_t)g[i] * c2[i] + 16384) >> 15; ti += ((int32_t)g[i] * s2[i] + 16384) >> 15;
-        }
+        const int16_t *restrict c = lo + ph, *restrict s = lo + AU_TL + ph;
+        int32_t sr = 0, si = 0;
+        for (int i = 0; i < m; i++) { sr += ((int32_t)g[i] * c[i] + 16384) >> 15; si += ((int32_t)g[i] * s[i] + 16384) >> 15; }
         __atomic_fetch_add(&dmau.re[blk & (AU_RB - 1)], sr, __ATOMIC_RELAXED); __atomic_fetch_add(&dmau.im[blk & (AU_RB - 1)], si, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&dmau.re[(blk + 1) & (AU_RB - 1)], tr, __ATOMIC_RELAXED); __atomic_fetch_add(&dmau.im[(blk + 1) & (AU_RB - 1)], ti, __ATOMIC_RELAXED);
         g += m; abs += m; cnt -= m;
     }
 }
@@ -109,7 +102,10 @@ void ardsp_audio_done(const ardsp_dplan_t *pl) {
 // each read's native time, theta the subcarrier's phase with a test tone's FM on it), before the frame's work sees them.
 // ARDSP_AUDIO_INJ=fsc_kHz,D_kHz,tone_Hz,dev_kHz[,1]: D the subcarrier's deviation of the main carrier, dev the tone's
 // of the subcarrier; ,1: only the upper sideband (as behind a channel filter that cuts the other). Changes the picture's
-// samples too (slightly): for sound tests only.
+// samples too (slightly): for sound tests only. It costs the plan's thread ~17 ns a read (28 % of an A55 core live, which
+// the box does not have: frames are dropped). ,2: the subcarrier's own contribution added to the finished block sums in
+// the reader instead (no cost; the noise and the picture's leak are the live samples' own): for live tests of the
+// reader and the output.
 static void dmau_inject(dtl4_out_t *o) {
     // (integers and tables: it runs on the plan's thread live, 16 M reads a second. The carrier turned by the small angle
     // b sin(theta): I -= Q b sin, Q += I b sin; the subcarrier's phase the native index times a 32-bit step, the
@@ -117,6 +113,7 @@ static void dmau_inject(dtl4_out_t *o) {
     static int on = -1, ssb; static double fsc, D, tone, adev; static int16_t C14[4096], S14[4096]; static float T[4096]; static int32_t bq; static uint32_t dphi;
     if (on < 0) {
         const char *e = getenv("ARDSP_AUDIO_INJ"); on = e && sscanf(e, "%lf,%lf,%lf,%lf,%d", &fsc, &D, &tone, &adev, &ssb) >= 4 && fsc >= 100 && tone > 0;
+        if (on && ssb == 2) on = 0;
         if (on) {
             bq = (int32_t)lrint(D / fsc * 32768.0 * (ssb ? 0.5 : 1.0)); dphi = (uint32_t)llrint(fsc * 1e3 / 22.4e6 * 4294967296.0);
             for (int i = 0; i < 4096; i++) { const double a = 2 * M_PI * i / 4096.0; T[i] = (float)sin(a); C14[i] = (int16_t)lrint(16384 * cos(a)); S14[i] = (int16_t)lrint(16384 * sin(a)); }
@@ -184,7 +181,7 @@ static void dmau_fo(double fo) {
 }
 static void dmau_reader_reset(int64_t rd) {
     memset(dmau.hr, 0, sizeof dmau.hr); memset(dmau.hi, 0, sizeof dmau.hi); memset(dmau.fh, 0, sizeof dmau.fh);
-    dmau.hp = dmau.odd = dmau.fp = 0; dmau.pr = dmau.pi = 0; dmau.pos = AU_RT; dmau.de_y = dmau.dc_x = dmau.dc_y = 0;
+    dmau.hp = dmau.odd = dmau.fp = 0; dmau.pr = dmau.pi = 0; dmau.qr = dmau.qi = dmau.zr = dmau.zi = 0; dmau.pos = AU_RT; dmau.de_y = dmau.dc_x = dmau.dc_y = 0;
     dmau.sm = dmau.sm2 = 0; dmau.sn = 0; dmau.open = dmau.sq_open <= 0; dmau.hang = 0; dmau.ramp = 0; dmau.cv = 9; dmau.lvl = 0;
     memset(dmau.re, 0, sizeof dmau.re); memset(dmau.im, 0, sizeof dmau.im);   // (old sums; a worker's add lost here is one block's)
     dmau.rd = rd; dmau.r_have = 1;
@@ -197,12 +194,33 @@ int ardsp_audio_read(int16_t *pcm, int max) {
     if (!dmau.init) dmau_reader_init();
     const int64_t mb = __atomic_load_n(&dmau.mark, __ATOMIC_ACQUIRE) / AU_D;   // (blocks below mb are whole)
     const uint32_t gen = __atomic_load_n(&dmau.gen, __ATOMIC_ACQUIRE);
-    if (!dmau.r_have || gen != dmau.r_gen || mb < dmau.rd || mb - dmau.rd > AU_RB - 4096) { dmau.r_gen = gen; dmau_reader_reset(mb); dmau.resyncs++; return 0; }
+    if (!dmau.r_have || gen != dmau.r_gen) { dmau.r_gen = gen; dmau_reader_reset(mb); dmau.resyncs++; return 0; }
+    // (the mark behind the reader, or more than 10 ms ahead of it: the frames' native count was set anew after lost
+    // samples, or the frames stood still that long. On from the mark, the filters as they are: the stretch between is
+    // not played late - the player's buffer is 15 ms, a burst after a stall would only fill it over - and the blocks
+    // passed over are cleared, their sums would come round with the ring)
+    if (mb < dmau.rd || mb - dmau.rd > 2000) {
+        if (mb > dmau.rd && mb - dmau.rd < AU_RB) for (int64_t b = dmau.rd; b < mb; b++) { __atomic_store_n(&dmau.re[b & (AU_RB - 1)], 0, __ATOMIC_RELAXED); __atomic_store_n(&dmau.im[b & (AU_RB - 1)], 0, __ATOMIC_RELAXED); }
+        else if (mb > dmau.rd) { memset(dmau.re, 0, sizeof dmau.re); memset(dmau.im, 0, sizeof dmau.im); }
+        dmau.rd = mb; dmau.qr = dmau.qi = dmau.zr = dmau.zi = 0; dmau.resyncs++;
+    }
     int n = 0;
     const double step = dmau.step * (1.0 + 1e-6 * dmau.trim);
     while (dmau.rd < mb && n + 2 <= max) {
         const int sl = (int)(dmau.rd & (AU_RB - 1)); dmau.rd++; dmau.blocks++;
-        const float br = (float)__atomic_exchange_n(&dmau.re[sl], 0, __ATOMIC_RELAXED), bi = (float)__atomic_exchange_n(&dmau.im[sl], 0, __ATOMIC_RELAXED);
+        float br = (float)__atomic_exchange_n(&dmau.re[sl], 0, __ATOMIC_RELAXED), bi = (float)__atomic_exchange_n(&dmau.im[sl], 0, __ATOMIC_RELAXED);
+        {   // (test, ARDSP_AUDIO_INJ=..,2: a subcarrier of D kHz at the table's frequency, the tone's FM on it: half its amplitude times the window's sum)
+            static int on2 = -1; static float amp, T[4097]; static uint32_t tw; static double mi;
+            if (on2 < 0) { double fsc = 0, D = 0, tone = 0, adev = 0; int m_ = 0; const char *e = getenv("ARDSP_AUDIO_INJ"); on2 = e && sscanf(e, "%lf,%lf,%lf,%lf,%d", &fsc, &D, &tone, &adev, &m_) == 5 && m_ == 2 && tone > 0;
+                if (on2) { amp = (float)(D * 1e3 / 22.4e6 * 32768.0 * 0.25 * AU_D) /* (0.5: one of two sidebands of cos; 0.5: what holding g over the reads' steps leaves at 6.5 MHz, measured) */;
+                    tw = (uint32_t)llrint(tone * AU_D / 22.4e6 * 4294967296.0); mi = adev * 1e3 / tone / (2 * M_PI); for (int i = 0; i <= 4096; i++) T[i] = (float)sin(2 * M_PI * i / 4096.0); } }
+            if (on2) {      // (tables: it runs live on the sound thread)
+                const uint32_t tp = (uint32_t)((uint64_t)(dmau.rd - 1) * tw); double ft = mi * (double)T[tp >> 20]; ft -= floor(ft);
+                const int k = (int)(ft * 4096.0) & 4095; br += amp * T[(k + 1024) & 4095]; bi += amp * T[k];
+            }
+        }
+        // (the notch: (1 + z^-1) / (1 + 0.9 z^-1), / 1.05: zero at 100 kHz, within 0.1 dB of level up to 80 kHz)
+        { const float tr_ = br, ti_ = bi; br = (br + dmau.qr) * 0.95f - 0.9f * dmau.zr; bi = (bi + dmau.qi) * 0.95f - 0.9f * dmau.zi; dmau.qr = tr_; dmau.qi = ti_; dmau.zr = br; dmau.zi = bi; }
         const float xr = br * dmau.nr - bi * dmau.ni, xi = br * dmau.ni + bi * dmau.nr;   // (the NCO: e^(-j 2 pi fo t))
         { const float t = dmau.nr * dmau.wr - dmau.ni * dmau.wi; dmau.ni = dmau.nr * dmau.wi + dmau.ni * dmau.wr; dmau.nr = t; }
         if (!(++dmau.nn & 1023)) { const float m_ = 1.0f / sqrtf(dmau.nr * dmau.nr + dmau.ni * dmau.ni); dmau.nr *= m_; dmau.ni *= m_; }
