@@ -221,6 +221,7 @@ static int d53_swap(void);
 // (divfinal: mode 59's timeline is the wide filter's (code 4) read grid. With the narrow filter (code 3) on it the picture
 // broke up on the box (7.8 MS/s, ~20 template fall-backs and 1 - 2 lock losses a second, session s3), so the Narrow filter
 // setting is not taken there: the two antennas are this path's help with a weak signal. AA_DMA_GRIDNARROW=1: as before)
+static int dma_trk_force = -1;
 static int grid_wide_only(void) { static int e = -1; if (e < 0) e = getenv("AA_DMA_GRIDNARROW") ? atoi(getenv("AA_DMA_GRIDNARROW")) != 0 : 0; return sample_dma && dma_base == 53 && dma_grid == 59 && !e; }
 static int d53_apref(void) { const char *e = getenv("AA_D53_APREF"); return e ? atoi(e) != 0 : !d53_swap(); }
 // (AA_D53_BV=v, images dd5 and later: request bits [14:12], the B units' DMA variant; 1 = dd3's (level 5, what this host
@@ -652,6 +653,7 @@ static void *dmadiv(void *arg) {
 // The plan of one frame and its block on the workers' queue: the reader thread, or (DMA wide on the timeline, modes
 // 37 / 41 / 43: the timeline's search is too much for the reader's core) the plan thread, which the reader hands the
 // frame and its evidence (ardsp_dma_evidence) in order.
+static uint64_t d_shed;                            // (frames planned without their weak-signal stage: dma_plan_queue)
 static uint64_t r_drop_w, r_drop_t, r_drop_ring;   // (of the block queue's drops: most blocks waiting for a worker / worked on or waiting for the tracker; the ring's room)
 static void dma_drop(int at_pq) {                  // (a frame dropped: at the plan queue or at the block queue)
     if (__atomic_load_n(&r_frames, __ATOMIC_RELAXED) <= warm_frames) { __atomic_add_fetch(&r_warm, 1, __ATOMIC_RELAXED); return; }
@@ -684,6 +686,13 @@ static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, ardsp_
     const int bn_ = ev ? ardsp_dma_plan_ev(dsp, &tbd, &h, smp, ev, &pl, b->dbuf, b->dtt, 4096 + 72)
                        : ardsp_dma_plan(dsp, &tbd, &h, smp, &pl, b->dbuf, b->dtt, 4096 + 72);
     d_kept += pl.n > pl.npre ? (uint64_t)(pl.n - pl.npre) : 0; d_narrowf += !pl.wide;
+    // (load shedding, range: the workers behind by AA_DMA_SHED frames or more (6 = 1.6 ms; 0: never) -> this frame without
+    // its weak-signal stage (the click repair's rule over every step / the tracking filter, a fifth of the workers' time
+    // at low C/N): more sparkle in 272 us of picture instead of a growing queue (delay) and, at its end, dropped frames)
+    {
+        static int shed_at = -1; if (shed_at < 0) shed_at = getenv("AA_DMA_SHED") ? atoi(getenv("AA_DMA_SHED")) : 6;
+        if (shed_at > 0 && (pl.lowcn || ardsp_dma_track() >= 2) && hs - __atomic_load_n(&job_seq, __ATOMIC_RELAXED) >= (uint64_t)shed_at) { pl.lowcn = 0; pl.cr = -1; d_shed++; }
+    }
     const int wdt = __atomic_load_n(&dma_wdt_on, __ATOMIC_RELAXED) == 1;   // (AA_DMA_WDTEST: the samples dropped here)
     const int bn = wdt ? 0 : bn_; if (wdt) pl.fill = 0;
     for (int left = pl.fill; left > 0 && running; ) {               // empty blocks for a hole in the stream
@@ -2024,6 +2033,14 @@ static void rx_tick(const ardsp_stats_t *st) {
         else if (c > 0 && now - hole_seen_t > 1.0 && pic && narrow_cn > 20 && now > g1_quiet) { g1_check("no sweep hole for a second"); hole_seen_t = now; }
     }
     if (scanning() || ardsp_rxfilter_pending(dsp)) return;           // (one change at a time; the search tunes wide)
+    // (mode 59, range: the radio's narrow filter is not used there (grid_wide_only), so the Narrow filter setting means
+    // the host's own narrowing on the wide stream, the tracking filter (dma_wide.inc dmaw_track): OFF never, AUTO at low
+    // C/N with the weak-signal decoder, ALWAYS at any level. No filter change in the radio, no retune, both antennas as
+    // before. AA_DMA_TRK=0 / 1 / 2: fixed, whatever the setting)
+    if (grid_wide_only() && dma_trk_force < 0) {
+        static int te = -2; if (te == -2) te = getenv("AA_DMA_TRK") ? atoi(getenv("AA_DMA_TRK")) : -1;
+        ardsp_set_dma_track(te >= 0 ? te : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want);
+    }
     // narrow filter
     const int mode = grid_wide_only() ? 0 : dma_narrow_only() ? 2 : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
     if (mode == 0 && rx_narrow) { rx_set_narrow(0); hold_n = 20; return; }
@@ -2457,9 +2474,12 @@ static void *tracker(void *arg) {
                 const double ms = (st.samples - prev.samples) / dt / 1e6;
                 char bl[48] = "";
                 if (dv_pn > 0 && dv_pa > 0 && dv_pb > 0) snprintf(bl, sizeof bl, " | chain B %+.1f dB against A (probes)", 10.0 * log10(dv_pb / dv_pa));
-                char wd[96] = "";                                       // (the watchdogs, once one has acted: dma_watch)
+                char wd[160] = "";                                      // (the watchdogs, once one has acted: dma_watch)
                 if (st.dma_restarts || dma_wd_n) snprintf(wd, sizeof wd, " | watchdog: plan %llu, engine %llu (stream %llu)", (unsigned long long)st.dma_restarts,
                                                           (unsigned long long)dma_wd_n, (unsigned long long)dma_wd_streams);
+                if (ardsp_dma_track()) { static unsigned long tf0_; const unsigned long tf_ = ardsp_dma_track_frames(); const size_t l_ = strlen(wd);   // (the tracking filter: its setting, frames it worked on since the last line)
+                    snprintf(wd + l_, sizeof wd - l_, " | trk %d: %lu frames", ardsp_dma_track(), tf_ - tf0_); tf0_ = tf_; }
+                if (d_shed) { const size_t l_ = strlen(wd); snprintf(wd + l_, sizeof wd - l_, " | shed %llu", (unsigned long long)d_shed); }
                 fprintf(stderr, "%6.1fs dma | stream mode %d, antenna %s%s | picture %.2f MS/s = %.1f %% of the %.2f MS/s grid%s%s\n", now - t0, dma_mode_shown(),
                         dma_ant_shown(), dma_base == 53 ? (ant_want == 0 ? " (AUTO: the radio picks per unit)" : "") : dma_base != 29 && ant_want == 0 ? " (AUTO: A on this stream)" : dma_b_narrow ? " (narrow filter)" : "",
                         ms, 100.0 * ms / (FS_OUT / 1e6), FS_OUT / 1e6, bl, wd);
@@ -2699,7 +2719,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         // (the wide filter: on the 16-bit modes by default, on the timeline; on mode 29 narrow only, as before)
         dma_wide_ok = getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : dma_base != 29;
         if (!r) fprintf(stderr, "aa: sample path DMA: receive filter %s; antenna %s\n",
-                        grid_wide_only() ? "wide (mode 59: the Narrow filter setting is not used)" : dma_wide_ok ? "as the Narrow filter setting (wide on the timeline)" : "NARROW (code 3) whatever the Narrow filter setting",
+                        grid_wide_only() ? "wide (mode 59: the Narrow filter setting is the host's tracking filter on the wide stream)" : dma_wide_ok ? "as the Narrow filter setting (wide on the timeline)" : "NARROW (code 3) whatever the Narrow filter setting",
                         dma_base == 29 ? "A / B / AUTO (per field) on the 32-bit stream" : dma_base == 53 ? "both chains in this stream: AUTO = the radio picks per unit, A / B = patterns 4 / 5" : "A in this stream; B held = mode 29 with the narrow filter; AUTO = A");
     }
     // (the endless step: mode 59 with the tap swap, on the sweep step. AA_ESTEP=0: the ordinary step)
@@ -2809,6 +2829,7 @@ void aa_set_diversity(int scheme) { div_want = scheme >= 0 && scheme <= 2 ? sche
 int  aa_can_diversity_scheme(void) { return fw_level >= 2 && have_lsync_th; }
 void aa_set_weak_assist(int mode) { weak_want = mode != 0; if (dsp) ardsp_set_weak_assist(dsp, weak_want); rxl_options_changed(); }
 void aa_set_fade_hold(int ms) { hold_want = ms; if (dsp) ardsp_set_fade_hold(dsp, ms); rxl_options_changed(); }
+void aa_set_dma_track(int mode) { dma_trk_force = mode; if (mode >= 0) ardsp_set_dma_track(mode); }   // (a test's or the cmd hook's choice holds; -1: back to the Narrow filter setting, rx_tick)
 void aa_set_weak_decoder(int rlev, int cr, int lowsync) {
     if (rlev >= 0) ws_rlev = rlev != 0;
     if (cr >= 0) ws_cr = cr != 0;

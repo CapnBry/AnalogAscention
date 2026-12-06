@@ -151,6 +151,9 @@ typedef struct {
     const void *rb0; int16_t *cx; int cmb; double kap;
     int16_t *cxd; int64_t cxr;                             // (or: the envelope into cxd, out[0]'s ring index cxr: a frame decoded off the ring, ardsp_frame_dma)
 } ardsp_dplan_t;
+// DMA wide's weak-signal stage, the tracking filter (dma_wide.inc dmaw_track): 0 off, 1 at low C/N (with the weak-signal
+// decoder), 2 always. Any thread, takes effect at the next frame. ARDSP_DMAW_TRK set wins.
+void ardsp_set_dma_track(int mode); int ardsp_dma_track(void); unsigned long ardsp_dma_track_frames(void);
 typedef struct ardsp_dscratch ardsp_dscratch_t;
 ardsp_dscratch_t *ardsp_dma_scratch_new(void);
 // buf, tt: room for k + 64 samples and their times (filled by the plan, read by the work: the same buffers, unchanged in

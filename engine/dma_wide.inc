@@ -1706,8 +1706,15 @@ static __attribute__((noinline)) void dmaw_gate_v(const dmaw_q4 *BP, int nb, flo
 // edge's or white's overshoot 11.2 MHz down) is put on the alias nearest the mean of the steps either side; a step
 // without a value takes the one before.
 #define DMAW_TKL 16
-static int dmaw_trk_env = -2;
-static int dmaw_trk(void) { if (dmaw_trk_env == -2) dmaw_trk_env = getenv("ARDSP_DMAW_TRK") ? atoi(getenv("ARDSP_DMAW_TRK")) : -1; return dmaw_trk_env; }
+// (the setting: ardsp_set_dma_track, read by every worker a frame; ARDSP_DMAW_TRK set wins)
+static int dmaw_trk_env = -2, dmaw_trk_set;
+static int dmaw_trk(void) {
+    if (dmaw_trk_env == -2) dmaw_trk_env = getenv("ARDSP_DMAW_TRK") ? atoi(getenv("ARDSP_DMAW_TRK")) : -1;
+    return dmaw_trk_env >= 0 ? dmaw_trk_env : __atomic_load_n(&dmaw_trk_set, __ATOMIC_RELAXED);
+}
+void ardsp_set_dma_track(int mode) { __atomic_store_n(&dmaw_trk_set, mode < 0 ? 0 : mode > 2 ? 2 : mode, __ATOMIC_RELAXED); }
+int ardsp_dma_track(void) { return dmaw_trk(); }
+static unsigned long dmaw_trk_n; unsigned long ardsp_dma_track_frames(void) { return __atomic_load_n(&dmaw_trk_n, __ATOMIC_RELAXED); }
 static int16_t dmaw_tk_cs[1024][2]; static int dmaw_tk_cs_ok;
 static void dmaw_tk_init(void) {
     if (__atomic_load_n(&dmaw_tk_cs_ok, __ATOMIC_ACQUIRE)) return;
@@ -2235,8 +2242,8 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
     // always, onto the alias nearest the neighbours. In the units above (the alias P = 32768 / k units); a value moved
     // out of int16 (never, in practice) is held at its end.
     {
-        const int trk = FS == 22.4f && (dmaw_trk() >= 2 || (dmaw_trk() == 1 && pl->lowcn));
-        if (trk) dmaw_track(sc, pl, buf, n, FS);
+        const int trk = FS == 22.4f && pl->cr >= 0 && (dmaw_trk() >= 2 || (dmaw_trk() == 1 && pl->lowcn));   // (cr -1: the engine's load shedding)
+        if (trk) { dmaw_track(sc, pl, buf, n, FS); __atomic_add_fetch(&dmaw_trk_n, 1, __ATOMIC_RELAXED); }
         const int all = !trk && pl->lowcn && pl->cr >= 3; const float big = v3_cr_big, near = v3_cr_near;
         // (at low C/N every step: first, from the values as they came, whether each step with four valid neighbours is
         // near their median (the usual case: no sort, a pass the compiler vectorises); then in order, the full rule

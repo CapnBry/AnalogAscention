@@ -82,7 +82,7 @@ struct ardsp {
     int ll_ok; double tmpl_e;                       // line length learnt on the sync edge (since the last lock loss); template error, averaged
     // (a hole in the stream, the DMA plan: grid samples [gap_ps, gap_pe) filled empty after lost frames, published by
     // gap_gen; the tracker coasts it at ll_slow, the lines' spacing averaged over ~16384 lines: see gap_coast)
-    volatile unsigned gap_gen; volatile int64_t gap_ps, gap_pe; unsigned gap_seen; int64_t gap_s, gap_e; int gap_have, gapll;
+    volatile unsigned gap_gen; volatile int64_t gap_ps, gap_pe; unsigned gap_seen; int64_t gap_s, gap_e; int gap_have, gapll, gap_rec, gaprec_on;
     double ll_slow, ll_prev; uint64_t ll_slow_n, s_gapll;
     uint64_t s_fallback; const char *lost_why;      // (for the log: fall-backs to the template, reason of the last lock loss)
     int linedbg, blankstale; int hd_mid, mp_quiet, mp_age, mp_mis, mp_prevclear, mp_ever, mp_run, mp_prevp, wd_lines, wd_found; int64_t mp_last, mp_last2, mp_hist[2][2]; int pll_fast, pll_big, pll_age, pll_noedge, tfix, useedge, hd_scan, hump_ok, hump_c; double toff, hd_c0, hd_h0, hd_terr; uint64_t s_edge; double ls_exact, le_exact, tedge, tedge_sum; int tedge_ok, tedge_n; double edge_cur, edge_rel, edge_sum, edge_sq; int edge_cur_ok, edge_rel_ok, edge_n; int vdbg, bad_run, fzA_blank, vrun, vrun_blank, vrun_len, vrun_p, inv_age; int64_t fzA_start, last_fz, fz_fire_line;
@@ -594,6 +594,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->csm = getenv("ARDSP_CSM") ? atoi(getenv("ARDSP_CSM")) : 1;
     d->bkq_on = getenv("ARDSP_BKQ") ? atoi(getenv("ARDSP_BKQ")) : 1; d->bkq_v = 1.0f;
     d->bkq_edge = getenv("ARDSP_BKQ_EDGE") ? atoi(getenv("ARDSP_BKQ_EDGE")) : 1;
+    d->gaprec_on = getenv("ARDSP_GAPREC") ? atoi(getenv("ARDSP_GAPREC")) : 1;   // (1: the edges by 1 / k; N > 1: N lines of the fast loop first, mixed results)
     d->despeck = getenv("ARDSP_DESPECK") ? atoi(getenv("ARDSP_DESPECK")) : 0;    // off: with line-synchronous capture it took more thin strokes than specks (40 places per field against 18)
     d->iqbal = getenv("ARDSP_IQBAL") ? atoi(getenv("ARDSP_IQBAL")) : 2;
     d->iq_r = 1.0733; d->iq_x = 0.0738;                         // measured: I/Q power ratio, correlation
@@ -3953,7 +3954,7 @@ static void gap_coast(ardsp_t *d, double start) {
     const double dper = start - d->ll_prev; d->ll_prev = start;
     const unsigned g = __atomic_load_n(&d->gap_gen, __ATOMIC_ACQUIRE);
     if (g != d->gap_seen) { d->gap_seen = g; d->gap_s = d->gap_ps; d->gap_e = d->gap_pe; d->gap_have = 1; }
-    if (d->gap_have && start >= (double)d->gap_e) d->gap_have = 0;
+    if (d->gap_have && start >= (double)d->gap_e) { d->gap_have = 0; d->gap_rec = d->gaprec_on > 0; if (d->gaprec_on > 1 && d->pll_fast == 0 && d->state == ST_TRACK) d->pll_fast = d->gaprec_on; }   // (the hole is past: the line loop's quick recovery, track)
     if (!d->gap_have || start < (double)d->gap_s) {
         if (!d->fade && fabs(dper - d->line_len) < 0.1 * d->line_len) { const uint64_t n = ++d->ll_slow_n; d->ll_slow += (dper - d->ll_slow) / (double)(n < 16384 ? n : 16384); }
         return;
@@ -4131,7 +4132,16 @@ static void track(ardsp_t *d) {
         const int tok = tuse && fabs(d->tmpl_e) < 2.0;
         {
             const double pm = d->pll_age < 600 ? 0.06 : d->pll_age < 1500 ? 0.02 : d->pgain;
-            const double p = fast ? 0.5 : pm > d->pgain ? pm : d->pgain, ki = fast ? (d->ll_ok ? 0.0 : 0.001) : 0.25 * p * p;
+            double p = fast ? 0.5 : pm > d->pgain ? pm : d->pgain, ki = fast ? (d->ll_ok ? 0.0 : 0.001) : 0.25 * p * p;
+            // (after a hole in the stream, gap_coast: the samples after lost frames are placed up to ~6 native samples
+            // off (3 picture columns), and at the steady gain the loop takes ~100 lines to pull that in: rows shifted
+            // sideways for half a field after every dropped frame. The k-th used edge after the hole is taken by 1 / k
+            // (the mean of the edges so far: the first all of it), the line length not touched, until 1 / k is the
+            // loop's own gain. ARDSP_GAPREC=0: off)
+            if (d->gap_rec > 0 && !fast && use) {
+                const double pg = 1.0 / (double)d->gap_rec;
+                if (pg > p) { p = pg; ki = 0; d->gap_rec++; } else d->gap_rec = 0;
+            }
             if (!fast && use && d->pll_age < 100000) d->pll_age++;
             if (!fast && use && d->pll_age >= 1500) d->ll_ok = 1;
             if (d->dbg && !fast && use && d->pll_age == 301) fprintf(stderr, "dbg: steady on the sync edge at line %llu (levels %d/%d)" NL, (unsigned long long)d->s_lines, d->lev_good, d->lev_bad);
