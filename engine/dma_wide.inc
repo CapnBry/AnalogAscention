@@ -989,7 +989,20 @@ static void dmaw_g4an(dmaw_g4a_t *G, const ardsp_dmahdr_t *h, const int8_t *dc, 
                 } else if (g4_cin == 8) {   // (the default: c = 1 .. 8 fused as c = 1 .. 5 above, one pass)
                     const int32_t *d1 = D + G4_NV - 14, *d2 = D + G4_NV - 28, *d3 = D + G4_NV - 42, *d4 = D + G4_NV - 56, *d5 = D + G4_NV - 70,
                                   *d6 = D + G4_NV - 84, *d7 = D + G4_NV - 98, *d8 = D + G4_NV - 112;
-                    for (int v = 0; v < G4_NV; v++) {
+                    int v = 0;
+#ifdef V3_NEON
+                    if (g4_vec) {   // (four phases at once: the same minima)
+                        int32x4_t mnv = vdupq_n_s32(INT32_MAX); const int32x4_t lv = vdupq_n_s32(lam);
+                        for (; v + 4 <= G4_NV; v += 4) {
+                            int32x4_t m = vminq_s32(vminq_s32(vminq_s32(vld1q_s32(d1 + v), vld1q_s32(d2 + v)), vminq_s32(vld1q_s32(d3 + v), vld1q_s32(d4 + v))),
+                                                    vminq_s32(vminq_s32(vld1q_s32(d5 + v), vld1q_s32(d6 + v)), vminq_s32(vld1q_s32(d7 + v), vld1q_s32(d8 + v))));
+                            m = vaddq_s32(vminq_s32(vaddq_s32(m, lv), vld1q_s32(D + v)), vld1q_s32(C + v));
+                            vst1q_s32(Dc + v, m); mnv = vminq_s32(mnv, m);
+                        }
+                        mn = vminvq_s32(mnv);
+                    }
+#endif
+                    for (; v < G4_NV; v++) {
                         int32_t m = d1[v]; m = d2[v] < m ? d2[v] : m; m = d3[v] < m ? d3[v] : m; m = d4[v] < m ? d4[v] : m; m = d5[v] < m ? d5[v] : m;
                         m = d6[v] < m ? d6[v] : m; m = d7[v] < m ? d7[v] : m; m = d8[v] < m ? d8[v] : m;
                         m += lam; m = m < D[v] ? m : D[v]; m += C[v]; Dc[v] = m; mn = m < mn ? m : mn;
