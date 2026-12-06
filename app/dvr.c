@@ -60,8 +60,9 @@ int  dvr_play_total(void) { return 0; }
 #define PREFIX "AnalogAscention_"
 #define TIMESCALE 60000
 #define MIN_FREE_MB 64                 // a recording is not started with less room on the card than this
-// (flight safety) a recording goes on in a new file at a key picture once its file has this many MiB: the card is
-// FAT32 (vfat), where a file ends at 4 GiB - 1 (EFBIG: the recording stopped there, ~95 min at 6 Mbit/s).
+// (flight safety) a recording goes on in a new file at a key picture once its file has this many MiB. The box's DVR
+// partition is exFAT (no 4 GiB limit), but a card formatted FAT32 ends a file at 4 GiB - 1 (EFBIG: the recording
+// stopped there, ~95 min at 6 Mbit/s), and a power cut then costs at most the last part.
 // AA_DVR_SPLIT_MB over it (tests). While recording the card's room is looked at every ~5 s: below STOP_FREE_MB the
 // recording ends cleanly (its file closed with its length), before the card is full
 #define SPLIT_MB 3584
