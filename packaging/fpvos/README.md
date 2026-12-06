@@ -205,7 +205,8 @@ The time to a picture at boot: HD's radio bring-up runs first (S60), `bb_only.sh
    holds that image; if not, back to HD.
 5. Saves and sets the CPU governors (`performance`) and the interrupt affinities: the radio's USB (the host controller of the
    bus the radio is on, found in sysfs at each start: the two EHCI buses are not numbered the same way at every
-   boot; and `dwc3`) to core 3, with the sample path DMA to core 2 (`AA_RADIO_IRQ_MASK`: another core mask); the memory card, 2D engine and video codec (`dw-mci`, `rga2`, `rkvenc`, `rkvdec`, `vepu`,
+   boot; and `dwc3`) to core 3, or to core 2 when a DMA radio image is loaded (the path actually loaded: after a
+   fallback to the standard path it is core 3 again; `AA_RADIO_IRQ_MASK`: another core mask); the memory card, 2D engine and video codec (`dw-mci`, `rga2`, `rkvenc`, `rkvdec`, `vepu`,
    `vdpu`) to core 1. Each value is saved once, before it is first changed, so a second `start` cannot record
    `performance` as the original.
 6. Starts the supervisor (in a session of its own, without the lock), which runs the receiver and restarts it.

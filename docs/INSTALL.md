@@ -27,6 +27,9 @@ the analog mode inside fpvOS's own program, is under review (gehee/kestrel-gnd#2
 
 A test image is fpvOS (a development snapshot, not an fpvOS release) with AnalogAscention and the menu row built in,
 made by this project. It is not an official fpvOS build: report problems here, not to fpvOS.
+From the release after 0.1.0-beta4 on, the test image also carries the DMA radio images (the DMA path with antenna
+diversity is then the default) and a kernel at 1000 timer ticks a second (`CONFIG_HZ_1000`, the only kernel change;
+it makes Display LOW DELAY's delay smaller). The add-on (part B) keeps the card's own kernel.
 
 1. **Download** from the [Releases page](https://github.com/abdukir/AnalogAscention/releases). The image is the
    file named `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz`. For 0.1.0-beta4:

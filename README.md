@@ -188,10 +188,10 @@ The DMA path with antenna diversity (stream mode 59, the default on `main`), mea
 | Endurance, mode 59 antenna AUTO with the endless receive step | 3.2 h unattended: picture locked 11650 of 11650 s, 0 lost and 0 dropped frames, radio at 55 °C | box, strong signal |
 | Antenna changes | 97.6 % of about 4500 forced changes inside the sync tip (+2.7 µs after the sync edge); no torn rows on the capture card | box, HDMI capture |
 | Diversity outage, fading model at 14 dB C/N, 3 / 10 / 30 m/s | one antenna 14 - 15 %; standard path 2.1 / 2.0 / 2.7 %; DMA mode 59 2.3 / 2.6 / 3.5 % | simulation ([DIVERSITY](docs/DIVERSITY.md)) |
-| Latency, capture to HDMI out, TEAR-FREE with Refresh Sync | 23.9 ms median (LOW DELAY, experimental: 11.1 ms) | box, 1080p59.94 |
+| Latency, capture to HDMI out, TEAR-FREE with Refresh Sync | 23.9 ms median (LOW DELAY, experimental and off by default: 11.0 ms; 5.4 ms with the image build's 1000 Hz kernel) | box, 1080p59.94 |
 | Host CPU at a strong signal | 324 - 328 % of 400 %, 333 - 340 % while recording (standard path about 306 %) | box ([ARCHITECTURE](docs/ARCHITECTURE.md#threads-and-cores)) |
 | DVR to the SD card, 60 pictures/s | 10.6 min: 38073 pictures, none skipped, 0 lost / 0 dropped frames, the file decodes whole | box |
-| Release check, started the product's way | LIVE_RESULT | box, HDMI capture |
+| Release check, started the product's way (an existing settings file, 1000 Hz kernel) | DMA mode 59 chosen by default; 10.9 min antenna AUTO recording to the SD card: 0 lost / 0 dropped frames, 39303 pictures, none skipped, capture-card frames clean; a forced DMA start failure fell back to the standard path without HD; STANDARD from the menu ran the standard path | box, HDMI capture |
 | Weak signal: tracking filter | +2.5 - 3 dB of threshold on recordings with added noise; live the box's CPU runs it on 5 - 12 % of the frames (load shedding keeps 0 drops) | offline / box |
 
 **Not measured yet:** range against a standard analog receiver in the field, and glass-to-glass latency (camera to

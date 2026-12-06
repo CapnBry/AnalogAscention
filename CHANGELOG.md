@@ -14,7 +14,9 @@
   recording to the SD card at 60 pictures a second for 10.6 min with every field taken; in a fading simulation at
   14 dB C/N the picture is lost 2.3 / 2.6 / 3.5 % of the time at 3 / 10 / 30 m/s (standard path 2.1 / 2.0 / 2.7 %,
   one antenna 14 - 15 %). Release check, started the product's way (analogascention-ctl start with an existing
-  settings file): LIVE_RESULT.
+  settings file, kernel at 1000 Hz): DMA mode 59 chosen; 10.9 min antenna AUTO with recording, 0 lost / 0
+  dropped frames, 39303 pictures, none skipped, capture-card frames clean; a forced DMA start failure fell back to
+  the standard path without HD; STANDARD from the menu restarted onto the standard path.
   How it is chosen: SIGNAL > Sample path is DMA by default (settings version 8). A settings file of version 7 or
   older holds STANDARD for everybody, because that was the default, and is read as DMA (once: the next save writes
   version 8); STANDARD chosen from now on is kept. `analogascention-ctl` loads `analogascention-dmadiv.img`, else
@@ -25,6 +27,15 @@
   "(DMA fallback)". SIGNAL > Sample path STANDARD chooses the standard path (a restart, about 30 s). The Buildroot
   package and the release workflow now build, check and ship `analogascention-dmadiv.img`. Every other new feature
   keeps its default: LOW DELAY off, Audio off, per-antenna gain off.
+- **Kernel at 1000 timer ticks a second in the image build; the radio's interrupt off the reader's core**
+  (sessions/2026-12-06/boot/NOTES.md; packaging/fpvos/README.md "Kernel timer tick"). `fpvos-pr.sh` adds a third
+  commit that sets `CONFIG_HZ_1000=y` in the VRX Pro's kernel fragment (nothing else: no boot argument, no device
+  tree change, stock clock and voltages); an existing card keeps its kernel. `analogascention-ctl` finds the bus the
+  radio is on at this boot (the EHCI buses are not numbered the same at every boot) and puts its interrupt on core 2
+  when a DMA image is loaded, on core 3 with the standard path (a fallback included). Measured, mode 59, LOW DELAY:
+  margin 8.85 -> 3.3 ms, capture to HDMI 11.0 -> 5.4 ms, 0 dropped frames. On the 1000 Hz kernel the interrupt must
+  not stay on core 3 with DMA: there the reader lost about 3 % of the radio's reads (seen in the release check).
+  LOW DELAY stays experimental and off by default.
 - **Flight safety** (sessions/2026-12-06/safety/NOTES.md). A silent radio shows NO SIGNAL after 150 ms instead of
   a frozen picture with the lock flag up, and the stream is asked for again; an engine thread stuck for 5 s ends the
   run and the supervisor restarts it (about 8 s back to a picture); no picture at C/N 15 dB or more retunes; the

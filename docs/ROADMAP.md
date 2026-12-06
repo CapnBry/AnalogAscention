@@ -50,6 +50,8 @@ changed in the menu ([packaging/fpvos/README.md](../packaging/fpvos/README.md)).
   receive step that sometimes stopped restarting.
 - The radio's temperature in MENU > INFO.
 - Refresh Sync on by default.
+- The image build's kernel at 1000 timer ticks a second, and the radio's interrupt on core 2 with DMA: LOW DELAY's
+  margin 8.85 -> 3.3 ms, capture to HDMI 11.0 -> 5.4 ms.
 - Weak signal in mode 59: load shedding (0 drops at weak-signal load) and the tracking filter driven by the Narrow
   filter setting.
 - Sound on the DMA path: SIGNAL > Audio (off by default), proven with a synthetic subcarrier; the bench transmitter
@@ -61,7 +63,6 @@ changed in the menu ([packaging/fpvos/README.md](../packaging/fpvos/README.md)).
   channels, about ±3.5 MHz) and combines them (maximal ratio combining).
 - **Radio watchdog**: a guard inside the radio image against a stuck receive loop (proposal, not built).
 - **Heat**: an on-screen warning and load shedding before the SoC's 75 °C trip.
-- **Boot and scheduler settings** on the SD card for more CPU margin and a lower LOW DELAY.
 
 Known open items on the DMA path:
 
