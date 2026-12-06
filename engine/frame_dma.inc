@@ -1028,6 +1028,7 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
                              uint16_t *buf, float *tt, int n0, int cap, ardsp_dplan_t *pl);
 typedef struct dmaw_fir dmaw_fir_t;
 static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal, int lm);
+static int dmaw_trk_eq(void); static int dmaw_trk_runs(int lowcn);
 static int dmaw_lmode(void);
 static int dmaw_fir_cmb(const dmaw_fir_t *F, float *cg);
 // ---- narrow filter AUTO on the wide timeline: one time axis across a switch (ARDSP_DMAW=1; ARDSP_DMANSW=0: off, as before)
@@ -1431,6 +1432,9 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         // only while the signal is not weak (v3_rx_weak: video SNR below ARDSP_RXCN, 15 dB): mode 1 there)
         int lm_ = l5x ? 0 : dmaw_lmode(); if ((lm_ == 2 || lm_ == 5) && weak) lm_ = 1;
         if (pl->w4) pl->w4fir = dmaw_fir(a5, b5, c5, d->pal && !l5x && !dmaw_weak(d), lm_);   // (PAL weak: NTSC's band, as the CPU path's)
+        // (the same taps with the tracking filter's [1 1 1] lift on top, for frames the tracking filter works on at a
+        // signal that is not weak: dmaw_trk_eq; else the plain ones)
+        if (pl->w4) pl->w4fir_eq = !l5x && dmaw_trk_eq() && dmaw_trk_runs(0) ? dmaw_fir(a5, b5, c5, d->pal && !dmaw_weak(d), lm_ | 16) : pl->w4fir;
     }
     { float t = d->recgate * d->amp; pl->a2rec = t * t; }
     pl->chroma = d->colour;
@@ -2002,7 +2006,6 @@ void ardsp_dma_prewarm(ardsp_t *d) {
     v3_rx_init();
     if (v3_l5c == 0) { const char *e = getenv("ARDSP_L5"); v3_set_l5(e ? atof(e) : 0.85); v3_l5g = (float)(e ? atof(e) : 0.85); }
     if (!dmaw_on()) return;
-    dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, dmaw_lmode(), 0);
-    if (dmaw_lmode() == 2 || dmaw_lmode() == 5) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0);   // (modes 2, 5 take mode 1's taps on a weak signal)
+    dmaw_fir_warm(v3_l5a, v3_l5b, v3_l5c, dmaw_lmode());   // (modes 2, 5 take mode 1's taps on a weak signal; the tracking filter's lift)
     dmaw_fir_get(v3_l5low[0], v3_l5low[1], v3_l5low[2], 0, 0, 0);
 }

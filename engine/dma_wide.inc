@@ -161,6 +161,26 @@ static inline __attribute__((always_inline)) double dmaw_cmb_t(double f, double 
     const double gx = M_PI * f / 8.4, sg = f > 0 ? sin(gx) / gx : 1, k = 1 / (sg * sg);
     return (Q - g2 * Gn) / box * (k < 2.5 ? k : 2.5);
 }
+// The tracking filter's lift (dmaw_track, specks 2026-12-06): its [1 1 1] over the natives, ahead of the angle, takes
+// the video above ~1.5 MHz down with the noise (0.87 at 2 MHz, 0.84 at 3: the picture came out soft, which is why it ran
+// on a weak signal only). Most of what it does for the picture happens before the angle, where the noise is still
+// linear: a click needs the narrow band's noise to beat the signal. The loss after the angle is linear and the luma taps
+// can give it back: for frames the tracking filter works on at a signal that is not weak, taps with the target divided
+// by the [1 1 1]'s response to the power ARDSP_DMAW_TKEQP (1.6: the measured loss is a little more than the plain
+// [1 1 1]'s, the natives not read being a straight line) and at most 1 / ARDSP_DMAW_TKEQMIN (0.6). The picture's response
+// then within 4 % of the plain taps' to 4 MHz, temporal noise +3 %, and the specks at 26 - 33 dB of C/N 30 - 50 % fewer
+// (sessions/2026-12-06/specks). ARDSP_DMAW_TKEQ=0: no lift.
+static int dmaw_trk_eq_v = -1; static double dmaw_trk_eqmin = 0.6, dmaw_trk_eqp = 1.6;
+static int dmaw_trk_runs(int lowcn);
+static int dmaw_trk_eq(void) {
+    if (dmaw_trk_eq_v < 0) {
+        if (getenv("ARDSP_DMAW_TKEQMIN")) dmaw_trk_eqmin = atof(getenv("ARDSP_DMAW_TKEQMIN"));
+        if (getenv("ARDSP_DMAW_TKEQP")) dmaw_trk_eqp = atof(getenv("ARDSP_DMAW_TKEQP"));
+        int v = getenv("ARDSP_DMAW_TKEQ") ? atoi(getenv("ARDSP_DMAW_TKEQ")) : 1, e = -1;
+        __atomic_compare_exchange_n(&dmaw_trk_eq_v, &e, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    return __atomic_load_n(&dmaw_trk_eq_v, __ATOMIC_ACQUIRE);
+}
 // (FS: the native rate, MHz; the tap's 22.4 a literal in its own copy (dmaw_design), so that its taps are those of before
 // to the bit)
 static inline __attribute__((always_inline)) void dmaw_design_t(dmaw_fir_t *F, const double FS) {
@@ -168,9 +188,10 @@ static inline __attribute__((always_inline)) void dmaw_design_t(dmaw_fir_t *F, c
     const double fsr = 400.0 / V3_READ_CYC, sc = F->pal ? 4.43361875 / 3.579545 : 1.0, fnull = 3.579545;
     // (the v3 response is symmetric about fsr / 2 = 4.348; up to 4.0 as the old DMA design, then a taper to 4.9 MHz)
     const double fa = 4.0 * sc, fb = 4.9 * sc;
-    const int ls = F->lm == 1 || F->lm == 2 || F->lm == 4 || F->lm == 5, tg = F->lm == 2 ? 1 : F->lm == 3 ? 3 : F->lm == 4 ? 2 : 0;
+    const int lmv = F->lm & 15, eq = F->lm & 16;   // (16: the tracking filter's lift, dmaw_trk_eq)
+    const int ls = lmv == 1 || lmv == 2 || lmv == 4 || lmv == 5, tg = lmv == 2 ? 1 : lmv == 3 ? 3 : lmv == 4 ? 2 : 0;
     F->cg = 0;
-    if (F->lm == 5) F->cg = (float)(2.0 * dmaw_l5t(F->a5, F->b5, F->c5, 2.0) / dmaw_cmb_g(fnull * sc, fnull * sc, 1, FS));
+    if (lmv == 5) F->cg = (float)(2.0 * dmaw_l5t(F->a5, F->b5, F->c5, 2.0) / dmaw_cmb_g(fnull * sc, fnull * sc, 1, FS));
     enum { NFq = 2048, N2 = 2 * DMAW_L, NS = 2 * DMAW_L + 3 }; double T[NFq + 1], Wq[NFq + 1];   // (on the stack: two threads may design at once)
     for (int q = 0; q <= NFq; q++) {
         const double f = (0.5 * FS) * q / NFq, fx = f / sc, x = 2 * M_PI * fx / fsr;
@@ -178,7 +199,8 @@ static inline __attribute__((always_inline)) void dmaw_design_t(dmaw_fir_t *F, c
         if (f > fa) t *= f >= fb ? 0 : 0.5 * (1 + cos(M_PI * (f - fa) / (fb - fa)));
         const double bx = M_PI * f / FS, box = f > 0 ? sin(bx) / bx : 1; t /= box;
         if (tg) t = dmaw_lshape(tg, t, f, sc, fnull, F->a5, F->b5, F->c5, FS);
-        if (F->lm == 5) t = dmaw_cmb_t(f, sc, fnull, box, F->a5, F->b5, F->c5, FS);
+        if (lmv == 5) t = dmaw_cmb_t(f, sc, fnull, box, F->a5, F->b5, F->c5, FS);
+        if (eq) { const double h3 = pow((1 + 2 * cos(2 * M_PI * f / FS)) / 3, dmaw_trk_eqp); t /= h3 > dmaw_trk_eqmin ? h3 : dmaw_trk_eqmin; }
         T[q] = (q == 0 || q == NFq ? 0.5 : 1.0) * t;           // (the trapezoid's end weights in T)
         Wq[q] = (q == 0 || q == NFq ? 0.5 : 1.0) * box * box * (fx >= 3.2 && fx <= 4.4 ? 4.0 : 1.0);
     }
@@ -267,7 +289,13 @@ static const dmaw_fir_t *dmaw_fir_get(float a5, float b5, float c5, int pal, int
     return F;
 }
 static const dmaw_fir_t *dmaw_fir(float a5, float b5, float c5, int pal, int lm) { return dmaw_fir_get(a5, b5, c5, pal, lm, 1); }
-static int dmaw_fir_cmb(const dmaw_fir_t *F, float *cg) { if (!F || F->lm != 5) return 0; *cg = F->cg; return 1; }   // (mode 5's taps: the comb path's gain)
+// (the taps a detail mode needs, designed ahead: its own, mode 1's for modes 2 and 5 on a weak signal, and the same with
+// the tracking filter's lift where that may run)
+static void dmaw_fir_warm(float a5, float b5, float c5, int mode) {
+    dmaw_fir_get(a5, b5, c5, 0, mode, 0); if (mode == 2 || mode == 5) dmaw_fir_get(a5, b5, c5, 0, 1, 0);
+    if (dmaw_trk_eq()) { dmaw_fir_get(a5, b5, c5, 0, mode | 16, 0); if (mode == 2 || mode == 5) dmaw_fir_get(a5, b5, c5, 0, 1 | 16, 0); }
+}
+static int dmaw_fir_cmb(const dmaw_fir_t *F, float *cg) { if (!F || (F->lm & 15) != 5) return 0; *cg = F->cg; return 1; }   // (mode 5's taps: the comb path's gain)
 // the detail mode in force (ardsp_set_dma_detail; its first value ARDSP_DMAW_LCOMP, default 0)
 static int dmaw_lmode_v = -1;
 static int dmaw_lmode(void) {
@@ -1778,7 +1806,8 @@ static __attribute__((noinline)) void dmaw_gate_v(const dmaw_q4 *BP, int nb, flo
 // the wide one's. On recordings with noise added (py/addnoise.py, fcmp.py): luma PSNR +3.2 dB and a third of the
 // sparkle at 6 dB C/N, +2.0 dB at 8, +1.5 at 10, +0.9 at 14, -0.5 at 20 (the [1 1 1] takes 3 dB of the subcarrier,
 // which the colour's gain control gives back, and some of the finest luma), so it runs at low C/N only.
-// ARDSP_DMAW_TRK: 0 never, 1 with the weak-signal decoder (pl->lowcn), 2 always.
+// ARDSP_DMAW_TRK: 0 never, 1 (AUTO) with the weak-signal decoder (pl->lowcn) and, since the lift (dmaw_trk_eq; specks
+// 2026-12-06), at any level as well (ARDSP_DMAW_TKALL=0: the weak-signal decoder only, as before), 2 always.
 // The track's input: a step the click pass would look at (cz: a three, or a two under w4z2, which may be the sync
 // edge's or white's overshoot 11.2 MHz down) is put on the alias nearest the mean of the steps either side; a step
 // without a value takes the one before.
@@ -1789,6 +1818,9 @@ static int dmaw_trk(void) {
     if (dmaw_trk_env == -2) dmaw_trk_env = getenv("ARDSP_DMAW_TRK") ? atoi(getenv("ARDSP_DMAW_TRK")) : -1;
     return dmaw_trk_env >= 0 ? dmaw_trk_env : __atomic_load_n(&dmaw_trk_set, __ATOMIC_RELAXED);
 }
+static int dmaw_trk_all(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW_TKALL") ? atoi(getenv("ARDSP_DMAW_TKALL")) != 0 : 1; return v; }
+static int dmaw_trk_runs(int lowcn) { const int m = dmaw_trk(); return m >= 2 || (m == 1 && (lowcn || dmaw_trk_all())); }
+int ardsp_dma_track_runs(int lowcn) { return dmaw_trk_runs(lowcn); }
 void ardsp_set_dma_track(int mode) { __atomic_store_n(&dmaw_trk_set, mode < 0 ? 0 : mode > 2 ? 2 : mode, __ATOMIC_RELAXED); }
 int ardsp_dma_track(void) { return dmaw_trk(); }
 static unsigned long dmaw_trk_n; unsigned long ardsp_dma_track_frames(void) { return __atomic_load_n(&dmaw_trk_n, __ATOMIC_RELAXED); }
@@ -2325,12 +2357,14 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
     }
     const uint8_t *restrict v = sc0->v;
     DPROF(3, "w4 freq");
+    int trk_on = 0;
     // ---- click repair (v3's median rule, ARDSP_CR=3) at low C/N; the k = 3 steps and the k = 2 steps under w4z2 (cz)
     // always, onto the alias nearest the neighbours. In the units above (the alias P = 32768 / k units); a value moved
     // out of int16 (never, in practice) is held at its end.
     {
-        const int trk = FS == 22.4f && pl->cr >= 0 && !(pl->lowcn & 2) && (dmaw_trk() >= 2 || (dmaw_trk() == 1 && pl->lowcn));   // (cr -1: the engine's load shedding)
+        const int trk = FS == 22.4f && pl->cr >= 0 && !(pl->lowcn & 2) && dmaw_trk_runs(pl->lowcn);   // (cr -1: the engine's load shedding)
         if (trk) { dmaw_track(sc, pl, buf, n, FS); __atomic_add_fetch(&dmaw_trk_n, 1, __ATOMIC_RELAXED); }
+        trk_on = trk;
         const int all = !trk && pl->lowcn && pl->cr >= 3; const float big = v3_cr_big, near = v3_cr_near;
         // (at low C/N every step: first, from the values as they came, whether each step with four valid neighbours is
         // near their median (the usual case: no sort, a pass the compiler vectorises); then in order, the full rule
@@ -2420,7 +2454,7 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
     // the burst first under noise (colour 1.2 - 1.3 x too strong at 8 - 12 dB after the burst's gain control): hence the
     // [1 2 1]. Compensated: the native box's sinc and the [1 2 1]'s cos^2 at the subcarrier, as one factor on cu / cv
     // with the units.)
-    const dmaw_fir_t *F = (const dmaw_fir_t *)pl->w4fir;
+    const dmaw_fir_t *F = (const dmaw_fir_t *)(trk_on && !pl->lowcn && pl->w4fir_eq ? pl->w4fir_eq : pl->w4fir);
     const int Mo = M - pl->m_pre, chroma = pl->chroma;
     const int64_t R32 = llrint((double)pl->fstep / Tn * 4294967296.0), X32 = llrint(((double)pl->tr0 - (double)tt0) / Tn * 4294967296.0);
     const double fsc = pl->fsc, kf = fsc * (double)Tn / 400.0;         // (subcarrier turns a native sample)

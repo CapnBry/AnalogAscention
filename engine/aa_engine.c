@@ -705,7 +705,7 @@ static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, ardsp_
         const int capped = __atomic_load_n(&cpu_cap_pct, __ATOMIC_RELAXED) > 0;
         const int shed_at = capped && shed_at0 > 3 ? 3 : shed_at0, shed_trk = capped && shed_at0 > 0 ? 1 : shed_trk0;
         if (shed_at > 0 && behind >= (uint64_t)shed_at && pl.lowcn) { d_shed2++; pl.lowcn = 0; pl.cr = -1; }
-        else if (shed_at > 0 && behind >= (uint64_t)shed_trk && (ardsp_dma_track() >= 2 || (ardsp_dma_track() == 1 && pl.lowcn))) { if (pl.lowcn) pl.lowcn = 3; else pl.cr = -1; d_shed++; }
+        else if (shed_at > 0 && behind >= (uint64_t)shed_trk && ardsp_dma_track_runs(pl.lowcn)) { if (pl.lowcn) pl.lowcn = 3; else pl.cr = -1; d_shed++; }
     }
     const int wdt = __atomic_load_n(&dma_wdt_on, __ATOMIC_RELAXED) == 1;   // (AA_DMA_WDTEST: the samples dropped here)
     const int bn = wdt ? 0 : bn_; if (wdt) pl.fill = 0;

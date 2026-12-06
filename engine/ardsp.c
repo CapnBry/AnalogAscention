@@ -4872,9 +4872,9 @@ void ardsp_set_sharpness(ardsp_t *d, int level) {
     // (DMA wide: the new taps' FIR is designed here, on the caller's thread, before the plan sees them: the plan thread
     // designing it at its next frame stalled it ~15 ms, ~60 frames dropped. Again after the switch, in case the taps
     // came out other than v3_calc_l5's: then it is found, or designed here and not by the plan.)
-    if (dmaw_on()) { float o[3]; v3_calc_l5(G, o); dmaw_fir_get(o[0], o[1], o[2], 0, dmaw_lmode(), 0); if (dmaw_lmode() == 2 || dmaw_lmode() == 5) dmaw_fir_get(o[0], o[1], o[2], 0, 1, 0); }
+    if (dmaw_on()) { float o[3]; v3_calc_l5(G, o); dmaw_fir_warm(o[0], o[1], o[2], dmaw_lmode()); }
     (void)d; v3_set_l5(G);
-    if (dmaw_on()) { dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, dmaw_lmode(), 0); if (dmaw_lmode() == 2 || dmaw_lmode() == 5) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0); }
+    if (dmaw_on()) dmaw_fir_warm(v3_l5a, v3_l5b, v3_l5c, dmaw_lmode());
 }
 // Picture detail on DMA wide (dma_wide.inc dmaw_lshape): 0 the Sharpness setting's response as designed (the default),
 // 1 least-squares taps with an exact subcarrier null (less dot crawl, a little more detail), 2 as 1 with the tracker's
@@ -4892,7 +4892,7 @@ void ardsp_set_dma_detail(ardsp_t *d, int mode) {
             for (int i = 0; i < CMB_SL; i++) c->id[i] = ~0ull;
         }
     }
-    if (dmaw_on() && v3_l5c != 0) { dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, mode, 0); if (mode == 2 || mode == 5) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0); }
+    if (dmaw_on() && v3_l5c != 0) dmaw_fir_warm(v3_l5a, v3_l5b, v3_l5c, mode);
     (void)dmaw_lmode(); __atomic_store_n(&dmaw_lmode_v, mode, __ATOMIC_RELEASE);
 }
 // DMA wide at the matched native rate (above dmaw_tnf): the native period in radio cycles (0: the tap's 22.4 MS/s).
