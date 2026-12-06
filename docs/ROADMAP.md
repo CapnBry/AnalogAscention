@@ -56,17 +56,26 @@ changed in the menu ([packaging/fpvos/README.md](../packaging/fpvos/README.md)).
   filter setting.
 - Sound on the DMA path: SIGNAL > Audio (off by default), proven with a synthetic subcarrier; the bench transmitter
   sends none.
+- AFC moves in the endless receive step by a direct write of the radio's synthesizer (no restart, no loss of line
+  lock: 0 re-acquisitions in 20 moves, was about 0.1 s in 5 of 12).
+- Heat: an on-screen HOT / CPU mark from 70 °C and while the CPU clock is capped, and earlier load shedding while
+  capped.
 
 ## In development
 
 - **Narrow fusion**: a weak-signal narrow mode that reads both chains' samples at the same instants (two DMA
   channels, about ±3.5 MHz) and combines them (maximal ratio combining).
-- **Radio watchdog**: a guard inside the radio image against a stuck receive loop (proposal, not built).
-- **Heat**: an on-screen warning and load shedding before the SoC's 75 °C trip.
+- **Radio watchdog**: a guard inside the radio image against a stuck receive loop. A line-time guard (development
+  image r8: refuses line times far from the radio's clock, caps the deferred wait) is built and ran clean on the
+  box, but garbage line times did not stall the shipped image r7 either; not shipped until the fault is shown.
 
 Known open items on the DMA path:
 
-- An AFC move in the endless receive step can cost about 0.1 s of line lock (once in 3.2 h; 5 of 12 forced moves).
+- At a deep CPU clock cap (1104 MHz, heavy throttling) the line tracker cannot keep up (about 300 us per 272 us
+  block): the picture stays locked but frames drop. The heat warning shows it; the tracker has nothing optional to
+  shed.
+- The radio's channel filter select without a restart (+-5 MHz) is a lab switch: worse than wide at C/N 11 - 12 dB
+  (VTX pit mode); below 8 dB, where it might win together with a demodulator told the band, it is untested.
 - CPU: one core has only a few percent idle in mode 59; the tracking filter runs on 5 - 12 % of the weak frames.
 - LOW DELAY is experimental and off: its margin is set by worker threads that wait for a scheduler tick.
 - The hand-cover test of mode 59 (one antenna covered in flight conditions) has not been run.

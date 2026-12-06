@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **AFC moves without a restart** (2026-12-06). In the endless receive step of mode 59 a tuning correction (AFC
+  move) now writes the radio's synthesizer fraction directly (baseband register 0x004, timed to a line of the
+  vertical interval, the host's channel shift moved at the same line) instead of a held restart of the receive
+  step; the line loop keeps its lock. Measured on the box: 20 moves (10 forced +-300 kHz, 10 AFC corrections),
+  all direct, 0 line-loop re-acquisitions, 0 lost / 0 dropped frames (the held restart lost the line loop for
+  about 0.1 s in 5 of 12 forced moves); on the capture card one frame with 20 torn rows in about 560 frames. The
+  new frequency is there within 1 - 2 us and within 50 kHz after about 5 us. A move that changes the
+  synthesizer's integer part, or lies more than 3 MHz from the last restart's frequency, still takes the held
+  restart; `AA_ES_LODIRECT=0` restores the old behaviour. The status line counts direct and held moves.
+- **Heat warning on screen; earlier load shedding while the CPU clock is capped** (2026-12-06). From 70 °C (off
+  below 67 °C) the live picture shows "HOT 72 °C" top left, and "CPU 1104 MHz" whenever the kernel caps the CPU
+  clock (the SoC throttles at 75 °C); the log notes every cap. While capped, the DMA path sheds optional work
+  earlier. Measured with the clock capped by hand: at 1416 MHz the picture stays locked with 0 dropped frames; at
+  1104 MHz it stays locked but the line tracker cannot keep up (about 9000 dropped frames in 30 s, torn capture
+  frames); it recovers within about 1 s after the clock returns. The tracker has no optional stage to shed.
+- **The radio's channel filter without a restart: a lab switch, not tied to Narrow** (2026-12-06). The filter
+  select of baseband register 0x010 can be written in the endless step without a restart (`AA_ES_FLT`, debug
+  hook `esflt`). At a real weak signal (VTX pit mode, C/N 11 - 12 dB) the +-5 MHz select made the white OSD
+  lettering break up and the colour paler with the same line lock; +-2.5 MHz lost the picture. Narrow AUTO in
+  mode 59 stays the host tracking filter, as in the release; the radio filter stays wide.
+- **Radio line-time guard (development image r8): built and tested, not shipped.** It refuses line times far from
+  the radio's clock, caps the deferred wait and checks the swap target. On the box r8 ran clean (lost 0, drop 0,
+  up to 419 antenna changes a second), but garbage line times (300 ms ahead, or 0) did not stall r7 either, so the
+  fault it guards against is not reproduced; r7 stays the shipped image.
+
 - **The DMA sample path with antenna diversity is the default; the standard path is the fallback** (2026-12-06).
   What runs: the radio's DMA controller reads the sample tap without pauses (stream mode 59, radio image
   `analogascention-dmadiv.img` = development image r7), the radio decides the antenna before every video line and
@@ -53,10 +78,10 @@
   sync template's search once per template change, the plan in the reader's thread, the timeline's sums by place;
   350 -> 325 % of 400 % in mode 59, recording no longer loses fields (it lost 16 - 20 %). All bit-exact
   (dmaperf checksums identical on 13 recordings, x86 / A55 NEON / A55 scalar).
-- **Still open**: an on-screen heat warning (the SoC trips at 75 °C); a watchdog inside the radio image; an AFC move
-  in the endless step can cost about 0.1 s of line lock (1 in 3.2 h; 5 of 12 forced moves); a narrow mode that
-  combines both antennas' samples is in development; LOW DELAY stays experimental and off; the 60-minute soak with
-  every safety change and the hand-cover diversity test are still to be run.
+- **Still open**: a watchdog inside the radio image (a line-time guard is built and tested, not shipped); frames
+  lost at a deep CPU clock cap (1104 MHz); a narrow mode that combines both antennas' samples is in development;
+  LOW DELAY stays experimental and off; the 60-minute soak with every safety change and the hand-cover diversity
+  test are still to be run.
 
 - **Display: LOW DELAY** (experimental; docs/LATENCY.md "Low delay: rows ahead of the beam"). Between TEAR-FREE and
   LOWEST DELAY: rows go to the screen as they come, with Refresh Sync holding them a measured margin ahead of the
