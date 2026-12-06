@@ -38,6 +38,10 @@ else
 ANALOGASCENTION_RADIO_IMAGE = $(@D)/firmware/analogascention.img
 ANALOGASCENTION_RADIO_IMAGE_DMA = $(@D)/firmware/analogascention-dmawide.img
 endif
+# The DMA stream with antenna diversity (analogascention-dmadiv.img, from
+# firmware/open8030-analog-dmadiv.patch; STREAM mode 59): not a release asset
+# yet, so only from a source tree where it was built (firmware/README.md).
+ANALOGASCENTION_RADIO_IMAGE_DIV = $(@D)/firmware/analogascention-dmadiv.img
 
 ANALOGASCENTION_BOARD = $(call qstrip,$(BR2_PACKAGE_ANALOGASCENTION_BOARD))
 
@@ -71,6 +75,9 @@ define ANALOGASCENTION_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0644 $(ANALOGASCENTION_RADIO_IMAGE) $(TARGET_DIR)/lib/firmware/analogascention.img
 	if [ -f $(ANALOGASCENTION_RADIO_IMAGE_DMA) ]; then \
 		$(INSTALL) -D -m 0644 $(ANALOGASCENTION_RADIO_IMAGE_DMA) $(TARGET_DIR)/lib/firmware/analogascention-dmawide.img; \
+	fi
+	if [ -f $(ANALOGASCENTION_RADIO_IMAGE_DIV) ]; then \
+		$(INSTALL) -D -m 0644 $(ANALOGASCENTION_RADIO_IMAGE_DIV) $(TARGET_DIR)/lib/firmware/analogascention-dmadiv.img; \
 	fi
 endef
 

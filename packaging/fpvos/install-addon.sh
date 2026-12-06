@@ -28,7 +28,7 @@ running() { [ -x "$R/usr/sbin/analogascention-ctl" ] && "$R/usr/sbin/analogascen
 if [ "$1" = remove ]; then
     if running; then "$R/usr/sbin/analogascention-ctl" stop; fi
     rm -f "$R/usr/bin/analogascention" "$R/usr/sbin/analogascention-ctl" "$R/etc/init.d/S75analogascention" \
-        "$R/lib/firmware/analogascention.img" "$R/lib/firmware/analogascention-dmawide.img" \
+        "$R/lib/firmware/analogascention.img" "$R/lib/firmware/analogascention-dmawide.img" "$R/lib/firmware/analogascention-dmadiv.img" \
         "$R/lib/firmware/analogascention.json" "$R/etc/analogascention.mode"
     echo "removed (settings kept in /etc/analogascention.conf)"
     exit 0
@@ -43,6 +43,7 @@ ctl=$(find_file analogascention-ctl)
 initd=$(find_file S75analogascention)
 img=$(find_file analogascention.img)
 imgd=$(find_file analogascention-dmawide.img 2> /dev/null) || imgd=
+imgv=$(find_file analogascention-dmadiv.img 2> /dev/null) || imgv=
 # Copied under a temporary name and renamed: a full card or a pulled cable leaves the old file, not half a new one.
 put() {
     cp "$2" "$R$3.new"
@@ -55,6 +56,8 @@ put 0755 "$ctl" /usr/sbin/analogascention-ctl
 put 0755 "$initd" /etc/init.d/S75analogascention
 put 0644 "$img" /lib/firmware/analogascention.img
 [ -z "$imgd" ] || put 0644 "$imgd" /lib/firmware/analogascention-dmawide.img
+# (the DMA stream with antenna diversity, when the bundle has it: the ctl takes it before the one above)
+[ -z "$imgv" ] || put 0644 "$imgv" /lib/firmware/analogascention-dmadiv.img
 # A radio config of its own from an earlier version would be found by the firmware loader after the one that is
 # made: taken away, so that nothing but the made one can be loaded.
 rm -f "$R/lib/firmware/analogascention.json"

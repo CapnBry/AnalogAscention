@@ -19,6 +19,10 @@ IMG=${AA_IMG:-analogascention.img}
 # older variant (firmware/open8030-analog-dmastream.patch: mode 29 only, the narrow filter only). Without either the
 # receiver runs the CPU path on the image above.
 IMG_DMA=${AA_IMG_DMA:-analogascention-dmawide.img}
+# IMG_DIV, when it is there, before both: the 16 MHz stream with antenna diversity (firmware/open8030-analog-dmadiv.patch:
+# STREAM mode 59, the radio picks the antenna and changes it in the line sync; the receiver asks for mode 59 first and
+# falls back to 43 on an image without it).
+IMG_DIV=${AA_IMG_DIV:-analogascention-dmadiv.img}
 IMG_DMA_OLD=${AA_IMG_DMA_OLD:-analogascention-dmastream.img}
 # The receiver's settings file (its menu's SIGNAL > Sample path is "sample_path: 1" there for DMA)
 CONF=${AA_CONF:-/etc/analogascention.conf}
@@ -174,7 +178,8 @@ pick_image() {
         sp=dma; pick_note "sample path DMA: from the menu's setting ($CONF)"
     fi
     [ "$sp" = dma ] || return 0
-    if [ -f "$FWDIR/$IMG_DMA" ]; then IMG=$IMG_DMA; pick_note "sample path DMA: radio image $IMG (16 MHz stream)"
+    if [ -f "$FWDIR/$IMG_DIV" ]; then IMG=$IMG_DIV; pick_note "sample path DMA: radio image $IMG (16 MHz stream, antenna diversity)"
+    elif [ -f "$FWDIR/$IMG_DMA" ]; then IMG=$IMG_DMA; pick_note "sample path DMA: radio image $IMG (16 MHz stream)"
     elif [ -f "$FWDIR/$IMG_DMA_OLD" ]; then
         IMG=$IMG_DMA_OLD; pick_note "sample path DMA: $FWDIR/$IMG_DMA missing: the older radio image $IMG (narrow filter only)"
     else pick_note "sample path DMA asked for, but $FWDIR/$IMG_DMA is missing: $IMG (the receiver uses the CPU path)"; fi

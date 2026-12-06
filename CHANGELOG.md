@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Sample path DMA with antenna diversity** (experimental; sessions/2026-12-06/divfinal/NOTES.md). With the radio
+  image `analogascention-dmadiv.img` installed (firmware/README.md; `analogascention-ctl` takes it before
+  `analogascention-dmawide.img`), SIGNAL > Sample path DMA runs STREAM mode 59: one 16-bit tap read on an exact
+  24-cycle grid, both antennas through it (the radio swaps its chains at the taps). Antenna AUTO is decided in the
+  radio before every line (the other antenna probed once a unit; symmetric rule, 1.5 dB), and the change is written
+  into the line sync from the receiver's line timing (LSYNC 0x0c5a004b, ten times a second), so the antenna step is
+  not in the picture; Antenna A / B hold one; the Narrow filter setting is not used in this mode (wide always). Without that image, or when the mode is refused, the receiver runs
+  mode 43 as before. `AA_DMA_DIV59=0`: mode 43 even with the image; `AA_RDIV=0`: changes at the unit change;
+  `AA_RDIV_PL=0`: one decision a unit; `AA_RDIV_HY` (41): the rule's hysteresis in percent over 100;
+  `AA_RDIV_PE=0`: a probe every 8th unit. The status lines say "mode 59" and "antenna AUTO / A / B".
 - **Refresh Sync is gentle with the screen** (docs/LATENCY.md "the lock's styles"). An Adaptive-Sync monitor (ASUS
   VG27AQ5A) flickered over its whole screen with it: the lock changed the frame length on ~15-18 % of refreshes, by up
   to 4 lines and in jumps of up to 8 when pulling in, and let go at once. Now (style gentle, AA_VSYNC_STYLE=1, the
