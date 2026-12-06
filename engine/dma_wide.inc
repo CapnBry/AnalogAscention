@@ -1722,11 +1722,11 @@ static void dmaw_tk_init(void) {
     __atomic_store_n(&dmaw_tk_cs_ok, 1, __ATOMIC_RELEASE);
 }
 static __attribute__((noinline)) void dmaw_track(struct dmaw_scratch *sc, const ardsp_dplan_t *pl, const uint16_t *restrict buf, int n, float FS) {
-    enum { L = DMAW_TKL, NS = DMA_MAXS + 4 * DMAW_TKL + 16 };
+    // (v3: the same integers as the first version's whole-frame passes; the track in three small passes, the rest a
+    // block of 256 reads at a time through all its stages, so that it stays in the A55's 32 KB L1: the whole-frame
+    // version's ten arrays were 90 KB a worker and cost 240 us a frame on the box, against 135 for the click repair's rule)
+    enum { L = DMAW_TKL, NS = DMA_MAXS + 4 * DMAW_TKL + 16, CH = 256 };
     static _Thread_local int16_t e_[NS] __attribute__((aligned(16))), b1_[NS] __attribute__((aligned(16))), c16[NS] __attribute__((aligned(16)));
-    static _Thread_local int32_t S_[NS] __attribute__((aligned(16)));
-    static _Thread_local uint16_t ix[NS] __attribute__((aligned(16)));
-    static _Thread_local int16_t yr[NS] __attribute__((aligned(16))), yi[NS] __attribute__((aligned(16))), wr[NS] __attribute__((aligned(16))), wi[NS] __attribute__((aligned(16))), rq[NS] __attribute__((aligned(16)));
     const uint8_t *restrict kk = sc->k; int16_t *restrict f = sc->f; const uint8_t *restrict stv = sc->stv, *restrict cz = sc->cz;
     if (n < 4 * L || n > DMA_MAXS) return;
     dmaw_tk_init();
@@ -1734,8 +1734,11 @@ static __attribute__((noinline)) void dmaw_track(struct dmaw_scratch *sc, const 
     int16_t *restrict e = e_ + 2 * L;
     for (int i = 2; i < n - 1; i++) {
         const int32_t x = f[i], nb = ((int32_t)f[i - 1] + f[i + 1]) >> 1, d = x - nb;
-        const int32_t a2 = x - (((d + 8192) >> 14) << 14), q3 = (d * 3 + 16384) >> 15, a3 = x - ((q3 * 21845 + 1) >> 1);
-        e[i] = (int16_t)(cz[i] ? (kk[i] == 3 ? a3 : a2) : x);
+        e[i] = (int16_t)(x - ((((d + 8192) >> 14) << 14) & -(int32_t)(cz[i] != 0)));
+    }
+    for (int i = 2; i < n - 1; i++) if (__builtin_expect(kk[i] == 3 && cz[i], 0)) {   // (a step of three: its own aliases, 2 / 3 of a two's)
+        const int32_t x = f[i], nb = ((int32_t)f[i - 1] + f[i + 1]) >> 1, d = x - nb, q3 = (d * 3 + 16384) >> 15;
+        e[i] = (int16_t)(x - ((q3 * 21845 + 1) >> 1));
     }
     e[1] = f[1]; e[n - 1] = f[n - 1];
     { int i0 = 1; while (i0 < n && !stv[i0]) i0++;
@@ -1743,54 +1746,61 @@ static __attribute__((noinline)) void dmaw_track(struct dmaw_scratch *sc, const 
       e[0] = e[i0]; for (int i = 1; i < n; i++) if (__builtin_expect(!stv[i], 0)) e[i] = e[i - 1]; }
     for (int j = 1; j <= 2 * L; j++) { e[-j] = e[1]; e[n - 1 + j] = e[n - 1]; }
     e[0] = e[1];
-    // 2. two boxes of L steps: b1[m] = sum of e[m - 8 .. m + 7] / 16, c16[i] = sum of b1[i - 7 .. i + 8] = 16 x the track at step i
-    { int32_t *restrict S = S_; int32_t a = 0; for (int j = -2 * L; j < n + 2 * L; j++) { S[j + 2 * L] = a; a += e[j]; }   // (S[j + 2 L]: sum of e below j)
-      int16_t *restrict b1 = b1_ + 2 * L;
-      for (int m = -L; m < n + L; m++) b1[m] = (int16_t)((S[m + 8 + 2 * L] - S[m - 8 + 2 * L]) >> 4);
-      a = 0; for (int j = -L; j < n + L; j++) { S[j + 2 * L] = a; a += b1[j]; }
-      for (int i = 0; i < n; i++) c16[i] = (int16_t)((S[i + 9 + 2 * L] - S[i - 7 + 2 * L]) >> 4); }   // (c16: the track itself, the same units as f; 16 x kept in the phase below)
+    // 2. two boxes of L steps: b1[m] = sum of e[m - 8 .. m + 7] / 16, c16[i] = sum of b1[i - 7 .. i + 8] / 16 = the track at
+    // step i in f's units (running sums)
+    { int16_t *restrict b1 = b1_ + 2 * L; int32_t s = 0;
+      for (int j = -L - 8; j < -L + 8; j++) s += e[j];
+      for (int m = -L; m < n + L; m++) { b1[m] = (int16_t)(s >> 4); s += e[m + 8] - e[m - 8]; }
+      s = 0; for (int j = -7; j <= 8; j++) s += b1[j];
+      for (int i = 0; i < n; i++) { c16[i] = (int16_t)(s >> 4); s += b1[i + 9] - b1[i - 7]; } }
+    // 3 - 6, a block of reads at a time. Buffers: index j = read - (r0 - 2); the two reads and the filtered read before
+    // the block are carried.
     // 3. the phase at each read: a native sample of step i turns 2 c + Wk1 + 32768 (2^-16 turn; the step values' own
-    // zero, dmaw_work's W1 / O1), k of them; kept in 2^-32, its top ten bits the table's place
-    {
-        const uint32_t K32 = ((uint32_t)(int32_t)lrintf((pl->wtop / FS - 1.0f) * 65536.0f) + 32768u) << 16;
-        uint32_t ph = 0; ix[0] = 0;
-        for (int i = 1; i < n; i++) { ph += (uint32_t)kk[i] * (((uint32_t)(int32_t)c16[i] << 17) + K32); ix[i] = (uint16_t)(ph >> 22); }
-    }
-    // 4. the reads turned back (I, Q less the DC in 1/4 LSB, the IQ correction: as dmaw_work's first pass); x 8.
-    // yr[1 + i]: read i
-    {
-        int32_t dI4 = (int32_t)lrintf(4.0f * pl->dI), dQ4 = (int32_t)lrintf(4.0f * pl->dQ); int sg = 0; const int32_t QA = (int32_t)lrintf(pl->qa * 32768.0f), QB = (int32_t)lrintf(pl->qb * 32768.0f);
-        for (int i0 = 0; i0 < n; ) {
+    //    zero, dmaw_work's W1 / O1), k of them; kept in 2^-32, its top ten bits the table's place
+    // 4. the reads turned back (I, Q less the DC in 1/4 LSB, the IQ correction: as dmaw_work's first pass); x 8
+    // 5. the [1 1 1] over the natives at each read: the read and the natives either side, each a read or on the straight
+    //    line to the next read (1 / k of the way; nothing across a longer step)
+    // 6. each step: the angle between its filtered reads (dmaw_work's arithmetic), its value the track + the angle / (2 k)
+    int16_t yr[CH + 8] __attribute__((aligned(16))), yi[CH + 8] __attribute__((aligned(16))), wr[CH + 8] __attribute__((aligned(16))), wi[CH + 8] __attribute__((aligned(16))), rq[CH + 8] __attribute__((aligned(16)));
+    static const int16_t RQ[4] = {0, 16384, 8192, 5461};
+    const uint32_t K32 = ((uint32_t)(int32_t)lrintf((pl->wtop / FS - 1.0f) * 65536.0f) + 32768u) << 16;
+    uint32_t ph = 0;
+    int32_t dI4 = (int32_t)lrintf(4.0f * pl->dI), dQ4 = (int32_t)lrintf(4.0f * pl->dQ); int sg = 0; const int32_t QA = (int32_t)lrintf(pl->qa * 32768.0f), QB = (int32_t)lrintf(pl->qb * 32768.0f);
+    yr[0] = yr[1] = yi[0] = yi[1] = wr[0] = wi[0] = 0;
+    for (int r0 = 0; r0 < n; r0 += CH) {
+        const int r1 = r0 + CH < n ? r0 + CH : n, m = r1 - r0, last = r1 == n, o = r0 - 2;
+        for (int i0 = r0; i0 < r1; ) {
             while (sg < pl->nseg && pl->seg_i[sg] <= i0) { dI4 = (int32_t)lrintf(4.0f * pl->seg_dI[sg]); dQ4 = (int32_t)lrintf(4.0f * pl->seg_dQ[sg]); sg++; }
-            const int i1 = sg < pl->nseg && pl->seg_i[sg] < n ? pl->seg_i[sg] : n;
+            const int i1 = sg < pl->nseg && pl->seg_i[sg] < r1 ? pl->seg_i[sg] : r1;
             for (int i = i0; i < i1; i++) {
+                if (__builtin_expect(i > 0, 1)) ph += (uint32_t)kk[i] * (((uint32_t)(int32_t)c16[i] << 17) + K32);
                 const int32_t I4 = 4 * (int8_t)(buf[i] & 0xff) - dI4, Q4 = 4 * (int8_t)(buf[i] >> 8) - dQ4, Qc = Q4 + ((Q4 * QA + I4 * QB + 16384) >> 15);
-                const int16_t *t = dmaw_tk_cs[ix[i]]; const int32_t c = t[0], s_ = t[1];
-                yr[i + 1] = (int16_t)((I4 * c + Qc * s_) >> 11); yi[i + 1] = (int16_t)((Qc * c - I4 * s_) >> 11);
+                const int16_t *t = dmaw_tk_cs[ph >> 22]; const int32_t c = t[0], s_ = t[1];
+                yr[i - o] = (int16_t)((I4 * c + Qc * s_) >> 11); yi[i - o] = (int16_t)((Qc * c - I4 * s_) >> 11);
             }
             i0 = i1;
         }
-        yr[0] = yr[1]; yi[0] = yi[1]; yr[n + 1] = yr[n]; yi[n + 1] = yi[n];
-    }
-    // 5. the [1 1 1] over the natives at each read: the read and the natives either side, each a read or on the straight
-    // line to the next read (1 / k of the way; nothing across a longer step)
-    rq[0] = 0; for (int i = 1; i < n; i++) { const int k = kk[i]; rq[i] = (int16_t)(k == 1 ? 16384 : k == 2 ? 8192 : k == 3 ? 5461 : 0); } rq[n] = 0;
-    for (int i = 0; i < n; i++) {
-        const int32_t r0 = yr[i + 1], q0 = yi[i + 1], ra = rq[i], rb = rq[i + 1];
-        wr[i + 1] = (int16_t)(3 * r0 + (((yr[i] - r0) * ra + (yr[i + 2] - r0) * rb) >> 14));
-        wi[i + 1] = (int16_t)(3 * q0 + (((yi[i] - q0) * ra + (yi[i + 2] - q0) * rb) >> 14));
-    }
-    wr[0] = wr[1]; wi[0] = wi[1];
-    // 6. each step: the angle between its filtered reads (dmaw_work's arithmetic), its value the track + the angle / (2 k)
-    for (int i = 1; i < n; i++) {
-        const int32_t re = (int32_t)wr[i + 1] * wr[i] + (int32_t)wi[i + 1] * wi[i], im = (int32_t)wi[i + 1] * wr[i] - (int32_t)wr[i + 1] * wi[i];
-        const float X = (float)re, Y = (float)im, ax = fabsf(X), ay = fabsf(Y), den = ax + ay < 0.5f ? 0.5f : ax + ay;
-        const float vq = (ax - ay) / den, v2 = vq * vq;
-        const float ps = 8192.0f + vq * (10381.9652f + v2 * (-3011.1773f + v2 * 827.565931f)), ph = 16384.0f - (re < 0 ? -ps : ps);
-        const int32_t an = (int32_t)(im < 0 ? -ph : ph), k = kk[i];
-        const int32_t fv = c16[i] + (k == 1 ? an >> 1 : k == 2 ? an >> 2 : (an * 10923) >> 16);
-        const int32_t fc = fv < -32768 ? -32768 : fv > 32767 ? 32767 : fv;
-        f[i] = (int16_t)(stv[i] ? fc : f[i]);
+        if (r0 == 0) { yr[0] = yr[1] = yr[2]; yi[0] = yi[1] = yi[2]; }
+        if (last) { yr[m + 2] = yr[m + 1]; yi[m + 2] = yi[m + 1]; }
+        const int wa = r0 ? r0 - 1 : 0, wb = last ? n : r1 - 1;                  // the reads filtered in this block
+        for (int i = wa; i <= wb; i++) rq[i - o] = (int16_t)(i > 0 && i < n && kk[i] < 4 ? RQ[kk[i]] : 0);   // (rq of step i: between reads i - 1 and i)
+        for (int j = wa - o; j < wb - o; j++) {
+            const int32_t a0 = yr[j], q0 = yi[j], ra = rq[j], rb = rq[j + 1];
+            wr[j] = (int16_t)(3 * a0 + (((yr[j - 1] - a0) * ra + (yr[j + 1] - a0) * rb) >> 14));
+            wi[j] = (int16_t)(3 * q0 + (((yi[j - 1] - q0) * ra + (yi[j + 1] - q0) * rb) >> 14));
+        }
+        const int16_t *restrict wrp = wr - o, *restrict wip = wi - o;
+        for (int i = wa > 1 ? wa : 1; i < wb; i++) {
+            const int32_t re = (int32_t)wrp[i] * wrp[i - 1] + (int32_t)wip[i] * wip[i - 1], im = (int32_t)wip[i] * wrp[i - 1] - (int32_t)wrp[i] * wip[i - 1];
+            const float X = (float)re, Y = (float)im, ax = fabsf(X), ay = fabsf(Y), den = ax + ay < 0.5f ? 0.5f : ax + ay;
+            const float vq = (ax - ay) / den, v2 = vq * vq;
+            const float ps = 8192.0f + vq * (10381.9652f + v2 * (-3011.1773f + v2 * 827.565931f)), pa = 16384.0f - (re < 0 ? -ps : ps);
+            const int32_t an = (int32_t)(im < 0 ? -pa : pa), k = kk[i];
+            const int32_t fv = c16[i] + (k == 1 ? an >> 1 : k == 2 ? an >> 2 : (an * 10923) >> 16);
+            const int32_t fc = fv < -32768 ? -32768 : fv > 32767 ? 32767 : fv;
+            f[i] = (int16_t)(stv[i] ? fc : f[i]);
+        }
+        yr[0] = yr[m]; yr[1] = yr[m + 1]; yi[0] = yi[m]; yi[1] = yi[m + 1]; wr[0] = wr[m]; wi[0] = wi[m];
     }
 }
 // ---- the native fill (dmaw_work's step 3) as a generator: from record s->fi on, until the samples below `target` are
@@ -2242,7 +2252,7 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
     // always, onto the alias nearest the neighbours. In the units above (the alias P = 32768 / k units); a value moved
     // out of int16 (never, in practice) is held at its end.
     {
-        const int trk = FS == 22.4f && pl->cr >= 0 && (dmaw_trk() >= 2 || (dmaw_trk() == 1 && pl->lowcn));   // (cr -1: the engine's load shedding)
+        const int trk = FS == 22.4f && pl->cr >= 0 && !(pl->lowcn & 2) && (dmaw_trk() >= 2 || (dmaw_trk() == 1 && pl->lowcn));   // (cr -1: the engine's load shedding)
         if (trk) { dmaw_track(sc, pl, buf, n, FS); __atomic_add_fetch(&dmaw_trk_n, 1, __ATOMIC_RELAXED); }
         const int all = !trk && pl->lowcn && pl->cr >= 3; const float big = v3_cr_big, near = v3_cr_near;
         // (at low C/N every step: first, from the values as they came, whether each step with four valid neighbours is

@@ -653,7 +653,7 @@ static void *dmadiv(void *arg) {
 // The plan of one frame and its block on the workers' queue: the reader thread, or (DMA wide on the timeline, modes
 // 37 / 41 / 43: the timeline's search is too much for the reader's core) the plan thread, which the reader hands the
 // frame and its evidence (ardsp_dma_evidence) in order.
-static uint64_t d_shed;                            // (frames planned without their weak-signal stage: dma_plan_queue)
+static uint64_t d_shed, d_shed2;                          // (frames planned without their weak-signal stage: dma_plan_queue)
 static uint64_t r_drop_w, r_drop_t, r_drop_ring;   // (of the block queue's drops: most blocks waiting for a worker / worked on or waiting for the tracker; the ring's room)
 static void dma_drop(int at_pq) {                  // (a frame dropped: at the plan queue or at the block queue)
     if (__atomic_load_n(&r_frames, __ATOMIC_RELAXED) <= warm_frames) { __atomic_add_fetch(&r_warm, 1, __ATOMIC_RELAXED); return; }
@@ -686,12 +686,17 @@ static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, ardsp_
     const int bn_ = ev ? ardsp_dma_plan_ev(dsp, &tbd, &h, smp, ev, &pl, b->dbuf, b->dtt, 4096 + 72)
                        : ardsp_dma_plan(dsp, &tbd, &h, smp, &pl, b->dbuf, b->dtt, 4096 + 72);
     d_kept += pl.n > pl.npre ? (uint64_t)(pl.n - pl.npre) : 0; d_narrowf += !pl.wide;
-    // (load shedding, range: the workers behind by AA_DMA_SHED frames or more (6 = 1.6 ms; 0: never) -> this frame without
-    // its weak-signal stage (the click repair's rule over every step / the tracking filter, a fifth of the workers' time
-    // at low C/N): more sparkle in 272 us of picture instead of a growing queue (delay) and, at its end, dropped frames)
+    // (load shedding, range: the workers behind by AA_DMA_SHED_TRK frames or more (2 = 0.5 ms) -> this frame without the
+    // tracking filter (the click repair's rule in its place, as without the setting: 110 us of the A55 less); behind by
+    // AA_DMA_SHED (6 = 1.6 ms; 0: no shedding) -> without any weak-signal stage (another 95 us less; a fifth of the
+    // workers' time at low C/N): more sparkle in 272 us of picture instead of a growing queue (delay) and, at its end,
+    // dropped frames)
     {
         static int shed_at = -1; if (shed_at < 0) shed_at = getenv("AA_DMA_SHED") ? atoi(getenv("AA_DMA_SHED")) : 6;
-        if (shed_at > 0 && (pl.lowcn || ardsp_dma_track() >= 2) && hs - __atomic_load_n(&job_seq, __ATOMIC_RELAXED) >= (uint64_t)shed_at) { pl.lowcn = 0; pl.cr = -1; d_shed++; }
+        const uint64_t behind = hs - __atomic_load_n(&job_seq, __ATOMIC_RELAXED);
+        static int shed_trk = -1; if (shed_trk < 0) shed_trk = getenv("AA_DMA_SHED_TRK") ? atoi(getenv("AA_DMA_SHED_TRK")) : 2;
+        if (shed_at > 0 && behind >= (uint64_t)shed_at && pl.lowcn) { d_shed2++; pl.lowcn = 0; pl.cr = -1; }
+        else if (shed_at > 0 && behind >= (uint64_t)shed_trk && (ardsp_dma_track() >= 2 || (ardsp_dma_track() == 1 && pl.lowcn))) { if (pl.lowcn) pl.lowcn = 3; else pl.cr = -1; d_shed++; }
     }
     const int wdt = __atomic_load_n(&dma_wdt_on, __ATOMIC_RELAXED) == 1;   // (AA_DMA_WDTEST: the samples dropped here)
     const int bn = wdt ? 0 : bn_; if (wdt) pl.fill = 0;
@@ -2479,7 +2484,7 @@ static void *tracker(void *arg) {
                                                           (unsigned long long)dma_wd_n, (unsigned long long)dma_wd_streams);
                 if (ardsp_dma_track()) { static unsigned long tf0_; const unsigned long tf_ = ardsp_dma_track_frames(); const size_t l_ = strlen(wd);   // (the tracking filter: its setting, frames it worked on since the last line)
                     snprintf(wd + l_, sizeof wd - l_, " | trk %d: %lu frames", ardsp_dma_track(), tf_ - tf0_); tf0_ = tf_; }
-                if (d_shed) { const size_t l_ = strlen(wd); snprintf(wd + l_, sizeof wd - l_, " | shed %llu", (unsigned long long)d_shed); }
+                if (d_shed || d_shed2) { const size_t l_ = strlen(wd); snprintf(wd + l_, sizeof wd - l_, " | shed: tracking %llu, all %llu", (unsigned long long)d_shed, (unsigned long long)d_shed2); }
                 fprintf(stderr, "%6.1fs dma | stream mode %d, antenna %s%s | picture %.2f MS/s = %.1f %% of the %.2f MS/s grid%s%s\n", now - t0, dma_mode_shown(),
                         dma_ant_shown(), dma_base == 53 ? (ant_want == 0 ? " (AUTO: the radio picks per unit)" : "") : dma_base != 29 && ant_want == 0 ? " (AUTO: A on this stream)" : dma_b_narrow ? " (narrow filter)" : "",
                         ms, 100.0 * ms / (FS_OUT / 1e6), FS_OUT / 1e6, bl, wd);
