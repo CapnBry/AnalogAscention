@@ -615,7 +615,7 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
     // pulses never more than 7); elsewhere six, as before.
     for (int k = 0; k < d->hole_qk; k++) {
         const int64_t ht = d->hole_qt[k];
-        if (ht - d->hole_last <= 800000) continue;
+        if (ht - d->hole_last <= 800000 && ht - d->hole_last > -800000) continue;   // (both ways: the time base may have started afresh)
         int valid = 0; float pos = 0;
         const double e = ((double)(ht - t0) - tr0) / step + (double)d->w_n + pl->fill + m_pre;   // grid sample
         if (d->state == ST_TRACK && d->vlock && d->line_len > 100) {

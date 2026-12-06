@@ -1479,7 +1479,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     // sweep holes found above: their place in the field (ardsp_hole), with v3's rule for the broad pulses
     for (int q = 0; q < d->hole_qk; q++) {
         const int64_t ht = d->hole_qt[q];
-        if (ht - d->hole_last <= 800000) continue;
+        if (ht - d->hole_last <= 800000 && ht - d->hole_last > -800000) continue;   // (both ways: the time base may have started afresh)
         int valid = 0; float pos = 0;
         const double e = ((double)(ht - t0) - tr0) / step + (double)d->w_n + pl->fill + m_pre;
         if (d->state == ST_TRACK && d->vlock && d->line_len > 100) {
