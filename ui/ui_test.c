@@ -205,6 +205,9 @@ static ui_t *fresh(const char *path)
     T = 1000;
     clear_calls();
     ui_t *ui = ui_new(&ops, NULL, path);
+    /* (the menus these tests step through and render are the standard path's: DMA, the default since settings
+       version 8, adds PICTURE > DMA detail and SIGNAL > Audio; the tests for those set it themselves) */
+    if (!path) ui->val[UI_SET_SAMPLE_PATH] = 0;
     tick(ui);
     return ui;
 }
@@ -532,6 +535,8 @@ static void test_behaviour(const char *dir)
     T = 1000;
     clear_calls();
     ui_t *ui = ui_new(&ops, NULL, path);
+    CHECK(ui_get(ui, UI_SET_SAMPLE_PATH) == 1, "sample path DMA by default (no settings file)");
+    ui->val[UI_SET_SAMPLE_PATH] = 0;                  /* (the steps below count the standard path's menu rows) */
     int nsaved = 0;
     for (int i = 0; i < UI_SET_COUNT; i++) nsaved += ui_setting_key(i) && i != UI_SET_FREQ_MHZ && i != UI_SET_BAND && i != UI_SET_CHANNEL &&
                                                 i != UI_SET_OUT_W && i != UI_SET_OUT_H && i != UI_SET_OUT_MILLIHZ;
@@ -888,7 +893,7 @@ static void test_behaviour(const char *dir)
         char buf[4096] = { 0 };
         size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
         if (f) fclose(f);
-        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 7\n") && strstr(buf, "field_display: 2\n") && strstr(buf, "slot2_used: 1\n") &&
+        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 8\n") && strstr(buf, "sample_path: 0\n") && strstr(buf, "field_display: 2\n") && strstr(buf, "slot2_used: 1\n") &&
               strstr(buf, "slot2_brightness_levels: 5\n") && !strstr(buf, "slot3_used") && !strstr(buf, "slot1_used") &&
               strstr(buf, "frequency_mhz: 5658\n"), "file content");
     }
@@ -1494,12 +1499,12 @@ static void test_followups(void)
         ui = fresh(NULL);
         /* settings version 6: the owner's flown settings are the defaults (narrow AUTO, assist AUTO, hold 1 s) */
         CHECK(ui_get(ui, UI_SET_DIVERSITY) == 2 && ui_get(ui, UI_SET_WEAK_ASSIST) == 1 && ui_get(ui, UI_SET_FADE_HOLD) == 1000 && ui_get(ui, UI_SET_RXLOG) == 1 &&
-              ui_get(ui, UI_SET_NARROW) == 1 && ui_get(ui, UI_SET_SAMPLE_PATH) == 0, "reception defaults: PER LINE, assist AUTO, hold 1 s, log WITH DVR, narrow AUTO, sample path STANDARD");
+              ui_get(ui, UI_SET_NARROW) == 1 && ui_setdesc[UI_SET_SAMPLE_PATH].def == 1, "reception defaults: PER LINE, assist AUTO, hold 1 s, log WITH DVR, narrow AUTO, sample path DMA");
         CHECK(!strcmp(ui_setting_key(UI_SET_NARROW), "narrow_filter") && !strcmp(ui_setting_key(UI_SET_SAMPLE_PATH), "sample_path"), "narrow filter and sample path keys");
-        {   /* Sample path: the last row, after Fade hold, marked experimental; kept in the settings file */
+        {   /* Sample path: the last row, after Fade hold, STANDARD named as the fallback; kept in the settings file */
             int at = -1;
             for (int i = 0; i < ui_tabs[2].nrows; i++) if (ui_tabs[2].rows[i].kind == ROW_SET && ui_tabs[2].rows[i].id == UI_SET_SAMPLE_PATH) at = i;
-            CHECK(at == ui_tabs[2].nrows - 1 && at > hold_at && strstr(ui_tabs[2].rows[at].help, "Experimental"), "Sample path the last row, marked experimental");
+            CHECK(at == ui_tabs[2].nrows - 1 && at > hold_at && strstr(ui_tabs[2].rows[at].help, "STANDARD is the fallback"), "Sample path the last row, STANDARD the fallback");
             int v[UI_SET_COUNT]; set_defaults(v);
             v[UI_SET_SAMPLE_PATH] = 1; v[UI_SET_NARROW] = 2; v[UI_SET_WEAK_ASSIST] = 0; v[UI_SET_FADE_HOLD] = 0;
             const char *tp = "build/ui_test_ws.conf";
@@ -1518,6 +1523,15 @@ static void test_followups(void)
                 if (f6) { fputs("# AnalogAscention settings\nsettings_version: 6\nvsync_lock: 1\n", f6); fclose(f6); }
                 set_defaults(back);
                 CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_VSYNC_LOCK] == 1, "version 6 file: Refresh Sync ON kept");
+                /* Sample path: version 7 wrote STANDARD (its default) into every file: DMA now; version 8 keeps STANDARD */
+                f6 = fopen(tp, "w");
+                if (f6) { fputs("# AnalogAscention settings\nsettings_version: 7\nsample_path: 0\n", f6); fclose(f6); }
+                set_defaults(back); back[UI_SET_SAMPLE_PATH] = 0;
+                CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_SAMPLE_PATH] == 0, "version 7 file: STANDARD not taken (the default stays)");
+                set_defaults(back);
+                CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_SAMPLE_PATH] == 1, "version 7 file: STANDARD moves to DMA");
+                int v8[UI_SET_COUNT]; set_defaults(v8); v8[UI_SET_SAMPLE_PATH] = 0; set_defaults(back);
+                CHECK(set_save(tp, v8, NULL) == 0 && set_load(tp, back, NULL) == 0 && back[UI_SET_SAMPLE_PATH] == 0, "version 8: STANDARD kept");
             }
             /* version 5 wrote OFF (its default) for narrow, assist and hold into every file: those move to the new defaults;
                other choices and the sample path are kept; the four decoder keys of version 5 are ignored */

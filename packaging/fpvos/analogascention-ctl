@@ -5,6 +5,8 @@
 #   analogascention-ctl stop      stop the receiver, reload the normal radio firmware, start the HD program again
 #   analogascention-ctl restart   stop the receiver and start it again, radio image included, without HD in between
 #                                 (the receiver's menu runs it when SIGNAL > Sample path asks for the other image)
+#   analogascention-ctl fallback  as restart, but on the standard path until the next stop or restart (the supervisor
+#                                 runs it when the DMA path does not start or keeps failing; see supervise)
 #   analogascention-ctl status
 #   analogascention-ctl config [OUT]   make the radio config (see below) and check it; into OUT if given
 # Nothing is written to the radio's or the box's flash: a reboot always ends in normal fpvOS, unless the receiver's
@@ -13,18 +15,20 @@
 BIN=${AA_BIN:-/usr/bin/analogascention}
 FWDIR=${AA_FWDIR:-/lib/firmware}
 IMG=${AA_IMG:-analogascention.img}
-# The sample path DMA (AA_SAMPLE_PATH=dma, in the environment or a test-settings file below, or the menu's SIGNAL >
-# Sample path) needs a DMA-stream variant of the radio image (when AA_IMG is not given): IMG_DMA, the 16 MHz wide
-# stream (firmware/open8030-analog-dmawide.patch: STREAM mode 43, the receiver's default there), else IMG_DMA_OLD, the
-# older variant (firmware/open8030-analog-dmastream.patch: mode 29 only, the narrow filter only). Without either the
-# receiver runs the CPU path on the image above.
-IMG_DMA=${AA_IMG_DMA:-analogascention-dmawide.img}
-# IMG_DIV, when it is there, before both: the 16 MHz stream with antenna diversity (firmware/open8030-analog-dmadiv.patch:
-# STREAM mode 59, the radio picks the antenna and changes it in the line sync; the receiver asks for mode 59 first and
-# falls back to 43 on an image without it).
+# The sample path: DMA by default (the radio streams every sample of the tap by DMA; with IMG_DIV, antenna diversity
+# per line), the standard path (IMG above: the radio's CPU reads the tap in stream lines) as the fallback and as a
+# choice in the menu (SIGNAL > Sample path STANDARD, "sample_path: 0" in a settings file of version 8 or newer), or
+# AA_SAMPLE_PATH=cpu|dma in the environment or a test-settings file below. See pick_image.
+# DMA needs a DMA-stream variant of the radio image (when AA_IMG is not given): IMG_DIV, the 16 MHz stream with
+# antenna diversity (firmware/open8030-analog-dmadiv.patch: STREAM mode 59, the radio picks the antenna and changes it
+# in the line sync; the default image), else IMG_DMA, the 16 MHz wide stream of antenna A
+# (firmware/open8030-analog-dmawide.patch: STREAM mode 43), else IMG_DMA_OLD, the older variant
+# (firmware/open8030-analog-dmastream.patch: mode 29 only, the narrow filter only). Without any of them the standard
+# path on IMG.
 IMG_DIV=${AA_IMG_DIV:-analogascention-dmadiv.img}
+IMG_DMA=${AA_IMG_DMA:-analogascention-dmawide.img}
 IMG_DMA_OLD=${AA_IMG_DMA_OLD:-analogascention-dmastream.img}
-# The receiver's settings file (its menu's SIGNAL > Sample path is "sample_path: 1" there for DMA)
+# The receiver's settings file (its menu's SIGNAL > Sample path: "sample_path: 0" there for STANDARD)
 CONF=${AA_CONF:-/etc/analogascention.conf}
 # The radio config is not shipped (its content is the radio vendor's, see docs/THIRD_PARTY.md): it is made at each
 # start from the box's own HD config, CFG_SRC, with its channel list replaced by the one frequency the analog
@@ -157,40 +161,65 @@ load_testenv() {
     done
 }
 
-# The radio image for the sample path asked for (see IMG_DMA): the environment's AA_SAMPLE_PATH, else the last one in
-# the test-settings files, else the menu's setting (CONF). Read before the radio comes up (load_testenv runs later, at
-# each start of the receiver).
-# What it chose goes into the receiver's log after start has moved the last one aside (PICK_NOTE, as SCHED_NOTE).
+# The radio image for the sample path (see IMG_DIV): the environment's AA_SAMPLE_PATH, else the last one in the
+# test-settings files, else the menu's setting (CONF), else DMA. The settings file asks for the standard path with
+# "sample_path: 0" only from settings version 8 on: older files wrote 0 for everybody (STANDARD was the default
+# then), so there it is the new default, as the receiver's menu reads it (ui/settings.c). After a fallback
+# ($STATE/fallback, see supervise) the standard path, until the next stop or restart. Read before the radio comes up
+# (load_testenv runs later, at each start of the receiver). The path loaded goes to the receiver as AA_PATH_LOADED
+# (dma | cpu): it runs that path, whatever its settings file says, and ends with exit 5 if DMA was loaded but does
+# not start. What it chose goes into the receiver's log after start has moved the last one aside (PICK_NOTE).
 PICK_NOTE=
 pick_note() { PICK_NOTE="${PICK_NOTE:+$PICK_NOTE
 }analogascention-ctl: $*"; }
+conf_path() {
+    [ -f "$CONF" ] || return 0
+    v=$(tr -d '\r' < "$CONF" | sed -n 's/^sample_path: *\([0-9]*\)$/\1/p' | tail -n 1)
+    ver=$(tr -d '\r' < "$CONF" | sed -n 's/^settings_version: *\([0-9]*\)$/\1/p' | tail -n 1)
+    if [ "$v" = 0 ] && [ "${ver:-0}" -ge 8 ]; then echo cpu
+    elif [ "$v" = 1 ]; then echo dma; fi
+}
 pick_image() {
-    [ -z "$AA_IMG" ] || return 0
+    # (an image given by hand, AA_IMG: the receiver as its settings say, without the fallback)
+    [ -z "$AA_IMG" ] || { unset AA_PATH_LOADED AA_PATH_FALLBACK; return 0; }
+    AA_PATH_LOADED=cpu; export AA_PATH_LOADED; unset AA_PATH_FALLBACK
     sp=$AA_SAMPLE_PATH
+    [ -z "$sp" ] || pick_note "sample path $sp: from the environment (AA_SAMPLE_PATH)"
     if [ -z "$sp" ]; then
         for f in "$TESTENV" "$DVRENV"; do
             [ -f "$f" ] || continue
             v=$(tr -d '\r' < "$f" | sed -n 's/^AA_SAMPLE_PATH=\([a-z]*\)$/\1/p' | tail -n 1)
-            [ -z "$v" ] || sp=$v
+            [ -z "$v" ] || { sp=$v; pick_note "sample path $sp: from $f"; }
         done
     fi
-    if [ -z "$sp" ] && [ -f "$CONF" ] && [ "$(sed -n 's/^sample_path: *\([0-9]*\)$/\1/p' "$CONF" | tail -n 1)" = 1 ]; then
-        sp=dma; pick_note "sample path DMA: from the menu's setting ($CONF)"
+    if [ -z "$sp" ]; then
+        sp=$(conf_path)
+        if [ "$sp" = cpu ]; then pick_note "sample path standard: from the menu's setting ($CONF)"
+        elif [ "$sp" = dma ]; then pick_note "sample path DMA: from the menu's setting ($CONF)"
+        else sp=dma; pick_note "sample path DMA: the default"; fi
+    fi
+    if [ "$sp" = dma ] && [ -f "$STATE/fallback" ]; then
+        sp=cpu; AA_PATH_FALLBACK=1; export AA_PATH_FALLBACK
+        pick_note "sample path standard: the fallback after DMA failed ($(cat "$STATE/fallback" 2> /dev/null)); DMA again after a stop or restart"
     fi
     [ "$sp" = dma ] || return 0
     if [ -f "$FWDIR/$IMG_DIV" ]; then IMG=$IMG_DIV; pick_note "sample path DMA: radio image $IMG (16 MHz stream, antenna diversity)"
     elif [ -f "$FWDIR/$IMG_DMA" ]; then IMG=$IMG_DMA; pick_note "sample path DMA: radio image $IMG (16 MHz stream)"
     elif [ -f "$FWDIR/$IMG_DMA_OLD" ]; then
         IMG=$IMG_DMA_OLD; pick_note "sample path DMA: $FWDIR/$IMG_DMA missing: the older radio image $IMG (narrow filter only)"
-    else pick_note "sample path DMA asked for, but $FWDIR/$IMG_DMA is missing: $IMG (the receiver uses the CPU path)"; fi
+    else pick_note "sample path DMA asked for, but no DMA radio image ($FWDIR/$IMG_DIV) is there: $IMG, the standard path"; return 0; fi
+    AA_PATH_LOADED=dma
 }
 
 # The receiver, restarted if it dies; after three quick deaths back to HD, or after three runs that found no radio
 # (exit 3: each waited 15 s for it; the radio lost in flight comes back in seconds). Runs in a session of its own
 # (started by start), so it outlives whoever ran start.
+# On the DMA path, the fallback to the standard path ("fallback": the radio reloaded with the standard image, no HD
+# in between): at once when the receiver says the DMA stream did not start (exit 5), or after two failed runs in a
+# row (any other end but a stop or a missing radio, each within 5 min of the start of the one before).
 supervise() {
     echo $$ > "$STATE/supervisor"
-    fails=0; noradio=0
+    fails=0; noradio=0; dmafails=0
     while [ -f "$STATE/want" ]; do
         t0=$(cut -d. -f1 /proc/uptime)
         load_testenv
@@ -199,7 +228,18 @@ supervise() {
         echo $! > "$STATE/pid"
         wait $!; rc=$?
         [ -f "$STATE/want" ] || break
-        if [ $(($(cut -d. -f1 /proc/uptime) - t0)) -lt 10 ]; then fails=$((fails + 1)); else fails=0; fi
+        up=$(($(cut -d. -f1 /proc/uptime) - t0))
+        if [ "$AA_PATH_LOADED" = dma ] && [ $rc != 0 ] && [ $rc != 3 ]; then
+            if [ $up -lt 300 ]; then dmafails=$((dmafails + 1)); else dmafails=1; fi
+            if [ $rc = 5 ] || [ $dmafails -ge 2 ]; then
+                if [ $rc = 5 ]; then why="the DMA stream did not start"; else why="$dmafails failed runs in a row, the last exit $rc after $up s"; fi
+                echo "sample path DMA: $why: to the standard path (fallback)" >> "$LOG"
+                # fallback restarts this supervisor too: a process of its own, as stop below
+                AA_CTL_INNER=1 AA_FALLBACK_WHY="$why" setsid "$SELF" fallback < /dev/null >> "$LOG" 2>&1 &
+                exit 0
+            fi
+        fi
+        if [ $up -lt 10 ]; then fails=$((fails + 1)); else fails=0; fi
         if [ $rc = 3 ]; then noradio=$((noradio + 1)); else noradio=0; fi
         if [ $fails -ge 3 ] || [ $noradio -ge 3 ]; then
             if [ $noradio -ge 3 ]; then echo "no radio for three runs in a row: back to HD" >> "$LOG"
@@ -237,6 +277,8 @@ restore() {
     fi
     # (and the config made for the radio, with the link to its image: the loader reads them at the radio's start)
     rm -f "$STATE/governors" "$STATE/irqs" "$STATE/fwpath" "$STATE/active"
+    # (a fallback to the standard path lasts until analog mode is stopped: the next start tries DMA again)
+    [ "$1" = nohd ] || rm -f "$STATE/fallback"
     rm -rf "$STATE/fw"
     # The radio must be free before S60ar8030 unloads its driver, or the driver stays loaded with the analog
     # image as its parameter and the chip would come back with it: the receiver has been waited for above.
@@ -251,7 +293,16 @@ restore() {
 # start that fails goes back to HD as usual.
 restart() {
     [ -z "$SCHED_NOTE" ] || say "restart $SCHED_NOTE" >> "$LOG" 2> /dev/null
+    rm -f "$STATE/fallback"                         # (a restart asked for tries the DMA path again)
     if [ -f "$STATE/active" ] || supervisor > /dev/null || [ -n "$(receivers)" ]; then restore nohd; fi
+    start
+}
+
+# The standard path after the DMA path failed (the supervisor runs this): as restart, with $STATE/fallback set, so
+# that pick_image loads the standard image until the next stop or restart.
+fallback() {
+    if [ -f "$STATE/active" ] || supervisor > /dev/null || [ -n "$(receivers)" ]; then restore nohd; fi
+    echo "${AA_FALLBACK_WHY:-asked for}" > "$STATE/fallback"
     start
 }
 
@@ -363,7 +414,7 @@ stop() {
 }
 
 case "$1" in
-    start|stop|restart)
+    start|stop|restart|fallback)
         mkdir -p "$STATE"
         # start is run by the HD program it stops (fpvOS's menu), stop by the receiver it stops (its menu's
         # "Back to HD"): the work is done in a session of its own, with no terminal and none of the caller's
@@ -411,5 +462,5 @@ case "$1" in
         else say "not running"; exit 1
         fi
         ;;
-    *) echo "usage: $0 {start|stop|restart|status|config [OUT]}"; exit 1 ;;
+    *) echo "usage: $0 {start|stop|restart|fallback|status|config [OUT]}"; exit 1 ;;
 esac

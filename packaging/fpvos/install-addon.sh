@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Put AnalogAscention onto an fpvOS card that is already running. Run on the box, as root, from a directory that
 # holds the four files (analogascention, analogascention-ctl, S75analogascention, analogascention.img), or from a
-# copy of the repository after "make" and "firmware/build.sh". The radio image for SIGNAL > Sample path DMA,
-# analogascention-dmawide.img, is installed too when it is there (without it that setting runs the standard path). The radio config is not among them: it is made from
+# copy of the repository after "make" and "firmware/build.sh". The radio images for the DMA sample path (the default),
+# analogascention-dmadiv.img (antenna diversity) and analogascention-dmawide.img, are installed too when they are there
+# (without them the receiver runs the standard path on analogascention.img). The radio config is not among them: it is made from
 # the box's own HD radio config each time analog mode starts (analogascention-ctl); this checks that it can be.
 # Only the card is written: /usr/bin, /usr/sbin, /etc/init.d, /lib/firmware. Remove with: install-addon.sh remove
 # (the receiver's settings, /etc/analogascention.conf, are kept). AA_ROOT=/some/dir installs below that directory

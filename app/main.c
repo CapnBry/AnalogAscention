@@ -964,10 +964,14 @@ static void record_toggle(int mbit) {
 }
 
 // The radio image the mode switch loaded for this run (analogascention-ctl exports AA_RADIO_IMAGE: the DMA-stream
-// image on the sample path DMA), else the board's
+// image on the sample path DMA), else the board's; "(DMA fallback)" after it when the ctl fell back to the standard
+// path because DMA failed (AA_PATH_FALLBACK=1): shown in MENU > INFO
 static const char *radio_image_name(void) {
     const char *e = getenv("AA_RADIO_IMAGE");
-    return e && *e ? e : aa_board.radio_image;
+    const char *n = e && *e ? e : aa_board.radio_image;
+    static char fb[64];
+    if (n && getenv("AA_PATH_FALLBACK") && !fb[0]) snprintf(fb, sizeof fb, "%s (DMA fallback)", n);
+    return fb[0] ? fb : n;
 }
 // ---- diagnostic capture (SYSTEM > Diagnostic capture) ---------------------------------------------------------
 // One .zip in the card's DVR folder that a tester attaches to a bug report:
@@ -1143,11 +1147,13 @@ static void ops_tune(void *u, int khz) { (void)u; aa_tune(khz); fprintf(stderr, 
 // (drmout.c sets them at start: they outlive the program). The standard decode is the only mode; ARDSP_PICMODE=2
 // (environment) gives version 0.1.0's look, for comparing old recordings.
 static aa_picture_t pic = {0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
-// SIGNAL > RECEPTION > Sample path: the DMA path needs the radio image's DMA-stream variant, which the mode switch
-// (analogascention-ctl) loads at its start from this setting (the settings file's sample_path); so a change restarts
-// the receiver: 4 s after the last step (the row is stepped live), the settings written first, then "ctl restart"
-// (AA_CTL: the ctl that started this run, else the board's), which stops and starts again without going back to HD.
-// sp_run: the path this run was started for (the setting, or AA_SAMPLE_PATH over it).
+// SIGNAL > RECEPTION > Sample path (DMA by default, STANDARD the fallback): the DMA path needs the radio image's
+// DMA-stream variant, which the mode switch (analogascention-ctl) loads at its start from this setting (the settings
+// file's sample_path); so a change restarts the receiver: 4 s after the last step (the row is stepped live), the
+// settings written first, then "ctl restart" (AA_CTL: the ctl that started this run, else the board's), which stops
+// and starts again without going back to HD. sp_run: the path this run was started for (AA_PATH_LOADED, the path the
+// ctl loaded the radio image for, else the setting; AA_SAMPLE_PATH over both). Only a step of the row restarts: the
+// menu's first reading of the file does not (after the ctl's fallback the run's path differs from the setting).
 static volatile int sp_menu = -1; static volatile unsigned sp_due; static int sp_run;
 static void sample_path_poll(void) {
     if (sp_menu < 0 || !sp_due || (int)(now_ms() - sp_due) < 0) return;
@@ -1163,13 +1169,17 @@ static void sample_path_poll(void) {
     if (system(cmd)) {}
     sp_run = sp_menu;                                   // (once: the restart ends this run)
 }
-// the settings file's sample_path (read before the engine starts; the menu itself loads the file later)
+// the settings file's sample_path (read before the engine starts; the menu itself loads the file later): DMA (1) by
+// default and in files older than settings version 8, whose 0 was everybody's (ui/settings.c set_load: the same rule)
 static int conf_sample_path(const char *path) {
-    FILE *f = path ? fopen(path, "r") : NULL; char ln[128]; int v = 0;
-    if (!f) return 0;
-    while (fgets(ln, sizeof ln, f)) if (!strncmp(ln, "sample_path:", 12)) v = atoi(ln + 12) == 1;
+    FILE *f = path ? fopen(path, "r") : NULL; char ln[128]; int v = 1, ver = 1;
+    if (!f) return 1;
+    while (fgets(ln, sizeof ln, f)) {
+        if (!strncmp(ln, "sample_path:", 12)) v = atoi(ln + 12) == 1 ? 1 : 0;
+        else if (!strncmp(ln, "settings_version:", 17)) ver = atoi(ln + 17);
+    }
     fclose(f);
-    return v;
+    return v || ver < 8;
 }
 static void ops_setting(void *u, int id, int v) {
     (void)u;
@@ -1223,7 +1233,7 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_WEAK_ASSIST: aa_set_weak_assist(v); break;
         case UI_SET_FADE_HOLD:  aa_set_fade_hold(v); break;
         case UI_SET_NARROW:     aa_set_narrow(v); break;
-        case UI_SET_SAMPLE_PATH:   sp_menu = v; sp_due = now_ms() + 4000; break;   // (a restart, see sample_path_poll)
+        case UI_SET_SAMPLE_PATH:   if (g_ui) { sp_menu = v; sp_due = now_ms() + 4000; } break;   // (a step of the row: a restart, see sample_path_poll; not the menu's first reading)
         case UI_SET_RXLOG:      rxlog_mode = v; break;                         // (rxlog_poll starts and stops it)
         default: break;                               // start-up is the mode switch's; DVR quality is read at REC; the rest is the UI's own
     }
@@ -1759,7 +1769,11 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
     fprintf(stderr, "AnalogAscention %s on %s\n", AA_VERSION, aa_board.name);
     sched_clean();
-    cfg.sample_path = sp_run = conf_sample_path(conf_path);           // (the ctl loaded the radio image for it)
+    cfg.sample_path = sp_run = conf_sample_path(conf_path);
+    if (getenv("AA_PATH_LOADED") && *getenv("AA_PATH_LOADED")) {      // (the path the ctl loaded the radio image for)
+        cfg.sample_path = sp_run = !strcmp(getenv("AA_PATH_LOADED"), "dma");
+        fprintf(stderr, "app: sample path %s (loaded by the mode switch%s)\n", sp_run ? "DMA" : "standard", getenv("AA_PATH_FALLBACK") ? ": the fallback after DMA failed" : "");
+    }
     if (getenv("AA_SAMPLE_PATH")) sp_run = !strcmp(getenv("AA_SAMPLE_PATH"), "dma");
     // Sample path DMA: the display's own memory traffic down, for the receiver (DRAM-bound there: box, three dmaperf at
     // once with the display scanning, us a frame of plan + work + tracker + evidence: 744 as before, 731 without the
@@ -1798,6 +1812,17 @@ int main(int argc, char **argv) {
             usleep(1000000);
         }
         if (tries) fprintf(stderr, "app: the engine started at try %d (%.1f s)\n", tries + 1, (now_ms() - ts0) / 1000.0);
+    }
+    {   // the DMA path loaded by the mode switch (AA_PATH_LOADED=dma) but its stream did not start (the engine went on with
+        // the standard path on the DMA image): exit 5, and the supervisor reloads the radio with the standard image
+        // (analogascention-ctl fallback). Without the ctl the engine's own fallback stands.
+        aa_status_t es; aa_get_status(&es);
+        const char *pl = getenv("AA_PATH_LOADED");
+        if (pl && !strcmp(pl, "dma") && !es.sample_path) {
+            fprintf(stderr, "app: the DMA stream did not start: ending the run for the standard path (exit 5)\n");
+            aa_stop(); if (out_open) drmout_close(&out);
+            return 5;
+        }
     }
     // (sound without the menu's word, for tests: AA_AUDIO_KHZ=6500; the menu's Audio setting is sent when the menu starts)
     if (getenv("AA_AUDIO_KHZ") && atoi(getenv("AA_AUDIO_KHZ")) > 0 && sp_run) { aa_set_audio(atoi(getenv("AA_AUDIO_KHZ"))); audio_live(aa_audio_read, aa_audio_trim); fprintf(stderr, "app: audio on, AA_AUDIO_KHZ=%s\n", getenv("AA_AUDIO_KHZ")); }

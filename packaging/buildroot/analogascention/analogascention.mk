@@ -7,8 +7,9 @@
 # AnalogAscention is its own project: https://github.com/abdukir/AnalogAscention
 # A release carries the files this package needs as assets: the source
 # (analogascention-VERSION.tar.gz, made by git archive) and the analog radio
-# images (analogascention.img and its 16 MHz DMA-stream variant
-# analogascention-dmawide.img, built by firmware/build.sh from Open8030 and a
+# images (analogascention.img, the standard path's, and its DMA-stream variants
+# analogascention-dmadiv.img, the default sample path's, and
+# analogascention-dmawide.img; built by firmware/build.sh from Open8030 and a
 # patch, with Open8030's own RISC-V toolchain: they are not in the source
 # tree). All are checked against analogascention.hash. A new release changes the
 # version line below and the hash file, nothing else (docs/RELEASING.md).
@@ -22,26 +23,31 @@ ANALOGASCENTION_SITE ?= https://github.com/abdukir/AnalogAscention/releases/down
 ANALOGASCENTION_LICENSE = GPL-3.0-or-later, GPL-2.0-or-later (radio link client), OFL-1.1 (font), MIT or Public Domain (stb_truetype)
 ANALOGASCENTION_LICENSE_FILES = LICENSE ui/font/OFL-ChakraPetch.txt ui/third_party/LICENSE-stb.txt
 
-# The release also carries the radio image's 16 MHz DMA-stream variant
-# (analogascention-dmawide.img, from firmware/open8030-analog-dmawide.patch),
-# which the receiver's experimental SIGNAL > Sample path DMA loads (STREAM mode
-# 43, the wide filter on the timeline); without it that setting falls back to
-# the standard path. It replaces the older variant analogascention-dmastream.img
-# (mode 29, narrow only), whose modes it also has. A local checkout has it only
-# if it was built there (firmware/README.md), so there it is optional.
+# The receiver's default sample path is DMA: the radio image's DMA stream with
+# antenna diversity (analogascention-dmadiv.img, from
+# firmware/open8030-analog-dmadiv.patch: STREAM mode 59, the antenna chosen per
+# line). The release also carries the 16 MHz DMA stream of antenna A alone
+# (analogascention-dmawide.img, firmware/open8030-analog-dmawide.patch: mode
+# 43), which the receiver takes when the first is missing. Without either the
+# receiver runs the standard path on analogascention.img, which is also its
+# fallback when DMA fails and a choice in its menu (SIGNAL > Sample path). A
+# release before 0.1.0-beta5 has no dmadiv asset: set
+# ANALOGASCENTION_NO_DMADIV=y for one. A local checkout has the DMA images only
+# if they were built there (firmware/README.md), so there they are optional.
 ifeq ($(ANALOGASCENTION_OVERRIDE_SRCDIR),)
 # from ANALOGASCENTION_SITE, next to the source
 ANALOGASCENTION_EXTRA_DOWNLOADS = analogascention.img analogascention-dmawide.img
+ifneq ($(ANALOGASCENTION_NO_DMADIV),y)
+ANALOGASCENTION_EXTRA_DOWNLOADS += analogascention-dmadiv.img
+endif
 ANALOGASCENTION_RADIO_IMAGE = $(ANALOGASCENTION_DL_DIR)/analogascention.img
 ANALOGASCENTION_RADIO_IMAGE_DMA = $(ANALOGASCENTION_DL_DIR)/analogascention-dmawide.img
+ANALOGASCENTION_RADIO_IMAGE_DIV = $(ANALOGASCENTION_DL_DIR)/analogascention-dmadiv.img
 else
 ANALOGASCENTION_RADIO_IMAGE = $(@D)/firmware/analogascention.img
 ANALOGASCENTION_RADIO_IMAGE_DMA = $(@D)/firmware/analogascention-dmawide.img
-endif
-# The DMA stream with antenna diversity (analogascention-dmadiv.img, from
-# firmware/open8030-analog-dmadiv.patch; STREAM mode 59): not a release asset
-# yet, so only from a source tree where it was built (firmware/README.md).
 ANALOGASCENTION_RADIO_IMAGE_DIV = $(@D)/firmware/analogascention-dmadiv.img
+endif
 
 ANALOGASCENTION_BOARD = $(call qstrip,$(BR2_PACKAGE_ANALOGASCENTION_BOARD))
 

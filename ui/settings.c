@@ -34,7 +34,7 @@ static const ui_choice_t c_offauto[]   = { { 0, "OFF" }, { 1, "AUTO" } };
 static const ui_choice_t c_hold[]      = { { 0, "OFF" }, { 250, "0.25 s" }, { 500, "0.5 s" }, { 1000, "1 s" } };
 static const ui_choice_t c_rxlog[]     = { { 0, "OFF" }, { 1, "WITH DVR" }, { 2, "ALWAYS" } };
 static const ui_choice_t c_narrow[]    = { { 0, "OFF" }, { 1, "AUTO" }, { 2, "ALWAYS" } };
-static const ui_choice_t c_spath[]     = { { 0, "STANDARD" }, { 1, "DMA (EXPERIMENTAL)" } };
+static const ui_choice_t c_spath[]     = { { 0, "STANDARD" }, { 1, "DMA" } };
 static const ui_choice_t c_dmadet[]    = { { 0, "STANDARD" }, { 1, "FINE" }, { 2, "CRISP" } };
 static const ui_choice_t c_audio[]     = { { 0, "OFF" }, { 1, "ON (6.5 MHz)" }, { 2, "ON (6.0 MHz)" } };
 
@@ -92,7 +92,8 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_FADE_HOLD]       = { "fade_hold_ms",    "Fade hold",       1000, 0, 0, CH(c_hold),  1, 0, NULL, 0, 0 },
     [UI_SET_RXLOG]           = { "reception_log",   "Reception log",   1, 0, 0, CH(c_rxlog),    1, 0, NULL, 0, 0 },
     [UI_SET_NARROW]          = { "narrow_filter",   "Narrow filter",   1, 0, 0, CH(c_narrow),   1, 0, NULL, 0, 0 },
-    [UI_SET_SAMPLE_PATH]     = { "sample_path",     "Sample path",     0, 0, 0, CH(c_spath),    1, 0, NULL, 0, 0 },
+    /* (Sample path: DMA, the default since settings version 8; STANDARD, the default before, was in every file) */
+    [UI_SET_SAMPLE_PATH]     = { "sample_path",     "Sample path",     1, 0, 0, CH(c_spath),    1, 0, NULL, 0, 0 },
     [UI_SET_WHITE_LEVEL]     = { "white_level_ire", "White level",     100,  NUM(50, 150),         0, 0, " IRE", 0, 1, STEP(1), BIG(10) },
     [UI_SET_COLOUR_TEMP]     = { "colour_temp",     "Colour temp",     0,    NUM(-50, 50),         0, 0, NULL, 1, 1, STEP(1), BIG(10) },
     [UI_SET_TINT]            = { "tint",            "Tint",            0,    NUM(-50, 50),         0, 0, NULL, 1, 1, STEP(1), BIG(10) },
@@ -210,6 +211,10 @@ static const int gamma_v3[11] = { 70, 75, 80, 85, 95, 100, 105, 115, 125, 130, 1
  * - version 6 (0.1.0-beta4 and the development builds after it): "vsync_lock" 0 (Refresh Sync OFF, the default then,
  *   written to every file while the row was hidden from the menu) moves to the new default of version 7 (ON: the
  *   display held in step with the camera, 13 ms less delay); ON is kept.
+ * - version 7 (the development builds up to the one that made DMA the default): "sample_path" 0 (STANDARD, the
+ *   default then, written to every file) moves to the new default of version 8 (DMA: the DMA sample path with antenna
+ *   diversity; the standard path stays the fallback and a choice); DMA is kept. analogascention-ctl and the
+ *   application's start (app/main.c conf_sample_path) read the file by the same rule.
  * Preset slots: "slotN_<key>" (N = 1..3) for each picture setting a slot holds, "slotN_used: 1". */
 static int conv_v3(int id, long v)
 {
@@ -254,6 +259,7 @@ int set_load(const char *path, int *val, ui_slots_t *sl)
                 if (ver < 5 && i == UI_SET_FIELD_DISPLAY) break;
                 if (ver < 6 && v == 0 && (i == UI_SET_NARROW || i == UI_SET_WEAK_ASSIST || i == UI_SET_FADE_HOLD)) break;
                 if (ver < 7 && v == 0 && i == UI_SET_VSYNC_LOCK) break;
+                if (ver < 8 && v == 0 && i == UI_SET_SAMPLE_PATH) break;
                 if (ver < 4) v = conv_v3(i, v);
                 if (set_valid(i, (int)v)) dst[i] = (int)v;
                 if (slot < 0) for (int m = 0; m < 4; m++) if (i == id4[m]) have_new[m] = 1;
@@ -289,7 +295,7 @@ int set_save(const char *path, const int *val, const ui_slots_t *sl)
         free(tmp);
         return -1;
     }
-    fprintf(f, "# AnalogAscention settings\nsettings_version: 7\n");
+    fprintf(f, "# AnalogAscention settings\nsettings_version: 8\n");
     for (int i = 0; i < UI_SET_COUNT; i++)
         if (ui_setdesc[i].key) fprintf(f, "%s: %d\n", ui_setdesc[i].key, val[i]);
     for (int n = 0; sl && n < UI_SLOTS; n++) {

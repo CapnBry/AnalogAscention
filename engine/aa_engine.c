@@ -2722,6 +2722,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
             r = stream(1);
             if (!r) r = dma_probe();
         }
+        if (!r && getenv("AA_DMA_FAILTEST")) { fprintf(stderr, "aa: sample path DMA: AA_DMA_FAILTEST: taken as refused (test)\n"); r = -1; }
         fprintf(stderr, "aa: sample path DMA (STREAM mode %d, %s %s) -> %d%s\n", dma_mode_shown(), dma_base == 53 ? "antenna" : "chain", dma_ant_shown(), r,
                 r ? ": this radio image has no DMA stream (the DMA-stream variant is needed); sample path CPU" : "");
         if (r) { sample_dma = 0; stream(0); if (!getenv("AA_WAKE")) wake_on_work = 0; }   // (an image without it: the CPU path, as always)

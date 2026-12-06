@@ -70,7 +70,7 @@ static const ui_row_t rows_signal[] = {
     { ROW_SET,    UI_SET_NARROW,    "Narrow filter",  "AUTO narrows the receive filter while the wide one fails and goes back for colour at once; ALWAYS keeps it." },
     { ROW_SET,    UI_SET_FADE_HOLD, "Fade hold",      "Keeps the last picture through a short fade instead of noise or static." },
     { ROW_SET,    UI_SET_AUDIO,     "Audio",          "DMA only. The transmitter's microphone over HDMI: most send it on 6.5 MHz, some on 6.0." },
-    { ROW_SET,    UI_SET_SAMPLE_PATH, "Sample path",  "Experimental: DMA reads the radio another way (other radio image); the receiver restarts, about 30 s." },
+    { ROW_SET,    UI_SET_SAMPLE_PATH, "Sample path",  "DMA (default) reads every sample, antenna diversity per line; STANDARD is the fallback. Restarts, ~30 s." },
 };
 
 static const ui_row_t rows_dvr[] = {

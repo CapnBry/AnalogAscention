@@ -45,7 +45,8 @@ typedef struct {
                                  lock acquired / lost, and errors: the default) */
     void (*poll)(void *user); /* called every 50 ms from a low-priority housekeeping thread (may be NULL) */
     void *user;
-    int sample_path;          /* 0 = CPU reads in stream lines (the default, any analog radio image); 1 = DMA stream
+    int sample_path;          /* 0 = CPU reads in stream lines (the standard path, any analog radio image; the engine's
+                                 default here; the application's default is 1 since settings version 8); 1 = DMA stream
                                  without pauses: STREAM mode 43, 16.42 MS/s of antenna A, wide on the timeline (radio
                                  image firmware/open8030-analog-dmawide.patch); on the older variant
                                  (open8030-analog-dmastream.patch) mode 29, narrow only; on neither the CPU path.
