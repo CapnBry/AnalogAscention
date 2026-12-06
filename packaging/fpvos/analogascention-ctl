@@ -123,7 +123,7 @@ make_config() {
 
 # Is process $1 the one meant: $2 is one of the words of its command line, exactly (a pid can be reused after a
 # crash; and a substring would also find this script, analogascention-ctl).
-is() { tr '\0' '\n' < "/proc/$1/cmdline" 2> /dev/null | grep -qxF -- "$2"; }
+is() { { tr '\0' '\n' < "/proc/$1/cmdline"; } 2> /dev/null | grep -qxF -- "$2"; }
 alive() {
     p=$(cat "$1" 2> /dev/null)
     [ -n "$p" ] && is "$p" "$2" && echo "$p"
