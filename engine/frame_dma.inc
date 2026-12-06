@@ -570,7 +570,7 @@ static void dma_narrow_stamps(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, int64_t 
 // ARDSP_DMATLDUMP=file: one line per reload, "src n conf" (the first read after it, native samples across, margin).
 static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_t *s, int64_t s0, int64_t t0, double T,
                          uint16_t *buf, float *tt, int n0, int cap, ardsp_dplan_t *pl) {
-    static dtl_out_t o; (void)s0;
+    static dtl_out_t o;
     if (!tb->tl) { tb->tl = dtl_new(); tb->tl_have = 0; }
     if (!tb->tl) return n0;
     const dtl_in_t in = {.first = h->first, .k = h->k, .s = s, .level = h->level, .chain = h->chain, .flags = h->flags, .st_idx = h->st_idx,
@@ -588,6 +588,11 @@ static int dma_narrow_tl(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uint16_
           st.gap_mean, st.gap_sd, (unsigned long long)st.stamps, st.st_sd, h->flags, tl_ns / (double)(tl_rd ? tl_rd : 1)); } }
     tb->Th = tb->Tn = Th; tb->narrow_blk = 1; tb->nt_have = 0;
     if (o.n == 0) { pl->unif = 1; pl->tu0 = n0 ? tt[0] : 0; return n0; }
+    // (the layer counts reads from the 32-bit first read it last restarted at (dtl_reset: every change to narrow), this
+    // stage from its own unwrapped count (tb->S, s0): after the stream's first 2^32 reads (262 s) the two differ by
+    // k 2^32 and every narrow stint ran on a time axis 1e11 cycles off (no stamp correction, wrong holes and line
+    // times, a re-acquisition at its end). The reads as this stage counts them, as dma_wide.inc does with its src0)
+    for (int q = 0; q < o.n; q++) o.src[q] = s0 + (int32_t)((uint32_t)o.src[q] - (uint32_t)s0);
     const double rd = tb->A - 0.5 * T - (double)tb->S * T;                         // (read r's hold began about rd + r T)
     int n = n0;
     // (the native index the next sample out would have: the one after the last sample of the frame before)
