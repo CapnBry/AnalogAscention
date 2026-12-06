@@ -28,7 +28,8 @@ fpvOS release (fpvOS install guide: https://github.com/gehee/fpvOS/blob/main/doc
 boot (it comes up in HD), then fpvOS's menu > RADIO > Analog Receiver. The switch takes about 15 to 20 seconds.
 Check the download first if you like: SHA256SUMS-image on the release page lists its checksum.
 Add-on (to keep your own fpvOS card): analogascention-0.1.0-beta5-fpvos-addon.tar.gz from the same page, installed
-with install-addon.sh as the install guide says (docs/INSTALL.md, part B). It carries the DMA radio images, so it
+with install-addon.sh as the install guide says (docs/INSTALL.md, part B; on the box unpack it with
+"gunzip -c FILE | tar xf -": the box's tar cannot unpack .tar.gz by itself). It carries the DMA radio images, so it
 runs the DMA path too; your card keeps its own kernel.
 A card that had beta4 or a test build on it keeps its settings, except that Sample path becomes DMA and Refresh Sync
 ON, once.
@@ -57,8 +58,8 @@ Leave them as they are unless a session below says otherwise.
   the signal and cuts the noise around it; the radio's own filter stays wide (this is not beta4's narrow radio
   filter). On the standard path it is beta4's narrow filter. OFF never uses it; ALWAYS is for the bench only.
 - SIGNAL > RECEPTION > Weak signal assist AUTO, Fade hold 1 s (the last picture stays through a short drop-out).
-- SIGNAL > RECEPTION > Diversity PER LINE (shown only where the radio image offers the choice; on the DMA path the
-  radio decides every line itself).
+- SIGNAL > RECEPTION > Diversity PER LINE: not shown on the DMA path, where the radio decides every line itself;
+  it applies to the standard path.
 - SIGNAL > RECEPTION > Audio OFF (sound from the VTX's microphone over HDMI, DMA only; not yet tried with a real VTX
   microphone: if yours has one, you may try ON once and tell us).
 - SIGNAL > OUTPUT > Display TEAR-FREE, Refresh Sync ON (turn it OFF only if your screen flickers).

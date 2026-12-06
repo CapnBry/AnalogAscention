@@ -61,11 +61,12 @@ For fpvOS 2026.10.beta4 and later on the VRX Pro. It adds four files to the card
    `analogascention-<version>-fpvos-addon.tar.gz` (for 0.1.0-beta5:
    `analogascention-0.1.0-beta5-fpvos-addon.tar.gz`) and, if you like, `SHA256SUMS` to check it.
 2. Copy it to the box and unpack it there. `<box address>` is how you reach the box over ssh (see fpvOS's
-   documentation); the box has no sftp, so `scp` needs `-O`.
+   documentation); the box has no sftp, so `scp` needs `-O`, and its BusyBox `tar` has no `-z`, so the bundle is
+   unpacked through `gunzip`.
    ```sh
    scp -O analogascention-0.1.0-beta5-fpvos-addon.tar.gz root@<box address>:/tmp/
    ssh root@<box address>
-   cd /tmp && tar xzf analogascention-0.1.0-beta5-fpvos-addon.tar.gz && cd analogascention-0.1.0-beta5-fpvos-addon
+   cd /tmp && gunzip -c analogascention-0.1.0-beta5-fpvos-addon.tar.gz | tar xf - && cd analogascention-0.1.0-beta5-fpvos-addon
    sh install-addon.sh
    ```
    `install-addon.sh` copies `analogascention` to `/usr/bin`, `analogascention-ctl` to `/usr/sbin`,
