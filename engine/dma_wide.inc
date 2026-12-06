@@ -25,6 +25,7 @@
 //      high pass (native value less its 357 ns box) times the subcarrier on the native time axis, summed over 1 us,
 //      with the coherence gate.
 // Output: ardsp_smp_t on the grid (int16 in the ring's units), the tracker (stage 2) unchanged.
+#include "dma_audio.inc"                            // (the sound subcarrier, off by default)
 #define DMAW_NN 8192                                // native samples a frame (4032 reads + pre tail: ~5800), at most
 #define DMAW_L 12                                   // luma FIR: taps -L+1 .. L around the native sample below the grid point
 #define DMAW_NP 32                                  // its phases (1/32 native sample = 0.56 ns)
@@ -1348,7 +1349,11 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
     static int edbg = -1, ecnt; if (edbg < 0) edbg = getenv("ARDSP_DMAW_EDBG") != NULL;
     const int fresh = dmaw_rst; dmaw_rst = 0;
     if (fresh) { memset(&W, 0, sizeof W); memset(&St, 0, sizeof St); }   // (ardsp_dma_restart)
+    pl->au_lo = NULL; int64_t au_ns = 0;                               // (sound: dma_audio.inc)
     if (dmaw_records(h, s, ev, s0, &o, buf + n0, cap - n0, fresh) < 0) return -1;   // (no timeline: the caller takes the old path)
+    dmau_inject(&o);                                                   // (test: ARDSP_AUDIO_INJ, a synthetic sound subcarrier)
+    { static FILE *rd_; static int rdo_ = -1; if (rdo_ < 0) { rd_ = getenv("ARDSP_DMAW_RDUMP") ? fopen(getenv("ARDSP_DMAW_RDUMP"), "wb") : NULL; rdo_ = rd_ != NULL; }   // (test: the records, for offline studies)
+      if (rdo_ && o.n > 0) { const int32_t n_ = o.n, c_ = h->chain; fwrite(&o.nat0, 8, 1, rd_); fwrite(&n_, 4, 1, rd_); fwrite(&c_, 4, 1, rd_); fwrite(o.xp, 2, (size_t)o.n, rd_); fwrite(o.gap, 1, (size_t)o.n, rd_); fwrite(o.conf, 1, (size_t)o.n, rd_); } }
 #ifdef DMAW_PROF_SPLIT
     DPROF(17, "plan dtl4 (all)");
 #endif
@@ -1459,7 +1464,7 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
         const float tb_ = (float)(W.t0 + (double)(NAT(q) - W.nat0) * W.Tn - (double)t0), Tf = (float)W.Tn;
         if (buf + n != o.xp + q) memmove(buf + n, o.xp + q, sizeof(uint16_t) * (size_t)(e - q));   // (dtl4 wrote them at buf + n0)
         const int32_t r = e - q - 1 + dmaw_bsum(o.gap + q + 1, e - q - 1);   // (the run's last record's native index less its first's)
-        qs = q; es = e; tbs = tb_; Tfs = Tf; rs = r;
+        qs = q; es = e; tbs = tb_; Tfs = Tf; rs = r; au_ns = NAT(q);
         n += e - q; W.nat_last = o.nat0 + rq + r; q = e;
         if (q < o.n) rq += r + 1 + o.gap[q];
     }
@@ -1481,6 +1486,7 @@ static int dmaw_plan_samples(ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, const uin
         }
     }
     pl->Tn = (float)W.Tn;
+    if (qs >= 0 && !dmaw_mt) dmau_plan(pl, pl->npre > 0, au_ns, W.nat_last);   // (sound: this frame's stretch of the native count)
     if (h->nu && qs >= 0) {   // (level 4: buf's reads are consecutive from r0; the chain of each, from the units' first reads)
         const int64_t r0 = o.src0 + qs - pl->npre, r1 = r0 + n; int ns = 0;
         int best = -1; for (int q = 0; q < 8 && q < tb->ub_n; q++) { const int i = (tb->ub_n - 1 - q) & 7; if (tb->ub_r[i] <= r0) { best = i; break; } }
@@ -2392,9 +2398,20 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
 #ifdef V3_NEON
     const int kq32 = KL > 0 && KL <= INT32_MAX && KT > 0 && KT <= INT32_MAX;   // (the four-at-once path multiplies 32 x 32 bits)
 #endif
-    for (int b = DMAW_L + 4; b < NU && m < Mo; b += CH) {
-        const int e = b + CH < NU ? b + CH : NU, lo = b - MG;
+    // (sound, dma_audio.inc: this frame's stretch of the native count in local indices [au_la, au_lb); local j is
+    // absolute j + au_off. Each chunk's natives go to their blocks once g is final there; off: au_lb = 0)
+    int au_la = 0, au_lb = 0; int64_t au_off = 0;
+    if (__builtin_expect(pl->au_lo != NULL, 0) && FS == 22.4f) {
+        int lnp = 0; for (int i = 1; i <= pl->npre && i < n; i++) lnp += kk[i];
+        au_off = pl->au_n0 - lnp; au_la = (int)(pl->au_a - au_off); au_lb = (int)(pl->au_b - au_off);
+        if (au_la < DMAW_L + 4) au_la = DMAW_L + 4;
+        if (au_lb > NU - 1) au_lb = NU - 1;
+    }
+    int bch = DMAW_L + 4;
+    for (; bch < NU && m < Mo; bch += CH) {
+        const int b = bch, e = b + CH < NU ? b + CH : NU, lo = b - MG;
         if (fuse) { dmaw_slide(&fs, sc, lo - 8, NU); dmaw_fill(&fs, sc, kk, f, stv, v, n, NU, curv_, br_, e + 48); }   // (reads reach e + 34)
+        if (__builtin_expect(au_lb > au_la, 0)) { const int a_ = b > au_la ? b : au_la, e_ = e < au_lb ? e : au_lb; if (e_ > a_) dmau_add(pl->au_lo, sc->g + (a_ - fs.wb), (int64_t)a_ + au_off, e_ - a_); }
         if ((int)((Xm + (1 << 26)) >> 32) >= e) continue;             // (no grid sample in this chunk: next)
         const int16_t *const gl = sc->g + (lo - fs.wb); const uint16_t *const rll = sc->rl + (lo - fs.wb);   // (native lo + t at [t])
         // (local index t: native lo + t; hr16 and ok16 eight further, room for the [1 2 1]'s t - 1)
@@ -2522,6 +2539,12 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
     }
     if (cxo) dmaw_cmb_none(cxo, pl->m_pre + m, M);
     for (; m < Mo; m++) { ardsp_smp_t *o = &out[pl->m_pre + m]; *o = none; o->pc = (uint16_t)pc; }
+    if (__builtin_expect(au_lb > au_la, 0))                           // (sound: the natives after the last grid sample's chunk)
+        for (; bch < NU && bch < au_lb; bch += CH) {
+            const int b = bch, e = b + CH < NU ? b + CH : NU, lo = b - MG;
+            if (fuse) { dmaw_slide(&fs, sc, lo - 8, NU); dmaw_fill(&fs, sc, kk, f, stv, v, n, NU, curv_, br_, e + 48); }
+            const int a_ = b > au_la ? b : au_la, e_ = e < au_lb ? e : au_lb; if (e_ > a_) dmau_add(pl->au_lo, sc->g + (a_ - fs.wb), (int64_t)a_ + au_off, e_ - a_);
+        }
     DPROF(9, "w4 output");
     return M;
 }

@@ -42,6 +42,10 @@ int main(int argc, char **argv) {
     uint64_t ndrop = 0; double cn_s = 0; uint64_t cn_n = 0;
     static float fpl[1 << 20], fwk[1 << 20], ftr[1 << 20]; uint64_t nfs = 0;
     uint32_t ck = 2166136261u;
+    // (DMAPERF_AUDIO=FILE: the sound subcarrier (engine/dma_audio.inc; DMAPERF_AUDIO_KHZ, 6500) decoded into FILE, 48 kHz
+    // mono 16-bit raw; its reader's time printed. The work's time then holds the workers' part)
+    FILE *auf = getenv("DMAPERF_AUDIO") ? fopen(getenv("DMAPERF_AUDIO"), "wb") : NULL; double t_au = 0; uint64_t au_n = 0;
+    if (auf) ardsp_audio_set(getenv("DMAPERF_AUDIO_KHZ") ? atoi(getenv("DMAPERF_AUDIO_KHZ")) : 6500);
     for (int r = 0; r < rep; r++) {
         ardsp_t *d = ardsp_new(getenv("DMAPERF_FS") ? atof(getenv("DMAPERF_FS")) : 8.4e6, on_field, NULL, NULL); cur_d = r == 0 && getenv("DMAPERF_FCK") ? d : NULL;   /* (DMAPERF_FCK=1: the fields checksum, in the tracker time) */   // (DMAPERF_FS: the grid rate; DMA wide on the timeline: 11.2e6)
         static ardsp_tbd_t tbd; memset(&tbd, 0, sizeof tbd);
@@ -81,6 +85,7 @@ int main(int argc, char **argv) {
                 if (m > 0) ardsp_push_block(d, out, mw);
             }
             const double e = now_us();
+            if (auf) { static int16_t pcm[4096]; ardsp_audio_done(&pl); int k_; for (;;) { const double u0 = now_us(); k_ = ardsp_audio_read(pcm, 4096); t_au += now_us() - u0; if (k_ <= 0) break; if (r == 0) fwrite(pcm, 2, (size_t)k_, auf); au_n += (uint64_t)k_; } }
             t_plan += b - a; t_work += c - b; t_trk += e - c;
             if (nfs < (1u << 20)) { fpl[nfs] = (float)(b - a); fwk[nfs] = (float)(c - b); ftr[nfs] = (float)(e - c); nfs++; }
             if ((nfr & 63) == 0) { ardsp_stats_t st_; ardsp_stats(d, &st_); if (st_.cn_db > 0) { cn_s += st_.cn_db; cn_n++; } }
@@ -129,6 +134,11 @@ int main(int argc, char **argv) {
             if (nfs) printf(" %s %.0f / %.0f / %.0f / %.0f", nm[k], srt[nfs / 2], srt[nfs * 9 / 10], srt[nfs * 99 / 100], srt[nfs - 1]);
         }
         printf("\nC/N %.1f dB (tracker, mean), frames dropped %llu\n", cn_n ? cn_s / (double)cn_n : 0.0, (unsigned long long)ndrop);
+    }
+    if (auf) {
+        ardsp_audio_stat_t as; ardsp_audio_stat(&as); fclose(auf);
+        printf("sound %d kHz %+.1f kHz: %llu samples (%.3f s), reader %.2f ms a second of sound, squelch %s, spread %.2f, subcarrier ~%.0f kHz deviation, blocks %llu, resyncs %llu, clipped %llu\n", as.khz, as.off_khz, (unsigned long long)au_n,
+               (double)au_n / 48000.0, au_n ? t_au / 1e3 / ((double)au_n / 48000.0) : 0.0, as.open ? "open" : "closed", as.cv, as.dev_khz, (unsigned long long)as.blocks, (unsigned long long)as.resyncs, (unsigned long long)as.clipped);
     }
     printf("checksum %08x  fields %08x\n", ck, fck);
     return 0;

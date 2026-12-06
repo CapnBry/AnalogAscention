@@ -17,6 +17,17 @@ int  audio_start(const char *dev);
 /* Interleaved stereo at AUDIO_RATE. Taken as far as there is room (about 0.4 s); returns the frames taken. Whatever
  * is not pushed in time is played as silence. */
 int  audio_push(const int16_t *lr, int frames);
+/* Live sound: while `read` is set the thread takes 48 kHz mono samples from it every few ms (the engine's
+ * aa_audio_read: the transmitter's sound as it comes with the picture) and plays them on both channels with the
+ * device's buffer held near 15 ms (AA_AUDIO_LEAD_MS), so the sound stays with the picture; `trim` (may be NULL) is given
+ * the rate trim in ppm that holds that level (the source's clock is the radio's, the device's the HDMI output's). The
+ * device is set up again with short periods (5 ms) and the thread leaves the idle class (low real-time priority, any
+ * core; about 250 short wakeups a second). audio_live(NULL, NULL): back to silence / audio_push as before. May be
+ * called before audio_start and from any thread. */
+void audio_live(int (*read)(int16_t *mono, int max), void (*trim)(double ppm));
+/* (the live sound's counters: samples played, times the device ran dry and the write position was put ahead again,
+ * samples dropped because too much was queued, the buffer level now in ms, the trim in ppm) */
+void audio_live_stat(unsigned long long *played, unsigned long long *dry, unsigned long long *dropped, double *lead_ms, double *trim_ppm);
 /* Stops the thread and closes the device. */
 void audio_stop(void);
 #endif

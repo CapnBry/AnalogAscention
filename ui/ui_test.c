@@ -1566,6 +1566,17 @@ static void test_followups(void)
         CHECK(ui_tabs[1].rows[ui->sel[1]].id == UI_SET_NOISE_REDUCTION, "DOWN from Sharpness skips the hidden row");
         ui->val[UI_SET_SAMPLE_PATH] = 1; tick(ui);
         CHECK(ui_row_visible(ui, dr), "DMA detail shown with Sample path DMA");
+        {   /* Audio (SIGNAL, just above Sample path): OFF by default, shown with Sample path DMA only, sent live, kept in the file */
+            int au_at = -1; char a0[32], a1[32], a2[32];
+            for (int i = 0; i < ui_tabs[2].nrows; i++) if (ui_tabs[2].rows[i].kind == ROW_SET && ui_tabs[2].rows[i].id == UI_SET_AUDIO) au_at = i;
+            set_label(UI_SET_AUDIO, 0, a0, sizeof a0); set_label(UI_SET_AUDIO, 1, a1, sizeof a1); set_label(UI_SET_AUDIO, 2, a2, sizeof a2);
+            CHECK(au_at == ui_tabs[2].nrows - 2 && !strcmp(ui_setting_key(UI_SET_AUDIO), "audio") && !strcmp(a0, "OFF") && !strcmp(a1, "ON (6.5 MHz)") && !strcmp(a2, "ON (6.0 MHz)") &&
+                  !set_valid(UI_SET_AUDIO, 3) && !ui_setdesc[UI_SET_AUDIO].picture, "audio key, OFF / ON (6.5 MHz) / ON (6.0 MHz), the row above Sample path");
+            CHECK(ui_get(ui, UI_SET_AUDIO) == 0 && ui_row_visible(ui, &ui_tabs[2].rows[au_at]), "Audio OFF by default, shown with Sample path DMA");
+            ui->val[UI_SET_SAMPLE_PATH] = 0; CHECK(!ui_row_visible(ui, &ui_tabs[2].rows[au_at]), "Audio hidden with Sample path STANDARD"); ui->val[UI_SET_SAMPLE_PATH] = 1;
+            int v2[UI_SET_COUNT], b2_[UI_SET_COUNT]; set_defaults(v2); v2[UI_SET_AUDIO] = 2; set_defaults(b2_);
+            CHECK(set_save("build/ui_test_audio.conf", v2, NULL) == 0 && set_load("build/ui_test_audio.conf", b2_, NULL) == 0 && b2_[UI_SET_AUDIO] == 2, "audio saved and read back");
+        }
         menu_goto(ui, 1, ROW_SET, UI_SET_SHARPNESS); key(ui, UI_KEY_DOWN);
         CHECK(ui_tabs[1].rows[ui->sel[1]].id == UI_SET_DMA_DETAIL, "DOWN from Sharpness lands on DMA detail");
         clear_calls();

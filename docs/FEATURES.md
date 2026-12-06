@@ -201,4 +201,6 @@ test images and the fpvOS add-on have.
 - **Automatic frequency control.** The receiver follows a transmitter that drifts (for example when the picture
   goes dark), without a visible step.
 - **Display mode from the screen**, hot-plug included: plug a different screen in while it runs.
-- **HDMI sound** is digital silence: the receiver has no audio (see the README's limits).
+- **HDMI sound** is digital silence, except with SIGNAL > Audio ON on Sample path DMA (experimental): the
+  transmitter's 6.5 / 6.0 MHz FM sound subcarrier, decoded from the wide DMA stream and played with the picture
+  (a VTX with a microphone; silence when there is no subcarrier, and with the narrow filter).

@@ -37,6 +37,19 @@
   (no hole seen in the last 40 ms, no vertical lock) it goes out with the radio's engines held, which cannot stall
   (POKE flags 3: held, no reply; the hole is then walked back to its place as usual). Longer lengths as before.
   engine/tests/restart_test.c checks the plan (step_len_plan). The guard stays.
+- **Sound on Sample path DMA** (experimental, off by default; sessions/2026-12-06/audio/NOTES.md). SIGNAL > Audio
+  (shown with Sample path DMA): OFF / ON (6.5 MHz) / ON (6.0 MHz). ON decodes the transmitter's FM sound subcarrier
+  from DMA wide's 22.4 MS/s frequency samples (engine/dma_audio.inc: the subcarrier mixed down in blocks in
+  the demodulator threads, then on the sound thread a channel filter, fine tuning that follows the subcarrier within
+  +-80 kHz, a squelch, the discriminator, 48 kHz, 50 us de-emphasis) and plays it on both HDMI channels, the output
+  buffer held near 15 ms so that it stays with the picture. Without a subcarrier (a VTX without a microphone) the
+  squelch stays closed: silence, as before. Not with the narrow filter (it cuts the subcarrier off) and not on the
+  standard path. With the setting OFF nothing of it runs: dmaperf's grid and field checksums are those of before.
+  Not yet heard from a real transmitter: the bench VTX sends no subcarrier; tested with a synthetic one put into
+  recorded and live samples (`ARDSP_AUDIO_INJ`). `AA_AUDIO_KHZ` holds over the menu for a run; `ARDSP_AUDIO_FS`,
+  `_DEEMPH`, `_SQ`, `_AFC`, `AA_AUDIO_LEAD_MS`: level, de-emphasis, squelch, fine tuning, buffer.
+  On the box (mode 59): the sound thread 5-8 % of a core at real-time priority 1 (`AA_AUDIO_RT=0`: ordinary, it
+  starves), the workers a few % more; no frame dropped in 3 x 80 s, the test tone clean on the capture card.
 - **Sample path DMA with antenna diversity** (experimental; sessions/2026-12-06/divfinal/NOTES.md). With the radio
   image `analogascention-dmadiv.img` installed (firmware/README.md; `analogascention-ctl` takes it before
   `analogascention-dmawide.img`), SIGNAL > Sample path DMA runs STREAM mode 59: one 16-bit tap read on an exact

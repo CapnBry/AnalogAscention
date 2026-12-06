@@ -20,7 +20,7 @@ CFLAGS  ?= -O3 -ffast-math -mcpu=cortex-a55 -Wall
 DEFS    := -DAA_VERSION=\"$(VERSION)\"
 
 ENGINE  := engine/aa_engine.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c
-ENGINE_INC := engine/frame_dma.inc engine/dma_wide.inc engine/dma_tl.h engine/dma_tl4.h
+ENGINE_INC := engine/frame_dma.inc engine/dma_wide.inc engine/dma_audio.inc engine/dma_tl.h engine/dma_tl4.h
 UI      := ui/ui.c ui/ui_draw.c ui/osd.c ui/settings.c ui/chan.c ui/stbtt_impl.c
 APP     := app/main.c app/drmout.c app/modepick.c app/vlock.c app/dvr.c app/audio.c app/fieldout.c app/boards/$(BOARD).c
 
@@ -47,7 +47,7 @@ splice:
 	python3 engine/splice.py
 
 tools: build/rxfile
-build/rxfile: engine/rxfile.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/dma_tl.h engine/frame_dma.inc engine/dma_wide.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+build/rxfile: engine/rxfile.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/dma_tl.h engine/frame_dma.inc engine/dma_wide.inc engine/dma_audio.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
 	@mkdir -p build
 	$(HOSTCC) -O2 -w -o $@ engine/rxfile.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm
 
@@ -85,7 +85,7 @@ rxlogtest:
 # --variant weak:RX_WEAK=1")
 rxbench: build/rxbench
 	python3 -I tools/rxbench.py $(RXBENCH)
-build/rxbench: tools/rxbench.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/dma_tl.h engine/frame_dma.inc engine/dma_wide.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+build/rxbench: tools/rxbench.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/dma_tl.h engine/frame_dma.inc engine/dma_wide.inc engine/dma_audio.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Iengine -o $@ tools/rxbench.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm
 
@@ -100,10 +100,10 @@ acqtest: build/rxbench
 # the DMA stream's stage 1 cost (tools/dmaperf.c): build/dmaperf for this machine, build/dmaperf-a64 for the box (static;
 # both with the per-pass timers). Run: dmaperf REC.bin [repeat] [max_frames] on AADR recordings
 dmaperf: build/dmaperf build/dmaperf-a64
-build/dmaperf: tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/dma_tl.h engine/frame_dma.inc engine/dma_wide.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+build/dmaperf: tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/dma_tl.h engine/frame_dma.inc engine/dma_wide.inc engine/dma_audio.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
 	@mkdir -p build
 	$(HOSTCC) -O3 -ffast-math -Wall -Iengine -DARDSP_DMA_PROF -o $@ tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm
-build/dmaperf-a64: tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/dma_tl.h engine/frame_dma.inc engine/dma_wide.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
+build/dmaperf-a64: tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/dma_tl.h engine/frame_dma.inc engine/dma_wide.inc engine/dma_audio.inc engine/ardsp.h engine/aa_latdbg.c engine/aa_latdbg.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Iengine -DARDSP_DMA_PROF -static -o $@ tools/dmaperf.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm
 

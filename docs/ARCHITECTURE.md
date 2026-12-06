@@ -123,6 +123,9 @@ with the engines held restarts the step).
   capture devices with an undefined sound track). Kernel PCM interface, 48 kHz stereo, a 200 ms period, run free
   (the kernel silences what was played, so a late writer costs nothing); one idle-class thread on cores 1-3, five
   wakeups a second, 0.1 % of a core (measured). `audio_push()` takes real sound into the same stream.
+  With SIGNAL > Audio ON (`audio_live()`): the same thread and device with 5 ms periods, fed the engine's
+  `aa_audio_read()` (the transmitter's sound subcarrier, `engine/dma_audio.inc`, Sample path DMA) every 4 ms, the
+  buffer held near 15 ms by trimming the engine's resampler.
 
 ## Recording and playback (`app/dvr.c`, built in with MPP)
 

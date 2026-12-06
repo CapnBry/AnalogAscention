@@ -36,6 +36,7 @@ static const ui_choice_t c_rxlog[]     = { { 0, "OFF" }, { 1, "WITH DVR" }, { 2,
 static const ui_choice_t c_narrow[]    = { { 0, "OFF" }, { 1, "AUTO" }, { 2, "ALWAYS" } };
 static const ui_choice_t c_spath[]     = { { 0, "STANDARD" }, { 1, "DMA (EXPERIMENTAL)" } };
 static const ui_choice_t c_dmadet[]    = { { 0, "STANDARD" }, { 1, "FINE" }, { 2, "CRISP" } };
+static const ui_choice_t c_audio[]     = { { 0, "OFF" }, { 1, "ON (6.5 MHz)" }, { 2, "ON (6.0 MHz)" } };
 
 #define CH(arr) arr, (int)(sizeof arr / sizeof arr[0])
 #define NUM(min, max) min, max, NULL, 0
@@ -99,6 +100,8 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_FIELD_DISPLAY]   = { "field_display",   "Field display",   2, 0, 0, CH(c_fields),   1, 0, NULL, 0, 1 },
     /* (DMA detail: new in the development builds after 0.1.0-beta4; a file without it starts at STANDARD, as before) */
     [UI_SET_DMA_DETAIL]      = { "dma_detail",      "DMA detail",      0, 0, 0, CH(c_dmadet),   1, 0, NULL, 0, 1 },
+    /* (Audio: new after 0.1.0-beta4; a file without it starts at OFF, as before) */
+    [UI_SET_AUDIO]           = { "audio",           "Audio",           0, 0, 0, CH(c_audio),    1, 0, NULL, 0, 0 },
 };
 
 const char *ui_setting_key(int id)

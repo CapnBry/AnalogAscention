@@ -1193,6 +1193,16 @@ static void ops_setting(void *u, int id, int v) {
             if (getenv("ARDSP_DMAW_LCOMP")) { fprintf(stderr, "app: DMA detail %d asked; ARDSP_DMAW_LCOMP=%s holds for this run\n", v, getenv("ARDSP_DMAW_LCOMP")); break; }
             if (v < 0 || v > 2) v = 0;
             aa_set_dma_detail(v); fprintf(stderr, "app: DMA detail %d (menu)\n", v); break;
+        case UI_SET_AUDIO: {                          // (the transmitter's sound over HDMI: Sample path DMA, wide filter. Live, also at
+            // start-up. OFF (the default): the engine's sound stage does not run and the HDMI output carries silence as before.
+            // AA_AUDIO_KHZ in the environment holds over the menu's choice for the run (tests: any subcarrier in 100 kHz steps; 0 off))
+            int khz = v == 1 ? 6500 : v == 2 ? 6000 : 0;
+            if (getenv("AA_AUDIO_KHZ")) khz = atoi(getenv("AA_AUDIO_KHZ"));
+            if (!sp_run) khz = 0;                         // (the standard path's stream does not carry it)
+            if (khz != aa_audio_khz()) fprintf(stderr, "app: audio %s (menu %d)\n", khz ? khz == 6000 ? "on, 6.0 MHz subcarrier" : khz == 6500 ? "on, 6.5 MHz subcarrier" : "on, AA_AUDIO_KHZ's subcarrier" : "off", v);
+            aa_set_audio(khz); audio_live(khz ? aa_audio_read : NULL, khz ? aa_audio_trim : NULL);
+            break;
+        }
         case UI_SET_NOISE_REDUCTION: aa_set_noise_reduction(v); break;
         case UI_SET_COLOUR:     aa_set_colour(v); break;
         case UI_SET_ASPECT:     drmout_aspect(&out, v); if ((lowlat || racing) && have_out && use_plane && !playing) { show_req_vis = plane_vis; show_req = 1; } break;   // (lowest delay: no flips put it up)
@@ -1450,6 +1460,13 @@ static void cmd_if_asked(void) {
     // colour gate's thresholds in hundredths; the menu not told (PICTURE > DMA detail offers 0 / 1 / 2): they hold until
     // the menu's next change or the next start)
     else if (sscanf(ln, "dmadetail %d", &a) == 1) { aa_set_dma_detail(a); fprintf(stderr, "app: DMA detail %d\n", a); }
+    // (sound tests: "audio KHZ" the sound subcarrier (0 off; the menu not told), "audiostat" the engine's and the player's state)
+    else if (sscanf(ln, "audio %d", &a) == 1) { aa_set_audio(a); audio_live(a > 0 ? aa_audio_read : NULL, a > 0 ? aa_audio_trim : NULL); fprintf(stderr, "app: audio subcarrier %d kHz\n", a); }
+    else if (!strncmp(ln, "audiostat", 9)) {
+        aa_audio_info_t ai; aa_audio_info(&ai); unsigned long long pl_, dry_, drp_; double lead_, trim_; audio_live_stat(&pl_, &dry_, &drp_, &lead_, &trim_);
+        fprintf(stderr, "app: audio %d kHz %+.1f kHz, %s (spread %.2f, ~%.0f kHz deviation), engine samples %llu; player: played %llu, ran dry %llu, dropped %llu, buffer %.1f ms, trim %+.0f ppm\n",
+                ai.khz, ai.off_khz, ai.playing ? "subcarrier found" : "no subcarrier", ai.spread, ai.dev_khz, (unsigned long long)ai.samples, pl_, dry_, drp_, lead_, trim_);
+    }
     else if (sscanf(ln, "dmagate %d %d", &a, &b) == 2) { aa_set_dma_chroma_gate(a, b); fprintf(stderr, "app: DMA colour gate %d %d\n", a, b); }
     else if (sscanf(ln, "colour %d", &a) == 1) { aa_set_colour(a); fprintf(stderr, "app: colour %d\n", a); }
     else if (sscanf(ln, "prop %63s %d", name, &b) == 2) { const int r = drmout_conn_prop(&out, name, (uint64_t)b); fprintf(stderr, "app: %s = %d -> %d\n", name, b, r); }
@@ -1782,6 +1799,8 @@ int main(int argc, char **argv) {
         }
         if (tries) fprintf(stderr, "app: the engine started at try %d (%.1f s)\n", tries + 1, (now_ms() - ts0) / 1000.0);
     }
+    // (sound without the menu's word, for tests: AA_AUDIO_KHZ=6500; the menu's Audio setting is sent when the menu starts)
+    if (getenv("AA_AUDIO_KHZ") && atoi(getenv("AA_AUDIO_KHZ")) > 0 && sp_run) { aa_set_audio(atoi(getenv("AA_AUDIO_KHZ"))); audio_live(aa_audio_read, aa_audio_trim); fprintf(stderr, "app: audio on, AA_AUDIO_KHZ=%s\n", getenv("AA_AUDIO_KHZ")); }
     engine_up = 1;
     pthread_t ft, ut, kt, vt, wt;
     vl_init();

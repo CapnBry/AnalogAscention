@@ -120,6 +120,20 @@ void aa_rxlog_display(uint64_t dropped, uint64_t repeated);   /* the display's c
 void aa_set_sharpness(int level);         /* 0 soft .. 3 flat .. 7 strong peaking (2) */
 void aa_set_dma_detail(int mode);         /* DMA wide: 0 as designed, 1 exact notch, 2 + interpolation loss compensated (0) */
 void aa_set_dma_chroma_gate(int lo, int hi); /* DMA wide: colour gate thresholds, hundredths (20, 35) */
+/* Sound: the transmitter's FM sound subcarrier (a VTX with a microphone: 6.5 MHz as a rule, 6.0 MHz some), decoded on
+ * Sample path DMA with the wide filter only (the narrow filter cuts it off; the standard path does not carry it).
+ * aa_set_audio: the subcarrier in kHz (6500, 6000; steps of 100), 0 = off (the default: nothing of it runs and the
+ * picture's processing is exactly as without). aa_audio_read: 48 kHz mono 16-bit samples as they come with the stream
+ * (at most max; call it every few ms from one thread; zeros while no subcarrier is found: the squelch). The samples'
+ * clock is the radio's: aa_audio_trim(ppm) stretches (+) or shrinks (-) the stream by up to 2000 ppm so that a player
+ * on another clock (the HDMI sink's) can hold its buffer level. Costs about 1 % of a core in the demodulator threads and
+ * 2 - 3 % on the reading thread. */
+void aa_set_audio(int khz);
+int  aa_audio_khz(void);
+int  aa_audio_read(int16_t *mono, int max);
+void aa_audio_trim(double ppm);
+typedef struct { int khz, playing; double spread, dev_khz, off_khz; uint64_t samples; } aa_audio_info_t;   /* playing: a subcarrier is found; spread: its amplitude's sd / mean (under 0.4 = a carrier); dev_khz: its deviation of the main carrier, roughly; off_khz: where it was found against khz (the decoder follows it within +-80 kHz) */
+void aa_audio_info(aa_audio_info_t *ai);
 void aa_set_noise_reduction(int on);
 void aa_set_colour(int on);
 /* The picture (docs/COLOUR.md; the fields and their ranges as ardsp_picture_t in ardsp.h): mode 0 = STANDARD (decoded
