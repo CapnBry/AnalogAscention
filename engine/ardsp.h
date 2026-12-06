@@ -260,6 +260,9 @@ void ardsp_set_rxfilter(ardsp_t *d, int narrow, double lo_shift_mhz);
 // demodulator's own reading of the moment, above, stays as a fall-back when the hole is not seen); not locked, the
 // acquisition starts afresh there. hole 0: as ardsp_set_rxfilter.
 void ardsp_set_rxfilter_at(ardsp_t *d, int narrow, double lo_shift_mhz, int hole);
+// The same for a change written to the radio timed to field line `field_line` without a sweep hole (the endless step's
+// direct LO write): the levels move when the tracker reaches that line (locked); not locked, as ardsp_set_rxfilter.
+void ardsp_set_rxfilter_line(ardsp_t *d, int narrow, double lo_shift_mhz, int field_line);
 int  ardsp_rxfilter_pending(const ardsp_t *d);
 // What is shown while there is no lock: 0 = black-and-white snow from the demodulator on a free-running raster
 // (as an analog receiver does), 1 = black, 2 = nothing (the last picture stays).

@@ -292,8 +292,9 @@ switch modes in flight.
 - **No sound in practice yet.** The audio subcarrier sits 6.0 / 6.5 MHz from the video carrier. On the standard
   path's sample stream it folds into the picture and cannot be recovered. The DMA path carries it, and `main` has a
   decoder (SIGNAL > Audio, off by default), but it has only been tried with a synthetic subcarrier.
-- **Heat.** The box's SoC throttles at 75 °C; a long session in a hot place can cost frames. There is no on-screen
-  heat warning yet.
+- **Heat.** The box's SoC throttles at 75 °C; a long session in a hot place can cost frames. On `main` the live
+  picture shows a HOT / CPU mark top left from 70 °C and whenever the CPU clock is capped; at a deep cap (1104 MHz)
+  the DMA path still loses frames.
 - **Latency** is higher than a plain analog receiver's, because the HDMI chain waits for the display.
 - **Switching modes takes about 15 s**, because the radio firmware is reloaded each way.
 - **One unit measured.** A few constants were measured on the development unit; other units are expected to behave
@@ -302,8 +303,8 @@ switch modes in flight.
   players crush blacks slightly; a few dots at the picture's left edge with Diversity PER LINE; the narrow filter can
   leave dark patches on bright OSD lettering with some transmitters; the DMA sample path in the release is an early,
   narrow-only experiment (on `main` it is the full DMA path with diversity, and the default).
-- **Known issues on `main`**: a tuning correction (AFC move) in the endless receive step can cost about 0.1 s of line
-  lock (seen once in 3.2 h, and in 5 of 12 forced moves); the radio has no watchdog of its own yet.
+- **Known issues on `main`**: the radio has no watchdog of its own yet (a line-time guard was built and tested, but
+  the fault it guards against has not been reproduced).
 
 ## FAQ
 
@@ -334,7 +335,7 @@ The short version; the full list with branches and exit criteria is [docs/ROADMA
    fallback) to testers, with field results: range against standard receivers, glass-to-glass latency, more units.
 2. **Weak signal on the DMA path**: a narrow mode that combines both antennas' samples (in development), and CPU
    for the tracking filter.
-3. **Radio and box safety**: a watchdog inside the radio image, an on-screen heat warning.
+3. **Radio and box safety**: a watchdog inside the radio image (the on-screen heat warning is on `main`).
 4. **fpvOS release**: AnalogAscention in an fpvOS release, and the integration inside fpvOS's receiver program.
 5. **DVR**: full-range recordings.
 

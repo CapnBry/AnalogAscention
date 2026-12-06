@@ -70,6 +70,9 @@ int  aa_running(void);
 /* The radio's temperature (the NTC at its RF front end, read every 30 s while a run is on; AA_RTEMP=seconds, 0 = never):
  * whole deg C, -1000 = no reading (yet, or this radio image / board has none). */
 int  aa_radio_temp_c(void);
+// The CPU clock capped by the thermal limit (the application reads cpufreq): pct = how far below the top clock (0 = not
+// capped). The DMA path sheds its optional stages earlier while capped (aa_engine.c, "load shedding").
+void aa_set_cpu_capped(int pct);
 void aa_request_stop(void);               /* from a signal handler: makes aa_running() 0 */
 
 /* Tuning. Takes effect within one field; the demodulator acquires afresh. */

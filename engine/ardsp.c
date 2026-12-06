@@ -129,6 +129,7 @@ struct ardsp {
     // (ardsp_set_rxfilter_at: the sweep hole the radio takes the change at, by its count; its place in the stream once
     // the plan has seen it, -1 before)
     volatile int rf_hole_want, rf_at_rd; volatile int64_t rf_hole_at;   // (rf_at_rd: rf_hole_at is where the plan saw the new filter's reads start)
+    volatile int rf_line_want;                                           // (ardsp_set_rxfilter_line: field line + 1 the change is taken at, 0 = none)
     int nprof, ncol, nosdc, nosde; float ncore, nsat, ncoh, nhue;               // (the narrow filter's chroma profile: see ardsp_new)
     int ncol_low; float ncol_rip_on, ncol_rip_off;                              // (the narrow filter's colour killed below ARDSP_NCOL_CN: see ardsp_new)
     int rf_seen, rf_cnt, rf_old, rf_lines, rf_pass, rf_need; int64_t rf_n0; uint64_t rf_moves; const char *rf_how;
@@ -4784,7 +4785,12 @@ void ardsp_ring_fill_empty(ardsp_t *d, int64_t start, int n) {
 void ardsp_retune(ardsp_t *d) { d->retune_req = 1; }
 void ardsp_set_rxfilter(ardsp_t *d, int narrow, double lo_shift_mhz) { ardsp_set_rxfilter_at(d, narrow, lo_shift_mhz, 0); }
 void ardsp_set_rxfilter_at(ardsp_t *d, int narrow, double lo_shift_mhz, int hole) {
-    d->rf_hole_at = -1; d->rf_hole_want = hole > 0 ? hole : 0; d->rf_at_rd = 0;
+    d->rf_hole_at = -1; d->rf_hole_want = hole > 0 ? hole : 0; d->rf_at_rd = 0; d->rf_line_want = 0;
+    d->rf_narrow_req = narrow != 0; d->rf_dmhz = lo_shift_mhz;
+    __atomic_add_fetch(&d->rf_gen, 1, __ATOMIC_SEQ_CST);
+}
+void ardsp_set_rxfilter_line(ardsp_t *d, int narrow, double lo_shift_mhz, int field_line) {
+    d->rf_hole_at = -1; d->rf_hole_want = 0; d->rf_at_rd = 0; d->rf_line_want = field_line >= 0 ? field_line + 1 : 0;
     d->rf_narrow_req = narrow != 0; d->rf_dmhz = lo_shift_mhz;
     __atomic_add_fetch(&d->rf_gen, 1, __ATOMIC_SEQ_CST);
 }
@@ -4805,7 +4811,7 @@ static void rf_apply(ardsp_t *d) {
                         d->narrow ? "narrow" : "wide", dl, (unsigned long long)d->s_lines, d->field_line, d->rf_lines, d->rf_cnt, d->rf_how ? d->rf_how : "?");
     d->rf_seen = 0; d->rf_moves++; d->rf_how = NULL; d->rf_at_n = d->n;
     if (d->rf_pull >= 2 && fabs(dl) >= 0.6 && d->state == ST_TRACK) { d->pll_fast = 150; d->pll_age = 0; d->pll_big = 0; }
-    d->rf_hole_want = 0; d->rf_hole_at = -1;
+    d->rf_hole_want = 0; d->rf_hole_at = -1; d->rf_line_want = 0;
 }
 // (tracker, once per line while a change is looked for) see ardsp_set_rxfilter
 static void rf_step(ardsp_t *d) {
@@ -4813,6 +4819,13 @@ static void rf_step(ardsp_t *d) {
     {   // the radio's step restarted with the new words at that hole: the line that starts after it has the new levels
         const int64_t h = d->rf_hole_at;
         if (h >= 0 && d->next_sync >= (double)h) { d->rf_how = d->rf_at_rd ? "where the new filter's reads start" : "at its sweep hole"; rf_apply(d); return; }
+    }
+    {   // (ardsp_set_rxfilter_line: the radio was written timed to a field line, without a hole: the levels move there)
+        const int lw = d->rf_line_want;
+        if (lw > 0 && d->vlock) {
+            if (d->field_line == lw - 1) { d->rf_how = "at its field line"; rf_apply(d); return; }
+            if (d->rf_lines <= 700) return;
+        }
     }
     const int big = fabs(d->rf_dmhz) >= 0.6;
     if (d->vlock && d->field_line == 19) { d->rf_pass++; d->rf_old = 0; }

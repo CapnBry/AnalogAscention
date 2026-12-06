@@ -333,7 +333,7 @@ int ui_picture_visible(const ui_t *ui) { return ui->state != ST_START && ui->sta
 int ui_overlay_empty(const ui_t *ui)
 {
     const ui_view_t *v = &ui->v;
-    if (v->state == ST_LIVE) return !v->nosig && !v->banner && !v->rec_mark;
+    if (v->state == ST_LIVE) return !v->nosig && !v->banner && !v->rec_mark && !v->heat;
     if (v->state == ST_PLAYER) return !v->pl_bar;
     return 0;
 }
@@ -1285,6 +1285,9 @@ void ui_build_view(ui_t *ui)
         v->pal = s->pal;
     }
     if (ui->state == ST_LIVE && !v->banner && s->recording && ui->val[UI_SET_REC_MARK]) v->rec_mark = 1;
+    /* heat: the SoC near its 75 C trip, or the CPU clock capped (throttled): a mark in the live view, also over the banner */
+    ui->heat_on = s->cpu_cap_mhz > 0 || s->temp_c >= 70 || (ui->heat_on && s->temp_c >= 67);
+    if (ui->state == ST_LIVE && ui->heat_on) { v->heat = 1; v->heat_c = s->temp_c; v->heat_mhz = s->cpu_cap_mhz; }
     if (v->banner || v->rec_mark || ui->state == ST_CHANNELS || ui->state == ST_MENU || ui->state == ST_RECORDINGS) {
         v->rec = s->recording;
         v->rec_secs = s->recording ? s->rec_seconds : 0;
