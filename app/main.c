@@ -900,15 +900,20 @@ static int key_poll(keystate_t *k, unsigned now) {
 // Key presses are collected by a thread of their own, every 25 ms at normal priority (a few microseconds of work),
 // and queued: the menu thread only runs when a core is idle and may be kept waiting a few hundred ms - a press is
 // shorter than that.
-static volatile unsigned keyq_w, keyq_r; static volatile unsigned char keyq[64];
-static void key_push(int k) { keyq[keyq_w & 63] = (unsigned char)k; keyq_w++; }
+static volatile unsigned keyq_w, keyq_r; static volatile unsigned char keyq[64]; static volatile unsigned keyq_t[64];
+static void key_push(int k) { keyq[keyq_w & 63] = (unsigned char)k; keyq_t[keyq_w & 63] = now_ms(); keyq_w++; }
 static const char *const key_name[AA_KEY_COUNT] = {"up", "down", "left", "right", "ok", "esc", "rec"};
 static void *keythread(void *arg) {
     (void)arg; aa_pin(3);
+    // AA_KEYRT=1: real-time (FIFO 1) - microseconds of work every 25 ms; on core 3 a decoder worker at nice -20 can
+    // otherwise keep a normal thread off the core long enough to miss a press
+    if (getenv("AA_KEYRT") && atoi(getenv("AA_KEYRT")) > 0) { struct sched_param sp; memset(&sp, 0, sizeof sp); sp.sched_priority = 1; pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp); }
     keystate_t ks = {K_NONE, 0, K_NONE, 0};
     const int keydbg = getenv("AA_KEYDBG") != NULL, hooks = aa_debug_hooks();
+    unsigned last = now_ms(), late = 0, latemax = 0;
     while (aa_running()) {
         usleep(25000);
+        { const unsigned n = now_ms(), d = n - last; last = n; if (d >= 100) { late++; if (d > latemax) latemax = d; fprintf(stderr, "app: key thread off its core for %u ms (%u times, longest %u ms)\n", d, late, latemax); } }
         const int k = key_poll(&ks, now_ms());
         if (k != K_NONE) { key_push(k); if (keydbg) fprintf(stderr, "app: key %s%s\n", key_name[k & ~KEY_REP], k & KEY_REP ? " (held)" : ""); }
         FILE *kf = hooks ? fopen(AA_HOOK "key", "r") : NULL;      // debug hook "key": a key name, as if pressed
@@ -1563,6 +1568,7 @@ static void *uithread(void *arg) {
         if (g_ui) {
             while (keyq_r != keyq_w) {
                 const int k = keyq[keyq_r & 63];
+                { const unsigned wt = t - keyq_t[keyq_r & 63]; if (wt >= 250) fprintf(stderr, "ui: a key waited %u ms for the menu thread\n", wt); }
                 ui_key(g_ui, (ui_key_t)((int)km[(k & ~KEY_REP) % AA_KEY_COUNT] | (k & KEY_REP ? UI_KEY_REPEAT : 0)), t); keyq_r++; nkeys++;
             }
             if (nkeys || ++sub >= 4) {
