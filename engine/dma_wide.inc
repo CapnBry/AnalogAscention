@@ -1806,8 +1806,9 @@ static __attribute__((noinline)) void dmaw_gate_v(const dmaw_q4 *BP, int nb, flo
 // the wide one's. On recordings with noise added (py/addnoise.py, fcmp.py): luma PSNR +3.2 dB and a third of the
 // sparkle at 6 dB C/N, +2.0 dB at 8, +1.5 at 10, +0.9 at 14, -0.5 at 20 (the [1 1 1] takes 3 dB of the subcarrier,
 // which the colour's gain control gives back, and some of the finest luma), so it runs at low C/N only.
-// ARDSP_DMAW_TRK: 0 never, 1 (AUTO) with the weak-signal decoder (pl->lowcn) and, since the lift (dmaw_trk_eq; specks
-// 2026-12-06), at any level as well (ARDSP_DMAW_TKALL=0: the weak-signal decoder only, as before), 2 always.
+// ARDSP_DMAW_TRK: 0 never, 1 (AUTO) with the weak-signal decoder (pl->lowcn; ARDSP_DMAW_TKALL=1: at any level, with the
+// lift: 30 - 50 % fewer specks at 26 - 33 dB, but on the box the workers have no room for it on every frame - the
+// shedding then drops it on two frames in three and two cores sit at 0 % idle, specks 2026-12-06), 2 always.
 // The track's input: a step the click pass would look at (cz: a three, or a two under w4z2, which may be the sync
 // edge's or white's overshoot 11.2 MHz down) is put on the alias nearest the mean of the steps either side; a step
 // without a value takes the one before.
@@ -1818,7 +1819,7 @@ static int dmaw_trk(void) {
     if (dmaw_trk_env == -2) dmaw_trk_env = getenv("ARDSP_DMAW_TRK") ? atoi(getenv("ARDSP_DMAW_TRK")) : -1;
     return dmaw_trk_env >= 0 ? dmaw_trk_env : __atomic_load_n(&dmaw_trk_set, __ATOMIC_RELAXED);
 }
-static int dmaw_trk_all(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW_TKALL") ? atoi(getenv("ARDSP_DMAW_TKALL")) != 0 : 1; return v; }
+static int dmaw_trk_all(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_DMAW_TKALL") ? atoi(getenv("ARDSP_DMAW_TKALL")) != 0 : 0; return v; }
 static int dmaw_trk_runs(int lowcn) { const int m = dmaw_trk(); return m >= 2 || (m == 1 && (lowcn || dmaw_trk_all())); }
 int ardsp_dma_track_runs(int lowcn) { return dmaw_trk_runs(lowcn); }
 void ardsp_set_dma_track(int mode) { __atomic_store_n(&dmaw_trk_set, mode < 0 ? 0 : mode > 2 ? 2 : mode, __ATOMIC_RELAXED); }
