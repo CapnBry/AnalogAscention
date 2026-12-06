@@ -1916,6 +1916,7 @@ static void *tracker(void *arg) {
         else {
             const int64_t tc0 = aa_lat_on ? aa_lat_ns() : 0;
             if (bk->n > 0) ardsp_consume(dsp, bk->start, bk->n);
+            if (bk->dma) ardsp_audio_done(&bk->dpl);              // (sound on: the frame's part of it is summed; nothing when off)
             if (aa_lat_on) {
                 aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FRAME);
                 if (lr) {
@@ -1995,6 +1996,11 @@ static void *tracker(void *arg) {
                         dma_ant_shown(), dma_base == 53 ? (ant_want == 0 ? " (AUTO: the radio picks per unit)" : "") : dma_base != 29 && ant_want == 0 ? " (AUTO: A on this stream)" : dma_b_narrow ? " (narrow filter)" : "",
                         ms, 100.0 * ms / (FS_OUT / 1e6), FS_OUT / 1e6, bl, wd);
                 dv_pa = dv_pb = 0; dv_pn = 0;
+                if (ardsp_audio_khz()) {                               // (sound on: its own line)
+                    ardsp_audio_stat_t as; ardsp_audio_stat(&as);
+                    fprintf(stderr, "%6.1fs sound | subcarrier %.1f MHz %+.1f kHz: %s (spread %.2f, ~%.0f kHz deviation of the carrier), %llu samples, restarts %llu, clipped %llu\n", now - t0, as.khz / 1000.0, as.off_khz,
+                            as.open ? "carrier found, playing" : "none found (silence)", as.cv, as.dev_khz, (unsigned long long)as.samples, (unsigned long long)as.resyncs, (unsigned long long)as.clipped);
+                }
             }
             prev = st; tl = now; pv_lines = r_lines; pv_linesb = r_linesb;
         }
@@ -2297,6 +2303,12 @@ void aa_set_lo_offset(int khz) { if (khz != lo_off_khz) { lo_off_khz = khz; rx_t
 void aa_set_gain(int gain) { fixed_gain = gain; if (scan.active) scan.old_gain = gain; }
 void aa_set_sharpness(int level) { ardsp_set_sharpness(dsp, level); }
 void aa_set_dma_detail(int mode) { ardsp_set_dma_detail(dsp, mode); }
+// Sound (aa_engine.h): the demodulator's own switch (engine/dma_audio.inc); held across runs
+void aa_set_audio(int khz) { ardsp_audio_set(khz < 0 ? 0 : khz); }
+int  aa_audio_khz(void) { return ardsp_audio_khz(); }
+int  aa_audio_read(int16_t *mono, int max) { return ardsp_audio_read(mono, max); }
+void aa_audio_trim(double ppm) { ardsp_audio_trim(ppm); }
+void aa_audio_info(aa_audio_info_t *ai) { ardsp_audio_stat_t as; ardsp_audio_stat(&as); ai->khz = as.khz; ai->playing = as.open; ai->spread = as.cv; ai->dev_khz = as.dev_khz; ai->off_khz = as.off_khz; ai->samples = as.samples; }
 void aa_set_dma_chroma_gate(int lo, int hi) { ardsp_set_dma_chroma_gate(dsp, lo, hi); }
 // (the setters below do nothing while the engine is stopped: the demodulator they set is made by aa_start; the
 // application sets them after it, and not while aa_stop runs)

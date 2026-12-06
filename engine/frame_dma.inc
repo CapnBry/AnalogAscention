@@ -1107,7 +1107,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     v3_rx_init();
     if (v3_l5c == 0) { const char *e = getenv("ARDSP_L5"); v3_set_l5(e ? atof(e) : 0.85); v3_l5g = (float)(e ? atof(e) : 0.85); }
     const int k = (int)h->k;
-    pl->cx = NULL; pl->cmb = 0; pl->rb0 = NULL; pl->kap = 0; pl->cxd = NULL; pl->cxr = 0;
+    pl->cx = NULL; pl->cmb = 0; pl->rb0 = NULL; pl->kap = 0; pl->cxd = NULL; pl->cxr = 0; pl->au_lo = NULL;
     pl->n = 0; pl->m_pre = pl->m_main = 0; pl->fill = 0; pl->hold = 0; pl->unif = 0; pl->tu0 = 0; pl->ngap = 0; pl->w4 = 0; pl->w4c = 0; pl->w4e = 0;
     if (h->flags & 4) { tb->have = 0; tb->npre = 0; return 0; }     // (error frame: the stream is over)
     if (k < 32 || k > 4096) return 0;

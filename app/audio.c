@@ -7,6 +7,8 @@
 // the thread is late (stop threshold = boundary) and fills what was played with silence itself (silence size =
 // boundary), so a thread kept waiting by a busy box costs nothing but a moment of silence; the thread then moves its
 // write position up to the playing one (FORWARD) before it writes again.
+//
+// Live sound (audio_live): the same thread and device set up with 5 ms periods, see live_round below.
 #define _GNU_SOURCE
 #include "audio.h"
 #include <errno.h>
@@ -25,6 +27,10 @@
 static int16_t ring[RING * 2];
 static volatile unsigned ring_w, ring_r;              // one writer (audio_push), one reader (the thread)
 static struct { int fd; volatile int run; pthread_t th; unsigned period, buffer; int16_t *buf; } au = {.fd = -1};
+// live sound (audio_live): the source, and the thread's state for it
+typedef int (*live_read_t)(int16_t *, int); typedef void (*live_trim_t)(double);
+static live_read_t live_read; static live_trim_t live_trim;        // (atomic loads / stores)
+static struct { int on; double lvl, trim; unsigned long long played, dry, dropped; } lv;
 
 static struct snd_interval *hw_iv(struct snd_pcm_hw_params *p, int k) { return &p->intervals[k - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL]; }
 static struct snd_mask *hw_mk(struct snd_pcm_hw_params *p, int k) { return &p->masks[k - SNDRV_PCM_HW_PARAM_FIRST_MASK]; }
@@ -39,10 +45,13 @@ static void hw_range(struct snd_pcm_hw_params *p, int k, unsigned lo, unsigned h
 
 // 48 kHz, 16 bit, stereo, interleaved; a period of 200 ms if the device takes it (else the nearest it offers of a
 // few), four periods to the buffer if it can
-static int set_hw(int fd, unsigned *period, unsigned *buffer) {
-    static const unsigned want[] = {9600, 8192, 4800, 4096, 2048, 1024};
+// (live: periods of 5 ms or the nearest offered, sixteen to the buffer if it can: the play position is then known to
+// a period or better and the buffer never fills)
+static int set_hw(int fd, unsigned *period, unsigned *buffer, int live) {
+    static const unsigned want_idle[] = {9600, 8192, 4800, 4096, 2048, 1024}, want_live[] = {240, 256, 480, 512, 960, 1024};
+    const unsigned *want = live ? want_live : want_idle, np = live ? 16 : 4;
     for (int pass = 0; pass < 2; pass++)
-        for (size_t i = 0; i < sizeof want / sizeof want[0]; i++) {
+        for (size_t i = 0; i < 6; i++) {
             struct snd_pcm_hw_params p; hw_any(&p);
             hw_bit(&p, SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
             hw_bit(&p, SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
@@ -50,7 +59,7 @@ static int set_hw(int fd, unsigned *period, unsigned *buffer) {
             hw_range(&p, SNDRV_PCM_HW_PARAM_CHANNELS, 2, 2);
             hw_range(&p, SNDRV_PCM_HW_PARAM_RATE, AUDIO_RATE, AUDIO_RATE);
             hw_range(&p, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, want[i], want[i]);
-            if (pass == 0) hw_range(&p, SNDRV_PCM_HW_PARAM_PERIODS, 4, 4); else hw_range(&p, SNDRV_PCM_HW_PARAM_PERIODS, 2, 16);
+            if (pass == 0) hw_range(&p, SNDRV_PCM_HW_PARAM_PERIODS, np, np); else hw_range(&p, SNDRV_PCM_HW_PARAM_PERIODS, 2, 32);
             if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &p) == 0) {
                 *period = hw_iv(&p, SNDRV_PCM_HW_PARAM_PERIOD_SIZE)->min; *buffer = hw_iv(&p, SNDRV_PCM_HW_PARAM_BUFFER_SIZE)->min;
                 return 0;
@@ -59,24 +68,89 @@ static int set_hw(int fd, unsigned *period, unsigned *buffer) {
     return -1;
 }
 // free-running: never stopped for an underrun, played areas silenced by the kernel
-static int set_sw(int fd, unsigned period, unsigned buffer) {
+static int set_sw(int fd, unsigned period, unsigned buffer, int live) {
     struct snd_pcm_sw_params s; memset(&s, 0, sizeof s);
     s.avail_min = period; s.start_threshold = period; s.stop_threshold = buffer; s.period_step = 1;
     if (ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &s)) return -1;          // (this one only tells the boundary)
     const snd_pcm_uframes_t b = s.boundary;
     memset(&s, 0, sizeof s);
-    s.avail_min = period; s.start_threshold = period; s.period_step = 1;
+    s.avail_min = live ? 1 : period; s.start_threshold = live ? 1 : period; s.period_step = 1;   // (live: started by the first write, however short)
     s.stop_threshold = b; s.silence_threshold = 0; s.silence_size = b;
     return ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &s);
+}
+
+// ---- live sound
+// The device set up for live sound or back for silence (the thread's own call, between two writes): stopped, its
+// parameters let go and set again, a first stretch of silence so that it runs. 0 = done; -1 = the device did not take
+// it (it is then left set up the other way if that still works).
+static int reconfig(int live) {
+    ioctl(au.fd, SNDRV_PCM_IOCTL_DROP); ioctl(au.fd, SNDRV_PCM_IOCTL_HW_FREE);
+    unsigned period = 0, buffer = 0;
+    if (set_hw(au.fd, &period, &buffer, live) || set_sw(au.fd, period, buffer, live) || ioctl(au.fd, SNDRV_PCM_IOCTL_PREPARE)) return -1;
+    int16_t *nb = calloc(2 * (size_t)(period > 1024 ? period : 1024), sizeof(int16_t)); if (!nb) return -1;
+    free(au.buf); au.buf = nb; au.period = period; au.buffer = buffer;
+    if (live) { struct snd_xferi x; memset(&x, 0, sizeof x); x.buf = au.buf; x.frames = period; ioctl(au.fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x); }
+    else for (unsigned w = 0; w + period <= buffer; w += period) { struct snd_xferi x; memset(&x, 0, sizeof x); x.buf = au.buf; x.frames = period; if (ioctl(au.fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x)) break; }
+    return 0;
+}
+static void live_sched(int live) {
+    cpu_set_t set; CPU_ZERO(&set); if (live) CPU_SET(0, &set); CPU_SET(1, &set); CPU_SET(2, &set); CPU_SET(3, &set); pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+    struct sched_param sp; memset(&sp, 0, sizeof sp);
+    if (live) { sp.sched_priority = 1; if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp)) { sp.sched_priority = 0; pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp); } }
+    else pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp);
+}
+// One round of live sound: what the source has (at most ~21 ms), written `lead` frames ahead of the play position. The
+// device runs free (it plays its own silence when nothing was written): if the play position has passed the write
+// position, the write position is put `lead` ahead of it again; if far too much is queued (the source ran fast for a
+// while), this round's samples are dropped. The level (queued frames after the write, smoothed over ~1 s) against
+// `lead` gives the source's rate trim: 2 ppm a frame, so 5 ms off pull at 480 ppm (the level settles with a time constant of ~10 s).
+static int live_round(live_read_t rd, int *errs) {
+    static int16_t mono[1024];
+    static int lead = -1; if (lead < 0) { const char *e = getenv("AA_AUDIO_LEAD_MS"); lead = (e && atoi(e) >= 2 && atoi(e) <= 200 ? atoi(e) : 15) * AUDIO_RATE / 1000; }
+    const int n = rd(mono, 1024);
+    if (n <= 0) return 0;
+    snd_pcm_sframes_t d = 0;
+    if (ioctl(au.fd, SNDRV_PCM_IOCTL_DELAY, &d)) d = 0;
+    const long maxq = (long)au.buffer - 1024 - 64 < 4L * lead ? (long)au.buffer - 1024 - 64 : 4L * lead;
+    if (d < 0) { snd_pcm_uframes_t f = (snd_pcm_uframes_t)(-d + lead); ioctl(au.fd, SNDRV_PCM_IOCTL_FORWARD, &f); lv.dry++; lv.lvl = lead; d = lead; }
+    else if (d > maxq) { lv.dropped += (unsigned long long)n; return 0; }
+    for (int i = 0; i < n; i++) au.buf[2 * i] = au.buf[2 * i + 1] = mono[i];
+    struct snd_xferi x; memset(&x, 0, sizeof x); x.buf = au.buf; x.frames = (snd_pcm_uframes_t)n;
+    if (ioctl(au.fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x)) {
+        const int e = errno;
+        if (e == EINTR) return 0;
+        if ((e == EPIPE || e == ESTRPIPE || e == EBADFD) && ioctl(au.fd, SNDRV_PCM_IOCTL_PREPARE) == 0) return 0;   // (a display mode change: started again by the next write)
+        if (++*errs == 1) fprintf(stderr, "audio: live write: %s\n", strerror(e));
+        return -1;
+    }
+    *errs = 0; lv.played += (unsigned long long)n;
+    lv.lvl += ((double)(d + n) - lv.lvl) / 250.0;
+    lv.trim = 2.0 * (lv.lvl - (double)lead);
+    live_trim_t tr = __atomic_load_n(&live_trim, __ATOMIC_ACQUIRE); if (tr) tr(lv.trim);
+    return n;
 }
 
 static void *audio_thread(void *arg) {
     (void)arg;
     pthread_setname_np(pthread_self(), "aa-audio");
-    { cpu_set_t set; CPU_ZERO(&set); CPU_SET(1, &set); CPU_SET(2, &set); CPU_SET(3, &set); pthread_setaffinity_np(pthread_self(), sizeof set, &set); }
-    { struct sched_param sp; memset(&sp, 0, sizeof sp); pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp); }
+    live_sched(0);
     int errs = 0;
     while (au.run) {
+        // live sound asked or ended: the device set up for it (or back), then rounds of 4 ms
+        live_read_t rd = __atomic_load_n(&live_read, __ATOMIC_ACQUIRE);
+        if ((rd != NULL) != lv.on) {
+            const int want = rd != NULL;
+            if (reconfig(want) == 0) {
+                lv.on = want; lv.lvl = 0; lv.trim = 0; live_sched(want);
+                fprintf(stderr, "audio: %s: period %u frames (%.1f ms), buffer %u frames\n", want ? "live sound" : "silence again", au.period, au.period * 1000.0 / AUDIO_RATE, au.buffer);
+            } else {
+                fprintf(stderr, "audio: the device does not take the %s set-up (%s)%s\n", want ? "live sound's" : "silence", strerror(errno), want ? ": no live sound" : "");
+                if (want) { __atomic_store_n(&live_read, NULL, __ATOMIC_RELEASE); if (reconfig(0)) { usleep(2000000); } }
+                else usleep(2000000);
+                continue;
+            }
+        }
+        if (lv.on) { if (live_round(rd, &errs) < 0) usleep(200000); else usleep(4000); continue; }
         // the next period: what was pushed, the rest silence
         const unsigned have = __atomic_load_n(&ring_w, __ATOMIC_ACQUIRE) - ring_r, n = have < au.period ? have : au.period;
         for (unsigned i = 0; i < n; i++) { const unsigned k = (ring_r + i) & (RING - 1); au.buf[2 * i] = ring[2 * k]; au.buf[2 * i + 1] = ring[2 * k + 1]; }
@@ -109,11 +183,11 @@ int audio_start(const char *dev) {
     if (fd < 0) { fprintf(stderr, "audio: %s: %s: no HDMI sound\n", dev, strerror(errno)); return -1; }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
     unsigned period = 0, buffer = 0;
-    if (set_hw(fd, &period, &buffer) || set_sw(fd, period, buffer) || ioctl(fd, SNDRV_PCM_IOCTL_PREPARE)) {
+    if (set_hw(fd, &period, &buffer, 0) || set_sw(fd, period, buffer, 0) || ioctl(fd, SNDRV_PCM_IOCTL_PREPARE)) {
         fprintf(stderr, "audio: %s: the device does not take 48 kHz 16-bit stereo (%s): no HDMI sound\n", dev, strerror(errno));
         close(fd); return -1;
     }
-    au.buf = calloc(2 * (size_t)period, sizeof(int16_t));
+    au.buf = calloc(2 * (size_t)(period > 1024 ? period : 1024), sizeof(int16_t));
     if (!au.buf) { close(fd); return -1; }
     au.fd = fd; au.period = period; au.buffer = buffer; au.run = 1;
     // a buffer of silence first: the device starts with it and the thread then stays a buffer ahead
@@ -132,11 +206,18 @@ int audio_push(const int16_t *lr, int frames) {
     return (int)n;
 }
 
+void audio_live(int (*read)(int16_t *mono, int max), void (*trim)(double ppm)) {
+    __atomic_store_n(&live_trim, read ? trim : NULL, __ATOMIC_RELEASE); __atomic_store_n(&live_read, read, __ATOMIC_RELEASE);
+}
+void audio_live_stat(unsigned long long *played, unsigned long long *dry, unsigned long long *dropped, double *lead_ms, double *trim_ppm) {
+    *played = lv.played; *dry = lv.dry; *dropped = lv.dropped; *lead_ms = lv.lvl * 1000.0 / AUDIO_RATE; *trim_ppm = lv.trim;
+}
+
 void audio_stop(void) {
     if (au.fd < 0) return;
     au.run = 0;
     pthread_join(au.th, NULL);                         // (at most a period: the write it is in)
     ioctl(au.fd, SNDRV_PCM_IOCTL_DROP);
     close(au.fd); au.fd = -1;
-    free(au.buf); au.buf = NULL;
+    free(au.buf); au.buf = NULL; lv.on = 0;
 }

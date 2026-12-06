@@ -150,7 +150,20 @@ typedef struct {
     // -32768); kap: the subcarrier's turns a grid sample)
     const void *rb0; int16_t *cx; int cmb; double kap;
     int16_t *cxd; int64_t cxr;                             // (or: the envelope into cxd, out[0]'s ring index cxr: a frame decoded off the ring, ardsp_frame_dma)
+    const int16_t *au_lo; int64_t au_a, au_b, au_n0;       // (wide, sound on: the subcarrier table; this frame's stretch [au_a, au_b) of the absolute native count; buf[npre]'s native index. dma_audio.inc)
 } ardsp_dplan_t;
+// The FM sound subcarrier on DMA wide (engine/dma_audio.inc; off by default, and then nothing of it runs).
+// ardsp_audio_set: the subcarrier in kHz (6500, 6000; steps of 100), 0 = off. ardsp_audio_done: in frame order, after a
+// frame's work is in the ring (its part of the sound is summed). ardsp_audio_read: 48 kHz mono 16-bit samples of what
+// has come, up to max (one thread; zeros while the squelch is closed). ardsp_audio_trim: the output rate's trim in ppm
+// (+ = fewer samples: the player's clock is slower than the radio's), +-2000.
+typedef struct { int khz, open; float cv, dev_khz, off_khz; uint64_t blocks, resyncs, samples, clipped; } ardsp_audio_stat_t;   // (off_khz: the subcarrier found this far from khz)
+void ardsp_audio_set(int khz);
+int ardsp_audio_khz(void);
+void ardsp_audio_done(const ardsp_dplan_t *pl);
+int ardsp_audio_read(int16_t *pcm, int max);
+void ardsp_audio_trim(double ppm);
+void ardsp_audio_stat(ardsp_audio_stat_t *s);
 typedef struct ardsp_dscratch ardsp_dscratch_t;
 ardsp_dscratch_t *ardsp_dma_scratch_new(void);
 // buf, tt: room for k + 64 samples and their times (filled by the plan, read by the work: the same buffers, unchanged in

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Sound on Sample path DMA** (experimental, off by default; sessions/2026-12-06/audio/NOTES.md). SIGNAL > Audio
+  (shown with Sample path DMA): OFF / ON (6.5 MHz) / ON (6.0 MHz). ON decodes the transmitter's FM sound subcarrier
+  from DMA wide's 22.4 MS/s frequency samples (engine/dma_audio.inc: the subcarrier mixed down under Hann windows in
+  the demodulator threads, then on the sound thread a channel filter, fine tuning that follows the subcarrier within
+  +-80 kHz, a squelch, the discriminator, 48 kHz, 50 us de-emphasis) and plays it on both HDMI channels, the output
+  buffer held near 15 ms so that it stays with the picture. Without a subcarrier (a VTX without a microphone) the
+  squelch stays closed: silence, as before. Not with the narrow filter (it cuts the subcarrier off) and not on the
+  standard path. With the setting OFF nothing of it runs: dmaperf's grid and field checksums are those of before.
+  Not yet heard from a real transmitter: the bench VTX sends no subcarrier; tested with a synthetic one put into
+  recorded and live samples (`ARDSP_AUDIO_INJ`). `AA_AUDIO_KHZ` holds over the menu for a run; `ARDSP_AUDIO_FS`,
+  `_DEEMPH`, `_SQ`, `_AFC`, `AA_AUDIO_LEAD_MS`: level, de-emphasis, squelch, fine tuning, buffer.
 - **Sample path DMA with antenna diversity** (experimental; sessions/2026-12-06/divfinal/NOTES.md). With the radio
   image `analogascention-dmadiv.img` installed (firmware/README.md; `analogascention-ctl` takes it before
   `analogascention-dmawide.img`), SIGNAL > Sample path DMA runs STREAM mode 59: one 16-bit tap read on an exact
