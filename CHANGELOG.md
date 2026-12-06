@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Sample path DMA with antenna diversity: the endless step** (mode 59; sessions/2026-12-06/step/NOTES.md). The
+  radio's receive step restarted once a field: 45 us of dark stream (the "sweep hole", parked in the vertical
+  blanking by the hole control) and a reload of gain and tuning. On the raw stream half of those holes were followed by
+  an antenna change of the radio's AUTO (54 % of all its changes fell within 0.3 ms after a hole, 2 % of the time), which
+  then stayed on the other antenna until the rule let it back. Now the step is made endless once the gain has settled
+  (BB+0x980 written to 1 behind the running count, and back to the field's length 30 ms later: the count is past it and
+  is never matched again): no holes, no reloads. The receiver takes over what the restart did: the automatic gain
+  writes the two chains' gain words itself (BB+0x014, one byte an antenna: A = byte 1, B = byte 0; a change in the
+  field's blanking by the line timing when there is one), a tune / AFC move is one restart with the engines held,
+  timed to the vertical blanking (the receive-filter change of the demodulator at that restart's hole), and a watch
+  makes the step endless again if holes come back at a field's rate. The hole control and the step guard idle. A
+  channel search and the stop leave it with a held restart. `AA_ESTEP=0`: the restarting step as before. Status line
+  "step | endless on: ...". Each antenna's own gain is prepared (`AA_PG=1` "floor", `AA_PG=2` "equal",
+  `AA_PG_FLOOR`, `AA_PG_MAX`; off by default: see the notes for the measurement behind that).
 - Fix: "measurement step stalled" (the radio's receive step stopped restarting: gain and tuning frozen until the
   guard's restart, up to 3 s later; radio lab 2026-12-06, sessions/2026-12-06/fwdeep/NOTES.md). The step ends when its
   tick counter equals the length register and the counter does not wrap, so a shorter length that the radio takes in
