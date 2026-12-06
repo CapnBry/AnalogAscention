@@ -131,6 +131,14 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
     h->guard = hl == 78 && len >= 78 ? p[66] | p[67] << 8 : 0xffff;
     h->b_level = hl == 78 && len >= 78 ? p[72] | p[73] << 8 : 0; h->a_level = hl == 78 && len >= 78 ? p[74] | p[75] << 8 : 0;
     if (h->k > 8192 || hl + 2 * (int)h->k > len) return 0;
+    {   // (tests, flight safety: a time warp. ARDSP_TW_ITEMS=X adds X to the read counts (first, items), ARDSP_TW_MC=Y to
+        // the radio's cycle stamps (here and the unit stamps below), modulo 2^32 as the radio's own counters: a
+        // recording or a live run then crosses their wraps where it is wanted, e.g. X = 2^32 - first - 8e6 half a second
+        // in; a wrap-safe receiver gives the same picture (the stamps' subcarrier phase aside, for Y)
+        static int tw = -1; static uint32_t tw_it, tw_mc;
+        if (tw < 0) { tw_it = getenv("ARDSP_TW_ITEMS") ? (uint32_t)strtoull(getenv("ARDSP_TW_ITEMS"), NULL, 0) : 0; tw_mc = getenv("ARDSP_TW_MC") ? (uint32_t)strtoull(getenv("ARDSP_TW_MC"), NULL, 0) : 0; tw = 1; }
+        h->first += tw_it; h->items += tw_it; h->mcycle += tw_mc; h->tw_mc = tw_mc;
+    }
     h->nu = 0; h->u0n = 0; h->ub[0] = h->ub[1] = 0; h->raw_first = h->first; h->raw_items = h->items; h->raw_mcycle = h->mcycle; h->stamp = 1; h->nst = 0; h->sg.n = 0; h->nx_ok = 0;
     if (h->level >= 4 && (h->mode == 53 || ((h->mode == 55 || h->mode == 57 || h->mode == 59) && h->level == 5))) {
         // (two units a frame: chain A n0 / 2 samples, chain B n0 / 4; B compacted to 16-bit samples (bit 2) by the radio)

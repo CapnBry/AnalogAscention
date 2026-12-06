@@ -149,6 +149,7 @@ int main(int argc, char **argv) {
     uint32_t h[4];
     ardsp_tb_t tb; memset(&tb, 0, sizeof tb);
     ardsp_tb3_t tb3; memset(&tb3, 0, sizeof tb3);
+    if (getenv("ARDSP_V3HI")) tb3.hi = (uint64_t)strtoull(getenv("ARDSP_V3HI"), NULL, 0) << 32;   // (test: the radio clock as if N x 10.7 s had gone by)
     static uint16_t ln[253 * 16];
     // A recording starts wherever the receiver happened to be: from cold, the level window of the first boot is
     // placed from a few milliseconds of picture, and when that picture is bright or dark it lands far enough off to hold

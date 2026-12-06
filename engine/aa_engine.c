@@ -933,6 +933,7 @@ static void *reader(void *arg) {
     (void)arg; pin(3); rt_prio(10);
     static uint8_t buf[16384];
     ardsp_tb3_t tb3; memset(&tb3, 0, sizeof tb3);
+    if (getenv("ARDSP_V3HI")) tb3.hi = (uint64_t)strtoull(getenv("ARDSP_V3HI"), NULL, 0) << 32;   // (test: the radio clock as if N x 10.7 s had gone by)
     uint32_t last_seq = 0; int have = 0;
     uint32_t prev_end = 0; int have_end = 0;                           // (the gap statistics below)
     uint64_t lat_hi = 0; uint32_t lat_last_e = 0;                      // (AA_LATDBG: radio stamps made 64-bit)

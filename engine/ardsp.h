@@ -82,7 +82,7 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
 // de-duplication, levels), work() in any worker.
 typedef struct { uint32_t seq, k, first, mcycle, items, lost, busy, r9f8; int mode, chain, flags, level, maxgap, maxfill, bad; uint32_t st_idx, st_e90;
                  int guard, a_level, b_level;
-                 int nu, u0n; uint8_t ub[2]; uint32_t raw_first, raw_items, raw_mcycle; int stamp;
+                 int nu, u0n; uint8_t ub[2]; uint32_t raw_first, raw_items, raw_mcycle, tw_mc; int stamp;
                  int nst; int32_t st_j[DTL_NST]; uint32_t st_mc[DTL_NST];
                  uint8_t nx_ok, nx_b; int32_t nx_j; uint32_t nx_mc;   // (level 5, byte 25 bit 7) the next frame's unit-0 stamp: read nx_j (k + r) at nx_mc, its unit chain B
                  dtl_seg_t sg; } ardsp_dmahdr_t;   // the AAD1 header's fields (st_: format level 2's block stamp, 0 without; level 3: the u16s at 66 (guarded block change, 0xffff none), 74 / 72 (chain A / B level, mean I^2 + Q^2 of the radio's probes), else 0xffff / 0 / 0)
