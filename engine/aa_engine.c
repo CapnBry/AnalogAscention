@@ -1993,6 +1993,23 @@ static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, t
 // which of them run (each joined once, by aa_stop), and how far aa_start got with the radio
 static int have_reader, have_worker[4], have_agc, have_sweep_th, have_lsync_th, have_scan, have_track, have_dmadiv, have_plan;
 static int connected, streaming, set_env_sweep, set_env_debug, set_env_dmaw;
+// The lock watchdog (flight safety; tracker, once a second). No picture for AA_LOCKWD (3) s while the tracker measures
+// a strong signal (C/N >= AA_LOCKWD_CN, 15 dB) and no search runs: the levels, the line lock and the vertical lock start
+// afresh (ardsp_retune), as at a channel change; while it stays lost, again after twice the wait each time (at most
+// 30 s). Seen live (safety s2): after 35 s of an overloaded decoder (CPU clock capped at 1104 MHz) the levels stayed
+// wrong (sync -3.27 MHz, "levels not found") for 45 s and more after the CPU was back: no picture at C/N 27 dB, nothing
+// to start it afresh (the DMA watchdog only acts when the picture's samples stop). AA_LOCKWD=0: off.
+static double lw_t0 = -1, lw_wait = -1, lw_s = 3, lw_cn = 15; static uint64_t n_lockwd;
+static void lock_watch(const ardsp_stats_t *st, int pic, double now) {
+    if (lw_wait < 0) { lw_s = getenv("AA_LOCKWD") ? atof(getenv("AA_LOCKWD")) : 3; lw_cn = getenv("AA_LOCKWD_CN") ? atof(getenv("AA_LOCKWD_CN")) : 15; lw_wait = lw_s; }
+    if (lw_s <= 0) return;
+    if (pic || st->cn_db < lw_cn || scanning()) { lw_t0 = -1; if (pic) lw_wait = lw_s; return; }
+    if (lw_t0 < 0) { lw_t0 = now; return; }
+    if (now - lw_t0 < lw_wait) return;
+    ardsp_retune(dsp); n_lockwd++;
+    fprintf(stderr, "aa: lock watchdog: no picture for %.0f s at C/N %.0f dB: the picture lock starts afresh (%llu)\n", now - lw_t0, st->cn_db, (unsigned long long)n_lockwd);
+    lw_t0 = now; lw_wait = lw_wait * 2 > 30 ? 30 : lw_wait * 2;
+}
 static void dma_watch(double now, double t_run, int first) {   // (above dma_plan_queue; first: the tracker's first call of a run)
     static uint64_t r0, s0, rb, sb; static double t_ok, t_p, w_s = 0.75; static int fires, rq_row, bo = -1;
     // (the back-off, AA_DMA_WD_BACKOFF=1 / 0; on by default on mode 53 / 55: a dead or undecodable chain there re-requested
@@ -2059,6 +2076,7 @@ static void *tracker(void *arg) {
             if (!pic && st.locked && now - t_why >= 10.0) {   // (why the picture flag is off over a tracked line loop)
                 t_why = now; fprintf(stderr, "aa: line loop tracking without the picture flag: %s%s\n", st.solid ? "" : "not steady on the sync edge ", st.lev_ok ? "" : "levels not found");
             }
+            lock_watch(&st, pic, now);
             if (pic != was_pic) {
                 d53_pic = pic;
                 if (pic) fprintf(stderr, "aa: picture locked at %.1fs, %s, C/N %.0f dB, %d MHz\n", now - t0, st.pal ? "PAL" : "NTSC", st.cn_db, cur_khz / 1000);
@@ -2138,6 +2156,7 @@ void aa_config_default(aa_config_t *c) {
 // purpose is listed there. aa_stop undoes exactly what aa_start did (each thread joined once, the socket closed, the
 // radio let go, the demodulator freed) and may be called any number of times, also after a start that failed.
 static void start_fresh(void) {
+    lw_t0 = -1; lw_wait = -1; n_lockwd = 0;                                           // (the lock watchdog)
     memset(q, 0, sizeof q);                        // no block of the last run is planned, demodulated or consumed again
     head_seq = job_seq = tail_seq = 0;             // (the new demodulator's ring starts at 0 too)
     job_waiters = 0; trk_waiting = 0;              // (AA_WAKE; futex words may keep their values)
