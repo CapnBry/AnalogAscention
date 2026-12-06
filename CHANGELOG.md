@@ -16,6 +16,10 @@
   channel search and the stop leave it with a held restart. `AA_ESTEP=0`: the restarting step as before. Status line
   "step | endless on: ...". Each antenna's own gain is prepared (`AA_PG=1` "floor", `AA_PG=2` "equal",
   `AA_PG_FLOOR`, `AA_PG_MAX`; off by default: see the notes for the measurement behind that).
+- **The radio's temperature** in MENU > INFO ("Temperature 52 °C, radio 49 °C"): the NTC at the radio's RF front end
+  (its aux ADC, channel 4, with the stock table), read every 30 s with the DMA sample path, where a request costs the
+  stream nothing (`AA_RTEMP=seconds`; with the standard path only when set: a reply interrupts that stream for
+  ~0.2 ms). `aa_radio_temp_c()`; "aa: radio temperature ..." in the log.
 - Fix: "measurement step stalled" (the radio's receive step stopped restarting: gain and tuning frozen until the
   guard's restart, up to 3 s later; radio lab 2026-12-06, sessions/2026-12-06/fwdeep/NOTES.md). The step ends when its
   tick counter equals the length register and the counter does not wrap, so a shorter length that the radio takes in

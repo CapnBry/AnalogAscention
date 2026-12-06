@@ -1367,6 +1367,42 @@ static void rx_fast(const ardsp_stats_t *st);
 static void rx_gain_set(int hint, double amp);
 static int scanning(void);                           // (a channel search is running: defined with it)
 static int fixed_gain = -1, agc_hint = AGC_HINT0;
+// ---- the radio's temperature ---------------------------------------------------------------------------------------
+// The radio's aux ADC, channel 4: the NTC next to the RF front end on the VRX Pro (the stock ground firmware's
+// temperature; radio lab 2026-12-06, sessions/2026-12-06/fwdeep). SET 0x020000c8 {0x8a, channel, 100} starts the
+// measurement, GET 0x010000c8 {0x89, channel} gives mV in bytes 4 .. 7; the stock table (deg C, mV), linear between
+// points, smoothed 0.75 old + 0.25 new as stock does. Read on the gain thread every AA_RTEMP seconds (default: 30 with
+// the DMA sample path, never with the standard path, whose stream a reply interrupts; 0: never). aa_radio_temp_c: whole degrees, -1000 before the first reading.
+static volatile int rtemp_dc = -10000; static int rtemp_mv, rtemp_n, rtemp_started; static double rtemp_every = 30;
+static double ntc_c(double mv) {
+    static const double t[12][2] = {{0, 500}, {15, 740}, {25, 900}, {40, 1076}, {50, 1193}, {65, 1370}, {75, 1440}, {85, 1510}, {95, 1570}, {105, 1660}, {115, 1700}, {125, 1740}};
+    if (mv <= t[0][1]) return t[0][0];
+    for (int i = 1; i < 12; i++) if (mv <= t[i][1]) return t[i - 1][0] + (t[i][0] - t[i - 1][0]) * (mv - t[i - 1][1]) / (t[i][1] - t[i - 1][1]);
+    return t[11][0];
+}
+static void rtemp_tick(void) {
+    static double t_next, c_f; static int bad;
+    const double now = now_s();
+    if (rtemp_every < 0) rtemp_every = sample_dma ? 30 : 0;            // (the DMA sample path: a request costs its stream nothing; the standard path's stream stops for ~190 us a reply: only when asked for)
+    if (rtemp_every <= 0 || now < t_next) return;
+    uint8_t o[256]; uint32_t got = 0;
+    if (!rtemp_started) {                                               // (a new run: the measurement on; the first value half a second later)
+        const uint8_t in[12] = {0x8a, 0, 0, 0, 4, 0, 0, 0, 100, 0, 0, 0};
+        pthread_mutex_lock(&req_mu); const int r = arlink_request(0x020000c8, in, 12, o, sizeof o, &got, 1000); pthread_mutex_unlock(&req_mu);
+        rtemp_started = 1; t_next = now + 0.5; c_f = 0; bad = 0;
+        if (r) { fprintf(stderr, "aa: radio temperature: the ADC request -> %d (not in this radio image?): not read\n", r); rtemp_every = 0; }
+        return;
+    }
+    const uint8_t in[8] = {0x89, 0, 0, 0, 4, 0, 0, 0};
+    pthread_mutex_lock(&req_mu); const int r = arlink_request(0x010000c8, in, 8, o, sizeof o, &got, 1000); pthread_mutex_unlock(&req_mu);
+    t_next = now + (rtemp_n < 3 ? 1.0 : rtemp_every);
+    if (r || got < 8) { if (rtemp_n == 0) { fprintf(stderr, "aa: radio temperature: no reading (%d, %u bytes)\n", r, got); rtemp_every = 0; } return; }
+    const int mv = (int)le32(o + 4);
+    if (mv < 300 || mv > 2000) { if (rtemp_n == 0 && ++bad >= 5) rtemp_every = 0; return; }   // (the measurement not running yet; five times: no NTC there)
+    const double c = ntc_c(mv); c_f = rtemp_n ? 0.75 * c_f + 0.25 * c : c;
+    rtemp_mv = mv; rtemp_n++; rtemp_dc = (int)lrint(10.0 * c_f);
+    if (rtemp_n == 1 || cfg.verbose) fprintf(stderr, "aa: radio temperature %.1f C (NTC %d mV)\n", c_f, mv);
+}
 static void *agc(void *arg) {
     (void)arg; pin(3);
     set_gain(fixed_gain >= 0 ? fixed_gain : agc_hint, 1);
@@ -1381,7 +1417,7 @@ static void *agc(void *arg) {
         if (++sub < 5) continue;
         sub = 0;
         pa_tick();
-        if (!scanning()) es_pg_tick();
+        if (!scanning()) { rtemp_tick(); es_pg_tick(); }
         if (cfg.poll) cfg.poll(cfg.user);
         int manual = fixed_gain;
         FILE *gf = NULL;
@@ -2305,7 +2341,7 @@ static void start_fresh(void) {
     sweep_ok = 0; sweep_err = 0; sweep_pokes = sweep_holes = sweep_cur = 0;
     es_want = 0; es_on = 0; es_fix_t = 0; es_enters = es_restarts = es_rearms = es_gain_writes = es_timed = es_untimed = 0; es_hint[0] = es_hint[1] = es_common = -1; es_delta[0] = es_delta[1] = 0; es_land_h0 = -1; es_land = 0; es_lead_us = 700;
     pa_sum[0] = pa_sum[1] = pa_cnt[0] = pa_cnt[1] = pa_clip[0] = pa_clip[1] = 0;
-    lsync_sent = 0;
+    lsync_sent = 0; rtemp_dc = -10000; rtemp_n = 0; rtemp_started = 0; rtemp_every = getenv("AA_RTEMP") ? atof(getenv("AA_RTEMP")) : -1;
     d_flagged = d_badw = d_errs = d_switch = d_lost_radio = d_kept = d_reads = d_narrowf = 0;   // (sample path DMA)
     dma_wd_req = 0; dma_wdt_on = 0; dma_wd_n = dma_wd_streams = 0;                        // (its watchdog: dma_watch)
     { const char *e = getenv("AA_DMA_WDTEST"); dma_wdt_s = -1; dma_wdt_l = 1; if (e) { dma_wdt_s = atof(e); const char *c = strchr(e, ':'); if (c) dma_wdt_l = atoi(c + 1); } }
@@ -2584,6 +2620,7 @@ void aa_stop(void) {
     if (set_env_dmaw) { unsetenv("ARDSP_DMAW"); set_env_dmaw = 0; }
 }
 int  aa_running(void) { return running; }
+int  aa_radio_temp_c(void) { const int v = rtemp_dc; return v <= -10000 ? -1000 : (v + (v >= 0 ? 5 : -5)) / 10; }
 int  aa_debug_hooks(void) { return debug_hooks; }
 void aa_request_stop(void) { running = 0; }
 

@@ -93,7 +93,7 @@ typedef struct {
     int searching, done, total, search_khz, n_found, phase;
     struct { int khz, cn_db, pal, has_picture; } found[8];
     unsigned char level[96];
-    int dvr_free_mb, temp_c;
+    int dvr_free_mb, temp_c, radio_temp_c;
     char radio_image[48], version[40];
     int hd_armed;
     int share_a, drops, lock_secs, locked;

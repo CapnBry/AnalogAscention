@@ -93,7 +93,7 @@ static const ui_row_t rows_system[] = {
     { ROW_HEADER, 0,                "INFO",         NULL },
     { ROW_INFO,   INFO_ABOUT,       "About",        "AnalogAscention, an analog 5.8 GHz receiver. Free software, GPL-3.0." },
     { ROW_INFO,   INFO_IMAGE,       "Radio image",  "The radio firmware in use; it is loaded into memory only, nothing is flashed." },
-    { ROW_INFO,   INFO_TEMP,        "Temperature",  "Temperature inside the box." },
+    { ROW_INFO,   INFO_TEMP,        "Temperature",  "Temperature inside the box; with a radio that reports it, the radio's own too." },
 };
 
 #define TAB(name, r) { name, r, (int)(sizeof r / sizeof r[0]) }
@@ -1308,7 +1308,7 @@ void ui_build_view(ui_t *ui)
         memcpy(v->display_hint, ui->display_hint, sizeof v->display_hint);
         memcpy(v->antenna_hint, ui->antenna_hint, sizeof v->antenna_hint);
         v->dvr_free_mb = s->dvr_free_mb;
-        v->temp_c = s->temp_c;
+        v->temp_c = s->temp_c; v->radio_temp_c = s->radio_temp_c;
         memcpy(v->radio_image, ui->radio_image, sizeof v->radio_image);
         memcpy(v->version, ui->version, sizeof v->version);
         v->hd_armed = ui->hd_armed;

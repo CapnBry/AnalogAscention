@@ -161,6 +161,7 @@ typedef struct {                       /* live state from the receiver, passed t
     unsigned char search_level[96];    /* 0..100 per channel index (band*8 + channel), valid for index < search_done */
     int n_found; struct { int khz, cn_db, pal, has_picture; } found[8];   /* results, best first */
     int dvr_free_mb, temp_c; const char *radio_image, *version;
+    int radio_temp_c;                  /* the radio's temperature, deg C; 0 = not known (shown next to temp_c when known) */
     int playing, play_paused, play_seconds, play_total_seconds;  /* playing: a recording is on screen */
     int rec_changed;                                             /* counts up whenever the list of recordings changed: re-read it */
     int can_force_antenna;             /* 1 = the radio can be held on antenna A or B: shows the Antenna row; 0 hides it */
