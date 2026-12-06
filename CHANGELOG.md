@@ -13,17 +13,16 @@ PC (the full test suite) and on one Caddx Ascent VRX Pro with the HDMI capture c
 60 minutes with recording, 3.2 hours unattended, the release check started the product's way, a forced DMA failure;
 on the bench, not yet in flight. Still open: small specks at a medium to weak signal (a fix is being tested);
 frames are dropped when the box is hot enough for the kernel to cap the CPU at 1104 MHz (a HOT warning is shown
-from 70 °C); Display LOW DELAY stays experimental and off; PAL on the DMA path has been checked on recordings
-only, not yet live with a PAL camera.
+from 70 °C); Display LOW DELAY stays experimental and off; PAL on the DMA path was checked live with a PAL camera
+on the bench (LOCK PAL, 50 Hz display, colour right, DVR at 50 fps), not yet in flight.
 
-- **PICTURE > DMA detail FINE by default** (0.1.0-beta5). The least-squares luma taps (less dot crawl on colour
-  edges) were judged the best picture on the capture card. A settings file without the `dma_detail` key starts at
-  FINE; a file that has it keeps its value; Reset picture puts FINE back. STANDARD (the taps as designed) and CRISP
-  stay in the menu.
+- **PICTURE > DMA detail stays STANDARD by default.** FINE (less dot crawl on colour edges) was considered as the
+  default, but measured about 17 % more single-frame specks than STANDARD on the same recordings (CRISP about twice
+  as many); FINE and CRISP stay in the menu.
 - **Release check of the add-on** (0.1.0-beta5 candidate, on the box, its card's kernel at 1000 Hz): the bundle
   installed with `install-addon.sh` into a fresh directory, no settings file, started with `analogascention-ctl
   start`: DMA mode 59 chosen by default, LOCK in colour, 0 lost / 0 dropped frames over 165 s, capture-card frames
-  clean (0 torn, OSD still); SYSTEM > About 0.1.0-beta5, Radio image `analogascention-dmadiv.img`, DMA detail FINE;
+  clean (0 torn, OSD still); SYSTEM > About 0.1.0-beta5, Radio image `analogascention-dmadiv.img`, DMA detail FINE (a candidate default at the time);
   a forced DMA start failure fell back to the standard path without HD (Radio image "analogascention.img (DMA
   fallback)"). docs/INSTALL.md: the bundle is unpacked through `gunzip` (BusyBox `tar` on fpvOS has no `-z`).
 - **AFC moves without a restart** (2026-12-06). In the endless receive step of mode 59 a tuning correction (AFC

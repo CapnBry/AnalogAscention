@@ -96,7 +96,7 @@ enum ui_setting_id {
                                receiver restarts: the application does that, see main.c)  0 */
     UI_SET_DMA_DETAIL,      /* DMA wide's luma detail (PICTURE row, shown with Sample path DMA): 0 standard (as designed),
                                1 fine (least-squares taps, less dot crawl), 2 crisp (as 1, the pixel interpolation's loss
-                               taken out; 1 while the signal is weak). The standard path and DMA narrow ignore it  1 */
+                               taken out; 1 while the signal is weak). The standard path and DMA narrow ignore it  0 */
     UI_SET_AUDIO,           /* the transmitter's sound over HDMI (SIGNAL row, shown with Sample path DMA): 0 off, 1 the 6.5 MHz
                                sound subcarrier, 2 the 6.0 MHz one. Decoded on DMA with the wide filter only  0 */
     UI_SET_COUNT

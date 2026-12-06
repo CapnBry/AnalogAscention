@@ -63,15 +63,13 @@ Leave them as they are unless a session below says otherwise.
 - SIGNAL > RECEPTION > Audio OFF (sound from the VTX's microphone over HDMI, DMA only; not yet tried with a real VTX
   microphone: if yours has one, you may try ON once and tell us).
 - SIGNAL > OUTPUT > Display TEAR-FREE, Refresh Sync ON (turn it OFF only if your screen flickers).
-- PICTURE > DMA detail FINE (less dot crawl on colour edges; CRISP is sharper, STANDARD as in earlier builds),
-  Field display STEADY.
+- PICTURE > DMA detail STANDARD, Field display STEADY.
 - DVR > Quality 6 Mbit/s, Reception log WITH DVR (a small .csv next to every recording).
 - SYSTEM > Start-up ALWAYS HD.
 
 BACK TO THE DEFAULTS
 SIGNAL > RECEPTION: Sample path DMA, Narrow filter AUTO, Weak signal assist AUTO, Fade hold 1 s, Audio OFF;
-SIGNAL > Antenna AUTO, Gain AUTO; SIGNAL > OUTPUT: Display TEAR-FREE, Refresh Sync ON; PICTURE > Reset picture (it
-puts DMA detail back to FINE too).
+SIGNAL > Antenna AUTO, Gain AUTO; SIGNAL > OUTPUT: Display TEAR-FREE, Refresh Sync ON; PICTURE > Reset picture.
 
 
 WHAT MATTERS MOST TO US, IN THIS ORDER
@@ -152,8 +150,8 @@ KNOWN ISSUES
 - A narrow mode that combines both antennas' signals is experimental and not in this build.
 - Narrow filter AUTO on the DMA path is a tracking filter in the box, not the radio's narrow filter of beta4; it was
   measured on recordings and on the bench, not yet in flight.
-- PAL on the DMA path has been checked only on recordings on the PC, not yet live with a PAL camera (NTSC was).
-  If PAL misbehaves, try Sample path STANDARD and tell us.
+- PAL on the DMA path was checked live on the bench with one PAL camera (lock, colour, 50 Hz display, DVR), not yet
+  in flight. If PAL misbehaves, try Sample path STANDARD and tell us.
 - Sound (Audio ON) has not been heard from a real VTX microphone yet.
 - DVR recordings are clamped to 16..235 while tagged full range (players may show crushed blacks / clipped whites).
 - Range against a standard analog receiver has not been measured yet.

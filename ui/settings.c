@@ -99,9 +99,8 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_TINT]            = { "tint",            "Tint",            0,    NUM(-50, 50),         0, 0, NULL, 1, 1, STEP(1), BIG(10) },
     [UI_SET_LEVEL_FIX]       = { "level_colour_fix", "Level colour fix", 0, 0, 0, CH(c_offon), 1, 0, NULL, 0, 1 },
     [UI_SET_FIELD_DISPLAY]   = { "field_display",   "Field display",   2, 0, 0, CH(c_fields),   1, 0, NULL, 0, 1 },
-    /* (DMA detail: new in the development builds after 0.1.0-beta4; FINE by default since 0.1.0-beta5, judged best on the
-       capture card; a file without it starts at FINE, a file that has it keeps its value) */
-    [UI_SET_DMA_DETAIL]      = { "dma_detail",      "DMA detail",      1, 0, 0, CH(c_dmadet),   1, 0, NULL, 0, 1 },
+    /* (DMA detail: new in the development builds after 0.1.0-beta4; a file without it starts at STANDARD, as before) */
+    [UI_SET_DMA_DETAIL]      = { "dma_detail",      "DMA detail",      0, 0, 0, CH(c_dmadet),   1, 0, NULL, 0, 1 },
     /* (Audio: new after 0.1.0-beta4; a file without it starts at OFF, as before) */
     [UI_SET_AUDIO]           = { "audio",           "Audio",           0, 0, 0, CH(c_audio),    1, 0, NULL, 0, 0 },
 };
