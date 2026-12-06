@@ -723,6 +723,8 @@ static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, ardsp_
 #define PQN 16
 typedef struct { ardsp_dmahdr_t h; int64_t t_rd; int fresh, has_ev; ardsp_dmaev_t *ev; uint16_t s[4096]; } pframe_t;
 static pframe_t *pq; static uint64_t pq_head, pq_tail; static uint32_t pq_word; static int plan_thread, plan_inline, pqn = PQN;
+static void stall_push(int n);                     // (the stream stall guard, below: with a plan thread it fills the ring)
+static volatile int stall_pend;                    // (empty samples owed by the reader's stall_check, for the plan thread)
 static void *planner(void *arg) {
     (void)arg;
     // Core 1 with the first worker, real-time priority 5: under the reader (10) and the tracker (9), over the workers
@@ -736,6 +738,8 @@ static void *planner(void *arg) {
         const uint32_t w = __atomic_load_n(&pq_word, __ATOMIC_SEQ_CST);
         const uint64_t t = pq_tail;
         if (t == __atomic_load_n(&pq_head, __ATOMIC_SEQ_CST)) {
+            const int sp = __atomic_exchange_n(&stall_pend, 0, __ATOMIC_ACQ_REL);   // (a silent radio: the stall guard's samples)
+            if (sp > 0) { stall_push(sp); continue; }
             struct timespec ts = {0, 2000000}; futex_op(&pq_word, FUTEX_WAIT_PRIVATE, w, &ts); continue;
         }
         const pframe_t *f = &pq[t % (uint64_t)pqn];
@@ -964,12 +968,12 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
 // menu's "Without signal" says (static: a flat grey, black, or the last picture) and NO SIGNAL, the recorder pauses
 // (if so set), and AUTO / the watchdogs see a lost picture as with any loss of signal. When frames come again the
 // time base starts afresh (as after a stream restart). Only where the reader fills the ring itself (the standard
-// path, DMA with the plan in the reader's thread: mode 59); with a plan thread the status alone says it.
+// path, DMA with the plan in the reader's thread: mode 59); with a plan thread that thread does (stall_pend).
 // AA_STALL_MS=0: off (the old blocking read). Test: AA_STALLTEST=S:D drops every frame from second S for D seconds.
 static int stall_ms = 150; static double stall_t0 = -1, stall_d; static int stall_fresh; static volatile int stall_rq; static int64_t stall_next_rq;
 static volatile uint64_t n_stalls; static volatile int64_t last_frame_ns, last_field_ns;
 static int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
-static void stall_push(int n) {                    // (reader, as the ring's only producer) n empty grid samples
+static void stall_push(int n) {                    // (the ring's producer: the reader, or the plan thread) n empty grid samples
     uint64_t hs = head_seq;
     while (n > 0 && running) {
         if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= (uint64_t)qn - 1 || (sample_dma && !dma_room(hs, BLK))) { usleep(200); continue; }
@@ -997,10 +1001,12 @@ static void stall_check(int64_t now, int64_t *t_fill) {
     // (still silent 1 s after the last frame: the stream asked for again (by the agc thread: stall_service), then at 3 s,
     // then every 10 s; a radio that stopped its stream (a missed STREAM, its own stall) starts it again)
     if (now >= stall_next_rq) { __atomic_store_n(&stall_rq, 1, __ATOMIC_RELEASE); stall_next_rq = now + (now - last_frame_ns < 2500000000 ? 2000000000 : 10000000000); }
-    if (sample_dma && plan_thread) return;          // (the plan thread fills the ring there)
     int64_t dt = now - *t_fill; if (dt > 200000000) dt = 200000000;   // (at most 0.2 s at a time; the rest is not owed)
     const int n = (int)((double)dt * 1e-9 * FS_OUT);
-    if (n >= 4096) { stall_push(n); *t_fill = now; }
+    if (n >= 4096) {                                // (with a plan thread that thread fills: it is the ring's producer there)
+        if (sample_dma && plan_thread) __atomic_add_fetch(&stall_pend, n, __ATOMIC_ACQ_REL); else stall_push(n);
+        *t_fill = now;
+    }
 }
 static int stall_test_drop(int64_t now) {          // AA_STALLTEST=S:D: this frame dropped (a silent radio)?
     if (stall_t0 < 0) return 0;
@@ -2223,7 +2229,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         fprintf(stderr, "aa: CPU latency request 0 us: %s\n", pmqos_fd >= 0 ? "held" : strerror(errno));
     }
     if (wake_on_work) fprintf(stderr, "aa: wake-on-work (workers and tracker sleep on futexes)\n");
-    stall_ms = getenv("AA_STALL_MS") ? atoi(getenv("AA_STALL_MS")) : 150; stall_fresh = 0; stall_rq = 0;   // (the stream stall guard: reader)
+    stall_ms = getenv("AA_STALL_MS") ? atoi(getenv("AA_STALL_MS")) : 150; stall_fresh = 0; stall_rq = 0; stall_pend = 0;   // (the stream stall guard: reader)
     if (getenv("AA_STALLTEST") && sscanf(getenv("AA_STALLTEST"), "%lf:%lf", &stall_t0, &stall_d) != 2) stall_t0 = -1;
     last_field_ns = 0;
     bb_dev_list_t *list = NULL; bb_dev_handle_t *dev = NULL;
