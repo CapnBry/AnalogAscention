@@ -3584,6 +3584,11 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         hole_motion(px, h2 ? d->field2[row] : NULL, oldl, hko, d->holemot);
         if (d->hole2 && row >= 0 && row < ARDSP_MAX_FIELD_LINES) { memcpy(d->field2[row], oldl, ARDSP_COLS); d->field2_no[row] = d->fields; }
     }
+    {   // (specks study, ARDSP_HOLEDUMP=file: per row its field (as the field callback numbers it), row and the filled-in pixels)
+        static FILE *hd_; static int hdo_ = -1;
+        if (hdo_ < 0) { hd_ = getenv("ARDSP_HOLEDUMP") ? fopen(getenv("ARDSP_HOLEDUMP"), "wb") : NULL; hdo_ = hd_ != NULL; }
+        if (hdo_ && hm && row >= 0 && row < ARDSP_MAX_FIELD_LINES) { const uint32_t h_[2] = {(uint32_t)d->fields + 1, (uint32_t)row}; fwrite(h_, 4, 2, hd_); fwrite(hko, 1, ARDSP_COLS, hd_); }
+    }
     // Specks. A wrong step in the demodulator (fine detail: the step's phase is ambiguous and the wrong turn was
     // taken) is one sample = 1 - 3 pixels of a far-off value, on one line, in one field. A pixel is taken for one
     // only when it disagrees with everything around it at once: it lies outside what its neighbours four pixels to

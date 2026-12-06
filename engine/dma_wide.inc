@@ -1222,6 +1222,30 @@ static int dmaw_g4_stamp(dmaw_g4e_t *E, int64_t pos, uint32_t ts, int ub) {
     if (k) { E->sacc -= 125 * (int64_t)k; E->spos += 125 * (int64_t)k; E->se += k; E->sfix++; E->sfixn += (uint64_t)(k < 0 ? -k : k); }
     return k;
 }
+// (specks study, ARDSP_DMAW_PROV=mask, off by default: the picture's luma moved by ARDSP_DMAW_PROVL's second value
+// (MHz, default 1.5) where flagged, the grid and the tracker's timing unchanged; a decode with it against one without
+// shows where the flags land in the picture (sessions/2026-12-06/specks py/attr2.py). Flags: 1 a z step (a three, or a
+// two under w4z2) moved to another alias by the click pass, 2 a z step kept though its distance to the neighbours'
+// median is over ARDSP_DMAW_PROVR (0.3) of its alias from an alias boundary (or another step moved by the click pass),
+// 4 any z step, 8 any three, 16 a step not valid (filled in), 32 a read within W (ARDSP_DMAW_PROVW, 32) of a unit's
+// end, 64 of an in-unit jump g4 placed, 128 of a unit's start (ARDSP_DMAW_PROVU=u: only unit u's); a grid sample is
+// flagged where a native of its luma's main lobe (-2 .. +3) is. ARDSP_DMAW_PROVD=b instead: flag 1 = bit b of
+// gray(d + 64) | in-frame << 7, d the reads to the nearest unit change (clipped to +-64). Host decodes only (rxfile:
+// the plan and the work of a frame in one thread).)
+static int dmaw_prov_v = -1, dmaw_prov_w = 32, dmaw_prov_u = -1, dmaw_prov_d = -1; static float dmaw_prov_r = 0.3f, dmaw_prov_lo = 0.0f, dmaw_prov_hi = 1.5f;
+static _Thread_local uint8_t dmaw_pst[DMA_MAXS + 8], dmaw_pfa[DMAW_NN + 64];
+static uint8_t dmaw_g4m[4096 + 8]; static int dmaw_g4m_k = -1, dmaw_g4m_u0n;
+static inline int dmaw_prov(void) {
+    if (dmaw_prov_v < 0) {
+        dmaw_prov_v = getenv("ARDSP_DMAW_PROV") ? atoi(getenv("ARDSP_DMAW_PROV")) : 0;
+        if (getenv("ARDSP_DMAW_PROVR")) dmaw_prov_r = (float)atof(getenv("ARDSP_DMAW_PROVR"));
+        if (getenv("ARDSP_DMAW_PROVW")) dmaw_prov_w = atoi(getenv("ARDSP_DMAW_PROVW"));
+        if (getenv("ARDSP_DMAW_PROVU")) dmaw_prov_u = atoi(getenv("ARDSP_DMAW_PROVU"));
+        if (getenv("ARDSP_DMAW_PROVD")) dmaw_prov_d = atoi(getenv("ARDSP_DMAW_PROVD"));
+        if (getenv("ARDSP_DMAW_PROVL")) sscanf(getenv("ARDSP_DMAW_PROVL"), "%f,%f", &dmaw_prov_lo, &dmaw_prov_hi);
+    }
+    return dmaw_prov_v;
+}
 static int dmaw_g4out(const ardsp_dmahdr_t *h, const uint16_t *s, const dmaw_g4r_t *R, dtl4_out_t *o, uint16_t *xo, int fresh) {
     dmaw_g4e_t *E = &dmaw_G4e;
     const int k = R->k, B = h->mode == 57 ? 16 : 8;
@@ -1242,6 +1266,15 @@ static int dmaw_g4out(const ardsp_dmahdr_t *h, const uint16_t *s, const dmaw_g4r
             pref = G4_NV * nb + R->v0;
         } else pref += 168 * (int64_t)(lm + 4) + 14 * (int64_t)R->uc[u];
         const int nj = R->nj[u]; const int16_t *jq = R->jq[u], *jd = R->jd[u];
+        if (__builtin_expect(dmaw_prov() > 0, 0) && k <= 4096) {   // (specks study: the reads near unit changes and jumps)
+            if (u == 0 || a == 0) { memset(dmaw_g4m, 0, sizeof dmaw_g4m); dmaw_g4m_k = k; }
+            if (u == 1) dmaw_g4m_u0n = a;
+            if (dmaw_prov_u < 0 || dmaw_prov_u == u) {
+                for (int q = 0; q < dmaw_prov_w && q < n; q++) dmaw_g4m[a + q] |= 128;
+                for (int q = n - dmaw_prov_w; q < n; q++) if (q >= 0) dmaw_g4m[a + q] |= 32;
+            }
+            for (int i = 0; i < nj; i++) for (int q = jq[i] - dmaw_prov_w; q <= jq[i] + dmaw_prov_w; q++) if (q >= 0 && q < n) dmaw_g4m[a + q] |= 64;
+        }
         int sq = -1; uint32_t sm = 0;                                  // (the unit's stamp: its read in the unit, mcycle)
         if (g4_st) for (int i = 0; i < h->nst; i++) if (h->st_j[i] > a && h->st_j[i] < a + n) { sq = h->st_j[i] - a; sm = h->st_mc[i]; }
         // (the position as native + remainder (bins), stepped: 168 a slot, 336 over a burst gap, the jumps' 14 c)
@@ -1574,6 +1607,11 @@ static inline void dmaw_click1(int16_t *f, uint8_t *stv, const uint8_t *kk, cons
     for (int a_ = 1; a_ < nv; a_++) { const float t = vb[a_]; int b_ = a_ - 1; while (b_ >= 0 && vb[b_] > t) { vb[b_ + 1] = vb[b_]; b_--; } vb[b_ + 1] = t; }
     const float pr = nv & 1 ? vb[nv >> 1] : 0.5f * (vb[(nv >> 1) - 1] + vb[nv >> 1]);
     const float P = 32768.0f / (float)kk[q], x = (float)f[q], dv_ = x - pr; const int fz = cz[q];
+    if (__builtin_expect(dmaw_prov_v > 0, 0) && dmaw_prov_d < 0) {   // (specks study)
+        const float r_ = dv_ / P, n_ = floorf(r_ + 0.5f);
+        if (fz && n_ == 0.0f && fabsf(r_) > dmaw_prov_r) dmaw_pst[q] |= 2;
+        if ((fz || fabsf(x - P * n_ - pr) < near * P) && n_ != 0.0f) dmaw_pst[q] |= fz ? 1 : 2;
+    }
     if (!fz && fabsf(dv_) <= big * P) return;
     const float alt = x - P * floorf(dv_ / P + 0.5f);
     if (fz || fabsf(alt - pr) < near * P) { const int32_t a_ = (int32_t)lrintf(alt); f[q] = (int16_t)(a_ < -32768 ? -32768 : a_ > 32767 ? 32767 : a_); *lastc = q; }
@@ -2299,6 +2337,18 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
         // only where that may not hold: the step is far, a z step, not all four neighbours valid, or one of the two
         // before was just changed. The same result as the full rule at every step: live at 14 dB that took ~300 us a
         // frame on the A55, the workers fell behind, and the dropped frames' restarts kept them behind)
+        if (__builtin_expect(dmaw_prov() > 0, 0)) {   // (specks study: the plan's flags of this frame's reads)
+            memset(dmaw_pst, 0, (size_t)n + 1);
+            if (dmaw_g4m_k == n - pl->npre && dmaw_prov_d >= 0) {
+                for (int i = 0; i < n; i++) {
+                    const int r = i - pl->npre, u0 = dmaw_g4m_u0n, ke = n - pl->npre; int d, inf;
+                    if (r < 0) { d = r; inf = 0; } else if (r < u0) { if (u0 - r <= r) { d = r - u0; inf = 1; } else { d = r; inf = 0; } }
+                    else { if (ke - r < r - u0) { d = r - ke; inf = 0; } else { d = r - u0; inf = 1; } }
+                    int c = d + 64; c = c < 0 ? 0 : c > 127 ? 127 : c; c = (c ^ (c >> 1)) | inf << 7;
+                    dmaw_pst[i] = (uint8_t)((c >> dmaw_prov_d) & 1);
+                }
+            } else if (dmaw_g4m_k == n - pl->npre) for (int i = pl->npre; i < n; i++) dmaw_pst[i] |= dmaw_g4m[i - pl->npre];
+        }
         int lastc = -8;
         if (all) {
             // (whether each step needs the full rule (nd), in integers so that it vectorises: twice the distance to the
@@ -2336,6 +2386,14 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
         }
     }
     DPROF(4, "w4 click");
+    if (__builtin_expect(dmaw_prov_v > 0, 0)) {   // (specks study: the steps' flags on their natives)
+        int J = 0; dmaw_pfa[0] = 0;
+        for (int i = 1; i < n; i++) {
+            const uint8_t fl = dmaw_prov_d >= 0 ? dmaw_pst[i] : (uint8_t)(dmaw_pst[i] | (sc->cz[i] ? 4 : 0) | (kk[i] == 3 ? 8 : 0) | (stv[i] ? 0 : 16));
+            for (int j = 1; j <= kk[i] && J + j < DMAW_NN + 64; j++) dmaw_pfa[J + j] = fl;
+            J += kk[i];
+        }
+    }
     // ---- 3. the uniform 22.4 MS/s frequency (native sample j: the mean over (j - 1, j]); rl[j]: read samples in a
     // row up to j (0: not read, filled in or nothing); a stretch not read between two read ones bridged (dmaw_fill).
     // A step writes four of each (one 8-byte store each), k of them kept: the next step or the tail writes from a + k.
@@ -2447,7 +2505,7 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
             // (four grid samples at once where all four lie in this chunk and have data: the luma sums as one vector,
             // vt / vv by 32 x 32 -> 64-bit multiplies, saturating narrows (= the clamps below), one 48-byte store; the
             // same integers as the one-sample code, without its scalar chain a sample)
-            if (m + 4 <= Mo && kq32) {
+            if (m + 4 <= Mo && kq32 && dmaw_prov_v <= 0) {
                 const int64_t Y0 = Xm + (1 << 26), Y1 = Y0 + R32, Y2 = Y1 + R32, Y3 = Y2 + R32;
                 const int j0 = (int)(Y0 >> 32), j1 = (int)(Y1 >> 32), j2 = (int)(Y2 >> 32), j3 = (int)(Y3 >> 32);
                 // (rl counts up by one a native within a read stretch and is 0 outside: all four >= 10 is the last one >= 10 plus
@@ -2520,6 +2578,10 @@ static inline __attribute__((always_inline)) int dmaw_work_t(struct ardsp_dscrat
             // each grid sample its own (no longer every other held, ARDSP_DMAW_CH2: the table per window costs less))
             if (chroma) { const int bw = (ti + (p >= DMAW_NP / 2) - CWC) >> 2; o->cu = CUq[bw]; o->cv = CVq[bw]; } else o->cu = o->cv = 0;
             if (cxo && m - mc0 < NCD) { CTt[m - mc0] = (int16_t)ti; CTp[m - mc0] = (uint8_t)p; }
+            if (__builtin_expect(dmaw_prov_v > 0, 0)) {   // (specks study)
+                int fl = 0; for (int j = i0 - 2; j <= i0 + 3; j++) if (j >= 0 && j < DMAW_NN + 64) fl |= dmaw_pfa[j];
+                if (fl & dmaw_prov_v) { const int32_t v_ = o->vv + (int32_t)lrintf(1024.0f * dmaw_prov_hi); o->vv = (int16_t)(v_ < -32768 ? -32768 : v_ > 32767 ? 32767 : v_); }
+            }
             if (pic) { o->vt = ARDSP_VT_PIC; o->ok = 0; o->pc = (uint16_t)pc; continue; }
             pc++;
             o->pc = (uint16_t)pc; o->ok = (uint16_t)(nearfill ? 3 : 1);
