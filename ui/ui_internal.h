@@ -93,7 +93,7 @@ typedef struct {
     int searching, done, total, search_khz, n_found, phase;
     struct { int khz, cn_db, pal, has_picture; } found[8];
     unsigned char level[96];
-    int dvr_free_mb, temp_c;
+    int dvr_free_mb, temp_c, radio_temp_c;
     char radio_image[48], version[40];
     int hd_armed;
     int share_a, drops, lock_secs, locked;
@@ -102,6 +102,7 @@ typedef struct {
     int rl_msg, rec_mark;
     int out_w, out_h, out_mhz, oc_active, oc_secs, out_msg;
     char display_hint[96];
+    char antenna_hint[96];
     int diag; char diag_msg[64];
     int slot_msg;
 } ui_view_t;
@@ -180,6 +181,7 @@ struct ui {
     int out_msg;                       /* "this mode could not be set" in the help line */
     unsigned out_msg_until;
     char display_hint[96];
+    char antenna_hint[96];
     char diag_msg[64];                 /* copy of st.diag_msg */
     ui_slots_t slots;                  /* picture presets (saved with the settings) */
     int slot_msg;                      /* 1 saved, 2 loaded, 3 empty, 4 goggle look set: shown in the row for MSG_MS */

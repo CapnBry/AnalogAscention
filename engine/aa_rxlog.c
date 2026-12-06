@@ -9,6 +9,7 @@
 // tools/rxlog_stats.py reads the files.
 #define _GNU_SOURCE
 #include <pthread.h>
+#include <math.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +53,21 @@ void rxl_frame(const uint8_t *p) {
         prev_valid = 1;
     }
     prev_ch = ch;
+}
+
+// (STREAM mode 53: the radio switches per unit; switches = its count, probe_a / probe_b = the square roots of its chain
+// levels (mean I^2 + Q^2 of its probes, header 74 / 72), fade_* against them as above; late: none (-1))
+void rxl_dma53(unsigned sw, unsigned lev_a, unsigned lev_b) {
+    static float ref;
+    rl_sw += sw;
+    const uint32_t sa = (uint32_t)lrintf(sqrtf((float)lev_a)), sb = (uint32_t)lrintf(sqrtf((float)lev_b));
+    if (!sa && !sb) return;
+    rl_pn++; rl_sa += sa; rl_sb += sb;
+    const uint32_t mx = sa > sb ? sa : sb;
+    if (ref <= 0) ref = (float)mx;
+    else if ((float)mx > 0.3f * ref) ref += 0.002f * ((float)mx - ref);
+    const float t10 = 0.316f * ref;
+    rl_fa += sa < t10; rl_fb += sb < t10; rl_f2 += mx < t10;
 }
 
 void rxl_field(const aa_rxlog_snap_t *s) {

@@ -9,10 +9,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+static int ardsp_bigcap(void) { static int v = -1; if (v < 0) v = getenv("ARDSP_BIGDBG") ? atoi(getenv("ARDSP_BIGDBG")) : 400; return v; }   // (the "big edge error" debug lines: at most this many)
+#if defined(__aarch64__) && !defined(ARDSP_SCALAR) && !defined(ARDSP_TRK_SCALAR)
+#include <arm_neon.h>
+#endif
 
 #define RING 262144               // grid-sample history, power of two: the acquisition's 57 lines + ARDSP_RING_AHEAD
 #define RTAIL 8192                // room after the ring so a block can be written in one piece (then copied round)
-#define NBLK 64                   // block starts remembered (the ring holds at most 32 blocks of 4096+)
 #define LPV 3                     // phasor average length, video path (raw samples)
 #define LPA 5                     // tracking path: mean of the last LPA video angles
 #define TMAX 512
@@ -20,15 +23,37 @@
 
 enum { ST_BOOT, ST_SETTLE, ST_ACQ, ST_TRACK };
 
+// DMA wide's native sample (dma_wide.inc): the tap's own 22.4 MS/s, or the matched rate (ardsp_set_dma_native: the
+// engine set the radio's ratio word BB+0x20c so that the tap runs at the DMA's read rate, ~16.43 MS/s; AA_DMA_RATE).
+// Its period in cycles (float, as V3_NATIVE_CYC below) and its rate in MHz (float and double, as the literals 22.4f / 22.4
+// they replace: the default's arithmetic is unchanged). dmaw_mt: matched (dma_wide.inc's own timeline, dmaw_mrec).
+static float dmaw_tnf = 125.0f / 7.0f, dmaw_fsf = 22.4f; static double dmaw_fsd = 22.4, dmaw_tnd = 125.0 / 7.0; static int dmaw_mt;
+
+// DMA wide, detail mode 5 (dma_wide.inc dmaw_cmb_t, cmb_line): the line comb's ring (two int16 a grid sample: the
+// subcarrier band's envelope against the ring's reference, -32768 without; written by the workers as the samples) and
+// the tracker's last lines (per pixel: the envelope, the luma, the chroma, data), made on the first request for mode 5
+// and kept
+#define CMB_SL 4
+struct ardsp_cmb {
+    int16_t x[2 * (RING + RTAIL)];
+    volatile float cg; volatile double kap;               // (from the plan: the comb path's gain, the subcarrier's turns a grid sample)
+    uint64_t id[CMB_SL]; int r0[CMB_SL]; double st[CMB_SL]; float Br[CMB_SL], Bi[CMB_SL];   // (st: the line's first pixel, ring index; Br, Bi: its burst in D)
+    float th[4];                                          // (ARDSP_DMAW_CMBT: luma and chroma line differences where the comb fades, IRE)
+    float core[3];                                        // (ARDSP_DMAW_CMBC: the comb luma's coring: a floor (IRE), a part of the chroma's size, times its noise)
+    float nlev; double qb, qt; uint64_t qf;              // (the comb luma's noise: its lower quartile of |re| + |im|, D units, kept field by field from the share below it)
+    uint64_t n_lines, n_comb;                             // (statistics: lines in mode 5, lines with a comb line before)
+};
 struct ardsp {
     double fs;                                   // grid rate (Hz)
+    struct ardsp_cmb *cmb;                       // (DMA wide, detail mode 5: the line comb; NULL until asked for)
+    const int16_t *cmb_side;                     // (... a frame decoded off the ring (ardsp_frame_dma): its envelope, for ardsp_push_block)
+    int cmb_bur;                                 // (... the comb line turned by the bursts (ARDSP_DMAW_CMBB=1; off by default: no gain on the test pattern, the turn is ~0.03 rad of noise))
     volatile int32_t Ct, Cv;                     // window centres, angle units (65536 = one wrap)
     volatile float unit_mhz;                     // MHz per angle unit (raw rate / 65536)
     float wrap_mhz;                              // one wrap in MHz (= raw sample rate)
-    ardsp_smp_t rb[RING + RTAIL];                // the grid samples, interleaved (one stream to write and read)
-    // Window means of vt come from running sums kept inside the samples (ps, pc). The sums restart with every
-    // block (the block's writer makes them); bstart[] holds the first index of the recent blocks, newest = bw.
-    int64_t bstart[NBLK]; int bw; int64_t w_n, pb_end; double pb_s; unsigned pb_c;
+    ardsp_smp_t rb[RING + RTAIL];                // the grid samples, interleaved (one stream to write and read; 12 bytes each)
+    // (the samples' pc: valid samples of their block so far, the writer's count; pb_end, pb_c: push()'s blocks of 4096)
+    int64_t w_n, pb_end; unsigned pb_c;
     int64_t n;
     int state, boot_try; double bc, bs; int64_t bn, settle_until, acq_from, acq_xfrom, acq_wait; double acq_ext;
     // horizontal
@@ -38,7 +63,7 @@ struct ardsp {
     double Sc, g; int lev_init, lev_good, lev_bad; float S, B, Bv; int bv_init;
     // vertical
     int field_line, field_parity, pal; uint64_t fields;
-    int vbi_run, vbi_fire; int64_t vbi_last; int vlock, vgood, lexp_toggle, vmiss, vmiss_off; float voff, voff2[2]; int vcnt, vswap_wait; int vbig, vbig_off, tdump, noedge; double edge_nom, tip_avg; int tip_n; double ldc, ldc_acc; int ldc_n, ldc_on, hd_pre, pre_skip; volatile int retune_req, nosig_mode; double fr_next; int fr_row; int acq_fail, ne_lines, ne_ok, ne_bad; int prof; int64_t p_track, p_emit, p_push, p_t0; int64_t track_at; int steady, linear; FILE *hlog; double last_err; float ampgate, recgate; int64_t stepdbg; int pixdbg[3]; double r_lo, r_hi, k3_lo, k3_hi; volatile double pub_ls; volatile int pub_fl, pub_tg; double zlead, ztop, yup; int coldbg, colrows; unsigned colbad[72]; volatile double lt_t, lt_per; volatile int lt_fl, lt_n; int holekeep; int edgedir; int csm; int despeck; uint64_t s_despeck; int sweep, bigdbg, hole_run, hole_new; int64_t hole_t0, hole_last; volatile float hole_fl; volatile double hole_pos; volatile int hole_cnt, hole_valid; int wavdbg, nozone; uint8_t knee[384], knee_inv[256]; int16_t tnr[512]; int tnr_on; uint8_t rowstale[ARDSP_MAX_FIELD_LINES]; float clut_c[64], clut_s[64], clut_black, clut_k8; int clut_on;
+    int vbi_run, vbi_fire; int64_t vbi_last; int vlock, vgood, lexp_toggle, vmiss, vmiss_off; float voff, voff2[2]; int vcnt, vswap_wait; int vbig, vbig_off, tdump, noedge; double edge_nom, tip_avg; int tip_n; double ldc, ldc_acc; int ldc_n, ldc_on, hd_pre, pre_skip; volatile int retune_req, nosig_mode; double fr_next; int fr_row; int acq_fail, ne_lines, ne_ok, ne_bad; int prof; int64_t p_track, p_emit, p_push, p_t0; int64_t track_at; int steady, linear; FILE *hlog; double last_err; float ampgate, recgate; int64_t stepdbg; int pixdbg[3]; double r_lo, r_hi, k3_lo, k3_hi; volatile double pub_ls; volatile int pub_fl, pub_tg; double zlead, ztop, yup; int coldbg, colrows; unsigned colbad[72]; volatile double lt_t, lt_per; volatile int lt_fl, lt_n; int holekeep, holemot; int edgedir; int csm; int despeck; uint64_t s_despeck; int sweep, bigdbg, hole_run, hole_new; int64_t hole_t0, hole_last; volatile float hole_fl; volatile double hole_pos; volatile int hole_cnt, hole_valid; int wavdbg, nozone; uint8_t knee[384], knee_inv[256]; int16_t tnr[512]; int tnr_on; uint8_t rowstale[ARDSP_MAX_FIELD_LINES]; float clut_c[64], clut_s[64], clut_black, clut_k8; int clut_on;
     uint32_t wl[5], wl_seen[5]; int wl_hit, wl_hold;   // the source's white extent (frame_v3.inc, ARDSP_OSDWIN): worker counts, the plan's state
     int64_t p_acq, p_fr, p_fcb; int n_acq, n_acqfail, n_boot, n_fr;     // profiler (ARDSP_PROF): the unlocked path
     volatile int pal_out;             // the standard of the lines and fields last handed out (snow: NTSC): what is on screen
@@ -49,13 +74,18 @@ struct ardsp {
     int64_t ev_n0; const char *ev_why; double ev_lock; uint64_t ev_f0;   // acquisition timing for the log (ardsp: picture ... after ...)
     // fade flywheel (track_fade): the carrier gone under a lock; the last good levels and template (snapshot)
     int fade, fade_on, fd_n, fd_good; uint32_t fd_hist; int64_t fade_n0, fade_max, fd_acq_from; uint64_t s_fades, s_fade_back;
+    int fd_pull, fd_conf, fd_oth; double fd_oth_dp; uint64_t s_fd_pull, s_fd_oth;   // (ARDSP_FADEPULL / ARDSP_FADECONF, see acquire)
     // sync quality (ardsp_stats_t.syncq): the share of the last ~64 voting lines with their sync pulse where the lock says
     float sq, eq; uint64_t sq_n;   // (eq: the share of the last ~64 picture lines whose sync edge was measured in place)
     struct { double Sc, g, line_len, toff, tedge, tip_avg, ldc; float S, B, cref; int TL, TPRE, ok; float T[TMAX]; } fsnap;   // the boot's circular mean; stale-window check (acquire())
     int64_t hole_qt[8]; int hole_qn[8], hole_qk;   // sweep-hole candidates of the frame being planned: start, sampled lines
     int ll_ok; double tmpl_e;                       // line length learnt on the sync edge (since the last lock loss); template error, averaged
+    // (a hole in the stream, the DMA plan: grid samples [gap_ps, gap_pe) filled empty after lost frames, published by
+    // gap_gen; the tracker coasts it at ll_slow, the lines' spacing averaged over ~16384 lines: see gap_coast)
+    volatile unsigned gap_gen; volatile int64_t gap_ps, gap_pe; unsigned gap_seen; int64_t gap_s, gap_e; int gap_have, gapll, gap_rec, gaprec_on;
+    double ll_slow, ll_prev; uint64_t ll_slow_n, s_gapll;
     uint64_t s_fallback; const char *lost_why;      // (for the log: fall-backs to the template, reason of the last lock loss)
-    int linedbg, blankstale; int hd_mid, mp_quiet, mp_age, mp_mis, mp_prevclear, mp_ever, mp_run, mp_prevp, wd_lines, wd_found; int64_t mp_last, mp_last2, mp_hist[2][2]; int pll_fast, pll_big, pll_age, pll_noedge, tfix, useedge, hd_scan; double toff, hd_c0, hd_h0, hd_terr; uint64_t s_edge; double ls_exact, le_exact, tedge, tedge_sum; int tedge_ok, tedge_n; double edge_cur, edge_rel, edge_sum, edge_sq; int edge_cur_ok, edge_rel_ok, edge_n; int vdbg, bad_run, fzA_blank, vrun, vrun_blank, vrun_len, vrun_p, inv_age; int64_t fzA_start, last_fz, fz_fire_line;
+    int linedbg, blankstale; int hd_mid, mp_quiet, mp_age, mp_mis, mp_prevclear, mp_ever, mp_run, mp_prevp, wd_lines, wd_found; int64_t mp_last, mp_last2, mp_hist[2][2]; int pll_fast, pll_big, pll_age, pll_noedge, tfix, useedge, hd_scan, hump_ok, hump_c; double toff, hd_c0, hd_h0, hd_terr; uint64_t s_edge; double ls_exact, le_exact, tedge, tedge_sum; int tedge_ok, tedge_n; double edge_cur, edge_rel, edge_sum, edge_sq; int edge_cur_ok, edge_rel_ok, edge_n; int vdbg, bad_run, fzA_blank, vrun, vrun_blank, vrun_len, vrun_p, inv_age; int64_t fzA_start, last_fz, fz_fire_line;
     uint8_t field[ARDSP_MAX_FIELD_LINES][ARDSP_COLS];
     uint8_t fieldc[ARDSP_MAX_FIELD_LINES][ARDSP_COLS];   // 360 (Cb, Cr) pairs per row
     int16_t fcs[ARDSP_MAX_FIELD_LINES][ARDSP_COLS / 2];  // running chroma per 4-pixel cell (U, V), 1/16 level
@@ -67,6 +97,11 @@ struct ardsp {
     // loop), line of the last burst, the line before's burst; burst window (us after the line start) and its envelope
     int bl_on, pal_sw, pal_ph, palcol, benv_n; float pal_vote; double bl_ph, bl_om; float bl_A; uint64_t bl_line; float bl_prev_re, bl_prev_im; uint64_t bl_prev_line;
     float bw0, bw1, benv[20];
+    // DMA wide on the timeline (dma_wide.inc; w4live: set by the plan): the native samples a line is miscounted by, from
+    // its burst (burst_kq): on (ARDSP_BKQ), this line's (bkq, for line bkq_line), the line before's, the bursts' rest
+    // a line against the loop (mean square, rad^2)
+    volatile uint64_t s_dmawd;                   // the DMA plan's watchdog: restarts (ardsp_dma_plan_ev; ardsp_stats_t.dma_restarts)
+    volatile int w4live, w4cg; int bkq_on, bkq, bkq_prev, bkq_run, bkq_l, bkq_edge, edge_use; uint64_t bkq_line; float bkq_v; double bkq_er;
     // stats / options
     uint64_t s_samples, s_lines, s_hsync, s_coast, s_broad, s_hlost, s_vresync, s_vshift; int last_field_lines;
     int rlev; float rlev_x, rlev_rip;            // low-C/N level estimation (rlev_mean, rlev_on)
@@ -93,8 +128,9 @@ struct ardsp {
     volatile int rf_gen, rf_narrow_req, rf_done, rf_seq; volatile double rf_dmhz; volatile int narrow;
     // (ardsp_set_rxfilter_at: the sweep hole the radio takes the change at, by its count; its place in the stream once
     // the plan has seen it, -1 before)
-    volatile int rf_hole_want; volatile int64_t rf_hole_at;
+    volatile int rf_hole_want, rf_at_rd; volatile int64_t rf_hole_at;   // (rf_at_rd: rf_hole_at is where the plan saw the new filter's reads start)
     int nprof, ncol, nosdc, nosde; float ncore, nsat, ncoh, nhue;               // (the narrow filter's chroma profile: see ardsp_new)
+    int ncol_low; float ncol_rip_on, ncol_rip_off;                              // (the narrow filter's colour killed below ARDSP_NCOL_CN: see ardsp_new)
     int rf_seen, rf_cnt, rf_old, rf_lines, rf_pass, rf_need; int64_t rf_n0; uint64_t rf_moves; const char *rf_how;
     int64_t rf_at_n; int rf_pull;   // (the sample count at the last filter change; ARDSP_RFPULL, see acquire)
     volatile float amp_ch[2];                    // mean amplitude per receive chain (plan, every other stream line)
@@ -110,24 +146,32 @@ static uint8_t gamma_lut[1024];
 
 #define NL "\n"
 static inline int R(int64_t i) { return (int)(i & (RING - 1)); }
-static inline int blk_of(const ardsp_t *d, int64_t i) {                    // which remembered block holds index i
-    int k = d->bw;
-    while (k > d->bw - (NBLK - 1) && d->bstart[k & (NBLK - 1)] > i) k--;
-    return k;
-}
-static inline double wmean(const ardsp_t *d, int64_t a, int64_t b, int *cnt) {     // mean of the valid vt in [a, b)
-    const ardsp_smp_t *pb = &d->rb[R(b - 1)], *pa = &d->rb[R(a - 1)];
-    double s = (double)pb->ps - (double)pa->ps;
-    int c = (int)pb->pc - (int)pa->pc;
-    if (a - 1 < d->bstart[d->bw & (NBLK - 1)]) {                           // not both in the newest block
-        int ka = blk_of(d, a - 1), kb = blk_of(d, b - 1);
-        for (int k = ka; k < kb; k++) {                                    // add the totals of the blocks in between
-            const ardsp_smp_t *e = &d->rb[R(d->bstart[(k + 1) & (NBLK - 1)] - 1)];
-            s += (double)e->ps; c += (int)e->pc;
+// mean of the valid vt in [a, b) (MHz), their count in *cnt: summed in the ring's integer units (exact; the windows
+// are a few samples, at most a line)
+static inline int32_t wsum(const ardsp_t *d, int64_t a, int64_t b, int *cnt) {   // (the samples with data in [a, b): their count, the sum of their vt)
+    int32_t s = 0; int c = 0;
+    const int r0 = R(a);
+    if (b > a && r0 + (b - a) <= RING) {                                    // (no wrap: one pointer)
+        const ardsp_smp_t *const p = d->rb + r0; const int n = (int)(b - a); int k = 0;
+#if defined(__aarch64__) && !defined(ARDSP_SCALAR) && !defined(ARDSP_TRK_SCALAR)
+        if (n >= 4) {                                                       // (four a time: ld3 of (vt | vv), (cu | cv), (ok | pc))
+            int32x4_t vs = vdupq_n_s32(0), vc = vdupq_n_s32(0); const uint32x4_t okb = vdupq_n_u32(0xffffu);
+            for (; k + 4 <= n; k += 4) {
+                const uint32x4x3_t w = vld3q_u32((const uint32_t *)(const void *)(p + k));
+                const int32x4_t m = vreinterpretq_s32_u32(vtstq_u32(w.val[2], okb));
+                vs = vaddq_s32(vs, vandq_s32(vshrq_n_s32(vshlq_n_s32(vreinterpretq_s32_u32(w.val[0]), 16), 16), m)); vc = vsubq_s32(vc, m);
+            }
+            s = vaddvq_s32(vs); c = vaddvq_s32(vc);
         }
-    }
+#endif
+        for (; k < n; k++) { const int v = p[k].ok != 0; s += v ? p[k].vt : 0; c += v; }
+    } else for (int64_t k = a; k < b; k++) { const ardsp_smp_t *p = &d->rb[R(k)]; if (p->ok) { s += p->vt; c++; } }
     *cnt = c;
-    return c ? s / c : 0;
+    return s;
+}
+static inline double wmean(const ardsp_t *d, int64_t a, int64_t b, int *cnt) {
+    const int32_t s = wsum(d, a, b, cnt); const int c = *cnt;
+    return c ? (double)s / ((double)ARDSP_KV * c) : 0;
 }
 static inline double wrapdiff(const ardsp_t *d, double x) { return x - d->wrap_mhz * floor(x / d->wrap_mhz + 0.5); }
 // the sync tip level where this line's is expected: the lock's (Sc) plus the line's own offset (ldc: the picture's DC
@@ -138,7 +182,7 @@ static double circ_mean(const ardsp_t *d, int64_t a, int64_t b, int *cnt) {
     float sc = 0, ss = 0, k = 1024.0f / d->wrap_mhz; int c = 0;
     for (int64_t i = a; i < b; i++) {
         int r = R(i); if (!d->rb[r].ok) continue;
-        int ix = (int)lrintf(d->rb[r].vt * k) & 1023;
+        int ix = (int)lrintf(ardsp_vt(&d->rb[r]) * k) & 1023;
         sc += CL[ix]; ss += CL[(ix - 256) & 1023]; c++;
     }
     *cnt = c;
@@ -146,7 +190,7 @@ static double circ_mean(const ardsp_t *d, int64_t a, int64_t b, int *cnt) {
 }
 static double vmean(const ardsp_t *d, int64_t a, int64_t b, int *cnt) {     // linear mean of vv (video window)
     double s = 0; int c = 0;
-    for (int64_t i = a; i < b; i++) { int r = R(i); if (d->rb[r].ok) { s += d->rb[r].vv; c++; } }
+    for (int64_t i = a; i < b; i++) { int r = R(i); if (d->rb[r].ok) { s += ardsp_vv(&d->rb[r]); c++; } }
     *cnt = c;
     return c ? s / c : 0;
 }
@@ -162,7 +206,7 @@ static double rlev_mean(const ardsp_t *d, int64_t a, int64_t b, double ref, doub
     double s = 0, si = 0; int c = 0, ci = 0;
     for (int64_t i = a; i < b; i++) {
         const int r = R(i); if (!d->rb[r].ok) continue;
-        const double v = vv ? d->rb[r].vv : d->rb[r].vt;
+        const double v = vv ? ardsp_vv(&d->rb[r]) : ardsp_vt(&d->rb[r]);
         s += v; c++;
         if (v >= ref - x && v <= ref + x) { si += v; ci++; }
     }
@@ -255,6 +299,80 @@ static void pic_apply(ardsp_t *d) {
     d->clut_std = d->clut_env || p->levelfix != 0;
 }
 
+// DMA wide on the timeline: the native samples (k) this line's picture is miscounted by, told by its burst. The
+// timeline (dma_tl4.c) can lose count where the radio's CPU takes bus slots in bursts (once or twice a field), and the
+// frame stamps put it right only one or two frames later (dma_wide.inc): 4 - 10 lines with the picture k x 44.6 ns
+// early or late and its chroma turned by k dn, dn = 2 pi fsc / 22.4 MHz = 1.004 rad (58 degrees), up to 3 dn. On the
+// box at 33 - 36 dB C/N that was the "rainbow": bands of false colour, and the burst loop pulled off by them (its
+// amplitude down, the colour killer on: walls and a green chair grey for 50 lines and more). Against the loop's
+// prediction a burst lies within 0.1 - 0.2 rad of a whole k dn on a usable signal (zi43_w4 recording: 0.2 rad rms with
+// steps of 1.0, 1.9, 2.9 rad at the stamps' corrections, one native sample each), so: k = the nearest whole number,
+// taken where the burst lies within 0.35 rad of it (or within 0.75 of the line before's k, which is kept), |k| <= 3,
+// for 20 lines at most; and only while the bursts' distance to the nearest k dn stays under 0.2 rad rms (otherwise
+// k = 0, as before). The line's colour reference is turned by k dn (burst_lock), the loop follows e - k dn, the picture
+// is taken k native samples earlier (emit_line_body), and the chroma is not averaged with the line before where that
+// line's k differs. NTSC, the STANDARD decode only (PAL's burst swings 90 degrees line to line). The same lines' luma,
+// k x 0.6 px aside (measured live: -1 +0.6, -2 +1.2, -3 +1.9 px), was the owner's "small horizontal lines when the
+// camera pans" and the rows of dots on stills (14 % of the lines of a live 36 dB recording more than 0.7 px off the
+// field before, 5 % with this). ARDSP_BKQ=0: off. Before the luma, from the burst's own samples; keeps k for burst_lock (bkq_line), returns the
+// picture's k (below).
+#define BKQ_DN (2.0 * M_PI * 3.579545 / 22.4)
+static int burst_kq(ardsp_t *d, int64_t a, double us, int synced) {
+    const uint64_t n = d->s_lines;
+    int k = d->bkq; d->bkq_prev = d->bkq;
+    if (!d->bl_on || n - d->bl_line > 60) k = 0;
+    else {
+        double sr = 0, si = 0; int bc = 0;
+        for (int64_t q = a + (int64_t)(d->bw0 * us), qe = a + (int64_t)(d->bw1 * us); q < qe; q++) {
+            const int r = R(q); if (d->rb[r].ok) { sr += ardsp_cu(&d->rb[r]); si += ardsp_cv(&d->rb[r]); bc++; }
+        }
+        if (bc >= 6 && synced) {
+            const float br = (float)(sr / bc), bi = (float)(si / bc), am = sqrtf(br * br + bi * bi);
+            if (am > 0.5f * d->bur_amp) {
+                const double e = remainder(atan2(bi, br) - (d->bl_ph + d->bl_om * (double)(n - d->bl_line)), 2 * M_PI);
+                int kn; double rn, rk;
+                if (dmaw_mt) {   // (the matched native rate: dn = 2 pi fsc / fs, 1.37 rad at 16.43 MS/s, so |k| <= 2 is unique)
+                    const double dn = 2.0 * M_PI * 3.579545 / dmaw_fsd; const int km = (int)(M_PI / dn);
+                    kn = (int)lrint(e / dn); kn = kn < -km ? -km : kn > km ? km : kn;
+                    rn = e - kn * dn; rk = e - k * dn;
+                } else {
+                    kn = (int)lrint(e / BKQ_DN); kn = kn < -3 ? -3 : kn > 3 ? 3 : kn;
+                    rn = e - kn * BKQ_DN; rk = e - k * BKQ_DN;
+                }
+                if (kn != k && (fabs(rn) < 0.35 || fabs(rk) > 0.75)) k = kn;
+                const float r2 = (float)(rn * rn);
+                d->bkq_v += 0.02f * ((r2 < 1.0f ? r2 : 1.0f) - d->bkq_v);
+            }
+        }
+    }
+    if (d->bkq_v >= 0.04f) k = 0;
+    // (a k held for 20 lines is no miscount the stamps will put right: the count has moved for good, or was put right
+    // after the loop had settled on the wrong one. The loop takes it as its phase, k is 0 from here)
+    d->bkq_run = k && k == d->bkq_prev ? d->bkq_run + 1 : 0;
+    if (d->bkq_run >= 20) { if (dmaw_mt) d->bl_ph = remainder(d->bl_ph + k * (2.0 * M_PI * 3.579545 / dmaw_fsd), 2 * M_PI); else d->bl_ph = remainder(d->bl_ph + k * BKQ_DN, 2 * M_PI); k = 0; d->bkq_run = 0; }
+    d->bkq = k; d->bkq_line = n;
+    // (the picture's k: k and k -+ 6 turn the burst alike to 0.26 rad (6 dn = 2 pi + 0.26), so a k 4 or more from the
+    // line before's picture k is taken for its twin on the other side. Live at 36 dB the count went -1, -2, -3, -4,
+    // and -4 reads as +2: the picture moved 3.7 px the wrong way. The colour takes k as it is: the same turn)
+    int kl = k;
+    // (the twin by the line's sync edge, where it was measured: a count k natives off moves the edge by ~0.85 k natives
+    // against the loop (live36_fix: -0.09 - 0.317 k grid samples at 8.4 MS/s, sd 0.13 - 0.17), and the twins lie 6
+    // natives apart (2.25 samples). Taken from the line before's picture k instead, the rule above chained: a k of 3 at
+    // the first line after the sweep step made the next lines' -3 / -2 into +3 / +4, the top lines of the picture 3.5
+    // px aside in ~8 % of the fields. k itself is kept unless the edge is clearly off it (1.5 natives) and on its twin
+    // (within 1): a line where the count fix lands mid-line reads its end's edge. ARDSP_BKQ_EDGE=0: the rule above)
+    if (dmaw_mt) { }                                               // (the matched rate: |k| <= 2, no twin)
+    else if (d->bkq_edge && synced && d->edge_use && !d->fullline) {
+        const double D = 0.85 * (125.0 / 7.0 / 400.0) * us, e = d->last_err;
+        if (k == 0 && fabs(e - d->bkq_er) < 2.0 * D) d->bkq_er += 0.02 * (e - d->bkq_er);   // (the edge's own place on a right count)
+        const double ek = fabs(e - (d->bkq_er - k * D));
+        if (k && ek > 1.5 * D)                                     // (k 0: no twin taken, as before - nor in noise)
+            for (int c = k - 6; c <= k + 6; c += 12) if (abs(c) <= 6 && fabs(e - (d->bkq_er - c * D)) < 1.0 * D) kl = c;
+    } else if (k && abs(k - d->bkq_l) >= 4) { const int ka = k - (k > 0 ? 6 : -6); if (abs(ka) <= 4) kl = ka; }
+    d->bkq_l = kl;
+    return kl;
+}
+
 // The standard decode's colour reference for this line (a = line start, us = samples per microsecond). The burst is
 // measured on its plateau (the window follows the burst's envelope, learnt from the signal) and followed by a
 // second-order loop: phase and the turn per line. Against the receiver's clock the camera's subcarrier is never
@@ -271,7 +389,7 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
     // default window, from which the envelope is learnt again)
     if (d->bl_on && d->s_lines - d->bl_line > 600 && (d->bw0 != 5.75f || d->bw1 != 7.1f)) { d->bw0 = 5.75f; d->bw1 = 7.1f; d->benv_n = 0; }
     for (int64_t k = a + (int64_t)(d->bw0 * us), ke = a + (int64_t)(d->bw1 * us); k < ke; k++) {
-        const int r = R(k); if (d->rb[r].ok) { sr += d->rb[r].cu; si += d->rb[r].cv; bc++; }
+        const int r = R(k); if (d->rb[r].ok) { sr += ardsp_cu(&d->rb[r]); si += ardsp_cv(&d->rb[r]); bc++; }
     }
     // PAL: the burst beside the radio's line pause. With 48 cycles a read (hold B, PER LINE) and the 730-cycle lattice
     // a PAL line leaves 50 cycles over, and the pause runs a lattice step longer: by the timing of NTSC's and the
@@ -282,7 +400,7 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
     if ((d->palcol & 2) && d->pal && bc < 6) {
         sr = si = 0; bc = 0;
         for (int64_t k = a + (int64_t)(5.9 * us), ke = a + (int64_t)(7.7 * us); k < ke; k++) {
-            const int r = R(k); if (d->rb[r].ok) { sr += d->rb[r].cu; si += d->rb[r].cv; bc++; }
+            const int r = R(k); if (d->rb[r].ok) { sr += ardsp_cu(&d->rb[r]); si += ardsp_cv(&d->rb[r]); bc++; }
         }
     }
     const uint64_t n = d->s_lines;
@@ -296,6 +414,7 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
         const float br = (float)(sr / bc), bi = (float)(si / bc), am = sqrtf(br * br + bi * bi);
         if (am > 0.5f * d->bur_amp || d->bur_amp < 0.02f) {                // a line with a burst (not the vertical interval)
             const double ph = atan2(bi, br), gap = (double)(n - d->bl_line);
+            if (d->coldbg == 3) fprintf(stderr, "bph %llu %.4f %.4f %.3f %d %d %.4f %d %llu" NL, (unsigned long long)n, ph, am, d->ls_exact, bc, d->bkq_line == n ? d->bkq : 0, d->bl_A, d->field_line - 1 - d->lexp_toggle, (unsigned long long)d->fields);
             double e = 0;
             if (!d->bl_on || gap > 60) {                                    // (re)start the loop on this burst
                 d->bl_ph = ph; d->bl_om = 0; d->bl_A = am; d->bl_on = 1; d->pal_sw = 1; d->pal_ph = par; d->pal_vote = 0;
@@ -308,6 +427,7 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
                     if ((float)d->pal_ph * d->pal_vote < -0.25f) { d->pal_ph = -d->pal_ph; d->pal_sw = -d->pal_sw; }
                     e += d->pal_sw * (M_PI / 4);
                 } else if (d->pal) { d->pal_sw = e > 0 ? -1 : 1; e += d->pal_sw * (M_PI / 4); }   // (burst at -45 deg: V not inverted)
+                else if (d->bkq_line == n && d->bkq) { if (dmaw_mt) e -= d->bkq * (2.0 * M_PI * 3.579545 / dmaw_fsd); else e -= d->bkq * BKQ_DN; }       // (DMA wide: the line's miscount, burst_kq)
                 // gains: phase 0.06 a line (as the 0.1.0 mean), turn critically damped; noise of 5 degrees a line in the
                 // recordings leaves about 1 degree on the reference
                 d->bl_ph = remainder(pred + 0.06 * e, 2 * M_PI); d->bl_om += 0.0009 * e;
@@ -322,7 +442,7 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
                 for (int j = 0; j < 20; j++) {
                     float s = 0; int c = 0;
                     for (int64_t k = a + (int64_t)((4.5 + 0.25 * j) * us), ke = a + (int64_t)((4.75 + 0.25 * j) * us); k < ke; k++) {
-                        const ardsp_smp_t *q = &d->rb[R(k)]; if (q->ok) { s += q->cu * ur + q->cv * ui; c++; }
+                        const ardsp_smp_t *q = &d->rb[R(k)]; if (q->ok) { s += ardsp_cu(q) * ur + ardsp_cv(q) * ui; c++; }
                     }
                     if (c) d->benv[j] += (s / (float)c - d->benv[j]) * (1.0f / 32);
                 }
@@ -357,15 +477,33 @@ static int burst_lock(ardsp_t *d, int64_t a, double us, int synced, double pic_m
     // the chroma of a cell is the mean of this line and the line before (half a line's turn back), at the picture's
     // middle (the turn from the burst to there): the reference is turned the same way
     const double L = d->line_len / us, tb = 0.5 * (d->bw0 + d->bw1);
-    const double phu = d->bl_ph + d->bl_om * ((pic_mid_us - tb) / L - 0.5) - d->hue_user - (d->narrow && d->nprof ? d->nhue : 0.0);
+    const double phu = d->bl_ph + d->bl_om * ((pic_mid_us - tb) / L - 0.5) - d->hue_user - (d->narrow && d->nprof ? d->nhue : 0.0)
+                     + (d->bkq_line == n ? (dmaw_mt ? d->bkq * (2.0 * M_PI * 3.579545 / dmaw_fsd) : d->bkq * BKQ_DN) : 0.0);
     *kr = (float)(cos(phu) / d->bl_A); *ki = (float)(sin(phu) / d->bl_A);
     *dk = (float)(d->bl_om * 0.25 * pic_w_us / L);                    // (the turn over a quarter of the picture's width)
     return 1;
 }
 
+static int dmaw_on(void); static int dmaw_lmode(void);
+static void cmb_alloc(ardsp_t *d) {                                     // (detail mode 5: the comb's memory, once)
+    if (__atomic_load_n(&d->cmb, __ATOMIC_ACQUIRE)) return;
+    struct ardsp_cmb *c = calloc(1, sizeof *c); if (!c) return;
+    for (int i = 0; i < RING + RTAIL; i++) c->x[2 * i] = -32768;
+    const float th0[4] = {3, 9, 3, 9};
+    for (int i = 0; i < 4; i++) c->th[i] = th0[i];
+    c->core[0] = 1.0f; c->core[1] = 0.1f; c->core[2] = 4.0f;
+    if (getenv("ARDSP_DMAW_CMBC")) sscanf(getenv("ARDSP_DMAW_CMBC"), "%f,%f,%f", &c->core[0], &c->core[1], &c->core[2]);
+    if (getenv("ARDSP_DMAW_CMBT")) sscanf(getenv("ARDSP_DMAW_CMBT"), "%f,%f,%f,%f", &c->th[0], &c->th[1], &c->th[2], &c->th[3]);
+    for (int i = 0; i < CMB_SL; i++) c->id[i] = ~0ull;
+    struct ardsp_cmb *e = NULL;
+    if (!__atomic_compare_exchange_n(&d->cmb, &e, c, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(c);
+}
 ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user) {
     ardsp_t *d = calloc(1, sizeof *d);
     if (!d) return NULL;
+    if (getenv("ARDSP_DMAW_TN")) ardsp_set_dma_native(atof(getenv("ARDSP_DMAW_TN")));   // (replays of the matched rate: its native period)
+    if (dmaw_on() && dmaw_lmode() == 5) cmb_alloc(d);
+    d->cmb_bur = getenv("ARDSP_DMAW_CMBB") ? atoi(getenv("ARDSP_DMAW_CMBB")) : 0;
     for (int i = 0; i < 1024; i++) CL[i] = (float)cos(2 * M_PI * i / 1024.0);
     for (int i = 0; i < 1024; i++) gamma_lut[i] = (uint8_t)lrint(255.0 * i / 1023.0);
     d->fs = fs; d->fcb = fcb; d->lcb = lcb; d->user = user;
@@ -380,6 +518,8 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->nozone = getenv("ARDSP_NOZONE") != NULL;
     d->linedbg = getenv("ARDSP_LINEDBG") != NULL;
     d->rf_pull = getenv("ARDSP_RFPULL") ? atoi(getenv("ARDSP_RFPULL")) : 2; d->rf_at_n = -1000000000;
+    d->fd_pull = getenv("ARDSP_FADEPULL") ? atoi(getenv("ARDSP_FADEPULL")) : 2; d->fd_conf = getenv("ARDSP_FADECONF") ? atoi(getenv("ARDSP_FADECONF")) : 2;
+    d->gapll = getenv("ARDSP_GAPLL") ? atoi(getenv("ARDSP_GAPLL")) : 1;
     d->blankstale = getenv("ARDSP_BLANKSTALE") != NULL;
     // Highlights of the LEGACY look: straight up to 160, then a soft knee (white, 250, comes out near 222; 150 IRE
     // near 232), as the reference receiver showed them. ARDSP_KNEE=0: straight, clipped at 255. (The curve itself is
@@ -442,15 +582,19 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->gain = getenv("ARDSP_GAIN") ? atof(getenv("ARDSP_GAIN")) : 1.0;
     d->black_ire_legacy = getenv("ARDSP_BLACK") ? atof(getenv("ARDSP_BLACK")) : 2.8;   // LEGACY: IRE above blanking shown as 0 (with 0 the picture was 7 - 10 levels brighter than the reference receiver over the whole range)
     d->pgain = getenv("ARDSP_PGAIN") ? atof(getenv("ARDSP_PGAIN")) : 0.004;
-    d->tfix = getenv("ARDSP_TFIX") ? atoi(getenv("ARDSP_TFIX")) : 0; d->useedge = getenv("ARDSP_USEEDGE") != NULL;
+    d->tfix = getenv("ARDSP_TFIX") ? atoi(getenv("ARDSP_TFIX")) : 0; d->hump_c = getenv("ARDSP_HUMPC") ? atoi(getenv("ARDSP_HUMPC")) != 0 : 1; d->useedge = getenv("ARDSP_USEEDGE") != NULL;
     d->dc_off = getenv("ARDSP_NODC") != NULL;
     d->colour = getenv("ARDSP_COLOR") ? atoi(getenv("ARDSP_COLOR")) : 1;
     d->zlead = getenv("ARDSP_ZLEAD") ? atof(getenv("ARDSP_ZLEAD")) : 1.0;   // us before the predicted sync edge where the sync range starts
     d->ztop = getenv("ARDSP_ZTOP") ? atof(getenv("ARDSP_ZTOP")) : 2.2; d->yup = getenv("ARDSP_YUP") ? atof(getenv("ARDSP_YUP")) : 0.4;   // head room above the sync tip around the sync pulses: with echoes on the signal the edge overshoots well past the 58 IRE allowed before (one step wrapped: a burst of mis-read edges)
     d->coldbg = getenv("ARDSP_COLDBG") ? atoi(getenv("ARDSP_COLDBG")) : 0;
     d->holekeep = getenv("ARDSP_HOLEKEEP") ? atoi(getenv("ARDSP_HOLEKEEP")) : 20;   // 0: always take the filled-in value
+    d->holemot = getenv("ARDSP_HOLEMOT") ? atoi(getenv("ARDSP_HOLEMOT")) : 6;       // (DMA wide: hole_motion; 0: holekeep's rule)
     d->edgedir = getenv("ARDSP_EDGEDIR") ? atoi(getenv("ARDSP_EDGEDIR")) : 1;
     d->csm = getenv("ARDSP_CSM") ? atoi(getenv("ARDSP_CSM")) : 1;
+    d->bkq_on = getenv("ARDSP_BKQ") ? atoi(getenv("ARDSP_BKQ")) : 1; d->bkq_v = 1.0f;
+    d->bkq_edge = getenv("ARDSP_BKQ_EDGE") ? atoi(getenv("ARDSP_BKQ_EDGE")) : 1;
+    d->gaprec_on = getenv("ARDSP_GAPREC") ? atoi(getenv("ARDSP_GAPREC")) : 1;   // (1: the edges by 1 / k; N > 1: N lines of the fast loop first, mixed results)
     d->despeck = getenv("ARDSP_DESPECK") ? atoi(getenv("ARDSP_DESPECK")) : 0;    // off: with line-synchronous capture it took more thin strokes than specks (40 places per field against 18)
     d->iqbal = getenv("ARDSP_IQBAL") ? atoi(getenv("ARDSP_IQBAL")) : 2;
     d->iq_r = 1.0733; d->iq_x = 0.0738;                         // measured: I/Q power ratio, correlation
@@ -481,6 +625,16 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->nosde = getenv("ARDSP_NOSDC_EDGE") ? atoi(getenv("ARDSP_NOSDC_EDGE")) : 50;
     d->nhue = (float)((getenv("ARDSP_NHUE") ? atof(getenv("ARDSP_NHUE")) : -38.0) * M_PI / 180.0);
     d->ncol = getenv("ARDSP_NCOLOUR") && atoi(getenv("ARDSP_NCOLOUR")) != 0;
+    // The narrow filter's colour at a weak signal: the burst outlives the picture's chroma there (the killer wants the
+    // averaged burst only half as long as its lines' mean: a burst at a third of the noise's power per line), so the
+    // narrow picture filled with rainbow streaks of noise (box, test noise 22, status 8 dB, 2026-12-05), where the wide
+    // filter's went grey. Its error against black and white is larger from 10 dB down anyway (13.3 / 16.5 / 20.9 against
+    // 13.2 / 13.3 / 13.3 clean / 10 / 7 dB, above). So below ARDSP_NCOL_CN dB of the envelope's C/N (12; it is measured
+    // behind the narrow filter) the narrow picture is black and white, back above 1.5 dB more. 0: off (the burst alone).
+    {
+        const double cn = getenv("ARDSP_NCOL_CN") ? atof(getenv("ARDSP_NCOL_CN")) : 12.0;
+        d->ncol_rip_on = cn > 0 ? (float)pow(10.0, -(cn + 3.0) / 20.0) : 1e9f; d->ncol_rip_off = cn > 0 ? (float)pow(10.0, -(cn + 4.5) / 20.0) : 1e9f;
+    }
     d->hue_legacy = getenv("ARDSP_HUE") ? atof(getenv("ARDSP_HUE")) : d->sweep ? -8.5 : -6.5;
     d->burst_us = getenv("ARDSP_BURST") ? atof(getenv("ARDSP_BURST")) : 5.3;
     d->bw0 = 5.75f; d->bw1 = 7.1f;                              // standard decode's burst window until the burst's envelope is known
@@ -515,7 +669,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->ws_cr = d->ws_lowsync = -1;                                  // (ardsp_set_weak_decoder: none asked)
     return d;
 }
-void ardsp_free(ardsp_t *d) { free(d); }
+void ardsp_free(ardsp_t *d) { if (d) free(d->cmb); free(d); }
 
 // ---------------------------------------------------------------- stage 1: demod + time base (reader thread)
 static uint64_t unwrap_t(ardsp_tb_t *tb, uint32_t t) {
@@ -1239,7 +1393,7 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
     // pulses never more than 7); elsewhere six, as before.
     for (int k = 0; k < d->hole_qk; k++) {
         const int64_t ht = d->hole_qt[k];
-        if (ht - d->hole_last <= 800000) continue;
+        if (ht - d->hole_last <= 800000 && ht - d->hole_last > -800000) continue;   // (both ways: the time base may have started afresh)
         int valid = 0; float pos = 0;
         const double e = ((double)(ht - t0) - tr0) / step + (double)d->w_n + pl->fill + m_pre;   // grid sample
         if (d->state == ST_TRACK && d->vlock && d->line_len > 100) {
@@ -1283,8 +1437,33 @@ int ardsp_v3_plan(ardsp_t *d, ardsp_tb3_t *tb, const uint16_t *lines, int nl, ui
 // vmulq_f32 is a plain `*` to it; only the fused multiply-adds are left alone. V3_KEEP(x) makes x be computed as
 // written, so such a chain is evaluated in the order the plain C is compiled to.)
 #define V3_KEEP(x) __asm__("" : "+w"(x))
+#elif defined(__SSE2__) && !defined(ARDSP_SCALAR)
+#include <emmintrin.h>
 #endif
 #include <stddef.h>
+
+// One grid sample's values into the ring's units (ardsp_smp_t: vt, vv x ARDSP_KV, cu, cv x ARDSP_KC, rounded to nearest
+// even, held at the int16 ends), the four at once where the machine has it (NEON: vcvtnq + vqmovn; SSE2: cvtps2dq under
+// the default rounding + packssdw), else ardsp_qv / ardsp_qc: the same values (the ring's are never near 2^31 units).
+static inline void smp_put4(ardsp_smp_t *restrict o, const float vt, const float vv, const float cu, const float cv) {
+#ifdef V3_NEON
+    const float32x4_t x = {vt * ARDSP_KV, vv * ARDSP_KV, cu * ARDSP_KC, cv * ARDSP_KC};
+    vst1_s16(&o->vt, vqmovn_s32(vcvtnq_s32_f32(x)));
+#elif defined(__SSE2__) && !defined(ARDSP_SCALAR)
+    const __m128i q = _mm_cvtps_epi32(_mm_setr_ps(vt * ARDSP_KV, vv * ARDSP_KV, cu * ARDSP_KC, cv * ARDSP_KC));
+    _mm_storel_epi64((__m128i *)(void *)&o->vt, _mm_packs_epi32(q, q));
+#else
+    o->vt = ardsp_qv(vt); o->vv = ardsp_qv(vv); o->cu = ardsp_qc(cu); o->cv = ardsp_qc(cv);
+#endif
+}
+// n values x k into int16 as ardsp_q16 (round to nearest even, held at the ends): four at a time with NEON, the same values
+static inline void smp_q16n(const float *restrict x, const float k, int16_t *restrict q, const int n) {
+    int i = 0;
+#ifdef V3_NEON
+    for (; i + 4 <= n; i += 4) vst1_s16(q + i, vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + i), k))));
+#endif
+    for (; i < n; i++) q[i] = ardsp_q16(x[i] * k);
+}
 
 // angle of (x, y) for whole arrays, 1/65536 turn units (the same polynomial as atan2_u), four at a time on ARM
 #ifdef V3_NEON
@@ -1466,7 +1645,14 @@ static __attribute__((noinline)) int v3_chroma_products(ardsp_v3scratch_t *sc, c
             const int64_t ti = t1 + (int64_t)(j - 1) * rc;
             // native n is taken at t = (125 n - c) / 7: subtract c/125 of a native step
             if (c >= 0) s = (uint32_t)((uint64_t)((7 * ti + c) / 125) * kn) - (uint32_t)((uint64_t)c * kn / 125);
-            else s = (uint32_t)(uint64_t)((double)ti * (7.0 / 125.0) * (double)kn);
+            else {
+                // (ti counts radio cycles since the stream began: this product passes 2^64 after 20 min (NTSC; PAL 16
+                // min) and a double that large has no uint64. From there on the phase in integers, modulo 2^32 as
+                // the line above: floor(7 ti / 125) native steps and the rest; before, as always (the same values))
+                const double x = (double)ti * (7.0 / 125.0) * (double)kn;
+                if (x < 1.8e19) s = (uint32_t)(uint64_t)x;
+                else { int64_t nn = (7 * ti) / 125, fr = (7 * ti) % 125; if (fr < 0) { fr += 125; nn--; } s = (uint32_t)((uint64_t)nn * kn) + (uint32_t)((uint64_t)fr * kn / 125); }
+            }
             cprev = c;
         } else if (c >= 0) { int q = ph[i - 1] + c; if (q >= 125) q -= 125; s += (q >= thr ? 3u : 2u) * kn; }
         else s += kread;
@@ -1488,10 +1674,10 @@ static __attribute__((noinline)) int v3_chroma_products(ardsp_v3scratch_t *sc, c
     return i5;
 }
 
-// (the NEON loops below load and store struct v3step's fs3 fv cu cv and ardsp_smp_t's vt vv cu cv as four floats)
+// (the NEON loops below load struct v3step's fs3 fv cu cv as four floats and store ardsp_smp_t's vt vv cu cv as four int16)
 _Static_assert(offsetof(struct v3step, fv) == 4 && offsetof(struct v3step, cu) == 8 && offsetof(struct v3step, cv) == 12
                && offsetof(struct v3step, ok) == 16 && sizeof(struct v3step) == 20, "struct v3step layout");
-_Static_assert(offsetof(ardsp_smp_t, vv) == 4 && offsetof(ardsp_smp_t, cu) == 8 && offsetof(ardsp_smp_t, cv) == 12, "ardsp_smp_t layout");
+_Static_assert(offsetof(ardsp_smp_t, vv) == 2 && offsetof(ardsp_smp_t, cu) == 4 && offsetof(ardsp_smp_t, cv) == 6 && sizeof(ardsp_smp_t) == 12, "ardsp_smp_t layout");
 
 #ifdef V3_NEON
 // pass 3b, the fourteen in-line steps i = b0+1 .. b0+14 of a line in the usual case (the caller checks it): all valid,
@@ -1622,7 +1808,7 @@ static inline void v3p4_smooth4(struct v3step *restrict st, const float *restric
 
 // pass 6 of ardsp_v3_work: resample the step values (at their mid times tm[]) onto the fixed output grid. Kept out of
 // line like the chroma products: inside the large function its cursors and running sums lived on the stack.
-struct v3rstate { int m, rk, ri; unsigned pc; double ps; };   // output index, grid index, step cursor; count and sum of valid vt
+struct v3rstate { int m, rk, ri; unsigned pc; };   // output index, grid index, step cursor; count of valid samples
 // (ARDSP_STEPDBG: the steps around one output sample)
 static __attribute__((noinline, cold)) void v3_stepdump(const ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const int *segc,
                                                          const uint16_t *lines, const int m, const int ri, const int n, const int i4) {
@@ -1638,18 +1824,15 @@ static __attribute__((noinline, cold)) void v3_stepdump(const ardsp_v3scratch_t 
     }
 }
 // vt vv cu cv of an output sample: struct v3step's fs3 fv cu cv, each p0 + (p1 - p0) f (gcc fuses that multiply-add
-// in the plain C, so the NEON loop does too); returns vt
-static inline float v3p6_lerp4(ardsp_smp_t *restrict o, const struct v3step *p0, const struct v3step *p1, const float f) {
+// in the plain C, so the NEON loop does too), then in the ring's units (ardsp_qv, ardsp_qc: x 1024 or 2048, rounded
+// to nearest even, held at the int16 ends; vcvtnq + vqmovn the same)
+static inline void v3p6_lerp4(ardsp_smp_t *restrict o, const struct v3step *p0, const struct v3step *p1, const float f) {
 #ifdef V3_NEON
     const float32x4_t a = vld1q_f32(&p0->fs3), b = vld1q_f32(&p1->fs3), r = vfmaq_n_f32(a, vsubq_f32(b, a), f);
-    vst1q_f32(&o->vt, r);
-    return vgetq_lane_f32(r, 0);
+    const float32x4_t kq = {ARDSP_KV, ARDSP_KV, ARDSP_KC, ARDSP_KC};
+    vst1_s16(&o->vt, vqmovn_s32(vcvtnq_s32_f32(vmulq_f32(r, kq))));
 #else
-    o->vt = p0->fs3 + (p1->fs3 - p0->fs3) * f;
-    o->vv = p0->fv + (p1->fv - p0->fv) * f;
-    o->cu = p0->cu + (p1->cu - p0->cu) * f;
-    o->cv = p0->cv + (p1->cv - p0->cv) * f;
-    return o->vt;
+    smp_put4(o, p0->fs3 + (p1->fs3 - p0->fs3) * f, p0->fv + (p1->fv - p0->fv) * f, p0->cu + (p1->cu - p0->cu) * f, p0->cv + (p1->cv - p0->cv) * f);
 #endif
 }
 // is one of the steps ri-1 .. ri+2 (those inside the frame) filled in across a pause? (hf[] holds 0 or 1)
@@ -1662,10 +1845,10 @@ static inline int v3p6_nearfill(const uint8_t *hf, const int ri, const int n) {
 static __attribute__((noinline)) void v3p6_resample(const ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, struct v3rstate *rs,
                                                     const int n, const int lim, const int i4, const int *segc, const uint16_t *lines,
                                                     ardsp_smp_t *restrict out) {
-    static const ardsp_smp_t none = {0, 0, 0, 0, 0, 0, 0};
+    static const ardsp_smp_t none = {0};
     const float *const tm = sc->tm; const struct v3step *const st = sc->st; const uint8_t *const hf = sc->hf;
     const float tr0 = pl->tr0, fstep = pl->fstep; const int m_main = pl->m_main, dbg_m = pl->dbg_m;
-    int m = rs->m, rk = rs->rk, ri = rs->ri; unsigned pc = rs->pc; double ps = rs->ps;
+    int m = rs->m, rk = rs->rk, ri = rs->ri; unsigned pc = rs->pc;
 #ifdef V3_NEON
     // Four output samples at a time, as the scalar loop below does them one by one: grid times, step search,
     // interpolation weights and the time checks for the four at once (1 / dtm by a division only where a step is not
@@ -1699,11 +1882,11 @@ static __attribute__((noinline)) void v3p6_resample(const ardsp_v3scratch_t *sc,
             const struct v3step *const p0 = &st[W_(r[k])], *const p1 = &st[W_(r[k] + 1)];
             ardsp_smp_t *const o = &out[m + k];
             if (p0->ok & p1->ok && tok[k]) {
-                ps += v3p6_lerp4(o, p0, p1, f[k]); pc++;
-                o->ps = (float)ps; o->pc = (uint16_t)pc;
+                v3p6_lerp4(o, p0, p1, f[k]); pc++;
+                o->pc = (uint16_t)pc;
                 o->ok = (uint16_t)(v3p6_nearfill(hf, r[k], n) ? 3 : 1);
                 if (pl->npb && (pl->ppb[r[k] / 15] | pl->ppb[(r[k] + 1) / 15])) o->ok |= 4;   // (ARDSP_POSTPAUSE)
-            } else { *o = none; o->ps = (float)ps; o->pc = (uint16_t)pc; }
+            } else { *o = none; o->pc = (uint16_t)pc; }
         }
         ri = r[3]; rk += 4; m += 4;
     }
@@ -1718,13 +1901,13 @@ static __attribute__((noinline)) void v3p6_resample(const ardsp_v3scratch_t *sc,
         ardsp_smp_t *const o = &out[m];
         if (p0->ok & p1->ok && dtm < 160.0f && tr >= tm0) {
             const float f = (tr - tm0) * (dtm == (float)pl->rc ? 1.0f / (float)pl->rc : 1.0f / dtm);
-            ps += v3p6_lerp4(o, p0, p1, f); pc++;
-            o->ps = (float)ps; o->pc = (uint16_t)pc;
+            v3p6_lerp4(o, p0, p1, f); pc++;
+            o->pc = (uint16_t)pc;
             o->ok = (uint16_t)(v3p6_nearfill(hf, ri, n) ? 3 : 1);   // bit 1: next to a filled-in step
             if (pl->npb && (pl->ppb[ri / 15] | pl->ppb[(ri + 1) / 15])) o->ok |= 4;   // bit 2: a stream line of uncertain timing (ARDSP_POSTPAUSE)
-        } else { *o = none; o->ps = (float)ps; o->pc = (uint16_t)pc; }
+        } else { *o = none; o->pc = (uint16_t)pc; }
     }
-    rs->m = m; rs->rk = rk; rs->ri = ri; rs->pc = pc; rs->ps = ps;
+    rs->m = m; rs->rk = rk; rs->ri = ri; rs->pc = pc;
 }
 
 int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_t *lines, ardsp_smp_t *restrict out) {
@@ -1738,7 +1921,7 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
     const int32_t Ct = pl->Ct;
     const int qa = pl->qa, qb = pl->qb; int dI = pl->dI, dQ = pl->dQ;
     if (pl->hold) {                                                // (fade hold: no samples from this frame)
-        static const ardsp_smp_t none0 = {0, 0, 0, 0, 0, 0, 0};
+        static const ardsp_smp_t none0 = {0};
         for (int k = 0; k < pl->m_pre + pl->m_main; k++) out[k] = none0;
         return pl->m_pre + pl->m_main;
     }
@@ -2004,12 +2187,12 @@ int ardsp_v3_work(ardsp_v3scratch_t *sc, const ardsp_v3plan_t *pl, const uint16_
     uint16_t *const sidx = sc->sidx;
     const uint32_t kn = pl->kn, kread = (uint32_t)((double)kn * (7.0 * rc / 125.0));
     static const float inv[10] = {0, 1, 1.0f / 2, 1.0f / 3, 1.0f / 4, 1.0f / 5, 1.0f / 6, 1.0f / 7, 1.0f / 8, 1.0f / 9};
-    static const ardsp_smp_t none = {0, 0, 0, 0, 0, 0, 0};
+    static const ardsp_smp_t none = {0};
     // progress of the stages (steps below the cursor are done)
     int i4 = 2, i5 = 0, i5b = 0;
     struct v3cstate cs = {0, 0, 0, 0, 0, 0, 0, 1, -2, 0, 0, 0};    // chroma products (pass 5)
     pz[0].r = pz[0].i = pz[0].w = pz[0].e = 0; sc->qr[0] = sc->qi[0] = 0;
-    struct v3rstate rs = {0, 0, 1, 0, 0};                          // resampler (pass 6)
+    struct v3rstate rs = {0, 0, 1, 0};                          // resampler (pass 6)
     const int l5x = pl->l5x;                                       // (weak-signal assist: softer below the C/N threshold)
     const float *const l5r = pl->rc != 46 ? v3_l5_rc(pl->rc, l5x) : NULL;                       // (another read rate: its own taps)
     const float l5a = l5r ? l5r[0] : l5x ? v3_l5low[0] : v3_l5a, l5b = l5r ? l5r[1] : l5x ? v3_l5low[1] : v3_l5b, l5c = l5r ? l5r[2] : l5x ? v3_l5low[2] : v3_l5c;          // luma filter (pass 4)
@@ -2476,6 +2659,8 @@ static void finish_field(ardsp_t *d) {
     d->field_line = 0;
 }
 
+// a sample's data flags for the picture: with the tracker's hole_motion (pic, emit_line_body), a picture-only sample (ARDSP_VT_PIC) counts as filled in
+static inline unsigned smp_okp(const ardsp_smp_t *p, const int pic) { return p->ok | (pic && !p->ok && p->vt == ARDSP_VT_PIC ? 3u : 0u); }
 // NEON in the tracker (aarch64; -DARDSP_SCALAR or -DARDSP_TRK_SCALAR: the plain C, as every other machine builds).
 // Same rule as the workers' (docs/LATENCY.md, "NEON in the worker"): every NEON loop does per element the same
 // operations in the same order as the box's build compiles the plain C next to it, so the picture does not change.
@@ -2491,16 +2676,20 @@ static void finish_field(ardsp_t *d) {
 // the differences -128 .. 127, the whole difference outside), the store. Returns the pixels without data ("bad").
 static __attribute__((noinline)) int trk_luma(const ardsp_smp_t *restrict sp, const uint32_t pos0, const uint32_t step,
                                               const float k8, const float b8, const float kf, const uint8_t *restrict knee,
-                                              const int8_t *restrict t8, const int tnr_on, const int holekeep, uint8_t *restrict px) {
+                                              const int8_t *restrict t8, const int tnr_on, const int holekeep, uint8_t *restrict px,
+                                              uint8_t *restrict hko, const float *restrict hk) {   // (hko: hole_motion's; then ARDSP_VT_PIC samples count as filled in: smp_okp; hk: detail mode 5's comb, off the level index, or NULL)
     float V[ARDSP_COLS + 48] __attribute__((aligned(16))); uint16_t O[ARDSP_COLS + 48] __attribute__((aligned(16)));
     uint16_t Y[ARDSP_COLS] __attribute__((aligned(16))); uint8_t OK[ARDSP_COLS] __attribute__((aligned(16))), HK[ARDSP_COLS] __attribute__((aligned(16)));
     uint8_t NV[ARDSP_COLS] __attribute__((aligned(16)));
-    // 1. (ld3 of 64-bit words, two samples: (vt, vv), (cu, cv), (ps, pc | ok << 16))
+    // 1. (ld3 of 32-bit words, four samples: (vt | vv << 16), (cu | cv << 16), (ok | pc << 16); vv in MHz as ardsp_vv():
+    // x 2^-10 (ARDSP_KV), exact)
     const int ns = (int)(((uint64_t)pos0 + (uint64_t)step * (ARDSP_COLS - 16)) >> 16) + 16;
     for (int s = 0; s < ns; s += 4) {
-        const uint64x2x3_t p = vld3q_u64((const uint64_t *)(const void *)(sp + s)), q = vld3q_u64((const uint64_t *)(const void *)(sp + s + 2));
-        vst1q_f32(V + s, vuzp2q_f32(vreinterpretq_f32_u64(p.val[0]), vreinterpretq_f32_u64(q.val[0])));
-        vst1_u16(O + s, vshrn_n_u32(vuzp2q_u32(vreinterpretq_u32_u64(p.val[2]), vreinterpretq_u32_u64(q.val[2])), 16));
+        const uint32x4x3_t p = vld3q_u32((const uint32_t *)(const void *)(sp + s));
+        vst1q_f32(V + s, vcvtq_n_f32_s32(vshrq_n_s32(vreinterpretq_s32_u32(p.val[0]), 16), 10));
+        uint16x4_t o4 = vmovn_u32(p.val[2]);
+        if (hko) o4 = vorr_u16(o4, vand_u16(vand_u16(vceqz_u16(o4), vceq_s16(vmovn_s32(vreinterpretq_s32_u32(p.val[0])), vdup_n_s16(ARDSP_VT_PIC))), vdup_n_u16(3)));
+        vst1_u16(O + s, o4);
     }
     // 2.
     {
@@ -2528,7 +2717,9 @@ static __attribute__((noinline)) int trk_luma(const ardsp_smp_t *restrict sp, co
                 const float32x4_t v0 = vreinterpretq_f32_u8(vqtbl4q_u8(Vt, ix)), v1 = vreinterpretq_f32_u8(vqtbl4q_u8(Vt, vaddq_u8(ix, vdupq_n_u8(4)))); \
                 float32x4_t fk = vmulq_f32(vcvtq_f32_u32(vandq_u32(q, m16)), vkf); V3_KEEP(fk);                           \
                 float32x4_t dv = vsubq_f32(v0, v1); V3_KEEP(dv);                                                          \
-                y[k] = vcvtq_s32_f32(vfmaq_f32(vfmsq_f32(vb8, vk8, v0), dv, fk)); }
+                float32x4_t yf_ = vfmaq_f32(vfmsq_f32(vb8, vk8, v0), dv, fk);                                          \
+                if (hk) { V3_KEEP(yf_); yf_ = vsubq_f32(yf_, vld1q_f32(hk + x + 4 * k)); }                                \
+                y[k] = vcvtq_s32_f32(yf_); }
             TRK_Y(0, P0, q0) TRK_Y(1, P1, q1) TRK_Y(2, P2, q2) TRK_Y(3, P3, q3)
 #undef TRK_Y
             vst1q_u16(Y + x, vminq_u16(vcombine_u16(vqmovun_s32(y[0]), vqmovun_s32(y[1])), c383));      // (clamped to 0 .. 383)
@@ -2576,6 +2767,7 @@ static __attribute__((noinline)) int trk_luma(const ardsp_smp_t *restrict sp, co
             }
             const uint8x16_t keep = vandq_u8(vandq_u8(vld1q_u8(HK + x), hkon), vcgtq_u8(vabdq_u8(nv, old), hkv));
             vst1q_u8(px + x, vbslq_u8(vbicq_u8(ok, keep), o, old));
+            if (hko) vst1q_u8(hko + x, vandq_u8(ok, vld1q_u8(HK + x)));           // (hole_motion: with data and filled in)
             cnt = vsubq_u8(cnt, ok);                                              // (one per pixel with data: ok is 0xff)
         }
     }
@@ -2629,7 +2821,7 @@ static __attribute__((noinline)) int trk_csm(const int16_t *restrict cu_, const 
 static __attribute__((noinline)) void trk_chroma(const ardsp_smp_t *restrict rb, const int64_t base, uint32_t pos, const uint32_t step2, const int Lr,
                                                 const float ks[4][2], const float gu, const float gv, const float core2, const float ou, const float ov,
                                                 const float *restrict clut_c, const float *restrict clut_s, const uint8_t *restrict px,
-                                                int16_t *restrict cu_, int16_t *restrict cv_) {
+                                                int16_t *restrict cu_, int16_t *restrict cv_, const int pic) {
     enum { NC = ARDSP_COLS / 4 };
     float C[2 * NC] __attribute__((aligned(16))), P[2 * NC] __attribute__((aligned(16))), G[NC] __attribute__((aligned(16))), S[NC] __attribute__((aligned(16)));
     float KR[NC + 4] __attribute__((aligned(16))), KI[NC + 4] __attribute__((aligned(16)));
@@ -2647,8 +2839,9 @@ static __attribute__((noinline)) void trk_chroma(const ardsp_smp_t *restrict rb,
     for (int c = 0; c < NC; c++, pos += step2) {
         const int64_t i = base + (pos >> 16);
         const ardsp_smp_t *const p = &rb[R(i)], *const q = &rb[R(i - Lr)];
-        memcpy(C + 2 * c, &p->cu, 8); memcpy(P + 2 * c, &q->cu, 8);
-        F1[c] = p->ok && !(p->ok & 4) ? ~0u : 0; F2[c] = q->ok && !(q->ok & 4) ? ~0u : 0;   // (bit 2: no colour from it)
+        C[2 * c] = ardsp_cu(p); C[2 * c + 1] = ardsp_cv(p); P[2 * c] = ardsp_cu(q); P[2 * c + 1] = ardsp_cv(q);
+        const unsigned op = smp_okp(p, pic), oq = smp_okp(q, pic);
+        F1[c] = op && !(op & 4) ? ~0u : 0; F2[c] = oq && !(oq & 4) ? ~0u : 0;   // (bit 2: no colour from it)
         if (table) { G[c] = clut_c[BQ[c]]; S[c] = clut_s[BQ[c]]; }
     }
     const float32x4_t half = vdupq_n_f32(0.5f), vgu = vdupq_n_f32(gu), ngv = vdupq_n_f32(-gv), vc2 = vdupq_n_f32(core2);
@@ -2685,14 +2878,14 @@ static __attribute__((noinline)) void trk_snow(const ardsp_smp_t *restrict sp, c
                                               const uint8_t *restrict li, const uint16_t *restrict i0, uint8_t *restrict px) {
     uint8_t tv[ARDSP_COLS + 32] __attribute__((aligned(16))), okm[ARDSP_COLS + 32] __attribute__((aligned(16))), vf[ARDSP_COLS + 32] __attribute__((aligned(16)));
     const float32x4_t vmid = vdupq_n_f32(mid), vk = vdupq_n_f32(k), c128 = vdupq_n_f32(128.0f);
-    const uint32x4_t okbits = vdupq_n_u32(0xffff0000u);
+    const uint32x4_t okbits = vdupq_n_u32(0xffffu);
     for (int s = 0; s < nv; s += 8) {
         uint16x4_t t[2], o[2];
         for (int h = 0; h < 2; h++) {
-            const uint64x2x3_t p = vld3q_u64((const uint64_t *)(const void *)(sp + s + 4 * h)), q = vld3q_u64((const uint64_t *)(const void *)(sp + s + 4 * h + 2));
-            float32x4_t dv = vsubq_f32(vmid, vuzp2q_f32(vreinterpretq_f32_u64(p.val[0]), vreinterpretq_f32_u64(q.val[0]))); V3_KEEP(dv);
+            const uint32x4x3_t p = vld3q_u32((const uint32_t *)(const void *)(sp + s + 4 * h));   // ((vt, vv), (cu, cv), (ok, pc))
+            float32x4_t dv = vsubq_f32(vmid, vcvtq_n_f32_s32(vshrq_n_s32(vreinterpretq_s32_u32(p.val[0]), 16), 10)); V3_KEEP(dv);
             t[h] = vqmovun_s32(vcvtq_s32_f32(vfmaq_f32(c128, dv, vk)));                     // (below 0: 0)
-            o[h] = vmovn_u32(vtstq_u32(vuzp2q_u32(vreinterpretq_u32_u64(p.val[2]), vreinterpretq_u32_u64(q.val[2])), okbits));
+            o[h] = vmovn_u32(vtstq_u32(p.val[2], okbits));
         }
         vst1_u8(tv + s, vqmovn_u16(vcombine_u16(t[0], t[1])));                                // (above 255: 255)
         vst1_u8(okm + s, vmovn_u16(vcombine_u16(o[0], o[1])));
@@ -2706,7 +2899,7 @@ static __attribute__((noinline)) void trk_snow(const ardsp_smp_t *restrict sp, c
             else {
                 const ardsp_smp_t *p = sp + j - 131;                 // (inside a capture pause: noise from a little earlier)
                 if (!p->ok) p = sp + j - 257;
-                if (p->ok) { const int v = (int)(128.0f + (mid - p->vv) * k); last = v < 0 ? 0 : v > 255 ? 255 : v; }
+                if (p->ok) { const int v = (int)(128.0f + (mid - ardsp_vv(p)) * k); last = v < 0 ? 0 : v > 255 ? 255 : v; }
             }
             vf[j] = (uint8_t)last;
         }
@@ -2716,11 +2909,11 @@ static __attribute__((noinline)) void trk_snow(const ardsp_smp_t *restrict sp, c
 // acquire(): n samples (n a multiple of 4) of one folded line into the consecutive bins pf[0 ..], pc[0 ..], four bins at
 // a time: each bin gets its sample added (where it has data) in the same order as the plain loop adds them.
 static __attribute__((noinline)) int trk_fold(const ardsp_smp_t *restrict p, const int n, float *restrict pf, int *restrict pc) {
-    const uint32x4_t okbits = vdupq_n_u32(0xffff0000u);
+    const uint32x4_t okbits = vdupq_n_u32(0xffffu);
     for (int j = 0; j < n; j += 4) {
-        const uint64x2x3_t a = vld3q_u64((const uint64_t *)(const void *)(p + j)), b = vld3q_u64((const uint64_t *)(const void *)(p + j + 2));
-        const float32x4_t vt = vuzp1q_f32(vreinterpretq_f32_u64(a.val[0]), vreinterpretq_f32_u64(b.val[0]));
-        const uint32x4_t m = vtstq_u32(vuzp2q_u32(vreinterpretq_u32_u64(a.val[2]), vreinterpretq_u32_u64(b.val[2])), okbits);
+        const uint32x4x3_t a = vld3q_u32((const uint32_t *)(const void *)(p + j));        // ((vt, vv), (cu, cv), (ok, pc))
+        const float32x4_t vt = vcvtq_n_f32_s32(vshrq_n_s32(vshlq_n_s32(vreinterpretq_s32_u32(a.val[0]), 16), 16), 10);   // (as ardsp_vt(): exact)
+        const uint32x4_t m = vtstq_u32(a.val[2], okbits);
         const float32x4_t f = vld1q_f32(pf + j);
         vst1q_f32(pf + j, vbslq_f32(m, vaddq_f32(f, vt), f));
         vst1q_s32(pc + j, vsubq_s32(vld1q_s32(pc + j), vreinterpretq_s32_u32(m)));
@@ -2752,11 +2945,11 @@ static __attribute__((noinline)) void trk_corr(const float *restrict seg, const 
 // track(): the search window out of the ring (no wrap inside it): vt where there is data, else 0, and the data flags.
 // Four samples more may be written (seg[], segok[] have room).
 static __attribute__((noinline)) void trk_seg(const ardsp_smp_t *restrict sp, const int n, float *restrict seg, uint8_t *restrict segok) {
-    const uint32x4_t okbits = vdupq_n_u32(0xffff0000u);
+    const uint32x4_t okbits = vdupq_n_u32(0xffffu);
     for (int j = 0; j < n; j += 4) {
-        const uint64x2x3_t p = vld3q_u64((const uint64_t *)(const void *)(sp + j)), q = vld3q_u64((const uint64_t *)(const void *)(sp + j + 2));
-        const uint32x4_t vt = vuzp1q_u32(vreinterpretq_u32_u64(p.val[0]), vreinterpretq_u32_u64(q.val[0]));
-        const uint32x4_t m = vtstq_u32(vuzp2q_u32(vreinterpretq_u32_u64(p.val[2]), vreinterpretq_u32_u64(q.val[2])), okbits);
+        const uint32x4x3_t p = vld3q_u32((const uint32_t *)(const void *)(sp + j));      // ((vt, vv), (cu, cv), (ok, pc))
+        const uint32x4_t vt = vreinterpretq_u32_f32(vcvtq_n_f32_s32(vshrq_n_s32(vshlq_n_s32(vreinterpretq_s32_u32(p.val[0]), 16), 16), 10));
+        const uint32x4_t m = vtstq_u32(p.val[2], okbits);
         vst1q_f32(seg + j, vreinterpretq_f32_u32(vandq_u32(vt, m)));
         const uint8x8_t f = vmovn_u16(vcombine_u16(vmovn_u32(vshrq_n_u32(m, 31)), vdup_n_u16(0)));
         vst1_lane_u32((uint32_t *)(void *)(segok + j), vreinterpret_u32_u8(f), 0);
@@ -2764,7 +2957,270 @@ static __attribute__((noinline)) void trk_seg(const ardsp_smp_t *restrict sp, co
 }
 #endif
 
+// DMA wide, detail mode 5: the line comb's part of a line's luma (cmb_line below; trk_luma / the plain pixel loop take it
+// off each pixel's level index): the envelope D of this line (the comb ring, between the two grid samples linearly) less
+// the comb line before's at the same pixel, halved (the chroma cancels, dma_wide.inc dmaw_cmb_t), times cg, put back on
+// the subcarrier (the ring's reference: ph, 2^32 a turn, a table of 4096), faded out where the two lines' luma or chroma
+// differ (th: from th[0] to th[1] IRE of luma, th[2] to th[3] of chroma; ire: MHz an IRE).
+static float cmb_cos[4096], cmb_sin[4096];
+// (detail mode 5: the comb's part comes off a pixel's level only after the level is computed as without it, in the
+// NEON loop and in the plain one alike: -ffast-math would otherwise fold it into the chain differently in each)
+#if defined(__aarch64__)
+#define CMB_KEEP(x) __asm__("" : "+w"(x))
+#elif defined(__SSE2__)
+#define CMB_KEEP(x) __asm__("" : "+x"(x))
+#else
+#define CMB_KEEP(x) ((void)0)
+#endif
+// Detail mode 5: four grid samples out of the rings as integers (the rings' units: vv 1/1024 MHz, cu, cv and the
+// envelope dr, di 1/2048 MHz) and m, all ones where the sample has data and an envelope. NEON: ld3 of the samples'
+// 32-bit words, ld2 of the envelope; plain: one by one (the same integers).
+typedef float cmb_f4 __attribute__((vector_size(16)));
+typedef int32_t cmb_i4 __attribute__((vector_size(16)));
+typedef struct { cmb_i4 vv, cu, cv, dr, di, m; } cmb_s4;
+static inline void cmb_ld4(const ardsp_smp_t *restrict sp, const int16_t *restrict xs, cmb_s4 *restrict o) {
+#ifdef TRK_NEON
+    const uint32x4x3_t p = vld3q_u32((const uint32_t *)(const void *)sp);
+    const int16x4x2_t a = vld2_s16(xs);
+    o->vv = (cmb_i4)vshrq_n_s32(vreinterpretq_s32_u32(p.val[0]), 16);
+    o->cu = (cmb_i4)vshrq_n_s32(vshlq_n_s32(vreinterpretq_s32_u32(p.val[1]), 16), 16);
+    o->cv = (cmb_i4)vshrq_n_s32(vreinterpretq_s32_u32(p.val[1]), 16);
+    o->dr = (cmb_i4)vmovl_s16(a.val[0]); o->di = (cmb_i4)vmovl_s16(a.val[1]);
+    o->m = (cmb_i4)vandq_u32(vtstq_u32(p.val[2], vdupq_n_u32(0xffff)), vreinterpretq_u32_s32(vmovl_s16(vreinterpret_s16_u16(vmvn_u16(vceq_s16(a.val[0], vdup_n_s16(-32768)))))));
+#else
+    int32_t t_[6][4];
+    for (int l = 0; l < 4; l++) {
+        t_[0][l] = sp[l].vv; t_[1][l] = sp[l].cu; t_[2][l] = sp[l].cv; t_[3][l] = xs[2 * l]; t_[4][l] = xs[2 * l + 1];
+        t_[5][l] = sp[l].ok && xs[2 * l] != -32768 ? -1 : 0;
+    }
+    memcpy(&o->vv, t_[0], 16); memcpy(&o->cu, t_[1], 16); memcpy(&o->cv, t_[2], 16); memcpy(&o->dr, t_[3], 16); memcpy(&o->di, t_[4], 16); memcpy(&o->m, t_[5], 16);
+#endif
+}
+static inline cmb_f4 cmb_cvt(cmb_i4 x) { return __builtin_convertvector(x, cmb_f4); }
+static inline cmb_f4 cmb_abs(cmb_f4 x) { const cmb_i4 k = {INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX}; return (cmb_f4)((cmb_i4)x & k); }
+static inline cmb_i4 cmb_iabs(cmb_i4 x) { const cmb_i4 s = x >> 31; return (x ^ s) - s; }
+static inline cmb_f4 cmb_min(cmb_f4 a, cmb_f4 b) { const cmb_i4 m = a < b; return (cmb_f4)(((cmb_i4)a & m) | ((cmb_i4)b & ~m)); }
+static inline cmb_f4 cmb_c01(cmb_f4 x) {                          // (clamped to 0 .. 1)
+    const cmb_f4 z = {0, 0, 0, 0}, o = {1, 1, 1, 1}; cmb_i4 m = x < z; x = (cmb_f4)((cmb_i4)x & ~m); m = x > o; return (cmb_f4)(((cmb_i4)o & m) | ((cmb_i4)x & ~m));
+}
+// the subcarrier at 16 pixels: the block's phasor (br_, bi_) turned by er, ei (e^(j k dph));
+// each product kept apart (no fused multiply-add: the same values wherever it is inlined)
+static inline void cmb_sub16(const float br_, const float bi_, const float *er, const float *ei, float *restrict PRb, float *restrict PIb) {
+    const cmb_f4 br = {br_, br_, br_, br_}, bi = {bi_, bi_, bi_, bi_};
+    for (int k = 0; k < 16; k += 4) {
+        cmb_f4 E, I; memcpy(&E, er + k, sizeof E); memcpy(&I, ei + k, sizeof I);
+        cmb_f4 a_ = br * E, b_ = bi * I; CMB_KEEP(a_); CMB_KEEP(b_); const cmb_f4 pr = a_ - b_;
+        cmb_f4 c_ = br * I, d_ = bi * E; CMB_KEEP(c_); CMB_KEEP(d_); const cmb_f4 pi = c_ + d_;
+        memcpy(PRb + k, &pr, sizeof pr); memcpy(PIb + k, &pi, sizeof pi);
+    }
+}
+// Detail mode 5, pass 1's int16 parts. Eight grid samples out of the rings (the rings' units: vv 1/1024 MHz, cu, cv and
+// the envelope dr, di 1/2048 MHz) and m, all ones where the sample has data and an envelope. NEON: two ld3 of the
+// samples' 32-bit words, ld2 of the envelope; plain: one by one (the same integers).
+typedef int16_t cmb_s8 __attribute__((vector_size(16)));
+typedef struct { cmb_s8 vv, cu, cv, dr, di, m; } cmb_s8x;
+static inline void cmb_ld8(const ardsp_smp_t *restrict sp, const int16_t *restrict xs, cmb_s8x *restrict o) {
+#ifdef TRK_NEON
+    const uint32x4x3_t p = vld3q_u32((const uint32_t *)(const void *)sp), q = vld3q_u32((const uint32_t *)(const void *)(sp + 4));
+    const int16x8x2_t a = vld2q_s16(xs);
+    o->vv = (cmb_s8)vuzp2q_s16(vreinterpretq_s16_u32(p.val[0]), vreinterpretq_s16_u32(q.val[0]));
+    o->cu = (cmb_s8)vuzp1q_s16(vreinterpretq_s16_u32(p.val[1]), vreinterpretq_s16_u32(q.val[1]));
+    o->cv = (cmb_s8)vuzp2q_s16(vreinterpretq_s16_u32(p.val[1]), vreinterpretq_s16_u32(q.val[1]));
+    const uint16x8_t ok = vtstq_u16(vuzp1q_u16(vreinterpretq_u16_u32(p.val[2]), vreinterpretq_u16_u32(q.val[2])), vdupq_n_u16(0xffff));
+    o->dr = (cmb_s8)a.val[0]; o->di = (cmb_s8)a.val[1];
+    o->m = (cmb_s8)vbicq_u16(ok, vceqq_s16(a.val[0], vdupq_n_s16(-32768)));
+#else
+    int16_t t_[6][8];
+    for (int l = 0; l < 8; l++) {
+        t_[0][l] = sp[l].vv; t_[1][l] = sp[l].cu; t_[2][l] = sp[l].cv; t_[3][l] = xs[2 * l]; t_[4][l] = xs[2 * l + 1];
+        t_[5][l] = (int16_t)(sp[l].ok && xs[2 * l] != -32768 ? -1 : 0);
+    }
+    memcpy(&o->vv, t_[0], 16); memcpy(&o->cu, t_[1], 16); memcpy(&o->cv, t_[2], 16); memcpy(&o->dr, t_[3], 16); memcpy(&o->di, t_[4], 16); memcpy(&o->m, t_[5], 16);
+#endif
+}
+// ((a b + 2^14) >> 15, as sqrdmulh; b never -32768 here) ; |x| (-32768 stays); (a - b) >> 1 without overflow, as shsub
+static inline cmb_s8 cmb_qrdmulh(cmb_s8 a, cmb_s8 b) {
+#ifdef TRK_NEON
+    return (cmb_s8)vqrdmulhq_s16((int16x8_t)a, (int16x8_t)b);
+#else
+    cmb_s8 r; for (int l = 0; l < 8; l++) r[l] = (int16_t)(((((int32_t)a[l] * b[l]) >> 14) + 1) >> 1);
+    return r;
+#endif
+}
+static inline cmb_i4 cmb_lo32(cmb_s8 x) {                       // (lanes 0 - 3 / 4 - 7 widened)
+#ifdef TRK_NEON
+    return (cmb_i4)vmovl_s16(vget_low_s16((int16x8_t)x));
+#else
+    return __builtin_convertvector(__builtin_shufflevector(x, x, 0, 1, 2, 3), cmb_i4);
+#endif
+}
+static inline cmb_i4 cmb_hi32(cmb_s8 x) {
+#ifdef TRK_NEON
+    return (cmb_i4)vmovl_high_s16((int16x8_t)x);
+#else
+    return __builtin_convertvector(__builtin_shufflevector(x, x, 4, 5, 6, 7), cmb_i4);
+#endif
+}
+static inline cmb_s8 cmb_abs16(cmb_s8 x) { const cmb_s8 s = x >> 15; return (x ^ s) - s; }
+static inline cmb_s8 cmb_hsub16(cmb_s8 a, cmb_s8 b) { return (a >> 1) - (b >> 1) - (~a & b & 1); }
+static inline cmb_s8 cmb_min16(cmb_s8 a, cmb_s8 b) { const cmb_s8 m = a < b; return (a & m) | (b & ~m); }
+// a fade as a Q14 ramp: x (units) from 0 to r gives 0 .. 16384: qrdmulh(clamp(x, 0, r), M) << e, M Q15 (r M 2^e / 32768
+// = 16384); t: the threshold the caller measures x from
+typedef struct { cmb_s8 t, r, M; int e; } cmb_rp_t;
+static void cmb_ramp(float t, float r, cmb_rp_t *o) {
+    int ri_ = (int)lrintf(r); ri_ = ri_ < 1 ? 1 : ri_ > 32767 ? 32767 : ri_;
+    const int ti_ = (int)lrintf(t < -32768.0f ? -32768.0f : t > 32767.0f ? 32767.0f : t);
+    const double S = 16384.0 / ri_; int e = 0; while (S * 32768.0 / (double)(1 << e) > 32767.0) e++;
+    const int M = (int)lrint(S * 32768.0 / (double)(1 << e));
+    for (int l = 0; l < 8; l++) { o->t[l] = (int16_t)ti_; o->r[l] = (int16_t)ri_; o->M[l] = (int16_t)(M > 32767 ? 32767 : M); }
+    o->e = e;
+}
+static inline cmb_s8 cmb_rampv(cmb_s8 x, const cmb_rp_t *p) {
+    const cmb_s8 z = {0}; x = (x & ~(cmb_s8)(x < z)); x = cmb_min16(x, p->r);
+    return cmb_qrdmulh(x, p->M) << p->e;
+}
+// Detail mode 5's line comb for one line (emit_line_body), in two passes. 1, on the line's grid samples (ns from ring
+// index i0; the comb line's are dlt samples back, its values interpolated with one weight for the whole line), four at
+// a time straight from the rings (cmb_ld4), in the rings' units, generic vectors (the same code in every build):
+// Y = (D - D_before) / 2 (the line before turned by rr, ri), faded where the luma or the chroma differ from the line
+// before (th, IRE), cored (core: a floor in IRE or core[2] times the noise nlev, plus a part of the chroma's size),
+// times the comb path's gain cg; none where either has no envelope or no data. The small values' share for the noise
+// estimate: nsum (below nlev) of ncnt. 2, per pixel: Y between its two samples (as the luma), turned by the subcarrier
+// at the pixel (the ring's reference: ph, dph turns as 2^32), the real part times k8: hk[], which the luma loop takes off
+// the pixel's level index. (Before: the samples first into twelve float arrays of 1448 a line, 70 KB of stack: on the
+// A55, whose L1 is 32 KB with no L2 behind it, 26 us a line.)
+static __attribute__((noinline)) void cmb_line(const ardsp_smp_t *restrict rb, const int16_t *restrict xs, const int64_t i0, const int ns, const double dlt,
+                                               uint32_t pos, const uint32_t step, const uint32_t ph, const uint32_t dph, const float k8,
+                                               const float cg, const float ire, const float *th, const float rr, const float ri, const float *core,
+                                               const float nlev, float *restrict nsum, int *restrict ncnt, float *restrict hk) {
+    enum { NX = ARDSP_COLS, NG = 2 * ARDSP_COLS + 8 };
+    const float ku = 1.0f / 65536.0f, KV = ARDSP_KV, KC = ARDSP_KC;
+    const float ca0 = cg > 0 ? core[0] * ire / cg : 0, ca = (ca0 > core[2] * nlev ? ca0 : core[2] * nlev) * KC;   // (the coring's floor, chroma units)
+    float YC[2 * NG + 48] __attribute__((aligned(16)));                // (Y a sample, re and im side by side)
+    const int n_ = ns < NG ? ns : NG;
+    // 1. (eight samples at a time in int16, the rings' units (vv 1/1024 MHz, chroma and envelope 1/2048 MHz): the line
+    // before between its two samples by a Q15 weight, Y = (D - D_before) / 2 exact (halving subtract), the fades as
+    // Q14 ramps (cmb_ramp), their product Q13; then Y times the weight in float, the units and cg in one factor. Only
+    // the rounding multiply (cmb_qrdmulh) and the loads are NEON intrinsics; the plain build does the same integers.)
+    const int64_t dI = (int64_t)floor(dlt); const float f = (float)(1.0 - (dlt - (double)dI));   // (sample i's comb point: i - dI - 1 + f)
+    const int fn = f >= 0.5f, rot = !(rr == 1.0f && ri == 0.0f);
+    const ardsp_smp_t *const sc = rb + i0, *const sq = rb + (i0 - dI - 1);
+    const int16_t *const xc = xs + 2 * i0, *const xq = xs + 2 * (i0 - dI - 1);
+    cmb_rp_t rv, rc, rk;
+    cmb_ramp(th[1] * ire * KV, (th[1] - th[0]) * ire * KV, &rv); cmb_ramp(th[3] * ire * KC, (th[3] - th[2]) * ire * KC, &rc);
+    cmb_ramp(0, ca, &rk);
+    const int f15 = (int)lrintf(f * 32768.0f);
+#define CMB_V8(x) {x, x, x, x, x, x, x, x}
+    const cmb_s8 vf = CMB_V8((int16_t)(f15 > 32767 ? 32767 : f15)), vrr = CMB_V8((int16_t)lrintf(rr * 32767.0f)), vri = CMB_V8((int16_t)lrintf(ri * 32767.0f));
+    const cmb_s8 vca = rk.r, vcr = CMB_V8((int16_t)lrintf(core[1] * 32768.0f > 32767.0f ? 32767.0f : core[1] * 32768.0f));
+    const float nlu = nlev * KC; const cmb_s8 vnl = CMB_V8((int16_t)(nlu > 32767.0f ? 32767 : (int)nlu + 1));   // (ym < nlev: ym <= floor(nlev))
+    const cmb_s8 l8 = {0, 1, 2, 3, 4, 5, 6, 7}, vn = CMB_V8((int16_t)n_), m13 = CMB_V8(8191);
+    const float kw = cg / KC / 8192.0f; const cmb_f4 vkw = {kw, kw, kw, kw};
+#undef CMB_V8
+    cmb_s8 nsv = {0}, ncv = {0};
+    cmb_s8x qa; cmb_ld8(sq, xq, &qa);
+    for (int k = 0; k < n_; k += 8) {
+        cmb_s8x c, qb; cmb_ld8(sc + k, xc + 2 * k, &c); cmb_ld8(sq + k + 8, xq + 2 * k + 16, &qb);
+#define CMB_X1(a_, b_) __builtin_shufflevector(a_, b_, 1, 2, 3, 4, 5, 6, 7, 8)
+        const cmb_s8 q1v = CMB_X1(qa.vv, qb.vv), q1r = CMB_X1(qa.dr, qb.dr), q1i = CMB_X1(qa.di, qb.di), q1m = CMB_X1(qa.m, qb.m);
+        const cmb_s8 qu = fn ? CMB_X1(qa.cu, qb.cu) : qa.cu, qw = fn ? CMB_X1(qa.cv, qb.cv) : qa.cv;   // (the chroma before: the nearer sample)
+#undef CMB_X1
+        const cmb_s8 okm = c.m & qa.m & q1m & (cmb_s8)((l8 + (int16_t)k) < vn);
+        cmb_s8 pr = qa.dr + cmb_qrdmulh(q1r - qa.dr, vf), pi = qa.di + cmb_qrdmulh(q1i - qa.di, vf);
+        if (rot) { const cmb_s8 t_ = cmb_qrdmulh(pr, vrr) - cmb_qrdmulh(pi, vri); pi = cmb_qrdmulh(pr, vri) + cmb_qrdmulh(pi, vrr); pr = t_; }
+        const cmb_s8 dv = cmb_abs16(c.vv - (qa.vv + cmb_qrdmulh(q1v - qa.vv, vf)));
+        const cmb_s8 dc = cmb_abs16(c.cu - qu) + cmb_abs16(c.cv - qw);
+        const cmb_s8 kv = cmb_rampv(rv.t - dv, &rv), kc = cmb_rampv(rc.t - dc, &rc);
+        const cmb_s8 yr = cmb_hsub16(c.dr, pr), yi = cmb_hsub16(c.di, pi);
+        const cmb_s8 ym = cmb_abs16(yr) + cmb_abs16(yi), T = vca + cmb_qrdmulh(cmb_abs16(c.cu) + cmb_abs16(c.cv), vcr);
+        const cmb_s8 kk = cmb_rampv(ym - T, &rk);                    // (fully in from T + ca)
+        const cmb_s8 w = cmb_min16(cmb_qrdmulh(cmb_min16(kv, kc), kk), m13) & okm;   // (Q13)
+        nsv -= (cmb_s8)(ym < vnl) & okm; ncv -= okm;
+        const cmb_f4 w0 = cmb_cvt(cmb_lo32(w)) * vkw, w1 = cmb_cvt(cmb_hi32(w)) * vkw;
+        const cmb_f4 r0 = cmb_cvt(cmb_lo32(yr)) * w0, r1 = cmb_cvt(cmb_hi32(yr)) * w1;
+        const cmb_f4 i0_ = cmb_cvt(cmb_lo32(yi)) * w0, i1_ = cmb_cvt(cmb_hi32(yi)) * w1;
+        const cmb_f4 z0 = __builtin_shufflevector(r0, i0_, 0, 4, 1, 5), z1 = __builtin_shufflevector(r0, i0_, 2, 6, 3, 7);
+        const cmb_f4 z2 = __builtin_shufflevector(r1, i1_, 0, 4, 1, 5), z3 = __builtin_shufflevector(r1, i1_, 2, 6, 3, 7);
+        memcpy(YC + 2 * k, &z0, 16); memcpy(YC + 2 * k + 4, &z1, 16); memcpy(YC + 2 * k + 8, &z2, 16); memcpy(YC + 2 * k + 12, &z3, 16);
+        qa = qb;
+    }
+    for (int k = 2 * n_; k < 2 * n_ + 40; k++) YC[k] = 0;
+    { int a_ = 0, b_ = 0; for (int l = 0; l < 8; l++) { a_ += nsv[l]; b_ += ncv[l]; } *nsum = (float)a_; *ncnt = b_; }
+#ifdef CMB_PROF
+    DPROF(26, "trk cmb pass 1");
+#endif
+    // 2. (the subcarrier: blocks of 16 pixels, each block's phasor (BR, BI) by a recurrence from the line's start in
+    // double, within them turned by e^(j k dph) (cmb_sub16); then per pixel Y between its samples (one 16-byte load:
+    // Y and the next, re and im) and the real part, each product as computed (CMB_KEEP / V3_KEEP): NEON and plain alike.
+    // (Before: the phasor a block from the 32 KB table, a cache miss each, and the samples by 4-register table look-ups.)
+    float er[16], ei[16]; er[0] = 1; ei[0] = 0;
+    { const float c1 = cmb_cos[dph >> 20], s1 = cmb_sin[dph >> 20];
+      for (int k = 1; k < 16; k++) { er[k] = er[k - 1] * c1 - ei[k - 1] * s1; ei[k] = er[k - 1] * s1 + ei[k - 1] * c1; } }
+    enum { NBk = (NX + 15) / 16 }; float BR[NBk], BI[NBk];
+    {   const double t0 = 2 * M_PI * (double)ph / 4294967296.0, t1 = 2 * M_PI * (double)(uint32_t)(16u * dph) / 4294967296.0;
+        double br = cos(t0), bi = sin(t0); const double cr = cos(t1), ci = sin(t1);
+        for (int q = 0; q < NBk; q++) { BR[q] = (float)br; BI[q] = (float)bi; const double t_ = br * cr - bi * ci; bi = br * ci + bi * cr; br = t_; }
+    }
+    float PR[16] __attribute__((aligned(16))), PI[16] __attribute__((aligned(16)));
+    int x = 0;
+#ifdef TRK_NEON
+    if ((int)(((uint64_t)pos + (uint64_t)step * (NX - 1)) >> 16) + 2 <= NG) {
+        const uint32x4_t m16 = vdupq_n_u32(0xffff), jv = vmulq_u32((uint32x4_t){0, 1, 2, 3}, vdupq_n_u32(step));
+        const float32x4_t vku = vdupq_n_f32(ku), vk8 = vdupq_n_f32(k8);
+        for (; x < NX; x += 16) {
+            cmb_sub16(BR[x >> 4], BI[x >> 4], er, ei, PR, PI);
+            for (int k = 0; k < 16; k += 4, pos += 4 * step) {
+                const uint32_t p1 = pos + step, p2 = p1 + step, p3 = p2 + step;
+                const float32x4_t q0 = vld1q_f32(YC + 2 * (pos >> 16)), q1 = vld1q_f32(YC + 2 * (p1 >> 16));
+                const float32x4_t q2 = vld1q_f32(YC + 2 * (p2 >> 16)), q3 = vld1q_f32(YC + 2 * (p3 >> 16));
+                const float64x2_t t0 = vreinterpretq_f64_f32(vtrn1q_f32(q0, q1)), t1 = vreinterpretq_f64_f32(vtrn2q_f32(q0, q1));
+                const float64x2_t t2 = vreinterpretq_f64_f32(vtrn1q_f32(q2, q3)), t3 = vreinterpretq_f64_f32(vtrn2q_f32(q2, q3));
+                const float32x4_t r0 = vreinterpretq_f32_f64(vtrn1q_f64(t0, t2)), r1 = vreinterpretq_f32_f64(vtrn2q_f64(t0, t2));
+                const float32x4_t s0 = vreinterpretq_f32_f64(vtrn1q_f64(t1, t3)), s1 = vreinterpretq_f32_f64(vtrn2q_f64(t1, t3));
+                float32x4_t fr = vmulq_f32(vcvtq_f32_u32(vandq_u32(vaddq_u32(vdupq_n_u32(pos), jv), m16)), vku); V3_KEEP(fr);
+                float32x4_t dr = vsubq_f32(r1, r0), di = vsubq_f32(s1, s0); V3_KEEP(dr); V3_KEEP(di);
+                const float32x4_t yr = vfmaq_f32(r0, dr, fr), yi = vfmaq_f32(s0, di, fr);
+                float32x4_t a_ = vmulq_f32(yr, vld1q_f32(PR + k)), b_ = vmulq_f32(yi, vld1q_f32(PI + k)); V3_KEEP(a_); V3_KEEP(b_);
+                vst1q_f32(hk + x + k, vmulq_f32(vsubq_f32(a_, b_), vk8));
+            }
+        }
+    }
+#endif
+    for (int x0 = x; x < NX; x++, pos += step) {
+        if (x == x0 || (x & 15) == 0) cmb_sub16(BR[x >> 4], BI[x >> 4], er, ei, PR, PI);
+        const uint32_t ip = pos >> 16; float fr = (float)(pos & 0xffff) * ku; CMB_KEEP(fr);
+        const int ii = ip < (uint32_t)NG ? (int)ip : NG - 1;
+        const float *const y_ = YC + 2 * ii;
+        float dr = y_[2] - y_[0], di = y_[3] - y_[1]; CMB_KEEP(dr); CMB_KEEP(di);
+        const float yr = y_[0] + dr * fr, yi = y_[1] + di * fr;
+        float a_ = yr * PR[x & 15], b_ = yi * PI[x & 15]; CMB_KEEP(a_); CMB_KEEP(b_);
+        hk[x] = (a_ - b_) * k8;
+    }
+}
 static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced);
+// DMA wide on the timeline (w4live; ARDSP_HOLEMOT = T, default 6; 0: as the other paths). The radio's block change,
+// once a frame (96 - 112 cycles: 5 - 6 native samples not read), left ~11 pixels on a line without data and ~4 either
+// side filled in (ok bit 1: their luma reaches into the stretch the worker bridges). They kept the field before's (the
+// filled-in ones where they differed from it by more than holekeep): right on a still picture, but on a moving one a
+// dash of the field before's content ~17 pixels wide and one row high, once a frame - in the owner's pan (pan1,
+// 2026-12-05: "when something is moving on the screen the moving pixels have little horizontal lines") the dashes sat
+// on the radio's frame lattice. Now the worker gives those without data a picture of the bridged stretch
+// (ARDSP_VT_PIC: ok 0 for every other reader, the timing included), and per run of filled-in pixels on the line (hk
+// set) the mean change (new less old, after the noise filter) of the up to four pixels on either side decides: one
+// side's T or more, the picture moves there and the run takes the new values; otherwise it keeps the field before's
+// (a still picture: as before, where the field before's was measured best, RESUME 10's "fill-run").
+static void hole_motion(uint8_t *restrict px, const uint8_t *restrict old, const uint8_t *restrict hk, const int T) {
+    for (int x = 0; x < ARDSP_COLS; ) {
+        if (!(x & 7) && x + 8 <= ARDSP_COLS) { uint64_t w; memcpy(&w, hk + x, 8); if (!w) { x += 8; continue; } }
+        if (!hk[x]) { x++; continue; }
+        int x1 = x; while (x1 < ARDSP_COLS && hk[x1]) x1++;
+        int sl = 0, nl = 0, sr = 0, nr = 0;
+        for (int t = x - 1; t >= 0 && t >= x - 4; t--) { sl += abs(px[t] - old[t]); nl++; }
+        for (int t = x1; t < ARDSP_COLS && t < x1 + 4; t++) { sr += abs(px[t] - old[t]); nr++; }
+        if (!((nl && sl >= T * nl) || (nr && sr >= T * nr))) memcpy(px + x, old + x, (size_t)(x1 - x));   // (still)
+        x = x1;
+    }
+}
 static void emit_line(ardsp_t *d, int64_t a, int64_t b, int synced) {
     if (d->prof) { int64_t t0 = prof_ns(); emit_line_body(d, a, b, synced); d->p_emit += prof_ns() - t0; } else emit_line_body(d, a, b, synced);
 }
@@ -2775,7 +3231,19 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         if (gen != d->pic_gen || d->pic_pal != d->pal) { d->pic = d->pic_req; d->pic_gen = gen; d->pic_pal = d->pal; pic_apply(d); }
     }
     double L = (double)(b - a), us = 1e-6 * d->fs;
-    int cnt; double lmean = wmean(d, a, b, &cnt);
+    // (the line's count and mean from the vertical test's 1 us blocks, one pass over the line instead of two; the same
+    // integers, so the same values; ARDSP_ONEPASS=0: two passes as before)
+    static int onepass = -1; if (onepass < 0) onepass = getenv("ARDSP_ONEPASS") ? atoi(getenv("ARDSP_ONEPASS")) : 1;
+    enum { NBK = 96 }; double bk_m[NBK]; int bk_c[NBK], nbk = 0, op = 0; const int blk0 = (int)us;
+    int cnt; double lmean;
+    if (onepass && blk0 > 0 && b > a + blk0 && (b - a) / blk0 < NBK) {
+        int32_t st = 0; int ct = 0; op = 1;
+        { const double m0 = wmean(d, a, a + blk0, &ct); st = (int32_t)llrint(m0 * ARDSP_KV * ct); }
+        int64_t k = a + blk0;
+        for (; k + blk0 <= b; k += blk0) { int c; const double m = wmean(d, k, k + blk0, &c); bk_m[nbk] = m; bk_c[nbk++] = c; st += (int32_t)llrint(m * ARDSP_KV * c); ct += c; }
+        if (k < b) { int c; const double m = wmean(d, k, b, &c); st += (int32_t)llrint(m * ARDSP_KV * c); ct += c; }
+        cnt = ct; lmean = ct ? (double)st / ((double)ARDSP_KV * ct) : 0;
+    } else lmean = wmean(d, a, b, &cnt);
     // A sync edge in the middle of the line: only the vertical interval has those (equalising and broad pulses come
     // every half line). Same test as the horizontal loop's: front porch level before, sync tip level after.
     int midp = 0, midv = 0;
@@ -2796,9 +3264,9 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     int vline = 0, blankish = 0, invalid = cnt < L * 0.6;
     if (!invalid && g > 0.3) {
         double thr = S - 0.25 * g, bl = S - g;
-        int above = 0, nearb = 0, tot = 0, blk = (int)us;
-        for (int64_t k = a + blk; k + blk <= b; k += blk) {
-            int c; double m = wmean(d, k, k + blk, &c);
+        int above = 0, nearb = 0, tot = 0, blk = (int)us, bi_ = 0;
+        for (int64_t k = a + blk; k + blk <= b; k += blk, bi_++) {
+            int c; double m = op ? (c = bk_c[bi_], bk_m[bi_]) : wmean(d, k, k + blk, &c);
             if (c > blk / 2) { tot++; if (m > thr) above++; else if (m > bl - 0.3 * g && m < bl + 0.3 * g) nearb++; }
         }
         vline = tot > 20 && above > 0.7 * tot;
@@ -2951,6 +3419,10 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     if (!(frac >= 0 && frac < 1.0 && fabs(Lx - L) < 2.0)) { frac = 0.5; Lx = L; }
     double scale = Lx / d->line_len;
     double a0 = (d->hofs > 0 ? d->hofs : d->pal ? 10.1 : 9.0) * us * scale + frac - 0.5;   // matched to a reference receiver
+    if (d->w4live && d->bkq_on && d->colour && !d->legacy && !d->pal) {   // (DMA wide: this line's miscount, from its burst)
+        if (dmaw_mt) a0 -= burst_kq(d, a, us, synced) * (dmaw_tnd / 400.0) * us;   // (the matched rate's native samples)
+        else a0 -= burst_kq(d, a, us, synced) * (125.0 / 7.0 / 400.0) * us;     // (k native samples, in samples of the grid)
+    }
     if (d->tedge_ok && d->useedge) a0 += d->tedge - d->edge_nom;
     if (d->edge_cur_ok) {                                         // statistics only: where the sync's 50% point sits
         double er = d->edge_cur - d->ls_exact;
@@ -2976,9 +3448,11 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
     }
     uint8_t *px = d->field[row];
     int bad = 0;
-    uint8_t oldl[ARDSP_COLS];                                     // the field before, for the speck filter below
+    uint8_t oldl[ARDSP_COLS];                                     // the field before, for the speck filter below (and hole_motion)
     const int sprk_ = d->sprk && d->ripple > d->rip_on;
-    if (d->despeck || sprk_) memcpy(oldl, px, ARDSP_COLS);
+    const int hm = d->w4live && d->holemot > 0 && d->holekeep > 0;   // (DMA wide: filled-in pixels by motion, hole_motion)
+    uint8_t hko[ARDSP_COLS] __attribute__((aligned(16)));
+    if (d->despeck || sprk_ || hm) memcpy(oldl, px, ARDSP_COLS);
     {
         const double fl0 = floor(a0);
         const int64_t base = a + (int64_t)fl0;                              // ring index of the first source sample
@@ -2989,44 +3463,107 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
         const int strong_ = (d->nrauto || d->weak_assist) && d->lowsnr_now;   // (stronger noise filter while weak: the plan's test, v3_rx_weak())
         const uint8_t *const knee = d->knee; const int16_t *const tnr = strong_ ? d->tnr_s : d->tnr; const int tnr_on = d->tnr_on;
         const int8_t *const tnr8_ = strong_ ? d->tnr8_s : d->tnr8; (void)tnr8_;
-        const int holekeep = d->holekeep;
+        const int holekeep = hm ? 0 : d->holekeep;                   // (hole_motion: every filled-in value first, then by motion)
+        if (hm) memset(hko, 0, ARDSP_COLS);
         if (d->pixdbg[0] > 0 && (int)(d->fields + 1) == d->pixdbg[0] && row == d->pixdbg[1]) {   // ARDSP_PIXDBG=field,row,col
             const int64_t s = base + (int64_t)(((uint64_t)d->pixdbg[2] * step + pos) >> 16);
             fprintf(stderr, "pixdbg: field %d row %d col %d: sample %lld; black %.2f white %.2f; vv around:", d->pixdbg[0], row, d->pixdbg[2], (long long)s, black, black - 255.0f / k8);
-            for (int k = -8; k <= 8; k++) { const ardsp_smp_t *p = &d->rb[R(s + k)]; if (p->ok) fprintf(stderr, " %+.2f", p->vv); else fprintf(stderr, " ----"); }
+            for (int k = -8; k <= 8; k++) { const ardsp_smp_t *p = &d->rb[R(s + k)]; if (p->ok) fprintf(stderr, " %+.2f", ardsp_vv(p)); else fprintf(stderr, " ----"); }
             fprintf(stderr, NL);
         }
         const int r0 = R(base);
+        struct ardsp_cmb *const cm = d->w4live ? __atomic_load_n(&d->cmb, __ATOMIC_ACQUIRE) : NULL;
+        float hkc[ARDSP_COLS] __attribute__((aligned(16))); const float *hk_ = NULL;   // (detail mode 5: the comb's part of each pixel's level index)
+#ifdef CMB_PROF
+        DPROF0();
+#endif
+        if (cm && dmaw_lmode() == 5 && r0 + span < RING && !d->coldbg && holekeep >= 0) {
+            // (detail mode 5: the line comb, cmb_line; the comb line: one line back (PAL two), its first pixel's ring
+            // index in cm's slots; not across the ring's end (the reference turns there) nor a line whose burst moved
+            // it (burst_kq: its subcarrier phase jumped))
+            const uint64_t ln = d->s_lines, lp = ln - (d->pal ? 2 : 1); const int sl = (int)(ln % CMB_SL), sp_ = (int)(lp % CMB_SL);
+            const int kqj = d->bkq_line == d->s_lines && d->bkq != d->bkq_prev;
+            const double st = (double)r0 + pos / 65536.0, dlt = st - cm->st[sp_];
+            const int hasp = cm->id[sp_] == lp && cm->r0[sp_] < r0 && !kqj && dlt > 16 && (double)r0 - dlt - 2 >= 0;
+            {   // this line's burst in D (the ring's reference: as the picture's D), over burst_lock's window
+                double sr = 0, si = 0; int bc = 0;
+                for (int64_t k = a + (int64_t)(d->bw0 * us), ke = a + (int64_t)(d->bw1 * us); k < ke; k++) {
+                    const int16_t *q = cm->x + 2 * R(k); if (q[0] != -32768) { sr += q[0]; si += q[1]; bc++; }
+                }
+                cm->Br[sl] = bc >= 6 ? (float)(sr / bc / ARDSP_KC) : 0; cm->Bi[sl] = bc >= 6 ? (float)(si / bc / ARDSP_KC) : 0;
+            }
+            float rr = 1, ri = 0;
+            if (hasp && d->cmb_bur) {   // (ARDSP_DMAW_CMBB: the line before turned by the bursts' turn between the two)
+                const float ar = cm->Br[sl] * cm->Br[sp_] + cm->Bi[sl] * cm->Bi[sp_], ai = cm->Bi[sl] * cm->Br[sp_] - cm->Br[sl] * cm->Bi[sp_];
+                const float m2 = ar * ar + ai * ai, bn = cm->Br[sl] * cm->Br[sl] + cm->Bi[sl] * cm->Bi[sl];
+                if (m2 > 0 && bn > 0.25f * d->bur_amp * d->bur_amp) { const float im = 1.0f / sqrtf(m2); rr = ar * im; ri = ai * im; }
+            }
+            if (!cmb_cos[1]) for (int i = 0; i < 4096; i++) { cmb_cos[i] = (float)cos(2 * M_PI * (i + 0.5) / 4096); cmb_sin[i] = (float)sin(2 * M_PI * (i + 0.5) / 4096); }
+            float nsum_ = 0; int ncnt_ = 0;
+            const double kap = cm->kap, ph0 = kap * ((double)r0 + pos / 65536.0), dph = kap * step / 65536.0;
+            const uint32_t ph = (uint32_t)(int64_t)llrint((ph0 - floor(ph0)) * 4294967296.0), dq = (uint32_t)(int64_t)llrint((dph - floor(dph)) * 4294967296.0);
+            if (hasp) {
+#ifdef CMB_PROF
+                DPROF(25, "trk comb setup");
+#endif
+                cmb_line(d->rb, cm->x, r0, span + 1, dlt, pos, step, ph, dq, k8, cm->cg, (float)(d->g / 40.0), cm->th, rr, ri, cm->core, cm->nlev, &nsum_, &ncnt_, hkc);
+#ifdef CMB_PROF
+                DPROF(27, "trk cmb pass 2");
+#endif
+                hk_ = hkc;
+            }
+            cm->qb += nsum_; cm->qt += ncnt_;
+            if (cm->qf != d->fields) {   // (once a field: up while more than a quarter are below, down while less; not under a 20th of the floor)
+                if (cm->qt > 2000) {
+                    const float fl_ = cm->cg > 0 ? 0.05f * cm->core[0] * (float)(d->g / 40.0) / cm->cg : 0;
+                    cm->nlev *= expf(2.0f * (0.25f - (float)(cm->qb / cm->qt))); if (cm->nlev < fl_) cm->nlev = fl_;
+                }
+                cm->qb = cm->qt = 0; cm->qf = d->fields;
+            }
+            cm->id[sl] = ln; cm->r0[sl] = r0; cm->st[sl] = st; cm->n_lines++; cm->n_comb += (uint64_t)hasp;
+        }
+#ifdef CMB_PROF
+        DPROF(29, "trk comb rest");
+#endif
 #ifdef TRK_NEON
         if (r0 + span < RING && !d->coldbg && holekeep >= 0 && step < 61000)   // (the usual case: no wrap inside the line)
-            bad = trk_luma(d->rb + r0, pos, step, k8, b8, kf, knee, tnr8_, tnr_on, holekeep, px);
+            { bad = trk_luma(d->rb + r0, pos, step, k8, b8, kf, knee, tnr8_, tnr_on, holekeep, px, hm ? hko : NULL, hk_);
+#ifdef CMB_PROF
+        DPROF(28, "trk luma");
+#endif
+            }
         else
 #endif
         if (r0 + span < RING) {                                             // the usual case: no wrap inside the line
             const ardsp_smp_t *sp_ = d->rb + r0;
             for (int x = 0; x < ARDSP_COLS; x++, pos += step) {
-                uint32_t ip = pos >> 16;
-                if (!(sp_[ip].ok & sp_[ip + 1].ok) || ((sp_[ip].ok | sp_[ip + 1].ok) & 4)) { bad++; if (d->coldbg) d->colbad[x / 10]++; continue; }    // pixel keeps the previous field's value (also: bit 2, ARDSP_POSTPAUSE)
-                float v0 = sp_[ip].vv, v1 = sp_[ip + 1].vv;
-                int yi = (int)(b8 - v0 * k8 - (v1 - v0) * kf * (float)(pos & 0xffff));
+                uint32_t ip = pos >> 16; const unsigned o0 = smp_okp(&sp_[ip], hm), o1 = smp_okp(&sp_[ip + 1], hm);
+                if (!(o0 & o1) || ((o0 | o1) & 4)) { bad++; if (d->coldbg) d->colbad[x / 10]++; continue; }    // pixel keeps the previous field's value (also: bit 2, ARDSP_POSTPAUSE)
+                float v0 = ardsp_vv(&sp_[ip]), v1 = ardsp_vv(&sp_[ip + 1]);
+                float yf = b8 - v0 * k8 - (v1 - v0) * kf * (float)(pos & 0xffff);
+                if (hk_) { CMB_KEEP(yf); yf -= hk_[x]; }                    // (detail mode 5: the comb's part, after the level as computed without it)
+                int yi = (int)yf;
                 const int nv = knee[yi < 0 ? 0 : yi > 383 ? 383 : yi];
                 // (a value filled in across a capture pause counts only where it agrees with the field before:
                 // a thin stroke inside the pause would otherwise be wiped out)
-                if (((sp_[ip].ok | sp_[ip + 1].ok) & 2) && holekeep && (nv - px[x] > holekeep || px[x] - nv > holekeep)) continue;
+                if (((o0 | o1) & 2) && holekeep && (nv - px[x] > holekeep || px[x] - nv > holekeep)) continue;
+                if (hm && ((o0 | o1) & 2)) hko[x] = 0xff;
                 if (tnr_on) px[x] = (uint8_t)(px[x] + tnr[nv - px[x] + 256]); else px[x] = (uint8_t)nv;   // (past +-127 tnr[] is the whole difference)
             }
         } else {
             for (int x = 0; x < ARDSP_COLS; x++, pos += step) {
-                uint32_t ip = pos >> 16; int q0 = R(base + ip), q1 = R(base + ip + 1);
-                if (!(d->rb[q0].ok & d->rb[q1].ok) || ((d->rb[q0].ok | d->rb[q1].ok) & 4)) { bad++; continue; }
-                float v0 = d->rb[q0].vv, v1 = d->rb[q1].vv;
+                uint32_t ip = pos >> 16; int q0 = R(base + ip), q1 = R(base + ip + 1); const unsigned o0 = smp_okp(&d->rb[q0], hm), o1 = smp_okp(&d->rb[q1], hm);
+                if (!(o0 & o1) || ((o0 | o1) & 4)) { bad++; continue; }
+                float v0 = ardsp_vv(&d->rb[q0]), v1 = ardsp_vv(&d->rb[q1]);
                 int yi = (int)(b8 - v0 * k8 - (v1 - v0) * kf * (float)(pos & 0xffff));
                 const int nv = knee[yi < 0 ? 0 : yi > 383 ? 383 : yi];
-                if (((d->rb[q0].ok | d->rb[q1].ok) & 2) && holekeep && (nv - px[x] > holekeep || px[x] - nv > holekeep)) continue;
+                if (((o0 | o1) & 2) && holekeep && (nv - px[x] > holekeep || px[x] - nv > holekeep)) continue;
+                if (hm && ((o0 | o1) & 2)) hko[x] = 0xff;
                 if (tnr_on) px[x] = (uint8_t)(px[x] + tnr[nv - px[x] + 256]); else px[x] = (uint8_t)nv;   // (past +-127 tnr[] is the whole difference)
             }
         }
     }
+    if (hm) hole_motion(px, oldl, hko, d->holemot);
     // Specks. A wrong step in the demodulator (fine detail: the step's phase is ambiguous and the wrong turn was
     // taken) is one sample = 1 - 3 pixels of a far-off value, on one line, in one field. A pixel is taken for one
     // only when it disagrees with everything around it at once: it lies outside what its neighbours four pixels to
@@ -3065,7 +3602,7 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             // is off against the receiver's clock, and the mean lags behind: docs/COLOUR.md.)
             double sr = 0, si = 0; int bc = 0;
             for (int64_t k = a + (int64_t)(d->burst_us * us), ke = a + (int64_t)((d->burst_us + 1.8) * us); k < ke; k++) {
-                int r = R(k); if (d->rb[r].ok) { sr += d->rb[r].cu; si += d->rb[r].cv; bc++; }
+                int r = R(k); if (d->rb[r].ok) { sr += ardsp_cu(&d->rb[r]); si += ardsp_cv(&d->rb[r]); bc++; }
             }
             if (d->coldbg == 2 && row >= 30 && row < 250) fprintf(stderr, "bur %llu %d %d %.4f %.4f %.3f" NL, (unsigned long long)d->s_lines, row, bc, bc ? sr / bc : 0.0, bc ? si / bc : 0.0, black);
             if (bc >= 8 && synced) {
@@ -3079,7 +3616,8 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             // (colour killer: a real burst has the same phase on every line, so the averaged phasor is as long as the
             // averaged length; on noise or a black-and-white camera it is a fifth of it. No colour then: grey.)
             const int nch = d->narrow && d->nprof;                          // (the narrow filter's chroma profile)
-            use = !(row & 1) && bn > 1e-4f && d->bur_amp > 0.04f && bn > (nch ? d->ncoh : 0.25f) * d->bur_amp * d->bur_amp && (!nch || d->ncol);
+            if (nch) { if (d->ripple > d->ncol_rip_on) d->ncol_low = 1; else if (d->ripple < d->ncol_rip_off) d->ncol_low = 0; }
+            use = !(row & 1) && bn > 1e-4f && d->bur_amp > 0.04f && bn > (nch ? d->ncoh : 0.25f) * d->bur_amp * d->bur_amp && (!nch || (d->ncol && !d->ncol_low));
             if (use) {
                 // C / B, rotated by the hue setting; Cb = 128 - 51.4 Re, Cr = 128 - 36.4 Im (burst amplitude = 20 IRE),
                 // times 255/219 because the luma is written full range
@@ -3091,7 +3629,8 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             use = burst_lock(d, a, us, synced, (a0 + 0.5 * w) / us, w / us, &kr, &ki, &dk) && !(row & 1);
             gu = d->cg_u; gv = d->cg_v * (float)(pal_dec ? d->pal_sw : d->vsign);
             if (d->narrow && d->nprof) {
-                if (!d->ncol || d->bl_A * d->bl_A < d->ncoh * d->bur_amp * d->bur_amp) use = 0;
+                if (d->ripple > d->ncol_rip_on) d->ncol_low = 1; else if (d->ripple < d->ncol_rip_off) d->ncol_low = 0;
+                if (!d->ncol || d->ncol_low || d->bl_A * d->bl_A < d->ncoh * d->bur_amp * d->bur_amp) use = 0;
                 gu *= d->nsat; gv *= d->nsat;
             }   // (the narrow filter's chroma profile)
         }
@@ -3103,7 +3642,7 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             // Noise and cross-colour: average with the line before (against the absolute-time reference the same
             // colour gives the same phasor on both lines, while luma detail leaking into the chroma band flips sign),
             // drop very small chroma (greys), and average with the previous field's value.
-            const int Lr = (int)(d->line_len + 0.5);
+            const int Lr = d->bkq_line == d->s_lines && d->bkq != d->bkq_prev ? 0 : (int)(d->line_len + 0.5);   // (0: this line alone)
             const float core2 = d->narrow && d->nprof ? d->ncore * d->ncore : d->core * d->core;
             // Colour against brightness. Measured against a reference receiver (same picture, 8 x 8 blocks, 1500
             // of them): our hue and saturation depend on the brightness under the colour, in a resonance around
@@ -3163,16 +3702,17 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
                 float kl[4][2];
                 for (int j = 0; j < 4; j++) { kl[j][0] = kr; kl[j][1] = ki; }
                 trk_chroma(d->rb, base, pos, step2, Lr, (const float (*)[2])(d->legacy ? kl : ks), gu, gv, core2, ou, ov,
-                           clut ? d->clut_c : NULL, clut ? d->clut_s : NULL, px, cu_, cv_);
+                           clut ? d->clut_c : NULL, clut ? d->clut_s : NULL, px, cu_, cv_, hm);
             } else
 #endif
             if (pal_dec) for (int x = 0; x < ARDSP_COLS; x += 4, pos += step2) {      // (PAL: no level table)
                 if (x == xseg) { kr = ks[sgi][0]; ki = ks[sgi][1]; sgi++; xseg += ARDSP_COLS / 4; }
                 const int r = R(base + (pos >> 16)), r2 = R(base + (pos >> 16) - Lr);
                 cu_[x >> 2] = -1000;
-                if (!d->rb[r].ok || (d->rb[r].ok & 4)) continue;
-                float cr = d->rb[r].cu, ci = d->rb[r].cv, dr = cr, di = ci;           // (no line before: this line alone)
-                if (d->rb[r2].ok && !(d->rb[r2].ok & 4)) { const float pr = d->rb[r2].cu, pi_ = d->rb[r2].cv; dr = 0.5f * (cr - pr); di = 0.5f * (ci - pi_); cr = 0.5f * (cr + pr); ci = 0.5f * (ci + pi_); }
+                const unsigned op = smp_okp(&d->rb[r], hm), oq = smp_okp(&d->rb[r2], hm);
+                if (!op || (op & 4)) continue;
+                float cr = ardsp_cu(&d->rb[r]), ci = ardsp_cv(&d->rb[r]), dr = cr, di = ci;           // (no line before: this line alone)
+                if (oq && !(oq & 4)) { const float pr = ardsp_cu(&d->rb[r2]), pi_ = ardsp_cv(&d->rb[r2]); dr = 0.5f * (cr - pr); di = 0.5f * (ci - pi_); cr = 0.5f * (cr + pr); ci = 0.5f * (ci + pi_); }
                 float fu = gu * (cr * kr + ci * ki), fv = gv * (di * kr - dr * ki);
                 if (fu * fu + fv * fv < core2) fu = fv = 0;
                 int u = (int)(ou + fu), v = (int)(ov + fv);
@@ -3183,9 +3723,10 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
                 if (x == xseg) { kr = ks[sgi][0]; ki = ks[sgi][1]; sgi++; xseg += ARDSP_COLS / 4; }
                 int r = R(base + (pos >> 16)), r2 = R(base + (pos >> 16) - Lr);
                 cu_[x >> 2] = -1000;
-                if (!d->rb[r].ok || (d->rb[r].ok & 4)) continue;
-                float cr = d->rb[r].cu, ci = d->rb[r].cv;
-                if (d->rb[r2].ok && !(d->rb[r2].ok & 4)) { cr = 0.5f * (cr + d->rb[r2].cu); ci = 0.5f * (ci + d->rb[r2].cv); }
+                const unsigned op = smp_okp(&d->rb[r], hm), oq = smp_okp(&d->rb[r2], hm);
+                if (!op || (op & 4)) continue;
+                float cr = ardsp_cu(&d->rb[r]), ci = ardsp_cv(&d->rb[r]);
+                if (oq && !(oq & 4)) { cr = 0.5f * (cr + ardsp_cu(&d->rb[r2])); ci = 0.5f * (ci + ardsp_cv(&d->rb[r2])); }
                 float fu = gu * (cr * kr + ci * ki), fv = gv * (ci * kr - cr * ki);
                 if (clut) {
                     const int bq = (px[x] + px[x + 1] + px[x + 2] + px[x + 3]) >> 4;
@@ -3200,9 +3741,10 @@ static void emit_line_body(ardsp_t *d, int64_t a, int64_t b, int synced) {
             else for (int x = 0; x < ARDSP_COLS; x += 4, pos += step2) {          // (LEGACY: 0.1.0's loop as it was)
                 int r = R(base + (pos >> 16)), r2 = R(base + (pos >> 16) - Lr);
                 cu_[x >> 2] = -1000;
-                if (!d->rb[r].ok || (d->rb[r].ok & 4)) continue;
-                float cr = d->rb[r].cu, ci = d->rb[r].cv;
-                if (d->rb[r2].ok && !(d->rb[r2].ok & 4)) { cr = 0.5f * (cr + d->rb[r2].cu); ci = 0.5f * (ci + d->rb[r2].cv); }
+                const unsigned op = smp_okp(&d->rb[r], hm), oq = smp_okp(&d->rb[r2], hm);
+                if (!op || (op & 4)) continue;
+                float cr = ardsp_cu(&d->rb[r]), ci = ardsp_cv(&d->rb[r]);
+                if (oq && !(oq & 4)) { cr = 0.5f * (cr + ardsp_cu(&d->rb[r2])); ci = 0.5f * (ci + ardsp_cv(&d->rb[r2])); }
                 float fu = gu * (cr * kr + ci * ki), fv = gv * (ci * kr - cr * ki);
                 if (clut) {
                     const int bq = (px[x] + px[x + 1] + px[x + 2] + px[x + 3]) >> 4;
@@ -3307,8 +3849,8 @@ static void lose_lock(ardsp_t *d, const char *why) {
     d->s_hlost++; d->lost_n = d->n; d->hold_fields = 0; d->lost_why = why; ev_mark(d, why);
     if (d->dbg) fprintf(stderr, "dbg: lock lost (%s) at line %llu\n", why, (unsigned long long)d->s_lines);
     d->state = ST_BOOT; d->bc = d->bs = 0; d->bn = 0; d->boot_try++;
-    d->lev_init = 0; d->lev_good = d->lev_bad = 0; d->cref = 0; d->ll_ok = 0;
-    d->vlock = 0; d->mp_mis = 0;                                 // the line count is broken: take the next vertical anchor at once
+    d->lev_init = 0; d->lev_good = d->lev_bad = 0; d->cref = 0; d->ll_ok = 0; d->ll_slow_n = 0;
+    d->vlock = 0; d->mp_mis = 0;                                // the line count is broken: take the next vertical anchor at once
     d->vprov = 0;
     d->wd_lines = d->wd_found = 0;
     d->bootchk_done = 0;
@@ -3389,7 +3931,7 @@ static double edge_w(const ardsp_t *d, int64_t q0, double B, double T, double W,
     double s = 0; int n = 0;
     for (int64_t k = q0 - 5; k < q0 + 9; k++) {
         const ardsp_smp_t *p = &d->rb[R(k)]; if (!p->ok) continue;
-        double x = p->vt; if (x < lo && k < q0 + 2) { x = B < T ? B : T; *pre = 1; } else if (x > hi && wander) x = B < T ? T : B;   // (an overshoot more than half a sync height over the tip, on a wandering line: held at the tip)
+        double x = ardsp_vt(p); if (x < lo && k < q0 + 2) { x = B < T ? B : T; *pre = 1; } else if (x > hi && wander) x = B < T ? T : B;   // (an overshoot more than half a sync height over the tip, on a wandering line: held at the tip)
         s += x; n++;
     }
     return n ? s / n : W;
@@ -3397,6 +3939,32 @@ static double edge_w(const ardsp_t *d, int64_t q0, double B, double T, double W,
 static void rf_step(ardsp_t *d);
 static void track_fade(ardsp_t *d);
 static void fade_vote(ardsp_t *d, int v);
+// A hole in the stream (lost DMA frames: the decoder stalled, e.g. 98 ms behind a display mode change; the plan fills
+// their time with empty samples and notes where, ardsp_dma_plan_ev) is coasted at the slow line length: the line loop's
+// own learns from the edges it reads, and in DMA narrow those come on the narrow layer's axis, which wanders against
+// the stamps' time by ~2e-5 over a few hundred lines (and the loop falls back to its template every few hundred lines
+// there) while the hole is filled at the stamps' time. Over a 400-frame hole (1545 lines; zi43_n3) the loop's line
+// length put the pulse up to 61 samples (7 us) off the flywheel, past the fade's 6 us: "another signal", a lock lost
+// (wide's loop: 0.4 at most). The slow line length: the lines' own spacing as the loop placed them, start to start
+// (its jumps back onto the edge too: in narrow the loop's own line length runs ~0.005 sample long between them), not
+// in a fade, averaged over ~16384 lines (a second). Only on the lines whose start is in the hole (the loop learns
+// nothing there anyway), and only with 4096 lines in the mean and it within 0.1 % of the loop's. Called at every line, tracked or coasted, just before the next line is placed.
+// ARDSP_GAPLL=0: off.
+static void gap_coast(ardsp_t *d, double start) {
+    const double dper = start - d->ll_prev; d->ll_prev = start;
+    const unsigned g = __atomic_load_n(&d->gap_gen, __ATOMIC_ACQUIRE);
+    if (g != d->gap_seen) { d->gap_seen = g; d->gap_s = d->gap_ps; d->gap_e = d->gap_pe; d->gap_have = 1; }
+    if (d->gap_have && start >= (double)d->gap_e) { d->gap_have = 0; d->gap_rec = d->gaprec_on > 0; if (d->gaprec_on > 1 && d->pll_fast == 0 && d->state == ST_TRACK) d->pll_fast = d->gaprec_on; }   // (the hole is past: the line loop's quick recovery, track)
+    if (!d->gap_have || start < (double)d->gap_s) {
+        if (!d->fade && fabs(dper - d->line_len) < 0.1 * d->line_len) { const uint64_t n = ++d->ll_slow_n; d->ll_slow += (dper - d->ll_slow) / (double)(n < 16384 ? n : 16384); }
+        return;
+    }
+    if (d->gapll && d->ll_slow_n >= 4096 && fabs(d->ll_slow - d->line_len) < 0.001 * d->line_len) {
+        if (d->gap_have == 1) { d->s_gapll++; if (d->dbg) fprintf(stderr, "dbg: a hole of %lld samples in the stream: coasted at %.4f (the loop's %.4f)\n", (long long)(d->gap_e - d->gap_s), d->ll_slow, d->line_len); }
+        d->gap_have = 2; d->line_len = d->ll_slow;
+    }
+}
+static __attribute__((noinline)) double hump_sum(const float *T, int w) { double sm = 0; for (int j = 0; j < w; j++) sm += T[j]; return sm; }
 static void track(ardsp_t *d) {
     if (d->rf_seen) rf_step(d);
     if (d->fade) { track_fade(d); return; }
@@ -3414,7 +3982,7 @@ static void track(ardsp_t *d) {
     if (R(base) + segn <= RING) trk_seg(d->rb + R(base), segn, seg, segok);
     else
 #endif
-    for (int j = 0; j < segn; j++) { int r = R(base + j); seg[j] = d->rb[r].ok ? d->rb[r].vt : 0; segok[j] = d->rb[r].ok != 0; }
+    for (int j = 0; j < segn; j++) { int r = R(base + j); seg[j] = d->rb[r].ok ? ardsp_vt(&d->rb[r]) : 0; segok[j] = d->rb[r].ok != 0; }
     for (int j = 0; j < d->TL; j++) nvalid += segok[nc / 2 + j];
     double cv[256], best = -1e30; int bi = 0;
     const float *const T = d->T; const int TLn = d->TL;
@@ -3522,7 +4090,7 @@ static void track(ardsp_t *d) {
                     if (d->wavdbg > 0 && (d->wavdbg > 100000 ? fabs(e_use) > 4 && d->s_lines > 40000 : (fabs(e_use) > 6 || (d->s_lines % 97) == 0) && d->s_lines > 1500)) {   // > 100000: only far-off edges, after start-up
                         d->wavdbg--;
                         fprintf(stderr, "wav %llu e %+.1f B %.2f T %.2f W %.2f:", (unsigned long long)d->s_lines, e_use, B, T, W);
-                        for (int64_t q = q0 - 12; q <= q0 + 20; q++) { const ardsp_smp_t *p = &d->rb[R(q)]; if (p->ok) fprintf(stderr, " %+.1f", p->vt); else fprintf(stderr, " ----"); }
+                        for (int64_t q = q0 - 12; q <= q0 + 20; q++) { const ardsp_smp_t *p = &d->rb[R(q)]; if (p->ok) fprintf(stderr, " %+.1f", ardsp_vt(p)); else fprintf(stderr, " ----"); }
                         fprintf(stderr, NL);
                     }
                     break;
@@ -3531,7 +4099,12 @@ static void track(ardsp_t *d) {
             }
             if (!invbi && (!d->ll_ok || (e_ok && fabs(e_use) < 2.5))) d->toff += 0.05 * (err - d->toff);
         }
-        use = fast || (e_ok && !invbi && (fabs(e_use) < 2.5 || d->pll_age < 30));   // a far-off reading is not followed, only counted
+        // (the first 30 lines on the edge go where it is measured; below ARDSP_FADECN of C/N (ARDSP_EDGEGO, 1 = the default; 0:
+        // as before) not to a reading over 1 us off: noise passed the edge test there. Seen at 7 dB in narrow: the loop
+        // jumped 16 samples off the pulse in a line, the votes failed, a fade, a lock lost)
+        static int edgego = -1; if (edgego < 0) edgego = getenv("ARDSP_EDGEGO") ? atoi(getenv("ARDSP_EDGEGO")) : 1;
+        const int gofar = d->pll_age < 30 && !(edgego && fabs(e_use) > 1.0 * us && d->ripple > d->fade_rip);
+        use = fast || (e_ok && !invbi && (fabs(e_use) < 2.5 || gofar));   // a far-off reading is not followed, only counted
         // Sync tip on the LO notch. The picture's mean level moves the carrier (the transmitter is AC-coupled): a lens
         // cover takes the sync tip 0.8 MHz down, from +0.55 to -0.23 MHz, and on the way, or with a darker scene, it
         // sits on the receiver's notch at 0. There the radio passes next to nothing of the tip, and what comes through
@@ -3559,7 +4132,16 @@ static void track(ardsp_t *d) {
         const int tok = tuse && fabs(d->tmpl_e) < 2.0;
         {
             const double pm = d->pll_age < 600 ? 0.06 : d->pll_age < 1500 ? 0.02 : d->pgain;
-            const double p = fast ? 0.5 : pm > d->pgain ? pm : d->pgain, ki = fast ? (d->ll_ok ? 0.0 : 0.001) : 0.25 * p * p;
+            double p = fast ? 0.5 : pm > d->pgain ? pm : d->pgain, ki = fast ? (d->ll_ok ? 0.0 : 0.001) : 0.25 * p * p;
+            // (after a hole in the stream, gap_coast: the samples after lost frames are placed up to ~6 native samples
+            // off (3 picture columns), and at the steady gain the loop takes ~100 lines to pull that in: rows shifted
+            // sideways for half a field after every dropped frame. The k-th used edge after the hole is taken by 1 / k
+            // (the mean of the edges so far: the first all of it), the line length not touched, until 1 / k is the
+            // loop's own gain. ARDSP_GAPREC=0: off)
+            if (d->gap_rec > 0 && !fast && use) {
+                const double pg = 1.0 / (double)d->gap_rec;
+                if (pg > p) { p = pg; ki = 0; d->gap_rec++; } else d->gap_rec = 0;
+            }
             if (!fast && use && d->pll_age < 100000) d->pll_age++;
             if (!fast && use && d->pll_age >= 1500) d->ll_ok = 1;
             if (d->dbg && !fast && use && d->pll_age == 301) fprintf(stderr, "dbg: steady on the sync edge at line %llu (levels %d/%d)" NL, (unsigned long long)d->s_lines, d->lev_good, d->lev_bad);
@@ -3570,7 +4152,7 @@ static void track(ardsp_t *d) {
                 if (use && (fast || fabs(e_use) < 1.5)) { double ce = e_use, lim = 0.3 * us; if (ce > lim) ce = lim; if (ce < -lim) ce = -lim; d->line_len += ki * ce; }
             }
         }
-        d->last_err = use ? e_use : 0; d->hl_flags = use | e_ok << 1 | tok << 2 | lows << 3;
+        d->last_err = use ? e_use : 0; d->edge_use = use && !fast; d->hl_flags = use | e_ok << 1 | tok << 2 | lows << 3;
         if (!fast && !invbi && !d->hd_pre) { d->ne_lines++; d->ne_ok += e_ok; d->eq += ((float)(e_ok && fabs(e_use) <= 2.5) - d->eq) * (1.0f / 64.0f); }
         if (fast) d->pll_fast--;
         else if (!invbi) {
@@ -3578,7 +4160,7 @@ static void track(ardsp_t *d) {
             if (!e_ok) { if (!tok && !d->hd_pre && ++d->pll_noedge > (lows ? 360 : 120)) { d->s_fallback++; d->pll_fast = 150; d->pll_noedge = 0; d->pll_age = 0; if (fabs(d->toff) > 3.0) d->toff = 0; if (d->dbg) fprintf(stderr, "dbg: line %llu: no sync edge, back to the template" NL, (unsigned long long)d->s_lines); } }
             else {
                 if (d->pll_noedge > 0) d->pll_noedge--;
-                if (d->dbg && fabs(e_use) > 2.5 && d->pll_big == 0 && d->bigdbg < 400) { d->bigdbg++; fprintf(stderr, "dbg: big edge error %+.1f starts at line %llu, field line %d, c0 %.2f h0 %+.2f scan %d" NL, e_use, (unsigned long long)d->s_lines, d->field_line, d->hd_c0, d->hd_h0, d->hd_scan); }
+                if (d->dbg && fabs(e_use) > 2.5 && d->pll_big == 0 && d->bigdbg < ardsp_bigcap()) { d->bigdbg++; fprintf(stderr, "dbg: big edge error %+.1f starts at line %llu, field line %d, c0 %.2f h0 %+.2f scan %d" NL, e_use, (unsigned long long)d->s_lines, d->field_line, d->hd_c0, d->hd_h0, d->hd_scan); }
                 if (fabs(e_use) > 2.5) { if (!tok && ++d->pll_big > (lows ? 60 : 20)) { d->s_fallback++; d->pll_fast = 150; d->pll_big = 0; d->pll_age = 0; if (fabs(d->toff) > 3.0) d->toff = 0; if (d->dbg) fprintf(stderr, "dbg: line %llu: edge error %.1f, back to the template (template offset %.1f)" NL, (unsigned long long)d->s_lines, e_use, d->toff); } }
                 else if (d->pll_big > 0) d->pll_big--;
             }
@@ -3590,7 +4172,7 @@ static void track(ardsp_t *d) {
         if (lus > 62.5 && lus < 65.0 && fabs(err) < 0.4 * us && best > 0.6 * d->cref) {
             double gn = d->avg_n < 500 ? 0.02 : 0.002;
             d->avg_line_us = d->avg_line_us == 0 ? lus : d->avg_line_us + gn * (lus - d->avg_line_us);
-            d->avg_n++;
+            if (d->avg_n < 1000000000) d->avg_n++;
             if (d->std_force) { /* standard set by hand: no switching */ }
             else if (d->pal && d->avg_line_us < 63.70) d->pal = 0;
             else if (!d->pal && d->avg_line_us > 63.86) d->pal = 1;
@@ -3612,21 +4194,39 @@ static void track(ardsp_t *d) {
         static int tpart = -1; if (tpart < 0) tpart = getenv("ARDSP_TPART") ? atoi(getenv("ARDSP_TPART")) : 0;   // off: with line-locked sampling the same template samples are missing on every line, the rest drifted away from them and the lock was lost every 15 s
         const int okall = nv_ == d->TL || (tpart && nv_ > d->TL * 0.6 && d->s_lines > 4000);
         if (okall && !invbi && use && !(d->tfix && d->s_lines > (uint64_t)d->tfix)) {
-            for (int j = 0; j < d->TL; j++) { int r = R(k0 + j); if (!d->rb[r].ok) continue; mm += d->rb[r].vt; mo += d->rb[r].vt - d->T[j]; }
+            // (the window complete and in one piece in the ring: the mean from the samples' integers, which is what the
+            // sum of their values (each a multiple of 1 / ARDSP_KV, exact in a double) is; wmean's loop)
+            if (d->hump_c && nv_ == d->TL && R(k0) + d->TL <= RING) { int c_; mm = (double)wsum(d, k0, k0 + d->TL, &c_) * (1.0 / (double)ARDSP_KV); }
+            else for (int j = 0; j < d->TL; j++) { int r = R(k0 + j); if (!d->rb[r].ok) continue; mm += ardsp_vt(&d->rb[r]); mo += ardsp_vt(&d->rb[r]) - d->T[j]; }
             mm = nv_ == d->TL ? mm / d->TL : mo / nv_;
-            if (d->s_lines & 1) for (int j = 0; j < d->TL; j++) { const ardsp_smp_t *p_ = &d->rb[R(k0 + j)]; if (p_->ok) d->T[j] = 0.94f * d->T[j] + 0.06f * (p_->vt - (float)mm); }
-            if (d->tdump) for (int j = 0; j < d->TL; j++) { const ardsp_smp_t *p_ = &d->rb[R(k0 + j)]; if (p_->ok) d->Tv[j] = 0.98f * d->Tv[j] + 0.02f * p_->vv; }
+            if (d->s_lines & 1) { d->hump_ok = 0; for (int j = 0; j < d->TL; j++) { const ardsp_smp_t *p_ = &d->rb[R(k0 + j)]; if (p_->ok) d->T[j] = 0.94f * d->T[j] + 0.06f * (ardsp_vt(p_) - (float)mm); } }
+            if (d->tdump) for (int j = 0; j < d->TL; j++) { const ardsp_smp_t *p_ = &d->rb[R(k0 + j)]; if (p_->ok) d->Tv[j] = 0.98f * d->Tv[j] + 0.02f * ardsp_vv(p_); }
             int w = (int)d->Ls, hb = d->TPRE; double bm = -1e30;
-            for (int i = d->TPRE - 12; i <= d->TPRE + 12; i++) {
-                if (i < 0 || i + w > d->TL) continue;
-                double sm = 0; for (int j = 0; j < w; j++) sm += d->T[i + j];
-                if (sm > bm) { bm = sm; hb = i; }
+            // (the hump: the window of w samples with the largest sum, 25 places. The template changes on every second
+            // line only: where it has not since a search that found the hump in place (hump_ok), the answer is that
+            // one's. Else the 25 sums as one sliding sum, and the places within 1e-9 of its largest summed again as
+            // before (hump_sum) for the decision: the same place as 25 plain sums give. ARDSP_HUMPC=0: those)
+            if (!d->hump_c) {
+                for (int i = d->TPRE - 12; i <= d->TPRE + 12; i++) {
+                    if (i < 0 || i + w > d->TL) continue;
+                    const double sm = hump_sum(d->T + i, w);
+                    if (sm > bm) { bm = sm; hb = i; }
+                }
+            } else if (!d->hump_ok) {
+                int i0 = d->TPRE - 12 < 0 ? 0 : d->TPRE - 12, i1 = d->TPRE + 12; if (i1 + w > d->TL) i1 = d->TL - w;
+                if (i1 >= i0) {
+                    double sl[25], mx; sl[0] = mx = hump_sum(d->T + i0, w);
+                    for (int i = i0 + 1; i <= i1; i++) { const double v_ = sl[i - i0 - 1] - (double)d->T[i - 1] + (double)d->T[i - 1 + w]; sl[i - i0] = v_; if (v_ > mx) mx = v_; }
+                    const double tol = 1e-9 * (fabs(mx) + 1.0);
+                    for (int i = i0; i <= i1; i++) if (sl[i - i0] >= mx - tol) { const double sm = hump_sum(d->T + i, w); if (sm > bm) { bm = sm; hb = i; } }
+                }
             }
             int sh = hb - d->TPRE; sh = sh > 2 ? 1 : sh < -2 ? -1 : 0;
+            d->hump_ok = !sh;
             if (sh) {
                 float tmp[TMAX];
                 for (int j = 0; j < d->TL; j++) { int q = j + sh; tmp[j] = (q >= 0 && q < d->TL) ? d->T[q] : 0; }
-                memcpy(d->T, tmp, sizeof(float) * d->TL);
+                memcpy(d->T, tmp, sizeof(float) * d->TL); d->hump_ok = 0;
                 if (fast) start += sh; else d->toff += sh;      // the template moved by sh
                 m0 += sh; d->tedge -= sh;
             }
@@ -3687,7 +4287,7 @@ static void track(ardsp_t *d) {
                     double al = d->lev_good < 100 ? 0.1 : 0.01;
                     d->Sc += al * wrapdiff(d, tip - d->Sc); d->g += al * (gl - d->g);
                 }
-                d->lev_good++; d->lev_bad = 0;
+                if (d->lev_good < 1000000000) { d->lev_good++; } d->lev_bad = 0;   // (capped: 37.9 h of lock reached INT_MAX)
                 if (d->lev_good >= 30) set_windows(d);
             } else d->lev_bad++;
         }
@@ -3702,7 +4302,7 @@ static void track(ardsp_t *d) {
             for (int64_t k = m0 - 6; k < m0 + 3; k++) {
                 const ardsp_smp_t *p0 = &d->rb[R(k)], *p1 = &d->rb[R(k + 1)];
                 if (!(p0->ok & p1->ok)) continue;
-                if (p0->vt < mid && p1->vt >= mid) { edge_new = (double)k + (double)((mid - p0->vt) / (p1->vt - p0->vt)); edge_new_ok = 1; break; }
+                if (ardsp_vt(p0) < mid && ardsp_vt(p1) >= mid) { edge_new = (double)k + (double)((mid - ardsp_vt(p0)) / (ardsp_vt(p1) - ardsp_vt(p0))); edge_new_ok = 1; break; }
             }
         }
         d->s_hsync++; d->misses = 0;
@@ -3763,6 +4363,7 @@ static void track(ardsp_t *d) {
         d->wd_lines = d->wd_found = 0;
         if (weak || novert) { d->mp_ever = 0; d->mp_age = 1000000; lose_lock(d, weak ? "few sync pulses" : "no vertical pulses"); return; }
     }
+    gap_coast(d, start);
     d->next_sync = start + d->line_len;
     d->track_at = (int64_t)(d->next_sync + 0.03 * d->line_len) + (d->TL - d->TPRE) + 4;
     if (vote >= 0) fade_vote(d, vote);
@@ -3799,7 +4400,7 @@ static void fade_snap(ardsp_t *d, int save) {
     } else if (d->fsnap.ok && d->fsnap.TL == d->TL && d->fsnap.TPRE == d->TPRE) {
         d->Sc = d->fsnap.Sc; d->g = d->fsnap.g; d->line_len = d->fsnap.line_len; d->toff = d->fsnap.toff; d->tedge = d->fsnap.tedge;
         d->tip_avg = d->fsnap.tip_avg; d->ldc = d->fsnap.ldc; d->S = d->fsnap.S; d->B = d->fsnap.B; d->cref = d->fsnap.cref;
-        memcpy(d->T, d->fsnap.T, sizeof(float) * (size_t)d->TL);
+        memcpy(d->T, d->fsnap.T, sizeof(float) * (size_t)d->TL); d->hump_ok = 0;
     }
 }
 // (tracking, every line with a vote): the last 32 lines' votes; a good stretch is kept, a dead one starts the fade
@@ -3824,14 +4425,14 @@ static void fade_vote(ardsp_t *d, int v) {
         if (!(d->s_lines & 31)) fade_snap(d, 1);
         d->fd_good = 1;
     } else if (pc <= 6 && d->fd_good && d->lev_good >= 30 && fade_signal_gone(d)) {
-        d->fade = 1; d->fade_n0 = d->n; d->fd_acq_from = d->n; d->s_fades++;
+        d->fade = 1; d->fade_n0 = d->n; d->fd_acq_from = d->n; d->s_fades++; d->fd_oth = 0;
         fade_snap(d, 0);
         if (d->dbg) fprintf(stderr, "dbg: fade: no sync pulses at line %llu, coasting" NL, (unsigned long long)d->s_lines);
     }
 }
 static void acquire(ardsp_t *d);
 static void fade_back(ardsp_t *d, const char *how) {
-    d->fade = 0; d->s_fade_back++;
+    d->fade = 0; d->s_fade_back++; d->fd_oth = 0;
     d->misses = 0; d->lev_bad = 0; d->ne_lines = d->ne_ok = d->ne_bad = 0; d->wd_lines = d->wd_found = 0;
     d->pll_noedge = 0; d->pll_big = 0; d->steady = 0; d->tmpl_e = 0; d->fd_hist = ~0u; d->fd_n = 32;
     fprintf(stderr, "ardsp: fade of %.0f ms bridged (%s; lock, fields and colour kept)" NL, (double)(d->n - d->fade_n0) / d->fs * 1e3, how);
@@ -3846,6 +4447,7 @@ static void track_fade(ardsp_t *d) {
     emit_line(d, d->line_start, (int64_t)start, 0);
     d->line_start = (int64_t)start; d->ls_exact = start;
     d->pub_ls = start; d->pub_fl = d->field_line; d->pub_tg = d->lexp_toggle;
+    gap_coast(d, start);
     d->next_sync = start + d->line_len;
     d->track_at = (int64_t)(d->next_sync + 0.03 * d->line_len) + (d->TL - d->TPRE) + 4;
     if (v >= 0) { d->fd_hist = d->fd_hist << 1 | (uint32_t)v; d->sq += ((float)v - d->sq) * (1.0f / 64.0f); d->sq_n++; }
@@ -3858,6 +4460,15 @@ static void track_fade(ardsp_t *d) {
     }
 }
 
+// (the end of a fade by the acquisition test: the loop back onto the pulse the fold found dp samples before the flywheel's
+// place (dp < 0: after). ARDSP_FADEPULL 2 (default): the flywheel moved by dp, when over 0.5 us (the fold puts a tracked pulse within 2 - 3
+// samples, at 7 dB of C/N too); 1: the template's fast loop from where it is (150 lines); 3: both. Replays at 4 - 7 dB, 30
+// noise runs a step: losses 1 + 4 + 2 + 3 (1) against 0 (2) in narrow; 3: 4 and the picture flag 1 - 2 % lower.)
+static void fade_pull(ardsp_t *d, double dp, double us) {
+    if ((d->fd_pull & 2) && fabs(dp) > 0.5 * us) { d->next_sync -= dp; d->track_at = (int64_t)(d->next_sync + 0.03 * d->line_len) + (d->TL - d->TPRE) + 4; }
+    if (d->fd_pull & 1) { d->pll_fast = 150; d->pll_big = 0; }
+    d->s_fd_pull++;
+}
 // Fold NFOLD lines at the NTSC and PAL periods, take the stronger; the blanking interval (~9.5 us, the
 // highest stretch of every line) locates the sync, the 4.7 us maximum inside it is the sync pulse.
 static void acquire(ardsp_t *d) {
@@ -3902,7 +4513,7 @@ static void acquire(ardsp_t *d) {
                 for (; j < seg; j++) {
                     if (!p[j].ok) continue;
                     const int bin = b0 + m + j < Li ? b0 + m + j : Li - 1;
-                    pf[bin] += p[j].vt; pc[bin]++;
+                    pf[bin] += ardsp_vt(&p[j]); pc[bin]++;
                 }
                 m += seg;
             }
@@ -4025,7 +4636,40 @@ static void acquire(ardsp_t *d) {
             // off, 1: only here, 2 (default): at every filter change too, rf_apply. Box, narrow <-> wide every 1.5 s at a good
             // signal, 14 - 15 changes: 0 / 1 / 2 = lock lost 23 / 17 / 3, fades 344 / 42 / 10; HDMI frames disturbed 148 / - / 92)
             if (d->rf_pull && d->n - d->rf_at_n < (int64_t)d->fs) { d->pll_fast = 150; d->pll_age = 0; d->pll_big = 0; }
+            // Otherwise too (ARDSP_FADEPULL, 2 = the default; 0: as before; see fade_pull): a fade on a signal that is still
+            // there is the loop gone off its sync pulses, not the carrier gone. At low C/N the loop can sit 1 - 2 us off the
+            // edge (a reading over 2.5 samples is not followed, only counted, and a run of them falls back to the template
+            // only after 60 net); its votes then fail at the flywheel's place, the fade starts, and the fold finds the pulse
+            // 9 - 17 samples away (nearly all such fades in the noisy replays; with the loop in place the same fold says
+            // 0 +- 2, at 7 dB of C/N 0 +- 3). The fade's end restarted the counters, the loop stayed off, the next fade
+            // came within ~80 lines, and so on until the fold put the pulse past 2 us: "another signal", a lock lost and
+            // acquired afresh (all the losses at 4 - 7 dB of C/N in the DMA narrow and wide replays). Now the flywheel is
+            // put where the fold found the pulse. Only in a fade, and a fade starts only below ARDSP_FADECN (16 dB).
+            else if (d->fd_pull) fade_pull(d, dp, us);
             return;
+        }
+        // A pulse elsewhere but near (ARDSP_FADECONF, 2 = the default; 0: acquired afresh at once, as before): looked at
+        // again on the next test (~57 lines on, ~3.6 ms). Found there again within 1.5 us, within 6 us of the flywheel's
+        // place and the same standard, it is the same signal with the flywheel slipped (the loop jumped on a noisy edge
+        // reading; replays at 5 - 7 dB 17 - 23 samples off, the box at AA_DMA_NOISE 22 up to 30 - 40 (4 - 5 us), the
+        // second look up to 10 samples on from the first): the flywheel moved there, lock, fields and colour
+        // kept. Further off, or the other standard: another signal, acquired afresh at once as before - a signal back
+        // after a drop, a channel change, must lock as fast as ever (3: those looked at again too: P2 rp.bin, drop
+        // 300:20, the picture 215 - 482 ms after the drop became 582 ms or none; 1: everything looked at again, then afresh).
+        const int near = bs == d->pal && fabs(dp) <= 6.0 * us;
+        if (d->fd_conf && (near || d->fd_conf != 2)) {
+            double dd = dp - d->fd_oth_dp; dd -= L * floor(dd / L + 0.5);
+            if (!d->fd_oth || fabs(dd) > 1.5 * us) {
+                d->fd_oth = 1; d->fd_oth_dp = dp; d->s_fd_oth++;
+                if (d->dbg) fprintf(stderr, "dbg: fade: a sync pulse %.1f samples from the flywheel's (%s): look again" NL, dp, bs ? "PAL" : "NTSC");
+                return;
+            }
+            if (d->fd_conf >= 2 && near) {
+                if (d->dbg) fprintf(stderr, "dbg: fade: the pulse %.1f samples from the flywheel's twice: the flywheel moved there" NL, dp);
+                fade_back(d, "acquisition test, moved");
+                fade_pull(d, dp, us);
+                return;
+            }
         }
         fprintf(stderr, "ardsp: fade: a sync pulse %.1f samples from the flywheel's (%s): acquired afresh" NL, dp, bs ? "PAL" : "NTSC");
         d->fade = 0; lose_lock(d, "another signal");
@@ -4060,11 +4704,12 @@ static void acquire(ardsp_t *d) {
     // by a few tenths of a sample; tried, but it does not hold its place: ARDSP_TPRE=1.4 ARDSP_TLEN=10.4.)
     {
         double pre = getenv("ARDSP_TPRE") ? atof(getenv("ARDSP_TPRE")) : 5.0, len = getenv("ARDSP_TLEN") ? atof(getenv("ARDSP_TLEN")) : 18.0;
-        d->TPRE = (int)(pre * us); d->TL = (int)(len * us); if (d->TL > TMAX) d->TL = TMAX;
+        d->TPRE = (int)(pre * us); d->TL = (int)(len * us); if (d->TL > TMAX) d->TL = TMAX; d->hump_ok = 0;
     }
     double m = 0;
     for (int j = 0; j < d->TL; j++) m += P[((si - d->TPRE + j) % Li + Li) % Li];
     m /= d->TL;
+    d->hump_ok = 0;
     for (int j = 0; j < d->TL; j++) d->T[j] = P[((si - d->TPRE + j) % Li + Li) % Li] - (float)m;
     d->cref = 0; d->line_len = L;
     double first = a + si, kk = floor((d->n - first) / L) - 1;
@@ -4083,7 +4728,7 @@ static void acquire(ardsp_t *d) {
 }
 
 // the level window's start-up statistics: one sample into the circular mean (every 4th sample, see step())
-static inline void boot_add(ardsp_t *d, const ardsp_smp_t *p) { double ph = 2 * M_PI * p->vt / d->wrap_mhz; d->bc += cos(ph); d->bs += sin(ph); d->bn++; }
+static inline void boot_add(ardsp_t *d, const ardsp_smp_t *p) { double ph = 2 * M_PI * ardsp_vt(p) / d->wrap_mhz; d->bc += cos(ph); d->bs += sin(ph); d->bn++; }
 // one sample further (index n is in the ring): the state machine
 static inline void step(ardsp_t *d, int64_t n) {
     switch (d->state) {
@@ -4116,15 +4761,14 @@ static inline void step(ardsp_t *d, int64_t n) {
         break;
     }
 }
-static inline void new_block(ardsp_t *d, int64_t start) { d->bw++; d->bstart[d->bw & (NBLK - 1)] = start; }
 // single samples (legacy streams): blocks of 4096 are made on the way
 static inline void push(ardsp_t *d, float vt, float vv, float cu, float cv, int ok) {
     int64_t n = d->n++;
     int r = R(n);
-    if (n >= d->pb_end) { new_block(d, n); d->pb_end = n + 4096; d->pb_s = 0; d->pb_c = 0; }
-    d->pb_s += ok ? vt : 0; d->pb_c += (unsigned)(ok != 0);
-    d->rb[r].vt = vt; d->rb[r].vv = vv; d->rb[r].cu = cu; d->rb[r].cv = cv; d->rb[r].ok = (uint16_t)(ok != 0);
-    d->rb[r].ps = (float)d->pb_s; d->rb[r].pc = (uint16_t)d->pb_c;
+    if (n >= d->pb_end) { d->pb_end = n + 4096; d->pb_c = 0; }
+    d->pb_c += (unsigned)(ok != 0);
+    smp_put4(&d->rb[r], vt, vv, cu, cv); d->rb[r].ok = (uint16_t)(ok != 0);
+    d->rb[r].pc = (uint16_t)d->pb_c;
     d->w_n = d->n;
     step(d, n);
 }
@@ -4140,7 +4784,7 @@ void ardsp_ring_fill_empty(ardsp_t *d, int64_t start, int n) {
 void ardsp_retune(ardsp_t *d) { d->retune_req = 1; }
 void ardsp_set_rxfilter(ardsp_t *d, int narrow, double lo_shift_mhz) { ardsp_set_rxfilter_at(d, narrow, lo_shift_mhz, 0); }
 void ardsp_set_rxfilter_at(ardsp_t *d, int narrow, double lo_shift_mhz, int hole) {
-    d->rf_hole_at = -1; d->rf_hole_want = hole > 0 ? hole : 0;
+    d->rf_hole_at = -1; d->rf_hole_want = hole > 0 ? hole : 0; d->rf_at_rd = 0;
     d->rf_narrow_req = narrow != 0; d->rf_dmhz = lo_shift_mhz;
     __atomic_add_fetch(&d->rf_gen, 1, __ATOMIC_SEQ_CST);
 }
@@ -4168,12 +4812,15 @@ static void rf_step(ardsp_t *d) {
     d->rf_lines++;
     {   // the radio's step restarted with the new words at that hole: the line that starts after it has the new levels
         const int64_t h = d->rf_hole_at;
-        if (h >= 0 && d->next_sync >= (double)h) { d->rf_how = "at its sweep hole"; rf_apply(d); return; }
+        if (h >= 0 && d->next_sync >= (double)h) { d->rf_how = d->rf_at_rd ? "where the new filter's reads start" : "at its sweep hole"; rf_apply(d); return; }
     }
     const int big = fabs(d->rf_dmhz) >= 0.6;
     if (d->vlock && d->field_line == 19) { d->rf_pass++; d->rf_old = 0; }
     if (big && d->rf_cnt >= 2) { d->rf_how = "on the levels"; rf_apply(d); return; }
-    if (d->vlock && d->rf_need > 0 && d->rf_pass >= d->rf_need && (!big || (d->field_line >= 24 && d->rf_old < 2))) { d->rf_how = "at field line 19"; rf_apply(d); return; }
+    // (DMA wide with narrow AUTO: the plan finds the place in the reads themselves (frame_dma.inc, "A filter change's
+    // place"); field line 19 is only a guess, which at a weak signal was wrong by up to a field: not taken there)
+    const int rd_ = dmaw_on() && dma_nsw_on() && dma_swpos_on();
+    if (!rd_ && d->vlock && d->rf_need > 0 && d->rf_pass >= d->rf_need && (!big || (d->field_line >= 24 && d->rf_old < 2))) { d->rf_how = "at field line 19"; rf_apply(d); return; }
     if (d->rf_lines > (big ? 800 : 300)) { d->rf_how = "after the longest wait"; rf_apply(d); }   // (no vertical lock, or never seen: a field or three)
 }
 void ardsp_set_nosignal(ardsp_t *d, int mode) { d->nosig_mode = mode; }
@@ -4184,8 +4831,42 @@ void ardsp_set_standard(ardsp_t *d, int mode) { d->std_req = mode == 1 || mode =
 // path (sync, levels) does not go through it.
 void ardsp_set_sharpness(ardsp_t *d, int level) {
     static const double g[ARDSP_SHARP_LEVELS] = {0.70, 0.78, 0.85, 1.0, 1.15, 1.3, 1.45, 1.6};
-    (void)d; v3_set_l5(g[level < 0 ? 0 : level >= ARDSP_SHARP_LEVELS ? ARDSP_SHARP_LEVELS - 1 : level]);
+    const double G = g[level < 0 ? 0 : level >= ARDSP_SHARP_LEVELS ? ARDSP_SHARP_LEVELS - 1 : level];
+    // (DMA wide: the new taps' FIR is designed here, on the caller's thread, before the plan sees them: the plan thread
+    // designing it at its next frame stalled it ~15 ms, ~60 frames dropped. Again after the switch, in case the taps
+    // came out other than v3_calc_l5's: then it is found, or designed here and not by the plan.)
+    if (dmaw_on()) { float o[3]; v3_calc_l5(G, o); dmaw_fir_get(o[0], o[1], o[2], 0, dmaw_lmode(), 0); if (dmaw_lmode() == 2 || dmaw_lmode() == 5) dmaw_fir_get(o[0], o[1], o[2], 0, 1, 0); }
+    (void)d; v3_set_l5(G);
+    if (dmaw_on()) { dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, dmaw_lmode(), 0); if (dmaw_lmode() == 2 || dmaw_lmode() == 5) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0); }
 }
+// Picture detail on DMA wide (dma_wide.inc dmaw_lshape): 0 the Sharpness setting's response as designed (the default),
+// 1 least-squares taps with an exact subcarrier null (less dot crawl, a little more detail), 2 as 1 with the tracker's
+// pixel-interpolation loss taken out (the Sharpness setting's response on the screen; mode 1 while the signal is weak);
+// zero CPU (taps only); 5 the line comb (dma_wide.inc dmaw_cmb_t, cmb_line: the luma around the subcarrier from
+// this line and the one before, mode 1 while the signal is weak; tracker CPU). The new taps are designed here, on the
+// caller's thread, as for the sharpness. The standard path and DMA narrow do not use it.
+void ardsp_set_dma_detail(ardsp_t *d, int mode) {
+    mode = mode < 0 || mode > 5 ? 0 : mode;
+    if (mode == 5 && dmaw_on()) {
+        cmb_alloc(d);
+        struct ardsp_cmb *const c = __atomic_load_n(&d->cmb, __ATOMIC_ACQUIRE);
+        if (c && dmaw_lmode() != 5) {   // (back to mode 5: the comb ring's old values out (no work writes it while the mode is not 5))
+            for (int i = 0; i < RING + RTAIL; i++) c->x[2 * i] = -32768;
+            for (int i = 0; i < CMB_SL; i++) c->id[i] = ~0ull;
+        }
+    }
+    if (dmaw_on() && v3_l5c != 0) { dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, mode, 0); if (mode == 2 || mode == 5) dmaw_fir_get(v3_l5a, v3_l5b, v3_l5c, 0, 1, 0); }
+    (void)dmaw_lmode(); __atomic_store_n(&dmaw_lmode_v, mode, __ATOMIC_RELEASE);
+}
+// DMA wide at the matched native rate (above dmaw_tnf): the native period in radio cycles (0: the tap's 22.4 MS/s).
+// Before the stream starts (the plan and the workers read it without a lock). ARDSP_DMAW_TN=cycles: the same (replays).
+void ardsp_set_dma_native(double tn) {
+    if (tn > 15.0 && tn < 40.0) { dmaw_tnd = tn; dmaw_tnf = (float)tn; dmaw_fsd = 400.0 / tn; dmaw_fsf = (float)dmaw_fsd; dmaw_mt = 1; }
+    else { dmaw_tnd = 125.0 / 7.0; dmaw_tnf = V3_NATIVE_CYC; dmaw_fsd = 22.4; dmaw_fsf = 22.4f; dmaw_mt = 0; }
+}
+double ardsp_dma_native(void) { return dmaw_mt ? dmaw_tnd : 0; }
+// The colour gate's thresholds on DMA wide (dma_wide.inc dmaw_gate_set; lo / hi in hundredths, default 20 / 35)
+void ardsp_set_dma_chroma_gate(ardsp_t *d, int lo, int hi) { (void)d; dmaw_gate_init(); dmaw_gate_set((float)lo / 100.0f, (float)hi / 100.0f); }
 void ardsp_set_noise_reduction(ardsp_t *d, int on) { d->tnr_on = on != 0; }
 void ardsp_set_weak_assist(ardsp_t *d, int mode) { d->weak_assist = mode != 0; }
 // The weak-signal decoder's parts from the menu (each -1: the built-in default; an ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC
@@ -4211,7 +4892,11 @@ void ardsp_colour_info(const ardsp_t *d, ardsp_colour_t *ci) {
     ci->sc_hz = d->legacy ? 0 : d->bl_om / (2 * M_PI * lus * 1e-6);
     // burst amplitude in the colour path against half the sync height: the workers' high-pass has a gain of 1.234 at
     // 3.58 MHz and the product with the subcarrier halves a tone (PAL: 1.33 at 4.43 MHz is not exact; NTSC figure)
-    ci->chroma_gain = d->g > 0.3 ? (d->legacy ? d->bur_amp : d->bl_A) / (1.234 * d->g / 4) : 0;
+    // (DMA wide (w4cg: the last frame decoded was wide on the timeline): its colour band's gain at the subcarrier is 1.072, not 1.234 (the test pattern's 20 IRE burst
+    // reads 0.509 MHz there against 0.589 on the CPU path, the colour bars' saturation the same on both: the burst
+    // normalises the picture). With 1.234 the status line's cg read 0.88 on DMA wide against 0.96 on the standard
+    // path for the same signal, a gap only in this figure.)
+    ci->chroma_gain = d->g > 0.3 ? (d->legacy ? d->bur_amp : d->bl_A) / ((d->w4cg ? 1.072 : 1.234) * d->g / 4) : 0;
     ci->win0_us = d->legacy ? d->burst_us : d->bw0; ci->win1_us = d->legacy ? d->burst_us + 1.8 : d->bw1;
 }
 // Without a lock there are no line starts, so no picture lines come out and the screen would keep its last picture.
@@ -4256,7 +4941,7 @@ static void freerun(ardsp_t *d, int64_t i) {
             int16_t tv[ARDSP_COLS + 4]; uint8_t vf[ARDSP_COLS + 4];
 #pragma GCC unroll 4
             for (int s = 0; s < nv; s++) {                           // (no test inside: the independent conversions overlap)
-                const int v = (int)(128.0f + (mid - sp[s].vv) * k);
+                const int v = (int)(128.0f + (mid - ardsp_vv(&sp[s])) * k);
                 tv[s] = (int16_t)(v < 0 ? 0 : v > 255 ? 255 : v);
             }
             int last = 110;
@@ -4265,7 +4950,7 @@ static void freerun(ardsp_t *d, int64_t i) {
                 else {
                     const ardsp_smp_t *p = sp + s - 131;                 // (inside a capture pause: noise from a little earlier)
                     if (!p->ok) p = sp + s - 257;
-                    if (p->ok) { const int v = (int)(128.0f + (mid - p->vv) * k); last = v < 0 ? 0 : v > 255 ? 255 : v; }
+                    if (p->ok) { const int v = (int)(128.0f + (mid - ardsp_vv(p)) * k); last = v < 0 ? 0 : v > 255 ? 255 : v; }
                 }
                 vf[s] = (uint8_t)last;
             }
@@ -4279,7 +4964,7 @@ static void freerun(ardsp_t *d, int64_t i) {
                 const ardsp_smp_t *p = &d->rb[R(base + (pos >> 16))];
                 if (!p->ok) p = &d->rb[R(base + (pos >> 16) - 131)];
                 if (!p->ok) p = &d->rb[R(base + (pos >> 16) - 257)];
-                if (p->ok) { const int v = (int)(128.0f + (mid - p->vv) * k); last = v < 0 ? 0 : v > 255 ? 255 : v; }
+                if (p->ok) { const int v = (int)(128.0f + (mid - ardsp_vv(p)) * k); last = v < 0 ? 0 : v > 255 ? 255 : v; }
                 px[x] = (uint8_t)last;
             }
         }
@@ -4340,6 +5025,7 @@ int ardsp_line_timing(const ardsp_t *d, double *t, double *per, int *field_line,
     *t = d->lt_t; *per = d->lt_per; *field_line = d->lt_fl; *pal = d->pal;
     return d->lt_fl > -2 ? d->lt_n : 0;
 }
+int64_t ardsp_ring_head(const ardsp_t *d) { return __atomic_load_n(&d->w_n, __ATOMIC_RELAXED); }
 int ardsp_hole(const ardsp_t *d, float *field_line, int *valid, int *pal, double *pos) {
     *field_line = d->hole_fl; *valid = d->hole_valid; *pal = d->pal; *pos = d->hole_pos;
     return d->hole_cnt;
@@ -4347,24 +5033,27 @@ int ardsp_hole(const ardsp_t *d, float *field_line, int *valid, int *pal, double
 void ardsp_ring_commit(ardsp_t *d, int64_t start, int n) {                  // what ran past the ring's end goes to its start
     int over = R(start) + n - RING;
     if (over > 0) memcpy(d->rb, d->rb + RING, sizeof(ardsp_smp_t) * (size_t)over);
+    struct ardsp_cmb *const cm = __atomic_load_n(&d->cmb, __ATOMIC_ACQUIRE);
+    if (over > 0 && cm) memcpy(cm->x, cm->x + 2 * RING, 4 * (size_t)over);
 }
-// same thread for everything (file replay): copy a block in, give it its running sums, consume it
+// same thread for everything (file replay): copy a block in, give it its running count, consume it
 void ardsp_push_block(ardsp_t *d, const ardsp_smp_t *s, int n) {
     while (n > 0) {
         int cnt = n > 4096 ? 4096 : n;
         d->w_n = d->n;
         int64_t st = ardsp_ring_reserve(d, cnt);
         ardsp_smp_t *o = ardsp_ring_ptr(d, st);
-        double ps = 0; unsigned pc = 0;
+        unsigned pc = 0;
         for (int i = 0; i < cnt; i++) {
             o[i] = s[i];                                                 // (ok keeps its flag bits: bit 1 = filled in across a pause)
-            if (o[i].ok) { ps += o[i].vt; pc++; }
-            o[i].ps = (float)ps; o[i].pc = (uint16_t)pc;
+            pc += o[i].ok != 0; o[i].pc = (uint16_t)pc;
         }
+        if (d->cmb_side && d->cmb) { memcpy(d->cmb->x + 2 * R(st), d->cmb_side, 4 * (size_t)cnt); d->cmb_side += 2 * cnt; }
         ardsp_ring_commit(d, st, cnt);
         ardsp_consume(d, st, cnt);
         s += cnt; n -= cnt;
     }
+    d->cmb_side = NULL;
 }
 // another channel (ardsp_retune): everything learned is void
 static void retune_now(ardsp_t *d) {
@@ -4382,7 +5071,7 @@ void ardsp_consume(ardsp_t *d, int64_t start, int n) {
     if (n <= 0) return;
     d->n = start;                                                           // blocks follow each other without gaps
     if (d->ev_n0 == -2) d->ev_n0 = start;                                   // (the start's clock: the first samples)
-    new_block(d, start); d->pb_end = start;                                 // (a later single sample starts its own block)
+    d->pb_end = start;                                                      // (a later single sample starts its own block)
     if (__atomic_load_n(&d->rf_gen, __ATOMIC_ACQUIRE) != d->rf_done) {     // a receive filter / LO change (ardsp_set_rxfilter)
         if (!d->rf_seen) {
             d->rf_seen = 1; d->rf_cnt = d->rf_old = d->rf_lines = d->rf_pass = 0; d->rf_n0 = d->n;
@@ -4457,5 +5146,6 @@ void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st) {
     st->narrow = d->narrow; st->rf_pending = ardsp_rxfilter_pending(d); st->rf_moves = d->rf_moves;
     st->stage = d->state; st->vlock = d->vlock; st->fade = d->fade; st->fades = d->s_fades;
     st->syncq = d->state == ST_TRACK ? d->sq : 0; st->edgeq = d->state == ST_TRACK ? d->eq : 0; st->syncq_n = d->sq_n; st->sync32 = d->state == ST_TRACK ? popc32(d->fd_hist) : 0;
+    st->dma_restarts = d->s_dmawd;
     if (d->fade) st->locked = st->solid = 0;                                // (coasting through a fade: no lock to report)
 }

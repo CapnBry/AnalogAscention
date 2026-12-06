@@ -114,10 +114,10 @@ Chain A is the box's right antenna port, chain B the left one (the side of the p
 
 | Row | Choices | Default | Key | What it does |
 |---|---|---|---|---|
-| Display | TEAR-FREE, LOWEST DELAY | TEAR-FREE | `display` | TEAR-FREE waits for whole frames; LOWEST DELAY shows them sooner and may tear ([latency](LATENCY.md)). |
+| Display | TEAR-FREE, LOW DELAY, LOWEST DELAY | TEAR-FREE | `display` | TEAR-FREE waits for whole frames; LOW DELAY (experimental) puts rows on the screen as they come, a few ms ahead of the scan-out, and needs Refresh Sync ([LATENCY.md](LATENCY.md#low-delay-rows-ahead-of-the-beam)); LOWEST DELAY shows them sooner still and may tear ([latency](../README.md#latency)). |
 | Resolution | AUTO, the screen's modes | AUTO | `out_w`, `out_h` | AUTO uses the screen's own size at the camera's rate, else 1080p, else 720p (at most 1080p on the VRX Pro). A new mode is undone after 10 s unless you press OK. |
 | Refresh rate | AUTO, the screen's rates | AUTO | `out_millihz` | Frames per second sent to the screen; AUTO follows the camera (59.94 Hz NTSC, 50 Hz PAL). Undone after 10 s unless you press OK. |
-| Refresh Sync | OFF, ON | OFF | `vsync_lock` | Keeps the screen in step with the camera for a steady, lower delay. **Experimental and hidden** (it made one monitor flicker); shown only with `AA_VSYNC_LOCK_MENU=1`. |
+| Refresh Sync | OFF, ON | ON | `vsync_lock` | Keeps the screen in step with the camera for a steady, lower delay (TEAR-FREE: the field goes up ~2.5 ms after it is complete instead of 0 .. 16.7 ms). On by default since settings version 7 (a stored OFF from version 6, written while the row was hidden, becomes ON). Turn it off if the screen flickers (one monitor did, 2026-11-28). Since 2026-12-05 evening the lock moves the frame gently (one line at a time, rarely; `AA_VSYNC_STYLE=0`: as before, docs/LATENCY.md). `AA_VSYNC_LOCK_MENU=0`: hidden and off, as before. |
 | Signal details | action | | | Shows the signal level, the lock, how much each antenna is used, and the drops. |
 
 ### Reception
@@ -205,4 +205,6 @@ test images and the fpvOS add-on have.
 - **Automatic frequency control.** The receiver follows a transmitter that drifts (for example when the picture
   goes dark), without a visible step.
 - **Display mode from the screen**, hot-plug included: plug a different screen in while it runs.
-- **HDMI sound** is digital silence: the receiver has no audio (see the README's limits).
+- **HDMI sound** is digital silence, except with SIGNAL > Audio ON on Sample path DMA (experimental): the
+  transmitter's 6.5 / 6.0 MHz FM sound subcarrier, decoded from the wide DMA stream and played with the picture
+  (a VTX with a microphone; silence when there is no subcarrier, and with the narrow filter).

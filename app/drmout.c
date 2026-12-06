@@ -205,7 +205,7 @@ int drmout_set_mode(drmout_t *o, const struct drm_mode_modeinfo *m) {
         // smaller than the primary buffer we have: that one is kept (black; the mode scans its top left). A new one
         // for each size cost the receiver ~45 dropped blocks per change on the box (allocating and freeing ~10 MB).
         if (o->plane) drmout_plane_off(o);                     // (the planes are placed for the old size: off for the change)
-        if (o->oplane) { struct drm_mode_set_plane sp = {.plane_id = o->oplane}; xioctl(o->fd, DRM_IOCTL_MODE_SETPLANE, &sp); }
+        if (o->oplane) { struct drm_mode_set_plane sp = {.plane_id = o->oplane}; xioctl(o->fd, DRM_IOCTL_MODE_SETPLANE, &sp); o->ovis = 0; }
         if (setcrtc(o, o->fb, m)) {
             fprintf(stderr, "drm: mode %ux%u at %.3f Hz: %s\n", m->hdisplay, m->vdisplay, drmout_mode_mhz(m) / 1000.0, strerror(errno));
             if (o->mode_set && setcrtc(o, o->fb, &o->mode)) fprintf(stderr, "drm: and the mode before: %s\n", strerror(errno));
@@ -216,7 +216,7 @@ int drmout_set_mode(drmout_t *o, const struct drm_mode_modeinfo *m) {
         dbuf_t nb;
         if (dbuf_new(o, m->hdisplay, m->vdisplay, XR24, &nb)) { fprintf(stderr, "drm: no %ux%u buffer: %s\n", m->hdisplay, m->vdisplay, strerror(errno)); return -1; }
         if (o->plane) drmout_plane_off(o);                     // (the planes are placed for the old size: off for the change)
-        if (o->oplane) { struct drm_mode_set_plane sp = {.plane_id = o->oplane}; xioctl(o->fd, DRM_IOCTL_MODE_SETPLANE, &sp); }
+        if (o->oplane) { struct drm_mode_set_plane sp = {.plane_id = o->oplane}; xioctl(o->fd, DRM_IOCTL_MODE_SETPLANE, &sp); o->ovis = 0; }
         if (setcrtc(o, nb.fb, m)) {
             fprintf(stderr, "drm: mode %ux%u at %.3f Hz: %s\n", m->hdisplay, m->vdisplay, drmout_mode_mhz(m) / 1000.0, strerror(errno));
             dbuf_free(o, &nb);
@@ -315,19 +315,20 @@ static uint32_t zoom_crop(const drmout_t *o, int sh) {
 static int scan_match = -1;
 static void dst_rect(drmout_t *o, int32_t *x, int32_t *y, uint32_t *w, uint32_t *h) {
     *x = 0; *y = 0; *w = o->w; *h = o->h;
-    if (stretched() || zoom_crop(o, 576)) { o->dst_y = 0; return; }
+    o->dst_h = (int)o->h; o->dst_zoom = zoom_crop(o, 576) != 0;
+    if (stretched() || o->dst_zoom) { o->dst_y = 0; return; }
     if (scan_match < 0) scan_match = getenv("AA_SCAN_MATCH") && atoi(getenv("AA_SCAN_MATCH")) > 0;
     if (scan_match && o->mode.clock && o->mode.htotal) {
         const double line_us = o->mode.htotal * 1000.0 / o->mode.clock, vis_us = drmout_mode_mhz(&o->mode) > 55000 ? 240 * 63.5556 : 286 * 64.0;
         uint32_t dh = (uint32_t)(vis_us / line_us + 0.5) & ~1u; if (dh > o->h) dh = o->h;
         uint32_t dw = (dh * 4 / 3) & ~1u; if (dw > o->w) dw = o->w & ~1u;
-        *w = dw; *h = dh; *x = (int32_t)((o->w - dw) / 2); *y = (int32_t)((o->h - dh) / 2); o->dst_y = *y;
+        *w = dw; *h = dh; *x = (int32_t)((o->w - dw) / 2); *y = (int32_t)((o->h - dh) / 2); o->dst_y = *y; o->dst_h = (int)dh;
         return;
     }
     const uint32_t dw = (o->h * 4 / 3) & ~1u;
     if (dw <= o->w) { *w = dw; *x = (int32_t)((o->w - dw) / 2); }
     else { const uint32_t dh = (o->w * 3 / 4) & ~1u; *h = dh; *y = (int32_t)((o->h - dh) / 2); }
-    o->dst_y = *y;
+    o->dst_y = *y; o->dst_h = (int)*h;
 }
 int drmout_conn_prop(drmout_t *o, const char *name, uint64_t value) { return set_prop(o, o->conn, DRM_MODE_OBJECT_CONNECTOR, name, value); }
 
@@ -450,7 +451,9 @@ static int osd_alloc(drmout_t *o, int w, int h) {
 static int osd_set(drmout_t *o, uint32_t plane, int b) {
     struct drm_mode_set_plane sp = {.plane_id = plane, .crtc_id = o->crtc, .fb_id = o->ofb[b & 1],
         .crtc_x = 0, .crtc_y = 0, .crtc_w = o->w, .crtc_h = o->h, .src_x = 0, .src_y = 0, .src_w = (uint32_t)o->ow << 16, .src_h = (uint32_t)o->oh << 16};
-    return xioctl(o->fd, DRM_IOCTL_MODE_SETPLANE, &sp);
+    const int r = xioctl(o->fd, DRM_IOCTL_MODE_SETPLANE, &sp);
+    if (!r) o->ovis = 1;
+    return r;
 }
 // buffers of the size for the screen on the plane, shown; a plane that does not scale gets the screen's size
 static int osd_fit(drmout_t *o, uint32_t plane, int cap_w, int cap_h) {
@@ -496,3 +499,10 @@ int drmout_osd_resize(drmout_t *o, int cap_w, int cap_h) {
     return 0;
 }
 int drmout_osd_show(drmout_t *o, int b) { return o->oplane ? osd_set(o, o->oplane, b) : -1; }
+int drmout_osd_hide(drmout_t *o) {
+    if (!o->oplane) return -1;
+    struct drm_mode_set_plane sp = {.plane_id = o->oplane};
+    const int r = xioctl(o->fd, DRM_IOCTL_MODE_SETPLANE, &sp);
+    if (!r) o->ovis = 0;
+    return r;
+}

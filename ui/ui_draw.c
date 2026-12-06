@@ -613,7 +613,10 @@ static void row_value(dc_t *c, const ui_row_t *r, char *buf, int n, uint32_t *co
             break;
         case INFO_ABOUT: snprintf(buf, (size_t)n, "%s", v->version[0] ? v->version : "-"); break;
         case INFO_IMAGE: snprintf(buf, (size_t)n, "%s", v->radio_image[0] ? v->radio_image : "-"); break;
-        case INFO_TEMP:  snprintf(buf, (size_t)n, "%d \xC2\xB0" "C", v->temp_c); break;
+        case INFO_TEMP:
+            if (v->radio_temp_c) snprintf(buf, (size_t)n, "%d \xC2\xB0" "C, radio %d \xC2\xB0" "C", v->temp_c, v->radio_temp_c);
+            else snprintf(buf, (size_t)n, "%d \xC2\xB0" "C", v->temp_c);
+            break;
         }
         break;
     }
@@ -748,6 +751,7 @@ static float row_height(dc_t *c, int ri, const ui_row_t *r, int sel, float heade
     if (sel && r->kind == ROW_ACTION && r->id == ACT_DETAILS && ui->details)
         return 36 + (c->v->out_w > 0 ? 4 : 3) * 22 + 10;
     if (r->kind == ROW_SET && r->id == UI_SET_DISPLAY && c->v->display_hint[0]) return 36 + 20;   /* hint line */
+    if (r->kind == ROW_SET && r->id == UI_SET_ANTENNA && c->v->antenna_hint[0]) return 36 + 20;
     return 36;
 }
 
@@ -927,6 +931,8 @@ static void draw_menu(dc_t *c)
             if (sel && r->kind == ROW_ACTION && r->id == ACT_DETAILS && ui->details) draw_details(c, lx, y + 36);
             if (r->kind == ROW_SET && r->id == UI_SET_DISPLAY && v->display_hint[0])
                 text_fit(c, SB, 14, 0, lx, y + 36 + 8, vr - lx, 0, C_QUIET, v->display_hint);
+            if (r->kind == ROW_SET && r->id == UI_SET_ANTENNA && v->antenna_hint[0])
+                text_fit(c, SB, 14, 0, lx, y + 36 + 8, vr - lx, 0, C_QUIET, v->antenna_hint);
         }
         y += h;
     }

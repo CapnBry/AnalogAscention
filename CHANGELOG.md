@@ -2,6 +2,163 @@
 
 ## Unreleased
 
+- **Display: LOW DELAY** (experimental; docs/LATENCY.md "Low delay: rows ahead of the beam"). Between TEAR-FREE and
+  LOWEST DELAY: rows go to the screen as they come, with Refresh Sync holding them a measured margin ahead of the
+  scan-out, so every refresh still shows one whole field; whole fields (as TEAR-FREE) whenever that cannot be
+  guaranteed. Capture to HDMI output on Sample path DMA with diversity: 12 ms against 26 ms (TEAR-FREE). TEAR-FREE
+  stays the default. `AA_FIELD_MARK=1` (a test): a bar whose level counts the fields, for capture-card checks.
+- **Sample path DMA with antenna diversity: the endless step** (mode 59; sessions/2026-12-06/step/NOTES.md). The
+  radio's receive step restarted once a field: 45 us of dark stream (the "sweep hole", parked in the vertical
+  blanking by the hole control) and a reload of gain and tuning. On the raw stream half of those holes were followed by
+  an antenna change of the radio's AUTO (54 % of all its changes fell within 0.3 ms after a hole, 2 % of the time), which
+  then stayed on the other antenna until the rule let it back. Now the step is made endless once the gain has settled
+  (BB+0x980 written to 1 behind the running count, and back to the field's length 30 ms later: the count is past it and
+  is never matched again): no holes, no reloads. The receiver takes over what the restart did: the automatic gain
+  writes the two chains' gain words itself (BB+0x014, one byte an antenna: A = byte 1, B = byte 0; a change in the
+  field's blanking by the line timing when there is one), a tune / AFC move is one restart with the engines held,
+  timed to the vertical blanking (the wait's end at a real-time priority; the receive-filter change of the demodulator
+  at that restart's hole; the AFC's dead band is 150 kHz for 2 s here, every move being a hole), and a watch
+  makes the step endless again if holes come back at a field's rate. The hole control and the step guard idle. A
+  channel search and the stop leave it with a held restart. `AA_ESTEP=0`: the restarting step as before. Status line
+  "step | endless on: ...". Each antenna's own gain is prepared (`AA_PG=1` "floor", `AA_PG=2` "equal",
+  `AA_PG_FLOOR`, `AA_PG_MAX`) and stays off: the radio's AUTO compares the levels as read, so the antenna given more
+  gain wins, and that is the weaker one (VTX in pit mode: C/N 21.6 dB off, 19 dB "floor", 17.0 dB "equal").
+- **The radio's temperature** in MENU > INFO ("Temperature 52 °C, radio 49 °C"): the NTC at the radio's RF front end
+  (its aux ADC, channel 4, with the stock table), read every 30 s with the DMA sample path, where a request costs the
+  stream nothing (`AA_RTEMP=seconds`; with the standard path only when set: a reply interrupts that stream for
+  ~0.2 ms). `aa_radio_temp_c()`; "aa: radio temperature ..." in the log.
+- Fix: "measurement step stalled" (the radio's receive step stopped restarting: gain and tuning frozen until the
+  guard's restart, up to 3 s later; radio lab 2026-12-06, sessions/2026-12-06/fwdeep/NOTES.md). The step ends when its
+  tick counter equals the length register and the counter does not wrap, so a shorter length that the radio takes in
+  the last ticks before a restart is never matched. The hole control (sweepctl) wrote its lengths at any moment:
+  d / 25912 a write for d ticks shorter (0.6 % for a walk's 150 counts, 20 % for a change from PAL to NTSC). A shorter
+  length now goes out only where the step is known to be clear of those ticks (the last hole's place against the
+  stream's head, and its field line against the radio's main-loop moment at field line 10); where that is not known
+  (no hole seen in the last 40 ms, no vertical lock) it goes out with the radio's engines held, which cannot stall
+  (POKE flags 3: held, no reply; the hole is then walked back to its place as usual). Longer lengths as before.
+  engine/tests/restart_test.c checks the plan (step_len_plan). The guard stays.
+- **Sound on Sample path DMA** (experimental, off by default; sessions/2026-12-06/audio/NOTES.md). SIGNAL > Audio
+  (shown with Sample path DMA): OFF / ON (6.5 MHz) / ON (6.0 MHz). ON decodes the transmitter's FM sound subcarrier
+  from DMA wide's 22.4 MS/s frequency samples (engine/dma_audio.inc: the subcarrier mixed down in blocks in
+  the demodulator threads, then on the sound thread a channel filter, fine tuning that follows the subcarrier within
+  +-80 kHz, a squelch, the discriminator, 48 kHz, 50 us de-emphasis) and plays it on both HDMI channels, the output
+  buffer held near 15 ms so that it stays with the picture. Without a subcarrier (a VTX without a microphone) the
+  squelch stays closed: silence, as before. Not with the narrow filter (it cuts the subcarrier off) and not on the
+  standard path. With the setting OFF nothing of it runs: dmaperf's grid and field checksums are those of before.
+  Not yet heard from a real transmitter: the bench VTX sends no subcarrier; tested with a synthetic one put into
+  recorded and live samples (`ARDSP_AUDIO_INJ`). `AA_AUDIO_KHZ` holds over the menu for a run; `ARDSP_AUDIO_FS`,
+  `_DEEMPH`, `_SQ`, `_AFC`, `AA_AUDIO_LEAD_MS`: level, de-emphasis, squelch, fine tuning, buffer.
+  On the box (mode 59): the sound thread 5-8 % of a core at real-time priority 1 (`AA_AUDIO_RT=0`: ordinary, it
+  starves), the workers a few % more; no frame dropped in 3 x 80 s, the test tone clean on the capture card.
+- **Sample path DMA with antenna diversity** (experimental; sessions/2026-12-06/divfinal/NOTES.md). With the radio
+  image `analogascention-dmadiv.img` installed (firmware/README.md; `analogascention-ctl` takes it before
+  `analogascention-dmawide.img`), SIGNAL > Sample path DMA runs STREAM mode 59: one 16-bit tap read on an exact
+  24-cycle grid, both antennas through it (the radio swaps its chains at the taps). Antenna AUTO is decided in the
+  radio before every line (the other antenna probed once a unit; symmetric rule, 1.5 dB), and the change is written
+  into the line sync from the receiver's line timing (LSYNC 0x0c5a004b, ten times a second), so the antenna step is
+  not in the picture; Antenna A / B hold one; the Narrow filter setting is not used in this mode (wide always). Without that image, or when the mode is refused, the receiver runs
+  mode 43 as before. `AA_DMA_DIV59=0`: mode 43 even with the image; `AA_RDIV=0`: changes at the unit change;
+  `AA_RDIV_PL=0`: one decision a unit; `AA_RDIV_HY` (41): the rule's hysteresis in percent over 100;
+  `AA_RDIV_PE=0`: a probe every 8th unit. The status lines say "mode 59" and "antenna AUTO / A / B".
+- **Refresh Sync is gentle with the screen** (docs/LATENCY.md "the lock's styles"). An Adaptive-Sync monitor (ASUS
+  VG27AQ5A) flickered over its whole screen with it: the lock changed the frame length on ~15-18 % of refreshes, by up
+  to 4 lines and in jumps of up to 8 when pulling in, and let go at once. Now (style gentle, AA_VSYNC_STYLE=1, the
+  default): in step the frame is the rate's own whole lines (at 1080p59.94 the mode's own) while the phase error is
+  within a 0.45 ms band, then one line more or less until it is back (model: ~40 changes a minute instead of ~900);
+  never more than one line of change from one refresh to the next; pulling in within +-2 lines of the rate's frame;
+  with nothing to follow the rate is kept 3 s (a channel change is not a release and a new start); letting go is a
+  line a refresh. The vblank sits ~0.15 ms later on average. AA_VSYNC_STYLE=0: the classic lock; 2: smooth (every
+  refresh, one-line steps). AA_VSYNC_SLEW / _STEPLINES / _PULLLINES / _HOLD_MS / _BAND_US; debug hook `lockstyle`.
+- **No display mode change after lock on NTSC, and the DMA picture bridges a stall** (sessions/2026-12-04/dma16/NOTES.md,
+  RESUME 29).
+  - The menu's stored mode (rate automatic), applied ~1 s after the start, picked 60.000 Hz from an early camera-rate
+    fit (30 - 60 fields, reading ~0.05 - 0.1 % fast) and changed the 59.94 display to 60: a modeset of ~220 - 245 ms
+    while receiving. The camera's rate is now taken only from a fit over 100 fields or more (AA_CAM_FIT_MIN), and a
+    display rate in the camera's class within 45 mHz of it is kept (AA_CAM_KEEP_MHZ).
+  - A modeset no longer runs on the DMA plan thread's core: the display thread moves to core 2 only (AA_MODESET_CPUS,
+    was "12"). Receiver frames lost per 59.94 <-> 60 modeset: ~240 on core 0, 38 - 96 on core 2.
+  - DMA: after lost frames the tracker coasts the hole at its measured line spacing (ARDSP_GAPLL) and the wide
+    timeline keeps its offset (ARDSP_DMAW_GAPKEEP); narrow came back ~52 samples off after 400 lost frames and
+    re-acquired. The app logs each modeset with its time, the camera's rate and the frames the receiver dropped.
+- **Refresh Sync on by default and in the menu again** (docs/LATENCY.md, 2026-12-05). Without it a field waited
+  p50 15.6 ms for its vblank on the box (1080p59.94, DMA wide): the slow 59.94 beat left the phase at its worst. With
+  it: about 2.5-4.5 ms, capture -> HDMI out about 21-23 ms instead of 34. A settings file of version 6 or older with
+  Refresh Sync OFF is turned ON once (version 7); `AA_VSYNC_LOCK_MENU=0` keeps it hidden and off. If a screen
+  flickers or blanks with it, turn it OFF in SIGNAL > Display.
+- The lock's margin follows how late the fields come (99.9th percentile over the last minute + 0.25 ms; lowest
+  delay the 99th): DMA wide dropped 1.1 % of its fields with the fixed 1.8 ms. `AA_VSYNC_ADAPT=0` or a given
+  `AA_VSYNC_MARGIN_US` / `AA_VSYNC_FLIP_MARGIN_US`: fixed margins.
+- `AA_FLIP_ROWS=1` (off): flip mode STEADY writes a field's rows as they come; no net gain on DMA wide.
+
+- **Sample path DMA from the menu is the 16 MHz wide stream** (sessions/2026-12-04/dma16/NOTES.md, RESUME 14).
+  - SIGNAL > Sample path DMA makes `analogascention-ctl` load `analogascention-dmawide.img` (new:
+    `firmware/open8030-analog-dmawide.patch`, image `3a295a1c...`, the development image "zi"; reproducible with
+    `build.sh`). The receiver asks for STREAM mode 43 and decodes the wide filter on the timeline (ARDSP_DMAW on),
+    the Narrow filter setting as on the standard path. Before, the menu loaded the mode-29 image, narrow only; that
+    image (`analogascention-dmastream.img`) is still taken when the new one is missing, and mode 29 then as before.
+    Test switches: AA_DMA_MODE=29 / 37 / 41 / 43 (that mode only), AA_DMA_WIDE=0 (narrow only).
+  - Antenna on mode 43: the stream carries antenna A. Antenna B (held) restarts the stream as mode 29 on chain B
+    with the narrow filter; A or AUTO goes back to mode 43. AUTO stays on A (no per-field switching on this
+    stream). The Antenna row shows on the DMA path, with "DMA: AUTO stays on antenna A; B uses the narrow filter"
+    under it. Diversity stays hidden.
+  - Narrow filter OFF after narrow (ALWAYS / AUTO, or antenna B on DMA) writes the wide filter code again; it stayed
+    at code 3 (both paths).
+  - Diagnostic capture on DMA: the DMA frames as AADR records (`stream.aadr`, 2600 frames = 0.65 s); it was empty.
+  - Status: a second DMA line per status interval (stream mode, antenna, picture MS/s against the 8.40 MS/s grid:
+    ~8.35 = all of it on the 16 MHz stream; chain B's level against A from mode 43's probes). Reception log: the
+    lock column is the picture flag on DMA too; the options line names the stream mode and chain.
+  - The ctl tells the receiver the image it loaded (AA_RADIO_IMAGE: SYSTEM > Radio image, the diagnostic capture),
+    and its choice of image now stays in the receiver's log (it went to the `.prev` log). The release, the Buildroot
+    package and the add-on carry `analogascention-dmawide.img` instead of `analogascention-dmastream.img`.
+- **Sample path DMA, narrow codes: a sample timeline layer** (`engine/dma_tl.[ch]`, contract in
+  docs/DECODER_INTERFACE.md, measurements in sessions/2026-12-04/dmadata/NOTES.md).
+  - What it does:
+    - turns the AAD1 frames into one record per native sample read, with its native index, the samples missing
+      before it, and a confidence;
+    - works on any radio image (1024- or 4094-item blocks, with or without stamps);
+    - decides each block reload without the colour burst, so it works on dark scenes.
+  - **It is now the narrow hold count** (`ARDSP_DMATL=0`: the counts before). On the radio's dark clips, edge sd drops
+    from 1.15-2.57 to 0.90-1.51 holds and fewer lines are lost. On the owner corpus it is on a par.
+  - The samples put in at a reload are no longer used for frequency (`ARDSP_DMAGAPMASK=0`: as before).
+  - Perfect reload decisions (an offline ground truth, `tools/dmagt.c`) do not bring the DMA-N edge sd near the
+    standard path's 0.41. The remaining error is the decoder's own, for the new decoder to fix.
+  - The standard path is unchanged.
+- Sample path DMA, narrow codes: colour (sessions/2026-12-04/dmacolour/NOTES.md).
+  - Cause of the jittery verticals and the missing colour: the radio's DMA reads the tap in blocks of 1024 items, and
+    between two blocks the reads stop for a time that varies with the bus (3.06 holds sd 0.74 on the owner's VTX).
+    The first read of a block is always a new hold, so nothing in the reads shows the gap; the read-by-read count lost
+    or doubled a hold at about a third of the block starts, once a line. The colour burst jumped 115 degrees on 27 % of
+    the lines, and the colour killer kept the picture black and white.
+  - New block-aware count (frame_dma.inc dma_narrow_blk; ARDSP_DMABLK=0 = the read-by-read count). The block size is
+    found from the reads (1024, or dmaradio's 4094-item images). The holds inside a block are counted, the time is the
+    count itself (250/7 cycles a hold), and 2 holds are put in at each block start. The colour burst then corrects
+    each block start: a line's burst against the line before's moves 115 degrees a hold (NTSC; 142.5 PAL, which also
+    needs the V-switch parity). 87 % of the block starts are decided this way; the mean gap is learnt from them.
+  - Used from C/N 13 dB down to 11 dB; below that, the read-by-read count, whose sync held better at C/N 7.
+  - Owner's VTX (colour scene, C/N 19, replayed): burst line to line sd 59.5 -> 24.2 degrees (standard path 24.4).
+    Lines with a jump over 45 degrees: 26.7 % -> 2.8 % (standard 6.3 %). Mean chroma 0.29 -> 4-5.7 (standard narrow
+    10.2, wide 8.4). The picture is in colour. Sync is a little worse in the replays: edge sd 1.12 -> 1.2 samples,
+    hsync 87 % -> 85 %, more lines lost. On the box (dark scene, 55 s): hsync 62 -> 80 %, vertical resyncs 22 -> 0,
+    lines lost 522 -> 1403. Weak (C/N 7): unchanged. The short dark clips from dmaradio acquire worse (open).
+  - The DMA header's format level 2 (dmaradio's stamped images) is parsed: a 54-byte header with the block stamp.
+    The stamp is not used yet. The reader thread keeps up on the box (0 frames lost).
+  - Test switches: ARDSP_DMABLK, _DMABLKDEC (0 = no burst decisions), _DMABLKG0, _DMABLKCN, _DMABLKRES, _DMABLKLATE,
+    _DMABLKB (block size), _DMABLKDBG, _DMABLKGRID; AA_LO_OFF (LO offset, kHz).
+- DMA radio lab (sessions/2026-12-04/dmaradio; lab image only, not the product image). `firmware/dmalab/`: the DLAB
+  request (DMA programs from the host with every source, LLI and handshake checked on the radio), a clock log, and
+  the DMA stream with a hardware stamp per 1024-item block (BB+0xe90 read by the DMA; AAD1 format level 2, 54-byte
+  header). `tools/dmaradio/`: the box drivers (aalab, aadmarec2) and the analysis scripts. Measured:
+  - no BB DMA request line exists (handshake scan 0x00-0xff): the DMA free-runs;
+  - with no other bus traffic the read timing is exact: 24 cycles a read, a longer spacing every 15 reads, 96 cycles
+    per block boundary (the stream's -3.6-sample steps);
+  - native tap rates locked to the radio clock: 11.2 MS/s (codes 0-3), 22.4 (code 4), 44.8 (code 5);
+  - code 4's channel filter is +-8.85 MHz at -6 dB (the 15-18 MHz analog IF); code 5 is noise-dominated;
+  - BB+0xe90 is a 100 MHz frame timer that resets every 17.039 ms;
+  - two DMA channels share the bus in 16-read runs (8.3 MS/s a chain).
+  - stream images (lab): n4094 (4094-item blocks: 4x fewer reloads, 16.19 MS/s), s4094 / s1024 (a BB+0xe90 stamp
+    LLI after every block, AAD1 level 2); all streamed clean on the box. The stamp fixes each block's first read to
+    +-0.5 hold (95 %), without accumulation.
+
 - Fix: transmitters without a clamp, and with a pre-shoot before the sync edge, locked slowly, rolled and froze (a
   tester's whoops on 0.1.0-beta4: "long to lock, loses the lock when I shake or invert the whoop, the C03 and the Air
   camera whoop do not lock at all"; sessions/2026-12-04/testerfix/NOTES.md). Their two diagnostic captures (C/N 25 and

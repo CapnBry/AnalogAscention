@@ -61,7 +61,7 @@ enum ui_setting_id {
     UI_SET_BANNER,          /* 0 off, 1 brief (4 s after a change), 2 always                 1 */
     UI_SET_READOUT,         /* signal readout: 0 bars, 1 dB, 2 bars + dB                     2 */
     UI_SET_NO_SIGNAL,       /* picture without signal: 0 static, 1 black, 2 last picture     0 */
-    UI_SET_DISPLAY,         /* 0 tear-free, 1 lowest delay                                   0 */
+    UI_SET_DISPLAY,         /* 0 tear-free, 1 lowest delay, 2 low delay (tear-free racing)   0 */
     UI_SET_DVR_QUALITY,     /* 4, 6 or 8 (Mbit/s)                                            6 */
     UI_SET_DVR_ON_LOSS,     /* when signal is lost: 0 keep recording, 1 pause                0 */
     UI_SET_STARTUP,         /* 0 always HD, 1 remember the last mode                         0 */
@@ -94,6 +94,11 @@ enum ui_setting_id {
        threshold; ARDSP_NCOLOUR / ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC for tests) */
     UI_SET_SAMPLE_PATH,     /* how the radio's samples are read: 0 standard (CPU), 1 DMA (experimental; the other radio image, the
                                receiver restarts: the application does that, see main.c)  0 */
+    UI_SET_DMA_DETAIL,      /* DMA wide's luma detail (PICTURE row, shown with Sample path DMA): 0 standard (as designed),
+                               1 fine (least-squares taps, less dot crawl), 2 crisp (as 1, the pixel interpolation's loss
+                               taken out; 1 while the signal is weak). The standard path and DMA narrow ignore it  0 */
+    UI_SET_AUDIO,           /* the transmitter's sound over HDMI (SIGNAL row, shown with Sample path DMA): 0 off, 1 the 6.5 MHz
+                               sound subcarrier, 2 the 6.0 MHz one. Decoded on DMA with the wide filter only  0 */
     UI_SET_COUNT
 };
 
@@ -158,12 +163,14 @@ typedef struct {                       /* live state from the receiver, passed t
     unsigned char search_level[96];    /* 0..100 per channel index (band*8 + channel), valid for index < search_done */
     int n_found; struct { int khz, cn_db, pal, has_picture; } found[8];   /* results, best first */
     int dvr_free_mb, temp_c; const char *radio_image, *version;
+    int radio_temp_c;                  /* the radio's temperature, deg C; 0 = not known (shown next to temp_c when known) */
     int playing, play_paused, play_seconds, play_total_seconds;  /* playing: a recording is on screen */
     int rec_changed;                                             /* counts up whenever the list of recordings changed: re-read it */
     int can_force_antenna;             /* 1 = the radio can be held on antenna A or B: shows the Antenna row; 0 hides it */
     int out_modes_gen;                 /* counts up whenever the display's mode list changed (hot-plug): the UI re-reads it */
     int out_w, out_h, out_millihz;     /* display mode in use (0 = unknown); shown as the AUTO rows' hint and in Signal details */
     const char *display_hint;          /* one line shown under the Display row, NULL or "" = none */
+    const char *antenna_hint;          /* one line shown under the Antenna row, NULL or "" = none */
     int can_vsync_lock;                /* 1 shows the Refresh Sync row */
     int can_diag;                      /* 1 shows SYSTEM > Diagnostic capture */
     int can_diversity;                 /* 1 shows SIGNAL > Diversity (a radio image that can switch per line) */
@@ -229,6 +236,9 @@ enum ui_screen { UI_SCREEN_START, UI_SCREEN_LIVE, UI_SCREEN_CHANNELS, UI_SCREEN_
 int   ui_screen(const ui_t *ui);                /* enum ui_screen */
 int   ui_picture_visible(const ui_t *ui);       /* 0 on the start and search screens (they cover the picture);
                                                    on the player screen the picture is the recording */
+int   ui_overlay_empty(const ui_t *ui);         /* 1 when the last ui_draw drew nothing (all transparent): the live
+                                                   view without banner, no-signal note or REC mark; the player with
+                                                   its bar hidden */
 int   ui_save_now(ui_t *ui);                    /* write the settings file now if anything changed; 0 = ok */
 void  ui_invalidate(ui_t *ui);                  /* the next ui_tick returns 1 (e.g. after the application changed the
                                                    size of the surface it passes to ui_draw; the layout follows the

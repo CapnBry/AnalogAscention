@@ -34,6 +34,7 @@ static const ui_row_t rows_picture[] = {
     { ROW_SET,    UI_SET_TINT,            "Tint",            "White balance: - greener, + more magenta." },
     { ROW_SET,    UI_SET_LEVEL_FIX,       "Level colour fix", "ON corrects the colour shift the radio gives bright parts (pink walls). NTSC only." },
     { ROW_SET,    UI_SET_SHARPNESS,       "Sharpness",       "Sharpens edges; PEAK 1 to 4 boost them further and show more noise." },
+    { ROW_SET,    UI_SET_DMA_DETAIL,      "DMA detail",      "DMA only. FINE: less dot crawl on colour edges. CRISP: sharper as well (FINE when the signal is weak)." },
     { ROW_SET,    UI_SET_NOISE_REDUCTION, "Noise reduction", "Smooths the grain of a weak picture at the cost of some detail." },
     { ROW_SET,    UI_SET_COLOUR,          "Colour",          "OFF shows black and white, which can look cleaner on a weak signal." },
     { ROW_HEADER, 0,                      "SCREEN",          NULL },
@@ -58,7 +59,7 @@ static const ui_row_t rows_signal[] = {
     { ROW_SET,    UI_SET_READOUT,   "Signal readout", "How the banner shows the signal: bars, a dB number, or both." },
     { ROW_SET,    UI_SET_NO_SIGNAL, "Without signal", "What the screen shows when the picture is lost; NO SIGNAL always shows." },
     { ROW_HEADER, HDR_OUTPUT,       "OUTPUT",         NULL },
-    { ROW_SET,    UI_SET_DISPLAY,   "Display",        "TEAR-FREE waits for whole frames; LOWEST DELAY shows them sooner and may tear." },
+    { ROW_SET,    UI_SET_DISPLAY,   "Display",        "TEAR-FREE shows whole frames; LOW DELAY shows rows as they come; LOWEST DELAY may tear." },
     { ROW_RES,    UI_SET_OUT_W,     "Resolution",     "The screen's resolution; AUTO uses the screen's own. A new mode is undone after 10 s unless you press OK." },
     { ROW_RATE,   UI_SET_OUT_MILLIHZ, "Refresh rate", "Frames per second sent to the screen; AUTO follows the camera. Undone after 10 s unless you press OK." },
     { ROW_SET,    UI_SET_VSYNC_LOCK, "Refresh Sync",  "Keeps the screen in step with the camera for a steady, lower delay. Turn it off if the screen flickers." },
@@ -68,7 +69,8 @@ static const ui_row_t rows_signal[] = {
     { ROW_SET,    UI_SET_WEAK_ASSIST, "Weak signal assist", "AUTO smooths noise and sparkles on a weak signal; a strong picture is unchanged." },
     { ROW_SET,    UI_SET_NARROW,    "Narrow filter",  "AUTO narrows the receive filter while the wide one fails and goes back for colour at once; ALWAYS keeps it." },
     { ROW_SET,    UI_SET_FADE_HOLD, "Fade hold",      "Keeps the last picture through a short fade instead of noise or static." },
-    { ROW_SET,    UI_SET_SAMPLE_PATH, "Sample path",  "Experimental: DMA reads the radio another way (other radio image); the receiver restarts, about 30 s." },
+    { ROW_SET,    UI_SET_AUDIO,     "Audio",          "DMA only. The transmitter's microphone over HDMI: most send it on 6.5 MHz, some on 6.0." },
+    { ROW_SET,    UI_SET_SAMPLE_PATH, "Sample path",  "DMA (default) reads every sample, antenna diversity per line; STANDARD is the fallback. Restarts, ~30 s." },
 };
 
 static const ui_row_t rows_dvr[] = {
@@ -92,7 +94,7 @@ static const ui_row_t rows_system[] = {
     { ROW_HEADER, 0,                "INFO",         NULL },
     { ROW_INFO,   INFO_ABOUT,       "About",        "AnalogAscention, an analog 5.8 GHz receiver. Free software, GPL-3.0." },
     { ROW_INFO,   INFO_IMAGE,       "Radio image",  "The radio firmware in use; it is loaded into memory only, nothing is flashed." },
-    { ROW_INFO,   INFO_TEMP,        "Temperature",  "Temperature inside the box." },
+    { ROW_INFO,   INFO_TEMP,        "Temperature",  "Temperature inside the box; with a radio that reports it, the radio's own too." },
 };
 
 #define TAB(name, r) { name, r, (int)(sizeof r / sizeof r[0]) }
@@ -112,6 +114,7 @@ int ui_row_visible(const ui_t *ui, const ui_row_t *r)
     if (r->kind == ROW_SET && (r->id == UI_SET_HUE || r->id == UI_SET_LEVEL_FIX))
         return !(ui->st.pal && ui->st.locked);          /* PAL: no hue (phase errors cancel), no level table (NTSC's) */
     if (r->kind == ROW_ACTION && r->id == ACT_DIAG) return ui->st.can_diag;
+    if (r->kind == ROW_SET && (r->id == UI_SET_DMA_DETAIL || r->id == UI_SET_AUDIO)) return ui->val[UI_SET_SAMPLE_PATH] == 1;   /* DMA wide only */
     if (r->kind == ROW_RES || r->kind == ROW_RATE || (r->kind == ROW_HEADER && r->id == HDR_OUTPUT))
         return ui->ops.out_modes && ui->ops.out_apply;
     return 1;
@@ -325,6 +328,15 @@ int ui_get(const ui_t *ui, int id)
 int ui_screen(const ui_t *ui) { return ui->state; }
 void ui_invalidate(ui_t *ui) { ui->dirty = 1; }
 int ui_picture_visible(const ui_t *ui) { return ui->state != ST_START && ui->state != ST_SEARCH; }
+/* what the last ui_draw drew is nothing at all (the live view without a banner, a no-signal note or the REC mark; the
+ * player with its bar hidden): the application may take the menu plane off and save the display its scan-out */
+int ui_overlay_empty(const ui_t *ui)
+{
+    const ui_view_t *v = &ui->v;
+    if (v->state == ST_LIVE) return !v->nosig && !v->banner && !v->rec_mark;
+    if (v->state == ST_PLAYER) return !v->pl_bar;
+    return 0;
+}
 
 static void clock_now(ui_t *ui, unsigned now)
 {
@@ -1086,6 +1098,8 @@ static void copy_state(ui_t *ui, const ui_state_t *st)
     ui->st.version = ui->version;
     snprintf(ui->display_hint, sizeof ui->display_hint, "%s", st->display_hint ? st->display_hint : "");
     ui->st.display_hint = ui->display_hint;
+    snprintf(ui->antenna_hint, sizeof ui->antenna_hint, "%s", st->antenna_hint ? st->antenna_hint : "");
+    ui->st.antenna_hint = ui->antenna_hint;
     snprintf(ui->diag_msg, sizeof ui->diag_msg, "%s", st->diag_msg ? st->diag_msg : "");
     ui->st.diag_msg = ui->diag_msg;
     if (ui->st.n_found < 0) ui->st.n_found = 0;
@@ -1293,8 +1307,9 @@ void ui_build_view(ui_t *ui)
         }
         v->out_msg = ui->out_msg;
         memcpy(v->display_hint, ui->display_hint, sizeof v->display_hint);
+        memcpy(v->antenna_hint, ui->antenna_hint, sizeof v->antenna_hint);
         v->dvr_free_mb = s->dvr_free_mb;
-        v->temp_c = s->temp_c;
+        v->temp_c = s->temp_c; v->radio_temp_c = s->radio_temp_c;
         memcpy(v->radio_image, ui->radio_image, sizeof v->radio_image);
         memcpy(v->version, ui->version, sizeof v->version);
         v->hd_armed = ui->hd_armed;

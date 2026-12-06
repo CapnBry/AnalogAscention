@@ -47,7 +47,7 @@ static int use_plane, invert, cli_invert, lowlat;
 static volatile int plane_vis;                     // rows of the source rectangle on screen
 static volatile int plane_w = AA_COLS;            // width of the source rectangle on screen (a recording: 640)
 static volatile int playing;                       // a recording is on screen: the live fields are not drawn
-static volatile int menu_invert, menu_lowlat;
+static volatile int menu_invert, menu_lowlat, menu_low;   // (Display: 1 LOWEST DELAY, 2 LOW DELAY)
 static volatile int parity_flip, pic_mirror, pic_flip;                  // mirror: left-right, flip: upside down (menu)
 // Field display (PICTURE > SCREEN > Field display, app/fieldout.h): FO_STEADY (2, the default) = the newest field
 // woven with the one before, the newest alone where they disagree (a still scene and OSD stay still whatever the
@@ -77,7 +77,7 @@ static uint8_t *diag_pic; static volatile int diag_pic_want, diag_pic_lines;   /
 // previous vblank was copied into the buffer being latched, and with a source faster than the display half the
 // fields were never shown.)
 // Lowest-delay mode: the lines are written into the buffer on screen as they come, luma and colour.
-static pthread_mutex_t disp_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t disp_c = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t disp_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t disp_c;   // (monotonic: mono_conds)
 static volatile int scr, prev_scr = -1, queued = -1, ready = -1, older = -1, writing = -1;   // older: the complete one before ready
 static int bvis[DRMOUT_NBUF], bw[DRMOUT_NBUF];     // rows, width (0 = live, AA_COLS) of the picture in each buffer
 static int64_t bready_t[DRMOUT_NBUF];              // when it became complete
@@ -85,6 +85,16 @@ static volatile unsigned long flips, fields_in, fields_dropped, refr_repeat, dea
 static volatile int64_t last_field_t;              // (a field came recently: a refresh without one is a repeat)
 static volatile int show_req, show_req_vis;        // put buffer scr up again with this many rows (lowest-delay mode)
 static void display_report(const char *what);
+// Flip mode, STEADY: the rows as they come (AA_FLIP_ROWS=1; off by default: the whole field at its end). The field
+// goes into the buffer being filled while it comes in (fieldout.h fo_inc_*: the rows as the lowest-delay mode writes
+// them, into a hidden buffer), so that at its end only what is not as it was written is done again (a row the decoder
+// did not hand out, the parity guessed wrong, a field lost: the whole field). The plane is the same byte for byte. The
+// buffer is taken at the field's first row (buf_begin): with three buffers one is free then (on screen, the field
+// before waiting for its vblank, this one). Measured on the box (DMA wide, 1080p59.94, the lock on, 60 s each,
+// 2026-12-05): the field's end -> ready 0.62 -> 0.35 ms (the compare), but the tracking thread, busy at ~80 % of its
+// core on DMA wide, then hands its lines out later (capture -> line in the buffer, row 259: p50 1.48 -> 1.62 ms, p99
+// 3.5 -> 5.0 ms): the field complete no sooner in the median and later in the tail. Hence off.
+static fo_inc_t finc; static int finc_ok, finc_b = -1, flip_rows;
 
 // ---- the display mode ---------------------------------------------------------------------------------------------
 // Chosen automatically (app/modepick.c: the screen's native size where it has the camera's rate, else 1920x1080, else
@@ -103,7 +113,13 @@ static int cli_sel, mode_by_std = 1, menu_cap_w = 1280, menu_cap_h = 720, max_cl
 static volatile int ui_list_read;                  // the menu just read the list: its next out_apply is its stored mode
 static volatile int hp_pending, hp_from_event, redetect_req;    // a hot-plug to handle; it came from the kernel; re-detect asked
 static int redetect_done_gen = -1;                 // (re-detect at most once per screen change)
-static pthread_mutex_t rq_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t rq_c = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t rq_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t rq_c;   // (monotonic: mono_conds)
+// (flight safety) the timed waits on the monotonic clock: on the wall clock, set back while running (the box has no
+// clock battery; time from a phone, GPS or the network), the display thread's 100 ms wait lasted as long as the step
+static void mono_conds(void) {
+    pthread_condattr_t a; pthread_condattr_init(&a); pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(&disp_c, &a); pthread_cond_init(&rq_c, &a); pthread_condattr_destroy(&a);
+}
 static struct { mp_sel_t sel; unsigned seq, done; int result, repick; } rq;   // mode requests to the display thread
 static int64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 // a buffer to fill (under disp_m): neither on screen, nor committed, nor the newest complete one. If none is free,
@@ -138,6 +154,60 @@ static void buf_end(int b, int vis, int w) {      // b is complete: it is the ne
 // (Not while the display lock holds the phase: it keeps the fields well before the deadline.)
 static struct { int have, late; double x; int64_t last_t; unsigned long held; } fg;
 
+// ---- LOW DELAY (Display: LOW DELAY; docs/LATENCY.md "Low delay: racing the beam without tears") -------------------
+// A field's rows go into the buffer on screen as they come (as LOWEST DELAY writes them), but only while that cannot
+// tear: every row has to be written after the beam passed it in one refresh and before it comes to it in the next, so
+// each refresh shows one whole field. The time from a row's write to the beam's next arrival there is measured for
+// every row (the vblank's time from the display thread, the mode's timing, the picture's place on screen); a field is
+// raced when the median of the last five fields' first rows lies in the safe window: at least the margin below less
+// 1 ms before the beam (less 2.5 ms to stay; never under 1.5 / 0.5 ms), and not so far before it that the rows, which come faster than the display scans them (240 rows in
+// 15.25 ms against 16.0 ms at 1080p), catch up with the beam of the refresh before (2.5 ms short of that; 1.5 ms to
+// stay). Outside the window the field is shown whole at its end, as TEAR-FREE does (flip), and the change between the
+// two is made at a field's first row, into the buffer the last whole field went to. Refresh Sync holds the display in
+// step with the camera (the lock's lowest-delay reference: the top row's write), with a margin that follows how far a
+// field's latest row falls behind its first rows' usual place (the most of the last minute's fields + 0.5 ms, 2 .. 10
+// ms: the top row's lateness alone is 2 ms short, box 2026-12-06; LOWEST DELAY: the top row's 99th percentile + 0.25
+// ms, 0.6 .. 3 ms), so the rows sit a few ms before the beam and stay there; without Refresh Sync the phase drifts through the window and the flip
+// regime by itself. A row later than the margin is not a tear line but a strip of the field before for one refresh
+// (counted: "rows late"). Not raced: a screen not at the camera's rate, the picture upside down or zoomed, fewer than
+// three buffers. Tests: AA_LOW=1 (as the menu's LOW DELAY for a run), the debug hook "low"; AA_LOW_Q / AA_LOW_GUARD_US
+// / AA_LOW_MAX_US (the margin's percentile, guard and limit), AA_LOW_MARGIN_US (a fixed margin).
+static volatile int low_on;                        // LOW DELAY asked and possible (app_poll)
+static volatile int racing, race_buf = -1;         // (tracking thread) this field's rows go to the screen; into this buffer
+static volatile int64_t beam_v0; static volatile double beam_P;   // the last vblank and the refresh (display thread)
+static struct {
+    int started, refs0, n, have_min; double s0r[5], med, s0, fmin; int flate;
+    unsigned long raced, flipped, starts, stops, fields_late, rows_late, hist[40]; double min_ms;   // (since the start; hist: the field's least time to the beam, 0.25 ms bins)
+    // the margin: how far a field's latest row fell behind its first rows' usual place, the last LW_N fields (50 us bins)
+#define LW_N 3600
+#define LW_B 241
+    uint8_t nring[LW_N]; unsigned nhist[LW_B], nnum; double need_q;
+} lw;
+static volatile double low_margin_ns = 8500e3;     // what the lock's lowest-delay margin is to be (tracking thread -> display thread)
+static double low_q = -1, low_guard_ns, low_max_ns, low_fix_ns;
+static void low_env(void) {
+    if (low_q >= 0) return;
+    const char *q = getenv("AA_LOW_Q"), *g = getenv("AA_LOW_GUARD_US"), *mx = getenv("AA_LOW_MAX_US"), *fx = getenv("AA_LOW_MARGIN_US");
+    low_guard_ns = (g ? atof(g) : 500.0) * 1e3; low_max_ns = (mx ? atof(mx) : 10000.0) * 1e3; low_fix_ns = fx ? atof(fx) * 1e3 : 0;
+    low_q = q ? atof(q) : 1.0; if (low_q < 0.5) low_q = 0.5; if (low_q > 1) low_q = 1;
+    if (low_fix_ns > 0) low_margin_ns = low_fix_ns;
+}
+// one more field: need = its first rows' usual time before the beam less its latest row's (ns)
+static void low_need(double need) {
+    int b = need <= 0 ? 0 : (int)(need / 50e3) + 1; if (b >= LW_B) b = LW_B - 1;
+    const unsigned k = lw.nnum % LW_N;
+    if (lw.nnum >= LW_N) lw.nhist[lw.nring[k]]--;
+    lw.nring[k] = (uint8_t)b; lw.nhist[b]++; lw.nnum++;
+    const unsigned n = lw.nnum < LW_N ? lw.nnum : LW_N;
+    if (n < 300 || low_fix_ns > 0) return;
+    const unsigned want = (unsigned)ceil(low_q * n); unsigned c = 0; int q = 0;
+    for (; q < LW_B - 1; q++) { c += lw.nhist[q]; if (c >= want) break; }
+    lw.need_q = q * 50e3;
+    double m = lw.need_q + low_guard_ns; if (m < 2000e3) m = 2000e3; if (m > low_max_ns) m = low_max_ns;
+    low_margin_ns = m;
+}
+static int cmp_dbl(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+
 // ---- display lock (Refresh Sync; AA_VSYNC_LOCK) -------------------------------------------------------------------
 // app/vlock.c: the display's refresh held in step with the camera through the board's frame_length hook (RK3568: VOP2
 // DSP_VTOTAL_VS_END, as fpvOS's kestrel-gnd Refresh Sync writes it). Each field gives a reference time: in the
@@ -151,11 +221,15 @@ static struct { int have, late; double x; int64_t last_t; unsigned long held; } 
 static volatile int64_t vl_ref[VL_REFS]; static volatile unsigned vl_ref_w, vl_kind_from; static volatile int vl_kind = -1;   // 0 lowest-delay, 1 flip
 static vlock_t vk; static unsigned vl_ref_r; static int vl_ready;
 static volatile int vl_mode;                       // 0 off, 1 while a picture is locked, 2 also on the snow
+static volatile int vl_style_req = -1, vl_pull_req;   // debug hook "lockstyle S [PULL]": a style (and pulling-in span) for the lock, from the next refresh
 static int vl_env = -1, can_lock;                  // AA_VSYNC_LOCK as given (-1: not given); the board can do it
-// Refresh Sync in the menu only with AA_VSYNC_LOCK_MENU=1 (a developer option): on the one monitor it was looked at
-// (ASUS VG27AQ5A, 2026-11-28) it made the picture and the menu flicker. Without it the row is hidden and a stored
-// "vsync_lock: 1" is not applied; AA_VSYNC_LOCK in the environment still turns the lock on for a run.
-static int lock_menu(void) { const char *e = getenv("AA_VSYNC_LOCK_MENU"); return e && atoi(e) == 1; }
+// Refresh Sync is on by default and in the menu (since 2026-12-05): without it the display's vblank sits at whatever
+// phase the camera's fields happen to have against it (59.94 Hz both: it moves by a few ms a minute), and a field
+// waited 15.6 ms (median) for the vblank that showed it in the morning's run, against ~2.5 ms in step. On the one
+// monitor it was looked at before (ASUS VG27AQ5A, 2026-11-28) it made the picture and the menu flicker: the row's help
+// says to turn it off then. AA_VSYNC_LOCK_MENU=0: as before 2026-12-05 (the row hidden, a stored "vsync_lock" not
+// applied, the lock off unless AA_VSYNC_LOCK); AA_VSYNC_LOCK in the environment wins over the menu for a run.
+static int lock_menu(void) { const char *e = getenv("AA_VSYNC_LOCK_MENU"); return !e || atoi(e) != 0; }
 static void vl_ref_push(int kind, int64_t t) {
     if (kind != vl_kind) { vl_kind = kind; vl_ref_w += VL_REFS; vl_kind_from = vl_ref_w; }   // (a jump of a whole ring: the step starts over)
     vl_ref[vl_ref_w % VL_REFS] = t; __atomic_store_n(&vl_ref_w, vl_ref_w + 1, __ATOMIC_RELEASE);
@@ -173,11 +247,26 @@ static void vl_init(void) {
     vk.margin_ns = (getenv("AA_VSYNC_MARGIN_US") ? atof(getenv("AA_VSYNC_MARGIN_US")) : 1300.0) * 1e3;
     vk.margin_flip_ns = (getenv("AA_VSYNC_FLIP_MARGIN_US") ? atof(getenv("AA_VSYNC_FLIP_MARGIN_US")) : 1800.0) * 1e3;
     vk.maxl_env = getenv("AA_VSYNC_MAXLINES") ? atoi(getenv("AA_VSYNC_MAXLINES")) : 0;
+    // the margins follow the fields' lateness (vlock.c "the margin"), unless given; AA_VSYNC_ADAPT=0: the fixed ones
+    vk.adapt = !getenv("AA_VSYNC_MARGIN_US") && !getenv("AA_VSYNC_FLIP_MARGIN_US") && !(getenv("AA_VSYNC_ADAPT") && atoi(getenv("AA_VSYNC_ADAPT")) == 0);
     if (vk.maxl_env < 0) vk.maxl_env = 0;
     if (vk.maxl_env > 20) vk.maxl_env = 20;
+    // how the lines move (vlock.c "the style", 2026-12-05 evening: an Adaptive-Sync screen flickered with the classic
+    // one): AA_VSYNC_STYLE 0 classic, 1 gentle (the default), 2 smooth; their limits AA_VSYNC_SLEW (lines of change from
+    // one refresh to the next, 0 = any), AA_VSYNC_STEPLINES / AA_VSYNC_PULLLINES (around the rate's own frame, in step /
+    // pulling in), AA_VSYNC_HOLD_MS (the rate kept with nothing to follow), AA_VSYNC_BAND_US (gentle's band)
+#define VL_ENV_I(name, field, lo, hi) do { const char *x_ = getenv(name); if (x_) { const int v_ = atoi(x_); vk.field = v_ < (lo) ? (lo) : v_ > (hi) ? (hi) : v_; } } while (0)
+    VL_ENV_I("AA_VSYNC_STYLE", style, 0, 2);
+    VL_ENV_I("AA_VSYNC_SLEW", slew, 0, 20);
+    VL_ENV_I("AA_VSYNC_STEPLINES", span_step, 0, 20);
+    VL_ENV_I("AA_VSYNC_PULLLINES", span_pull, 1, 20);
+#undef VL_ENV_I
+    if (getenv("AA_VSYNC_HOLD_MS")) vk.hold_ns = fmin(fmax(atof(getenv("AA_VSYNC_HOLD_MS")), 0), 60000) * 1e6;
+    if (getenv("AA_VSYNC_BAND_US")) vk.band_ns = fmin(fmax(atof(getenv("AA_VSYNC_BAND_US")), 50), 3000) * 1e3;
     if (out_open && aa_board.frame_length && aa_board.frame_length->open(out.crtc_index) == 0) { can_lock = 1; vk.hw = aa_board.frame_length; }
     else if (vl_env > 0) fprintf(stderr, "app: display lock: %s: off\n", aa_board.frame_length ? "not available" : "this board has no frame length control");
     if (vl_env >= 0) vl_mode = can_lock ? vl_env : 0;
+    else if (can_lock && lock_menu()) vl_mode = 1;     // (the menu's default; its stored setting follows when the menu starts)
     vl_ready = 1;
     if (have_out) vl_mode_to_lock();
 }
@@ -185,10 +274,32 @@ static void vl_init(void) {
 static void vl_tick(uint32_t seq, int64_t v0) {
     static int mode_was;
     if (!can_lock) return;
+    if (vl_style_req >= 0) {                       // (let go in the old style's way, then on in the new one)
+        vlk_release(&vk, 0); vk.style = vl_style_req; if (vl_pull_req > 0) vk.span_pull = vl_pull_req;
+        vl_style_req = -1; mode_was = -1;         // (the "on" lines again, with the style)
+    }
     if (vl_mode != mode_was) {
         if (!vl_mode) { vlk_release(&vk, 0); fprintf(stderr, "app: display lock off\n"); }
-        else fprintf(stderr, "app: display lock on (%s), margin %.0f us, at most +%d / -%d lines a frame\n", vl_mode == 2 ? "also on the snow" : "while a picture is locked", vk.margin_ns / 1e3, vk.dmax, vk.dmin);
+        else fprintf(stderr, "app: display lock on (%s), margins %.0f us (lowest delay) / %.0f us (flip)%s, at most +%d / -%d lines a frame\n", vl_mode == 2 ? "also on the snow" : "while a picture is locked",
+                     vk.margin_ns / 1e3, vk.margin_flip_ns / 1e3, vk.adapt ? " to start, then as late as the fields come" : "", vk.dmax, vk.dmin);
+        if (vl_mode && vk.style)
+            fprintf(stderr, "app: display lock style %s: the rate's own lines +-%d in step%s, +-%d pulling in, at most %d line%s of change a refresh, the rate kept %.1f s with nothing to follow, let go a line a refresh\n",
+                    vk.style == 1 ? "gentle" : "smooth", vk.span_step, vk.style == 1 ? " (none while the error is in its band)" : "", vk.span_pull, vk.slew, vk.slew == 1 ? "" : "s", vk.hold_ns / 1e9);
+        else if (vl_mode) fprintf(stderr, "app: display lock style classic (AA_VSYNC_STYLE=0)\n");
         mode_was = vl_mode;
+    }
+    {   // LOW DELAY: the lowest-delay margin is the one the fields' latest rows ask for (low_need), not the top row's
+        static int low_was = -1; const int lo = low_on;
+        if (lo) {
+            low_env();
+            if (lo != low_was && (vk.adapt || low_fix_ns > 0)) vk.margin_ns = low_margin_ns;
+            vk.adapt_min_ns[0] = vk.adapt_max_ns[0] = low_margin_ns;      // (the lock moves its margin there by 20 us a refresh)
+            if (low_fix_ns > 0 || !vk.adapt) vk.margin_ns = low_fix_ns > 0 ? low_fix_ns : vk.margin_ns;
+        } else if (low_was > 0) {
+            vk.adapt_min_ns[0] = 600e3; vk.adapt_max_ns[0] = 3000e3;
+            if (vk.adapt) vk.margin_ns = 1300e3;
+        }
+        low_was = lo;
     }
     aa_status_t st; aa_get_status(&st);
     const unsigned w = __atomic_load_n(&vl_ref_w, __ATOMIC_ACQUIRE);
@@ -207,14 +318,21 @@ static void vl_tick(uint32_t seq, int64_t v0) {
     }
 }
 // the camera's field rate for choosing a mode: as measured while a picture is locked (within 0.3 % of the standard's),
-// else the standard's (59.94 / 50 Hz)
+// else the standard's (59.94 / 50 Hz). Measured = a fit over at least 100 fields (~1.7 s). Live (2026-12-05, 21 of ~240
+// logged runs since 2026-12-04) the menu's stored mode (1920x1080, rate automatic), applied ~1 s after the start, came
+// while the estimate was a fit over the first 30 - 60 fields (vlock.c takes one from 30), whose field times jitter by
+// the decoder's delays (the box: a fit over 101 fields read 59.985 Hz for a 59.94 camera): nearer 60.000 than 59.940
+// Hz, so the display went to 60.000 Hz (a modeset of ~245 ms, the receiver losing 200 - 400 DMA frames behind it) for
+// a camera measured at 59.944 Hz later in the same run. With the rate kept within mode_ctx's band as well, the
+// stored mode's pick is the mode already up. AA_CAM_FIT_MIN: the fields (0: any fit, as before).
 static volatile int rxlog_mode = 1;               // SIGNAL tests > Reception log: 0 off, 1 with recordings, 2 always (rxlog_poll)
 static volatile int engine_up;                     // aa_start() has run (aa_get_status() needs the engine)
 static int cam_mhz(void) {
     const int nom = field_pal ? 50000 : 59940;
     if (!engine_up) return nom;
     aa_status_t st; aa_get_status(&st);
-    if (st.locked && vk.Fh > 0) { const int m = (int)lround(1e12 / vk.Fh); if (abs(m - nom) * 333 < nom) return m; }
+    static int fit_min = -1; if (fit_min < 0) fit_min = getenv("AA_CAM_FIT_MIN") ? atoi(getenv("AA_CAM_FIT_MIN")) : 100;
+    if (st.locked && vk.Fh > 0 && vk.fit_n >= fit_min) { const int m = (int)lround(1e12 / vk.Fh); if (abs(m - nom) * 333 < nom) return m; }
     return nom;
 }
 
@@ -223,7 +341,17 @@ static void show_buffer(int b, int vis, int w) {   // (display thread) b on scre
     const int r = w ? drmout_plane_show_src(&out, b, w, vis) : drmout_plane_show(&out, b, vis);
     if (r == 0) { pthread_mutex_lock(&disp_m); if (b != scr) prev_scr = scr; scr = b; pthread_mutex_unlock(&disp_m); plane_vis = vis; plane_w = w ? w : AA_COLS; }
 }
-static mp_ctx_t mode_ctx(void) { const mp_ctx_t c = {cam_mhz(), lowlat, mode_by_std, max_clock_khz, auto_max_w, auto_max_h}; return c; }
+// The camera's rate for a pick, kept at the display's rate when that is in the camera's class and within 45 mHz of
+// the camera's: 59.94 and 60 Hz are both NTSC's, and a modeset to the other one costs the receiver a stall (apply_mode)
+// for a slower beat at best. A camera measured at 60.000 still gets 60 from 59.94; one at 59.94 keeps 59.94 through an
+// estimate up to 0.075 % off (box 2026-12-05: a fit over 101 fields read 59.985 Hz, the camera 59.94). AA_CAM_KEEP_MHZ:
+// the band (0 = none).
+static mp_ctx_t mode_ctx(void) {
+    int cam = cam_mhz();
+    static int keep = -1; if (keep < 0) keep = getenv("AA_CAM_KEEP_MHZ") ? atoi(getenv("AA_CAM_KEEP_MHZ")) : 45;
+    if (have_out && cur_mhz > 0 && mp_in_class(cur_mhz, field_pal ? 50000 : 59940, 1) && abs(cur_mhz - cam) <= keep) cam = cur_mhz;
+    const mp_ctx_t c = {cam, lowlat || menu_low, mode_by_std, max_clock_khz, auto_max_w, auto_max_h}; return c;
+}
 static int pick_mode(const mp_sel_t *sel, struct drm_mode_modeinfo *m) {
     const mp_ctx_t c = mode_ctx();
     pthread_mutex_lock(&modes_m);
@@ -248,12 +376,19 @@ static void log_screen(const char *what) {
 // The modeset away from core 0. The display thread runs on core 0 at real-time priority above the tracking thread;
 // a modeset that changes the HDMI pixel clock much (1440p <-> 1080p, 60 <-> 120 Hz) keeps its caller busy in the
 // kernel for 60 .. 140 ms (measured on the box: 150 .. 360 blocks dropped by the receiver per such change, none for a
-// change of 0.1 %), and on core 0 that starves the tracker. So for the modeset the thread moves to cores 1..3 at normal
-// priority, and back after it. AA_MODESET_CPUS: the cores for it as digits (default "12": not core 3 either, the USB
-// reader's); "0": as before (for comparing).
+// change of 0.1 %), and on core 0 that starves the tracker. So for the modeset the thread moves to core 2 at normal
+// priority, and back after it. AA_MODESET_CPUS: the cores for it as digits (default "2"); "0": as before (for comparing).
+// The kernel (PREEMPT_VOLUNTARY) does not give the core back inside the modeset: whichever core it is on loses tens of
+// milliseconds that not even a real-time thread can take. The receiver does not wait on the display thread (no lock is
+// shared over the modeset); it only loses that core's time. Box 2026-12-05, 59.94 <-> 60 Hz at 1080p (a 0.1 % change,
+// 200 - 260 ms each), DMA wide, receiver frames dropped per modeset: core 0 (the tracker's) 238 - 252 (59 ms of
+// stream), cores 1 + 2 (the old default; core 1 is the DMA plan thread's, real-time, which then drops at the plan
+// queue: 200 - 400 seen live) 38 - 91, core 2 alone (worker 2, not real-time) 38 - 96 and none at the plan queue,
+// core 3 (the USB reader's) 123 - 131 and the radio's own stream lost. The 10 - 25 ms hole is bridged by the tracker
+// (gap_coast, engine/ardsp.c) in DMA wide and narrow.
 static void modeset_away(int away) {
     static cpu_set_t aff; static int pol, saved; static struct sched_param sp;
-    const char *cpus = getenv("AA_MODESET_CPUS") ? getenv("AA_MODESET_CPUS") : "12";
+    const char *cpus = getenv("AA_MODESET_CPUS") ? getenv("AA_MODESET_CPUS") : "2";
     if (!strcmp(cpus, "0")) return;
     if (away) {
         if (pthread_getaffinity_np(pthread_self(), sizeof aff, &aff) || pthread_getschedparam(pthread_self(), &pol, &sp)) return;
@@ -276,6 +411,7 @@ static int apply_mode(const struct drm_mode_modeinfo *m) {
     if (out.mode_set && drmout_same_timing(m, &out.mode)) return 0;
     if (!use_plane && out.mode_set && (m->hdisplay != out.w || m->vdisplay != out.h)) { fprintf(stderr, "app: display: no size change without the planes (AR_NOPLANE)\n"); return -1; }
     const int64_t t0 = now_ns();
+    aa_status_t s0; memset(&s0, 0, sizeof s0); if (engine_up) aa_get_status(&s0);
     vlk_release(&vk, 1);
     modeset_away(1);
     pthread_mutex_lock(&osd_m);                       // (the menu thread copies into the menu buffers under it)
@@ -289,7 +425,9 @@ static int apply_mode(const struct drm_mode_modeinfo *m) {
     fg.have = 0; fg.late = 0;
     mode_snapshot();
     if (vl_ready) vl_mode_to_lock();
-    fprintf(stderr, "app: display: %s (%.0f ms)\n", r ? "that mode was refused; the one before is kept" : "mode changed", (double)(now_ns() - t0) / 1e6);
+    aa_status_t s1; memset(&s1, 0, sizeof s1); if (engine_up) aa_get_status(&s1);
+    fprintf(stderr, "app: display: %s (%.0f ms; camera %.3f Hz, %d fields fit; the receiver dropped %llu frames meanwhile)\n", r ? "that mode was refused; the one before is kept" : "mode changed",
+            (double)(now_ns() - t0) / 1e6, cam_mhz() / 1000.0, vk.fit_n, (unsigned long long)(s1.blocks_dropped - s0.blocks_dropped));
     return r;
 }
 // the mode picked again for the wish in force (or automatically, when the screen lacks it), set if it differs
@@ -364,7 +502,7 @@ static void handle_requests(void) {
 static int mode_request(const mp_sel_t *s) {
     pthread_mutex_lock(&rq_m);
     rq.sel = *s; const unsigned my = ++rq.seq;
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 5;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); ts.tv_sec += 5;
     while ((int)(rq.done - my) < 0 && aa_running()) if (pthread_cond_timedwait(&rq_c, &rq_m, &ts) == ETIMEDOUT) break;
     const int r = rq.done == my ? rq.result : -1;
     pthread_mutex_unlock(&rq_m);
@@ -389,8 +527,9 @@ static void *display_thread(void *arg) {
         if (have_vbl < 0) { have_vbl = drmout_vblank(&out, 0, &seq, &v0) == 0; if (!have_vbl) fprintf(stderr, "app: no vblank events: pictures go up as they come\n"); }
         if (show_req && use_plane) { show_req = 0; show_buffer(scr, show_req_vis, 0); continue; }
         if (!have_vbl) {                                          // (no vblank events: commit each picture as it comes)
+            beam_P = 0;
             pthread_mutex_lock(&disp_m);
-            if (ready < 0 && aa_running()) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 100000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } pthread_cond_timedwait(&disp_c, &disp_m, &ts); }
+            if (ready < 0 && aa_running()) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); ts.tv_nsec += 100000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } pthread_cond_timedwait(&disp_c, &disp_m, &ts); }
             const int b = ready >= 0 && (!lowlat || playing) ? ready : -1; if (b >= 0) { queued = b; ready = -1; if (older >= 0) { fields_dropped++; older = -1; } }
             pthread_mutex_unlock(&disp_m);
             if (b >= 0) { show_buffer(b, bvis[b], bw[b]); pthread_mutex_lock(&disp_m); queued = -1; pthread_mutex_unlock(&disp_m); flips++; }
@@ -399,9 +538,11 @@ static void *display_thread(void *arg) {
         if (drmout_vblank(&out, 0, &seq, &v0)) { usleep(20000); continue; }
         vl_tick(seq, v0);                                          // (just after a vblank: the first half of the frame)
         const double Pn = out.mode.vtotal * line_ns(), P = (out.mode.vtotal + vk.d) * line_ns();
+        beam_P = Pn; beam_v0 = v0;                                 // (LOW DELAY: where the beam is, for the tracking thread)
         const int nd = vk.Fh > 0 && lround(vk.Fh / Pn) > 1 ? (int)lround(vk.Fh / Pn) : 1;   // refreshes a field (2 at 120 Hz)
         const int64_t dl = v0 + (int64_t)P - lead;
-        if ((lowlat && !playing) || !use_plane || now_ns() > dl) { drmout_vblank(&out, 1, &seq, &v0); continue; }
+        // (rows straight to the screen: nothing to commit; LOW DELAY racing: only the whole field it started from)
+        if ((lowlat && !playing) || (racing && !playing && ready < 0 && older < 0) || !use_plane || now_ns() > dl) { drmout_vblank(&out, 1, &seq, &v0); continue; }
         sleep_until_ns(dl);
         const int64_t tw = now_ns();
         pthread_mutex_lock(&disp_m);
@@ -424,7 +565,7 @@ static void *display_thread(void *arg) {
         pthread_mutex_unlock(&disp_m);
         if (b < 0) {                                               // nothing new: the refresh shows the picture before
             since_new++;                                           // (a repeat only past the refreshes a field has anyway)
-            if (!playing && tw - last_field_t < 100000000 && since_new >= nd) refr_repeat++;
+            if (!playing && !racing && tw - last_field_t < 100000000 && since_new >= nd) refr_repeat++;
             drmout_vblank(&out, 1, &seq, &v0);
             continue;
         }
@@ -527,17 +668,112 @@ static void *lat_vblthread(void *arg) {
 // The picture rows into the plane: app/fieldout.c, as the Field display wants them (fieldout.h: where each field's
 // rows lie, and why STEADY weaves). Lowest delay: each row as it comes, into the buffer on screen; the field's parity
 // is not known before its end - the fields alternate, so it is the last one's other.
+// (tracking thread) a row of the field coming in, into the hidden buffer (AA_FLIP_ROWS: see above)
+static void flip_row(int row, int r, const uint8_t *px, int pal, int vis) {
+    if (finc.on && (finc.got[r] || finc.pal != pal)) finc.on = 0;     // (a field without an end: the buffer kept, begun anew)
+    if (!finc.on) {
+        if (finc_b < 0 && (finc_b = buf_begin()) < 0) return;
+        const fo_view_t v = {pic_mirror, pic_flip, invert};
+        uint8_t *const d = out.ppxn[finc_b];
+        fo_inc_begin(&finc, &fo, &v, d, d + (size_t)out.ppitch * (size_t)out.ph, out.ppitch, vis, !last_field_odd, pal);
+    }
+    fo_inc_line(&finc, &fo, px, r > 0 ? px - AA_COLS : NULL, aa_field_chroma() + (size_t)(row & ~1) * AA_COLS, r);
+}
+static void flip_rows_drop(void) {                 // (tracking thread) rows written for a field that is not shown after all
+    if (finc_b < 0) return;
+    pthread_mutex_lock(&disp_m); if (writing == finc_b) writing = -1; pthread_mutex_unlock(&disp_m);
+    finc_b = -1; finc.on = 0;
+}
+// LOW DELAY, a row of the picture about to be written (tracking thread): the time until the beam is next at it; at a
+// field's first row, whether this field is raced (the block's comment above). lo: LOW DELAY (else LOWEST DELAY: the
+// same figures, nothing decided).
+static void low_stop(void) { if (racing) { racing = 0; lw.stops++; } race_buf = -1; lw.n = 0; lw.started = 0; }
+static void low_row(int lo, int row, int r, int vis, int pal, int mode) {
+    const double P = beam_P, Lt = line_ns(); const int64_t v0 = beam_v0;
+    const int first = !lw.started;
+    if (P <= 0 || !v0 || out.dst_h <= 0) { if (first) { lw.started = 1; lw.refs0 = 0; if (racing) low_stop(); lw.started = 1; } return; }
+    const int rows = fo_rows(mode, vis), odd = !last_field_odd;
+    // the first frame row this row's write changes (STEADY: the woven row above it), and the row the scaler reads with it
+    int fr = (mode == FO_STEADY ? 2 * r + odd - 1 : r) - 1; if (fr < 0) fr = 0;
+    const int64_t t = now_ns();
+    const double A = (out.mode.vtotal - out.mode.vsync_start + out.dst_y + (double)fr * out.dst_h / rows) * Lt;
+    double s = fmod((double)(v0 - t) + A, P); if (s < 0) s += P;      // until the beam is next at this row
+    if (first) {
+        lw.started = 1; lw.refs0 = lo;
+        lw.s0r[lw.n % 5] = s; lw.n++;
+        double m[5]; const int k = lw.n < 5 ? lw.n : 5; memcpy(m, lw.s0r, sizeof m); qsort(m, (size_t)k, sizeof m[0], cmp_dbl);
+        lw.med = m[k / 2]; lw.s0 = s; lw.fmin = 1e18; lw.flate = 0;
+        if (lo) {
+            // the window (the block's comment): D = the display's scan of the picture less the camera's sending of it
+            const double D = out.dst_h * Lt - vis * (pal ? 64000.0 : 63555.6);
+            // (the early side: no closer to the beam than the margin the late rows ask for, less 1 ms to start and
+            // 2.5 ms to stay: the lock holds the first rows within +-0.7 ms of that margin; without it the phase
+            // drifts, and rows 1 ms before the beam would be late at every hiccup)
+            double wlo = (racing ? 0.5e6 : 1.5e6) + (D < 0 ? -D : 0); const double wm = low_margin_ns - (racing ? 2.5e6 : 1.0e6);
+            if (wlo < wm) wlo = wm;
+            const double whi = P - (D > 0 ? D : 0) - (racing ? 1.5e6 : 2.5e6);
+            const int rb = race_buf;
+            const int want = lw.n >= 5 && lw.med >= wlo && lw.med <= whi && (!racing || (rb >= 0 && bvis[rb] == rows));
+            if (want && !racing) {                 // from a whole field: into its buffer (on screen, or about to be)
+                pthread_mutex_lock(&disp_m);
+                const int b = ready >= 0 ? ready : queued >= 0 ? queued : scr;
+                if (b >= 0 && b < out.nbuf && bvis[b] == rows && bw[b] == 0) { race_buf = b; racing = 1; lw.starts++; }
+                pthread_mutex_unlock(&disp_m);
+            } else if (!want && racing) { racing = 0; race_buf = -1; lw.stops++; }
+        } else if (racing) { racing = 0; race_buf = -1; lw.stops++; }
+    }
+    // (this row against the fields' usual place: late = written after the beam passed it)
+    double d = s - lw.med; if (d > P / 2) d -= P; if (d < -P / 2) d += P;
+    const double sr = lw.med + d;
+    if (sr < lw.fmin) lw.fmin = sr;
+    if (sr < 0) lw.flate++;
+    if (aa_lat_on && (first || row % 60 == 0 || row == 20 || row == 259)) {
+        aa_lat_rec_t *lr = aa_lat_new(AA_LAT_ROW);
+        if (lr) { lr->i = row; lr->v[0] = t; lr->v[1] = (int64_t)s; lr->v[2] = racing ? 2 : lowlat ? 1 : 0; lr->v[3] = v0; lr->v[4] = r; lr->v[5] = (int64_t)lw.med; lr->v[6] = first; }
+    }
+}
+// ... and the field's end: was it raced (then it is on screen already)
+static int low_field_end(uint64_t no) {
+    const int was = racing, counted = lw.started && (was || lowlat);
+    if (counted && lw.fmin < 1e17) {
+        if (was) lw.raced++;
+        if (lw.flate) { lw.fields_late++; lw.rows_late += (unsigned long)lw.flate; }
+        const double ms = lw.fmin / 1e6; int b = ms <= 0 ? 0 : (int)(ms * 4) + 1; if (b > 39) b = 39;
+        lw.hist[b]++; if (!lw.have_min || ms < lw.min_ms) { lw.min_ms = ms; lw.have_min = 1; }
+    } else if (lw.started && lw.refs0) lw.flipped++;
+    if (lw.started && lw.refs0 && lw.n >= 5 && lw.fmin < 1e17 && lw.med - lw.fmin < 12e6) { low_env(); low_need(lw.med - lw.fmin); }
+    if (aa_lat_on && lw.started && (lw.refs0 || lowlat)) {
+        aa_lat_rec_t *lr = aa_lat_new(AA_LAT_RACE);
+        if (lr) { lr->v[0] = aa_lat_ns(); lr->v[1] = (int64_t)no; lr->v[2] = was; lr->v[3] = (int64_t)lw.s0; lr->v[4] = lw.fmin < 1e17 ? (int64_t)lw.fmin : 0; lr->v[5] = lw.flate; lr->v[6] = (int64_t)lw.med; lr->v[7] = race_buf; }
+    }
+    lw.started = 0;
+    return was;
+}
+// AA_FIELD_MARK=1 (a test for the capture card: tears, fields shown twice or never): a bar 16 pixels wide near the
+// picture's left edge, its level the field's count modulo 4 (40 / 110 / 180 / 250), drawn into every row as it comes (so
+// into the recorder's rows too). A refresh that shows one whole field has one level from top to bottom, and the level
+// steps by one from refresh to refresh.
+static int fmark = -1; static unsigned fmark_k;
 static void on_line(void *u, int row, const uint8_t *px, int pal) {
     (void)u;
     if (!have_out || playing) return;
     int fa = pal ? first_active_pal : first_active_ntsc, vis = pal ? 286 : 240;
     int r = row - fa;
     if (r < 0 || r >= vis) return;
+    if (fmark < 0) fmark = getenv("AA_FIELD_MARK") ? atoi(getenv("AA_FIELD_MARK")) : 0;
+    if (fmark) memset((uint8_t *)(uintptr_t)px + 8, 40 + 70 * (int)(fmark_k & 3), 16);
     if (use_plane) {
-        if (!lowlat && out.nbuf > 1) return;                 // flip mode: whole fields are copied at field end
+        const int lo = low_on && fo_ok && out.pfmt == 0 && out.nbuf > 2 && !lowlat;
+        if (lo || racing || (lowlat && fo_ok && out.pfmt == 0)) low_row(lo, row, r, vis, pal, fo_ok ? field_mode : FO_SAME_ROWS);
+        if (!lowlat && !racing && out.nbuf > 1) {            // flip mode: whole fields at their end, or STEADY's rows as they come
+            if (flip_rows && finc_ok && fo_ok && out.pfmt == 0 && field_mode == FO_STEADY && !lo) flip_row(row, r, px, pal, vis);
+            if (lo && (pic_flip ? vis - 1 - r : r) == 0) vl_ref_push(0, now_ns());   // (LOW DELAY: the lock follows the top row, whole fields or raced)
+            return;
+        }
         const int mode = fo_ok ? field_mode : FO_SAME_ROWS, pv = fo_rows(mode, vis);
-        if (plane_vis != pv && !show_req) { show_req_vis = pv; show_req = 1; }    // (the display thread puts it up)
-        uint8_t *const base = out.ppxn[scr];
+        if (plane_vis != pv && !show_req && !racing) { show_req_vis = pv; show_req = 1; }    // (the display thread puts it up)
+        const int rb = race_buf;
+        uint8_t *const base = out.ppxn[racing && rb >= 0 ? rb : scr];
         if (out.pfmt == 0) {                       // NV12, written as on_field writes a whole field
             const fo_view_t v = {pic_mirror, pic_flip, invert};
             fo_line(&fo, mode, &v, base, base + (size_t)out.ppitch * (size_t)out.ph, out.ppitch, px, r > 0 ? px - AA_COLS : NULL,
@@ -563,7 +799,7 @@ static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_
         memcpy(diag_pic, l, (size_t)lines * AA_COLS); diag_pic_lines = lines; __atomic_store_n(&diag_pic_want, 0, __ATOMIC_RELEASE);
     }
     const int odd = (lines & 1) ^ parity_flip;
-    last_field_odd = odd;
+    last_field_odd = odd; fmark_k++;
     const int mode = fo_ok ? field_mode : FO_SAME_ROWS;
     if (mode != fo_mode_was) { fo.have = 0; fo_mode_was = mode; }      // (STEADY after another mode: afresh)
     // The recorder gets every field whatever the display does (also in the lowest-delay mode, and with no display),
@@ -574,26 +810,33 @@ static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_
     if (dvr_rec_active() && lines >= fa + vis && (sig_locked || !dvr_pause_on_loss))
         dvr_rec_field(l + (size_t)(fa - dsh) * AA_COLS, AA_COLS, aa_field_chroma() + (size_t)fa * AA_COLS, AA_COLS, vis);
     if (aa_lat_on && lowlat) { aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FIELD); if (lr) { lr->v[0] = tf0; lr->v[3] = (int64_t)no; lr->v[4] = lines; lr->v[5] = 1; lr->v[7] = scr; } }
-    if (!have_out || !use_plane || out.pfmt != 0 || playing) return;
-    if (lowlat || out.nbuf < 2) {                    // (lowest delay: the rows are up already; STEADY keeps the field)
+    if (!have_out || !use_plane || out.pfmt != 0 || playing) { flip_rows_drop(); low_stop(); return; }
+    const int low_refs = lw.started && lw.refs0, raced = low_field_end(no);   // (LOW DELAY: this field's rows went to the screen)
+    if (lowlat || raced || out.nbuf < 2) {           // (lowest delay: the rows are up already; STEADY keeps the field)
+        flip_rows_drop();
         if (mode == FO_STEADY) fo_keep(&fo, l, lines, fa, vis, odd, pal, no);
+        if (raced) { last_field_t = now_ns(); fields_in++; }
         return;
     }
     last_field_t = now_ns(); fields_in++;
-    const int back = buf_begin();
+    const int inc = finc_b >= 0;                     // (AA_FLIP_ROWS: the rows are in finc_b already, as far as they came)
+    const int back = inc ? finc_b : buf_begin();
+    finc_b = -1;
     if (back < 0) return;
     uint8_t *dst = out.ppxn[back];
     // the offsets and the weave follow this field's own parity and go into its own buffer, so they follow the field
     // that is shown, also when a field is repeated or dropped
     const fo_view_t v = {pic_mirror, pic_flip, invert};
     const int64_t tc0 = now_ns();
-    const int rows = fo_field(&fo, mode, &v, dst, dst + (size_t)out.ppitch * (size_t)out.ph, out.ppitch, l, aa_field_chroma(), lines, fa, vis, odd, pal, no);
+    int rows;
+    if (inc && finc.on && mode == FO_STEADY) rows = fo_inc_end(&finc, &fo, &v, l, aa_field_chroma(), lines, fa, vis, odd, pal, no);
+    else { finc.on = 0; rows = fo_field(&fo, mode, &v, dst, dst + (size_t)out.ppitch * (size_t)out.ph, out.ppitch, l, aa_field_chroma(), lines, fa, vis, odd, pal, no); }
     const double cms = (double)(now_ns() - tc0) / 1e6;
     copy_ms_sum += cms; copy_n++; if (cms > copy_ms_max) copy_ms_max = cms;
     const int64_t tf1 = aa_lat_on ? aa_lat_ns() : 0;
     const unsigned long dr0 = fields_dropped;
     buf_end(back, rows, 0);
-    vl_ref_push(1, now_ns());
+    if (!low_refs) vl_ref_push(1, now_ns());         // (LOW DELAY's lock follows the top row: on_line)
     if (aa_lat_on) {
         aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FIELD);
         if (lr) { lr->v[0] = tf0; lr->v[1] = tf1; lr->v[2] = aa_lat_ns(); lr->v[3] = (int64_t)no; lr->v[4] = lines; lr->v[5] = 0; lr->v[6] = (int64_t)(fields_dropped - dr0); lr->v[7] = back; }
@@ -720,12 +963,23 @@ static void record_toggle(int mbit) {
     else if (dvr_rec_start(mbit, field_pal)) fprintf(stderr, "app: recording did not start\n");
 }
 
+// The radio image the mode switch loaded for this run (analogascention-ctl exports AA_RADIO_IMAGE: the DMA-stream
+// image on the sample path DMA), else the board's; "(DMA fallback)" after it when the ctl fell back to the standard
+// path because DMA failed (AA_PATH_FALLBACK=1): shown in MENU > INFO
+static const char *radio_image_name(void) {
+    const char *e = getenv("AA_RADIO_IMAGE");
+    const char *n = e && *e ? e : aa_board.radio_image;
+    static char fb[64];
+    if (n && getenv("AA_PATH_FALLBACK") && !fb[0]) snprintf(fb, sizeof fb, "%s (DMA fallback)", n);
+    return fb[0] ? fb : n;
+}
 // ---- diagnostic capture (SYSTEM > Diagnostic capture) ---------------------------------------------------------
 // One .zip in the card's DVR folder that a tester attaches to a bug report:
 //   info.txt     version, box, display, the engine's state before and after the capture (levels, line period,
 //                standard, gain, C/N, line-synchronous parameters), the menu's settings, the tail of the log;
 //   stream.aar3  about 1 s of the radio's sample stream as the radio sent it (the "rec" debug hook's format:
 //                build/rxfile replays it through the demodulator on a PC, e.g. with other settings or a fixed build);
+//                on the sample path DMA stream.aadr instead: the DMA frames as AADR records, 0.65 s (2600 frames);
 //   field.pgm    the last field's luma as this receiver decoded it (rows doubled), to compare with the replay.
 // The stream goes into memory first: the engine's reader thread copies each frame (about 18 MB/s, a memcpy per frame,
 // no file I/O on the stream's path) into a buffer touched beforehand. Then this thread, in the idle class, writes the
@@ -817,7 +1071,8 @@ static void *diag_thread(void *arg) {
            tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
         DI("kernel: %s %s %s %s\nuptime: %.0f s\nmemory available: %ld kB\n", un.sysname, un.release, un.version, un.machine, up, avail);
         {   // the radio image the receiver was started with: size and CRC-32 (the release's image is in firmware/)
-            char ip[300]; snprintf(ip, sizeof ip, "%s/%s", getenv("AA_FWDIR") ? getenv("AA_FWDIR") : "/lib/firmware", aa_board.radio_image ? aa_board.radio_image : "analogascention.img");
+            const char *rn = radio_image_name();
+            char ip[300]; snprintf(ip, sizeof ip, "%s/%s", getenv("AA_FWDIR") ? getenv("AA_FWDIR") : "/lib/firmware", rn ? rn : "analogascention.img");
             FILE *f = fopen(ip, "rb"); uint32_t c = 0; size_t tot = 0; uint8_t blk[4096]; size_t k;
             while (f && (k = fread(blk, 1, sizeof blk, f)) > 0) { c = crc32_add(c, blk, k); tot += k; }
             if (f) { fclose(f); DI("radio image: %s, %zu bytes, CRC-32 %08x\n", ip, tot, c); } else DI("radio image: %s not readable\n", ip);
@@ -853,7 +1108,8 @@ static void *diag_thread(void *arg) {
         }
         __atomic_store_n(&diag_pic_want, 0, __ATOMIC_RELEASE);
         diag_st = 2;
-        zent_t e[3] = {{"info.txt", (const uint8_t *)info, o, 0, 0}, {"stream.aar3", raw, nraw, 0, 0}, {"field.pgm", pgm, npgm, 0, 0}};
+        aa_status_t ss; aa_get_status(&ss);                // (sample path DMA: the stream's AADR records, rxfile reads both)
+        zent_t e[3] = {{"info.txt", (const uint8_t *)info, o, 0, 0}, {ss.sample_path ? "stream.aadr" : "stream.aar3", raw, nraw, 0, 0}, {"field.pgm", pgm, npgm, 0, 0}};
         FILE *f = fopen(tmp, "wb");
         if (!f) why = "the card could not be written";
         else {
@@ -891,11 +1147,13 @@ static void ops_tune(void *u, int khz) { (void)u; aa_tune(khz); fprintf(stderr, 
 // (drmout.c sets them at start: they outlive the program). The standard decode is the only mode; ARDSP_PICMODE=2
 // (environment) gives version 0.1.0's look, for comparing old recordings.
 static aa_picture_t pic = {0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
-// SIGNAL > RECEPTION > Sample path: the DMA path needs the radio image's DMA-stream variant, which the mode switch
-// (analogascention-ctl) loads at its start from this setting (the settings file's sample_path); so a change restarts
-// the receiver: 4 s after the last step (the row is stepped live), the settings written first, then "ctl restart"
-// (AA_CTL: the ctl that started this run, else the board's), which stops and starts again without going back to HD.
-// sp_run: the path this run was started for (the setting, or AA_SAMPLE_PATH over it).
+// SIGNAL > RECEPTION > Sample path (DMA by default, STANDARD the fallback): the DMA path needs the radio image's
+// DMA-stream variant, which the mode switch (analogascention-ctl) loads at its start from this setting (the settings
+// file's sample_path); so a change restarts the receiver: 4 s after the last step (the row is stepped live), the
+// settings written first, then "ctl restart" (AA_CTL: the ctl that started this run, else the board's), which stops
+// and starts again without going back to HD. sp_run: the path this run was started for (AA_PATH_LOADED, the path the
+// ctl loaded the radio image for, else the setting; AA_SAMPLE_PATH over both). Only a step of the row restarts: the
+// menu's first reading of the file does not (after the ctl's fallback the run's path differs from the setting).
 static volatile int sp_menu = -1; static volatile unsigned sp_due; static int sp_run;
 static void sample_path_poll(void) {
     if (sp_menu < 0 || !sp_due || (int)(now_ms() - sp_due) < 0) return;
@@ -905,19 +1163,23 @@ static void sample_path_poll(void) {
     const char *ctl = getenv("AA_CTL") ? getenv("AA_CTL") : aa_board.restart;
     if (!ctl) { fprintf(stderr, "app: sample path %s asked: this board has no restart command (taken at the next start)\n", sp_menu ? "DMA" : "standard"); return; }
     if (g_ui) ui_save_now(g_ui);
-    dvr_rec_stop();
+    dvr_rec_finish();
     fprintf(stderr, "app: sample path %s asked: restarting the receiver (%s restart)\n", sp_menu ? "DMA" : "standard", ctl);
     char cmd[320]; snprintf(cmd, sizeof cmd, "setsid %s restart < /dev/null > /dev/null 2>&1 &", ctl);
     if (system(cmd)) {}
     sp_run = sp_menu;                                   // (once: the restart ends this run)
 }
-// the settings file's sample_path (read before the engine starts; the menu itself loads the file later)
+// the settings file's sample_path (read before the engine starts; the menu itself loads the file later): DMA (1) by
+// default and in files older than settings version 8, whose 0 was everybody's (ui/settings.c set_load: the same rule)
 static int conf_sample_path(const char *path) {
-    FILE *f = path ? fopen(path, "r") : NULL; char ln[128]; int v = 0;
-    if (!f) return 0;
-    while (fgets(ln, sizeof ln, f)) if (!strncmp(ln, "sample_path:", 12)) v = atoi(ln + 12) == 1;
+    FILE *f = path ? fopen(path, "r") : NULL; char ln[128]; int v = 1, ver = 1;
+    if (!f) return 1;
+    while (fgets(ln, sizeof ln, f)) {
+        if (!strncmp(ln, "sample_path:", 12)) v = atoi(ln + 12) == 1 ? 1 : 0;
+        else if (!strncmp(ln, "settings_version:", 17)) ver = atoi(ln + 17);
+    }
     fclose(f);
-    return v;
+    return v || ver < 8;
 }
 static void ops_setting(void *u, int id, int v) {
     (void)u;
@@ -935,9 +1197,25 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_SATURATION:  pic.saturation = v; aa_set_picture(&pic); break;
         case UI_SET_HUE:         pic.hue = v; aa_set_picture(&pic); break;
         case UI_SET_SHARPNESS:  aa_set_sharpness(v); break;
+        case UI_SET_DMA_DETAIL:                       // (DMA wide's luma taps, live, also at start-up; the standard path and
+            // DMA narrow ignore it. ARDSP_DMAW_LCOMP in the environment wins for the run (tests). CRISP takes FINE's taps
+            // while the signal is weak: the engine's)
+            if (getenv("ARDSP_DMAW_LCOMP")) { fprintf(stderr, "app: DMA detail %d asked; ARDSP_DMAW_LCOMP=%s holds for this run\n", v, getenv("ARDSP_DMAW_LCOMP")); break; }
+            if (v < 0 || v > 2) v = 0;
+            aa_set_dma_detail(v); fprintf(stderr, "app: DMA detail %d (menu)\n", v); break;
+        case UI_SET_AUDIO: {                          // (the transmitter's sound over HDMI: Sample path DMA, wide filter. Live, also at
+            // start-up. OFF (the default): the engine's sound stage does not run and the HDMI output carries silence as before.
+            // AA_AUDIO_KHZ in the environment holds over the menu's choice for the run (tests: any subcarrier in 100 kHz steps; 0 off))
+            int khz = v == 1 ? 6500 : v == 2 ? 6000 : 0;
+            if (getenv("AA_AUDIO_KHZ")) khz = atoi(getenv("AA_AUDIO_KHZ"));
+            if (!sp_run) khz = 0;                         // (the standard path's stream does not carry it)
+            if (khz != aa_audio_khz()) fprintf(stderr, "app: audio %s (menu %d)\n", khz ? khz == 6000 ? "on, 6.0 MHz subcarrier" : khz == 6500 ? "on, 6.5 MHz subcarrier" : "on, AA_AUDIO_KHZ's subcarrier" : "off", v);
+            aa_set_audio(khz); audio_live(khz ? aa_audio_read : NULL, khz ? aa_audio_trim : NULL);
+            break;
+        }
         case UI_SET_NOISE_REDUCTION: aa_set_noise_reduction(v); break;
         case UI_SET_COLOUR:     aa_set_colour(v); break;
-        case UI_SET_ASPECT:     drmout_aspect(&out, v); if (lowlat && have_out && use_plane && !playing) { show_req_vis = plane_vis; show_req = 1; } break;   // (lowest delay: no flips put it up)
+        case UI_SET_ASPECT:     drmout_aspect(&out, v); if ((lowlat || racing) && have_out && use_plane && !playing) { show_req_vis = plane_vis; show_req = 1; } break;   // (lowest delay: no flips put it up)
         case UI_SET_MIRROR:     pic_mirror = v; dvr_rec_view(pic_mirror, pic_flip); break;
         case UI_SET_FLIP:       pic_flip = v; dvr_rec_view(pic_mirror, pic_flip); break;
         case UI_SET_FIELD_DISPLAY: menu_fields = v >= FO_SAME_ROWS && v <= FO_STEADY ? v : FO_STEADY; if (cmd_fields < 0) field_mode = menu_fields; break;   // (the live picture; recordings: on_field)
@@ -945,7 +1223,7 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_NEGATIVE:   menu_invert = v != 0; break;
         case UI_SET_GAIN:       aa_set_gain(v == UI_AUTO ? -1 : 16 + 4 * v); break;      // levels 1..10 = gain 20..56
         case UI_SET_NO_SIGNAL:  aa_set_no_signal(v); break;
-        case UI_SET_DISPLAY:    menu_lowlat = v != 0; if (have_out && !user_sel.mhz) repick_request(); break;   // (AUTO's rate suits the Display setting)
+        case UI_SET_DISPLAY:    menu_lowlat = v == 1; menu_low = v == 2; if (have_out && !user_sel.mhz) repick_request(); break;   // (AUTO's rate suits the Display setting)
         case UI_SET_VSYNC_LOCK: if (vl_env < 0 && can_lock && lock_menu()) vl_mode = v ? 1 : 0; break;   // (AA_VSYNC_LOCK wins for the run)
         case UI_SET_FINE_TUNE:  aa_set_lo_offset(-3000 + (v == UI_AUTO ? 0 : v * 1000)); break;
         case UI_SET_STANDARD:   aa_set_standard(v); break;                     // 0 auto, 1 NTSC, 2 PAL
@@ -955,7 +1233,7 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_WEAK_ASSIST: aa_set_weak_assist(v); break;
         case UI_SET_FADE_HOLD:  aa_set_fade_hold(v); break;
         case UI_SET_NARROW:     aa_set_narrow(v); break;
-        case UI_SET_SAMPLE_PATH:   sp_menu = v; sp_due = now_ms() + 4000; break;   // (a restart, see sample_path_poll)
+        case UI_SET_SAMPLE_PATH:   if (g_ui) { sp_menu = v; sp_due = now_ms() + 4000; } break;   // (a step of the row: a restart, see sample_path_poll; not the menu's first reading)
         case UI_SET_RXLOG:      rxlog_mode = v; break;                         // (rxlog_poll starts and stops it)
         default: break;                               // start-up is the mode switch's; DVR quality is read at REC; the rest is the UI's own
     }
@@ -969,7 +1247,7 @@ static void ops_action(void *u, int id) {
         case UI_ACT_DIAG_CAPTURE:  diag_request(); break;
         case UI_ACT_BACK_TO_HD:
             fprintf(stderr, "app: back to HD requested\n");
-            dvr_rec_stop();                             // (an open recording would otherwise be handed to the programs started next)
+            dvr_rec_finish();                           // (an open recording would otherwise be handed to the programs started next)
             if (aa_board.back_to_hd) { char cmd[256]; snprintf(cmd, sizeof cmd, "setsid %s < /dev/null > /dev/null 2>&1 &", aa_board.back_to_hd); if (system(cmd)) {} }
             break;
         default: break;
@@ -1059,8 +1337,11 @@ static void ui_fill(ui_state_t *s) {
     s->rec_changed = dvr_generation();
     // A play request that failed: the player screen has been opened and leaves on `playing` going 1 -> 0, so it is
     // shown 1 once (the next fill says 0, as for the end of a file).
-    s->dvr_free_mb = free_mb; s->temp_c = temp; s->radio_image = aa_board.radio_image; s->version = AA_VERSION;
+    { const int rt = aa_radio_temp_c(); s->radio_temp_c = rt <= -1000 ? 0 : rt == 0 ? 1 : rt; }
+    s->dvr_free_mb = free_mb; s->temp_c = temp; s->radio_image = radio_image_name(); s->version = AA_VERSION;
     s->can_force_antenna = aa_can_force_antenna(); s->can_diversity = aa_can_diversity_scheme();
+    // (sample path DMA on the 16 MHz stream: one antenna in the stream, said under the Antenna row)
+    s->antenna_hint = !st.auto_is_a ? "" : st.b_narrow ? "DMA: AUTO stays on antenna A; B uses the narrow filter" : "DMA: antenna A only on this radio image";
     rxlog_poll();
     // the display mode
     s->out_modes_gen = out_gen; s->out_w = have_out ? cur_w : 0; s->out_h = have_out ? cur_h : 0; s->out_millihz = have_out ? cur_mhz : 0;
@@ -1101,6 +1382,7 @@ static const char *display_hint(void) {
     const int cam = field_pal ? 50000 : 59940, disp = cur_mhz;
     char rs[16], rc[16]; mp_rate_str(rs, sizeof rs, disp); mp_rate_str(rc, sizeof rc, cam);
     if (vl_mode && vk.note[0]) return vk.note;
+    if (menu_low && !lowlat && !low_on) return pic_flip || out.dst_zoom ? "LOW DELAY shows whole frames: Flip / Zoom" : "LOW DELAY shows whole frames at this rate";
     if (lowlat && !mp_in_class(disp, cam, 1)) { snprintf(b, sizeof b, "Tears: screen %s Hz, camera %s Hz", rs, rc); return b; }
     if (!lowlat && !mp_in_class(disp, cam, 1) && !mp_in_class(disp, cam, 2) && !mp_in_class(disp, cam, 3) && !mp_in_class(disp, cam, 4)) {
         snprintf(b, sizeof b, "Judder: screen %s Hz, camera %s Hz", rs, rc); return b;
@@ -1124,7 +1406,8 @@ static void osd_dump(void) {
     fclose(f); rename(AA_HOOK "osd.tmp", AA_HOOK "osd.argb");
 }
 // debug hook "cmd", /tmp/analogascention-cmd holding one line:  tune MHZ | rate MILLIHERTZ (display refresh, same size) | fields N |
-// mode W H MILLIHERTZ (0 = automatic) | modes (the menu's list) | probe (a hot-plug) | redetect | lock 0/1/2 | display
+// mode W H MILLIHERTZ (0 = automatic) | modes (the menu's list) | probe (a hot-plug) | redetect | lock 0/1/2 |
+// lockstyle 0/1/2 [PULL] (the lock's style, vlock.c; PULL: its pulling-in span in lines) | display
 // (its figures) | aspect 0..2 | antenna 0..2 | prop NAME VALUE |
 // osddump | scan | scanprint | keys | rec (start / stop) | list | play [N] | playstop | pause 0/1 | seek SECONDS | pos |
 // diag (SYSTEM > Diagnostic capture, as from the menu; the settings part is then taken on this, the menu's, thread too)
@@ -1147,6 +1430,7 @@ static void cmd_if_asked(void) {
     }
     else if (!strncmp(ln, "probe", 5)) { hp_from_event = 1; hp_pending = 1; fprintf(stderr, "app: display: probe asked\n"); }
     else if (!strncmp(ln, "redetect", 8)) { redetect_req = 1; fprintf(stderr, "app: display: re-detect asked\n"); }
+    else if (sscanf(ln, "lockstyle %d %d", &a, &b) >= 1) { if (a >= 0 && a <= 2) { vl_pull_req = b > 0 && b <= 20 ? b : 0; vl_style_req = a; } fprintf(stderr, "app: display lock style %d asked\n", a); }
     else if (sscanf(ln, "lock %d", &a) == 1) { if (can_lock) vl_mode = a; fprintf(stderr, "app: display lock %d asked (available: %d)\n", a, can_lock); }
     else if (!strncmp(ln, "display", 7)) display_report("app: display");
     else if (sscanf(ln, "aspect %d", &a) == 1) { drmout_aspect(&out, a); fprintf(stderr, "app: aspect %d\n", a); }
@@ -1182,8 +1466,21 @@ static void cmd_if_asked(void) {
         }
     }
     else if (sscanf(ln, "sharp %d", &a) == 1) { aa_set_sharpness(a); fprintf(stderr, "app: sharpness %d\n", a); }
+    // (picture tests on DMA wide: "dmadetail N" the luma taps' detail mode (ardsp_set_dma_detail), "dmagate LO HI" the
+    // colour gate's thresholds in hundredths; the menu not told (PICTURE > DMA detail offers 0 / 1 / 2): they hold until
+    // the menu's next change or the next start)
+    else if (sscanf(ln, "dmadetail %d", &a) == 1) { aa_set_dma_detail(a); fprintf(stderr, "app: DMA detail %d\n", a); }
+    // (sound tests: "audio KHZ" the sound subcarrier (0 off; the menu not told), "audiostat" the engine's and the player's state)
+    else if (sscanf(ln, "audio %d", &a) == 1) { aa_set_audio(a); audio_live(a > 0 ? aa_audio_read : NULL, a > 0 ? aa_audio_trim : NULL); fprintf(stderr, "app: audio subcarrier %d kHz\n", a); }
+    else if (!strncmp(ln, "audiostat", 9)) {
+        aa_audio_info_t ai; aa_audio_info(&ai); unsigned long long pl_, dry_, drp_; double lead_, trim_; audio_live_stat(&pl_, &dry_, &drp_, &lead_, &trim_);
+        fprintf(stderr, "app: audio %d kHz %+.1f kHz, %s (spread %.2f, ~%.0f kHz deviation), engine samples %llu; player: played %llu, ran dry %llu, dropped %llu, buffer %.1f ms, trim %+.0f ppm\n",
+                ai.khz, ai.off_khz, ai.playing ? "subcarrier found" : "no subcarrier", ai.spread, ai.dev_khz, (unsigned long long)ai.samples, pl_, dry_, drp_, lead_, trim_);
+    }
+    else if (sscanf(ln, "dmagate %d %d", &a, &b) == 2) { aa_set_dma_chroma_gate(a, b); fprintf(stderr, "app: DMA colour gate %d %d\n", a, b); }
     else if (sscanf(ln, "colour %d", &a) == 1) { aa_set_colour(a); fprintf(stderr, "app: colour %d\n", a); }
     else if (sscanf(ln, "prop %63s %d", name, &b) == 2) { const int r = drmout_conn_prop(&out, name, (uint64_t)b); fprintf(stderr, "app: %s = %d -> %d\n", name, b, r); }
+    else if (sscanf(ln, "trk %d", &a) == 1) { aa_set_dma_track(a); fprintf(stderr, "app: DMA tracking filter %d\n", a); }
     else if (!strncmp(ln, "osddump", 7)) osd_dump();
     else if (!strncmp(ln, "diag", 4)) { diag_request(); fprintf(stderr, "app: diagnostic capture asked\n"); }
     else if (!strncmp(ln, "rec", 3)) { record_toggle(6); fprintf(stderr, "app: recording %s\n", dvr_rec_active() ? "on" : "off"); }
@@ -1212,11 +1509,21 @@ static void cmd_if_asked(void) {
 // the menu plane beyond (2560x1440, 3840x2160: the draw and the copy then cost what they cost at 1080p, x86 proxy:
 // the channel panel 1.4 ms at 1080p against 2.5 at 1440p and 6.7 at 2160p, the copy 14.7 MB at 1440p). After a mode
 // change the buffers may be new (osd_gen): the shadow follows and the menu is drawn again.
+// Sample path DMA: nice 10 instead, on any core (AA_UIPRIO=N: nice N on either path). There the workers (nice -20) leave
+// cores 1..3 next to no idle time (no signal, 2026-12-05: worker2 ~80-100 % of core 2, 13-16 % idle in all), and in the
+// idle class this thread ran 18 ticks in 110 s: the menu and the debug hooks did not answer for over 30 s; at nice 10 on
+// cores 1..3 a redraw (12 ms of CPU) took 8-10 s. Core 0's display and tracker threads are real-time (FIFO): the menu
+// there takes only what they leave.
 static const char *conf_path;
+// Sample path DMA (AA_MENU_AUTOOFF=0 / 1 over it): the menu plane is taken off the screen while the menu has drawn
+// nothing on it (the live view without banner, no-signal note or REC mark; ui_overlay_empty) and put back after the
+// redraw that puts something there. A plane change is a display commit of its own (it may hold the picture's commit
+// for a refresh): it happens only when that changes, not at every redraw.
+static int menu_autooff(void) { static int v = -1; if (v < 0) v = getenv("AA_MENU_AUTOOFF") ? atoi(getenv("AA_MENU_AUTOOFF")) > 0 : sp_run; return v; }
 static void *uithread(void *arg) {
     (void)arg;
-    { cpu_set_t set; CPU_ZERO(&set); CPU_SET(1, &set); CPU_SET(2, &set); CPU_SET(3, &set); pthread_setaffinity_np(pthread_self(), sizeof set, &set); }
-    { struct sched_param sp; memset(&sp, 0, sizeof sp); if (getenv("AA_UIPRIO") || pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp)) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), getenv("AA_UIPRIO") ? atoi(getenv("AA_UIPRIO")) : 10); }
+    { cpu_set_t set; CPU_ZERO(&set); if (sp_run) CPU_SET(0, &set); CPU_SET(1, &set); CPU_SET(2, &set); CPU_SET(3, &set); pthread_setaffinity_np(pthread_self(), sizeof set, &set); }
+    { struct sched_param sp; memset(&sp, 0, sizeof sp); if (getenv("AA_UIPRIO") || sp_run || pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp)) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), getenv("AA_UIPRIO") ? atoi(getenv("AA_UIPRIO")) : 10); }
     static const ui_key_t km[AA_KEY_COUNT] = {UI_KEY_UP, UI_KEY_DOWN, UI_KEY_LEFT, UI_KEY_RIGHT, UI_KEY_OK, UI_KEY_ESC, UI_KEY_REC};
     const int uidbg = getenv("AA_UIDBG") != NULL;
     const int uistress = getenv("AA_UISTRESS") ? atoi(getenv("AA_UISTRESS")) : 0;   // test: 1 = redraw 10 times a second, 4 = keys made here
@@ -1229,6 +1536,7 @@ static void *uithread(void *arg) {
     const ui_ops_t *ops = dvr_available() ? &ops_dvr : &ops_nodvr;
     for (int b = 0; b < UI_BANDS; b++) for (int k = 0; k < 8; k++) chan_khz[8 * b + k] = ui_channel_khz(b, k);
     int sub = 0, seen_osd = -1, sw = 0, shh = 0; unsigned t_draw_max = 0; uint32_t *shadow = NULL;
+    int drawn_some = 1;                              // (menu_autooff: the menu buffer on screen has something on it)
     while (aa_running()) {
         usleep(25000);
         const unsigned t = now_ms();
@@ -1268,13 +1576,24 @@ static void *uithread(void *arg) {
                     const unsigned t0 = now_ms();
                     ui_draw(g_ui, &sf);
                     pthread_mutex_lock(&osd_m);
-                    if (out.oplane && out.ow == sw && out.oh == shh && out.opx[0])
+                    if (out.oplane && out.ow == sw && out.oh == shh && out.opx[0]) {
                         for (int y = 0; y < shh; y++) memcpy(out.opx[0] + (size_t)y * out.opitch, shadow + (size_t)y * (size_t)sw, (size_t)sw * 4);
-                    else ui_invalidate(g_ui);                // (the buffers changed meanwhile: again with their size)
+                        drawn_some = !ui_overlay_empty(g_ui);
+                    } else ui_invalidate(g_ui);              // (the buffers changed meanwhile: again with their size)
                     pthread_mutex_unlock(&osd_m);
                     const unsigned dt = now_ms() - t0;
                     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
                     if (dt > t_draw_max || uidbg) { if (dt > t_draw_max) t_draw_max = dt; fprintf(stderr, "ui: redraw %dx%d took %u ms (%.1f ms of CPU)\n", sw, shh, dt, (double)(c1.tv_sec - c0.tv_sec) * 1e3 + (double)(c1.tv_nsec - c0.tv_nsec) * 1e-6); }
+                }
+                if (menu_autooff()) {                    // (also after a mode change, which shows the plane again)
+                    pthread_mutex_lock(&osd_m);
+                    static int osd_fail;             // (a refused plane change: not tried again, the plane stays as it is)
+                    if (out.oplane && seen_osd == osd_gen && out.ovis != drawn_some && !osd_fail) {
+                        const int r = drawn_some ? drmout_osd_show(&out, 0) : drmout_osd_hide(&out);
+                        fprintf(stderr, "ui: menu plane %s%s\n", drawn_some ? "on" : "off (nothing on it)", r ? ": failed" : "");
+                        osd_fail = r != 0;
+                    }
+                    pthread_mutex_unlock(&osd_m);
                 }
             }
         }
@@ -1293,14 +1612,25 @@ static void display_report(const char *what) {
     if (!have_out || !use_plane) return;
     const unsigned long fi = fields_in, fd = fields_dropped;
     fprintf(stderr, "%s: %dx%d at %.3f Hz, %s; fields %lu, shown %lu, dropped %lu (%.2f %%), refreshes without a new field %lu, commits late %lu, guard %s (phase %+.2f ms, %lu held)",
-            what, cur_w, cur_h, cur_mhz / 1000.0, lowlat ? "lowest delay" : "flip", fi, flips, fd, fi ? 100.0 * (double)fd / (double)fi : 0.0, refr_repeat, deadline_missed,
+            what, cur_w, cur_h, cur_mhz / 1000.0, lowlat ? "lowest delay" : low_on ? (racing ? "low delay (racing)" : "low delay (whole fields)") : "flip", fi, flips, fd, fi ? 100.0 * (double)fd / (double)fi : 0.0, refr_repeat, deadline_missed,
             fg.late ? "on" : "off", fg.x / 1e6, fg.held);
     if (copy_n) {                                     // the field's copy into the plane (on the tracking thread), since the last report
         fprintf(stderr, "; field copy (%s) %.3f ms mean, %.3f max", field_name(field_mode), copy_ms_sum / (double)copy_n, copy_ms_max);
         copy_ms_sum = 0; copy_ms_max = 0; copy_n = 0;
     }
-    if (vl_mode) fprintf(stderr, "; lock %s, error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes",
-                         vlk_state_name(&vk), vk.e_med / 1e6, vk.d, vk.dmax, vk.dmin, vk.Fh / 1e3, vk.N, vk.N > 1 ? "es" : "", vk.p0 / 1e3, vk.writes);
+    if (low_on || lowlat || lw.raced) {
+        unsigned long c = 0, tot = 0; double p1 = 0, p50 = 0; int g1 = 0, g50 = 0;
+        for (int k = 0; k < 40; k++) tot += lw.hist[k];
+        for (int k = 0; k < 40 && tot; k++) { c += lw.hist[k]; if (!g1 && c * 1000 >= tot) { p1 = k * 0.25; g1 = 1; } if (!g50 && c * 2 >= tot) { p50 = k * 0.25; g50 = 1; } }
+        fprintf(stderr, "; rows to the screen: fields raced %lu, whole %lu, starts %lu, stops %lu; first row %.2f ms before the beam (median of 5), a field's least p0.1 %.2f / p50 %.2f / min %.2f ms; fields with rows late %lu (%.3f %%), rows late %lu",
+                lw.raced, lw.flipped, lw.starts, lw.stops, lw.med / 1e6, p1, p50, lw.min_ms, lw.fields_late, tot ? 100.0 * (double)lw.fields_late / (double)tot : 0.0, lw.rows_late);
+        if (low_on) fprintf(stderr, "; low delay margin %.2f ms (%s: a field's latest row p%g %.2f ms behind + %.2f)", low_margin_ns / 1e6, low_fix_ns > 0 ? "fixed" : lw.nnum < 300 ? "to start" : "following", low_q * 100, lw.need_q / 1e6, low_guard_ns / 1e6);
+    }
+    if (finc.fields) fprintf(stderr, "; rows as they come: %lu fields, %lu done whole at the end, %lu rows again", finc.fields, finc.full, finc.rows_redone);
+    if (vl_mode) fprintf(stderr, "; lock %s (%s), error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes, %lu frame length changes"
+                         "; margin %.2f ms (%s, fields late p%g %.2f ms)",
+                         vlk_state_name(&vk), vk.style == 1 ? "gentle" : vk.style == 2 ? "smooth" : "classic", vk.e_med / 1e6, vk.d, vk.dmax, vk.dmin, vk.Fh / 1e3, vk.N, vk.N > 1 ? "es" : "", vk.p0 / 1e3, vk.writes, vk.changes,
+                         (vk.kind == 0 ? vk.margin_ns : vk.margin_flip_ns) / 1e6, vk.adapt ? "following" : "fixed", vk.adapt_q[vk.kind ? 1 : 0] * 100, vk.late_q / 1e6);
     fprintf(stderr, "\n");
 }
 static void app_poll(void *u) {
@@ -1331,10 +1661,18 @@ static void app_poll(void *u) {
     field_mode = hooks && access(AA_HOOK "bob", F_OK) == 0 ? FO_BOB : cmd_fields >= 0 ? cmd_fields : menu_fields;   // (Field display; the hook, the command for a run)
     const int ll = (hooks && access(AA_HOOK "lowlat", F_OK) == 0) || menu_lowlat;
     if (ll != lowlat) lowlat = ll;                   // (the lowest-delay mode writes into the buffer on screen, whichever)
+    {   // LOW DELAY (the menu's, AA_LOW=1 for a run, the debug hook "low"): only where racing cannot tear by itself
+        static int env = -1; if (env < 0) env = getenv("AA_LOW") ? atoi(getenv("AA_LOW")) > 0 : 0;
+        const int want = menu_low || env || (hooks && access(AA_HOOK "low", F_OK) == 0);
+        const int can = have_out && use_plane && out.nbuf > 2 && !pic_flip && !out.dst_zoom && mp_in_class(cur_mhz, field_pal ? 50000 : 59940, 1);
+        const int on = want && can && !lowlat;
+        if (on != low_on) { low_on = on; fprintf(stderr, "app: display: low delay %s\n", on ? "on (rows raced while the beam is clear of them, whole fields otherwise)" : want ? "asked, not possible here (whole fields)" : "off"); }
+    }
     if (app_verbose && ++n10 >= 10) { n10 = 0; display_report("app: display"); }
 }
 
-static void on_sig(int s) { (void)s; aa_request_stop(); }
+static volatile sig_atomic_t sig_stop;
+static void on_sig(int s) { (void)s; sig_stop = 1; aa_request_stop(); }
 
 // At start, with the board's sink_id hook: the screen's identity straight over DDC against the EDID the kernel has.
 // Different (the kernel missed a re-plug and kept the old screen: seen on this box for an hour): the board's
@@ -1427,12 +1765,24 @@ int main(int argc, char **argv) {
         // then runs at the display thread's priority until it lets go
         pthread_mutexattr_t ma; pthread_mutexattr_init(&ma); pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT); pthread_mutex_init(&osd_m, &ma); pthread_mutexattr_destroy(&ma);
     }
+    mono_conds();
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
     fprintf(stderr, "AnalogAscention %s on %s\n", AA_VERSION, aa_board.name);
     sched_clean();
+    cfg.sample_path = sp_run = conf_sample_path(conf_path);
+    if (getenv("AA_PATH_LOADED") && *getenv("AA_PATH_LOADED")) {      // (the path the ctl loaded the radio image for)
+        cfg.sample_path = sp_run = !strcmp(getenv("AA_PATH_LOADED"), "dma");
+        fprintf(stderr, "app: sample path %s (loaded by the mode switch%s)\n", sp_run ? "DMA" : "standard", getenv("AA_PATH_FALLBACK") ? ": the fallback after DMA failed" : "");
+    }
+    if (getenv("AA_SAMPLE_PATH")) sp_run = !strcmp(getenv("AA_SAMPLE_PATH"), "dma");
+    // Sample path DMA: the display's own memory traffic down, for the receiver (DRAM-bound there: box, three dmaperf at
+    // once with the display scanning, us a frame of plan + work + tracker + evidence: 744 as before, 731 without the
+    // primary plane, 716 also without the menu plane). The primary plane (black, under the picture and the menu, at the
+    // screen's size: 0.5 GB/s at 1080p60) off; the menu plane off while it has nothing on it (menu_autooff, uithread).
+    // AA_PRIMARY_OFF=0 / 1 and AA_MENU_AUTOOFF=0 / 1 over that; the standard path keeps both on (as before) by default.
     if (!headless && drmout_open(&out, aa_board.drm_card) == 0) {
         out_open = 1;
-        out.primary_off = getenv("AA_PRIMARY_OFF") && atoi(getenv("AA_PRIMARY_OFF")) > 0;
+        out.primary_off = getenv("AA_PRIMARY_OFF") ? atoi(getenv("AA_PRIMARY_OFF")) > 0 : sp_run;
         if (out.connected) log_screen("screen");
         startup_identity_check();
         if (!out.connected) fprintf(stderr, "app: no picture until a screen is connected\n");
@@ -1443,13 +1793,39 @@ int main(int argc, char **argv) {
     } else fprintf(stderr, "app: no display output, running headless\n");
     dvr_init(aa_board.dvr_path);
     fo_ok = fo_init(&fo) == 0;                        // (without its buffers: STEADY OSD)
+    finc_ok = fo_inc_init(&finc) == 0;
+    if (getenv("AA_FLIP_ROWS")) flip_rows = atoi(getenv("AA_FLIP_ROWS")) != 0;   // (off by default: see finc)
     if (getenv("AA_STEADY_T0")) fo.t0 = atoi(getenv("AA_STEADY_T0"));     // (STEADY's tolerance in levels, for tests: fieldout.h)
     cfg.poll = app_poll;
     const aa_sink_t sink = {on_field, on_line, NULL};
     if (getenv("AA_BWCODE")) { cfg.bwcode = atoi(getenv("AA_BWCODE")); fprintf(stderr, "app: radio bandwidth code %d (AA_BWCODE)\n", cfg.bwcode); }
-    cfg.sample_path = sp_run = conf_sample_path(conf_path);           // (the ctl loaded the radio image for it)
-    if (getenv("AA_SAMPLE_PATH")) sp_run = !strcmp(getenv("AA_SAMPLE_PATH"), "dma");
-    if (aa_start(&cfg, &sink)) { fprintf(stderr, "app: the engine did not start\n"); return 1; }
+    {   // (flight safety) the engine not started, as when the radio is not there (yet): tried again every second for
+        // AA_START_WAIT (15) s before giving up (exit 3). The radio lost in flight (USB) ends the run; the supervisor starts
+        // the next one a second later, while the radio may still be coming back: it gave up at once, three such runs in a
+        // row inside 10 s each and the supervisor went back to HD for good, without the analog picture
+        const char *e = getenv("AA_START_WAIT"); const double wait_s = e ? atof(e) : 15;
+        const unsigned ts0 = now_ms(); int tries = 0;
+        while (aa_start(&cfg, &sink)) {
+            aa_stop();
+            if (sig_stop || (double)(now_ms() - ts0) >= wait_s * 1000.0) { fprintf(stderr, "app: the engine did not start%s\n", tries ? " (no radio?): giving up" : ""); return 3; }
+            if (!tries++) fprintf(stderr, "app: the engine did not start (the radio not there yet?): trying again every second for %.0f s\n", wait_s);
+            usleep(1000000);
+        }
+        if (tries) fprintf(stderr, "app: the engine started at try %d (%.1f s)\n", tries + 1, (now_ms() - ts0) / 1000.0);
+    }
+    {   // the DMA path loaded by the mode switch (AA_PATH_LOADED=dma) but its stream did not start (the engine went on with
+        // the standard path on the DMA image): exit 5, and the supervisor reloads the radio with the standard image
+        // (analogascention-ctl fallback). Without the ctl the engine's own fallback stands.
+        aa_status_t es; aa_get_status(&es);
+        const char *pl = getenv("AA_PATH_LOADED");
+        if (pl && !strcmp(pl, "dma") && !es.sample_path) {
+            fprintf(stderr, "app: the DMA stream did not start: ending the run for the standard path (exit 5)\n");
+            aa_stop(); if (out_open) drmout_close(&out);
+            return 5;
+        }
+    }
+    // (sound without the menu's word, for tests: AA_AUDIO_KHZ=6500; the menu's Audio setting is sent when the menu starts)
+    if (getenv("AA_AUDIO_KHZ") && atoi(getenv("AA_AUDIO_KHZ")) > 0 && sp_run) { aa_set_audio(atoi(getenv("AA_AUDIO_KHZ"))); audio_live(aa_audio_read, aa_audio_trim); fprintf(stderr, "app: audio on, AA_AUDIO_KHZ=%s\n", getenv("AA_AUDIO_KHZ")); }
     engine_up = 1;
     pthread_t ft, ut, kt, vt, wt;
     vl_init();
@@ -1460,12 +1836,27 @@ int main(int argc, char **argv) {
     pthread_create(&ut, NULL, uithread, NULL);
     pthread_create(&kt, NULL, keythread, NULL);
     const double t0 = (double)now_ms();
+    // (flight safety) the engine watchdog: the engine makes fields at all times (a picture, snow, or, with the radio
+    // silent, the stall guard's empty samples), so no new field for AA_FIELD_WD (5) s means a stuck engine thread (the
+    // tracker, a worker, a lock). Then the run ends at once (_exit 4: a join could hang on the stuck thread; an open
+    // recording keeps what reached the card, the list counts it) and the supervisor starts the receiver again a second
+    // later (a fresh engine; the radio keeps its image). AA_FIELD_WD=0: off. Test: AA_STUCKTEST=S (the tracker stops at S s)
+    const double fwd_s = getenv("AA_FIELD_WD") ? atof(getenv("AA_FIELD_WD")) : 5;
+    uint64_t fwd_n = 0; double fwd_t = (double)now_ms(); int fwd_tick = 0;
     while (aa_running()) {
         usleep(100000);
         if (secs > 0 && ((double)now_ms() - t0) > secs * 1000.0) aa_request_stop();
+        if (fwd_s > 0 && ++fwd_tick % 5 == 0) {
+            aa_status_t es; aa_get_status(&es); const double tn = (double)now_ms();
+            if (es.fields != fwd_n) { fwd_n = es.fields; fwd_t = tn; }
+            else if (tn - fwd_t > fwd_s * 1000.0) {
+                fprintf(stderr, "app: no field from the engine for %.1f s: the engine is stuck: ending the run (the supervisor starts it again)\n", (tn - fwd_t) / 1000.0);
+                fflush(NULL); _exit(4);
+            }
+        }
     }
     pthread_join(ut, NULL); pthread_join(kt, NULL);   // (the menu thread starts and stops recordings: first that one)
-    dvr_rec_stop(); play_stop();
+    dvr_rec_finish(); play_stop();
     pthread_mutex_lock(&rq_m); pthread_cond_broadcast(&rq_c); pthread_mutex_unlock(&rq_m);
     pthread_cond_signal(&disp_c); pthread_join(ft, NULL);
     if (out_open) pthread_join(wt, NULL);

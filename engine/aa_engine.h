@@ -45,10 +45,13 @@ typedef struct {
                                  lock acquired / lost, and errors: the default) */
     void (*poll)(void *user); /* called every 50 ms from a low-priority housekeeping thread (may be NULL) */
     void *user;
-    int sample_path;          /* 0 = CPU reads in stream lines (the default, any analog radio image); 1 = DMA stream
-                                 (16.15 MS/s without pauses: the radio image variant built with
-                                 firmware/open8030-analog-dmastream.patch; without it the CPU path is used). The
-                                 environment's AA_SAMPLE_PATH=cpu|dma overrides it. */
+    int sample_path;          /* 0 = CPU reads in stream lines (the standard path, any analog radio image; the engine's
+                                 default here; the application's default is 1 since settings version 8); 1 = DMA stream
+                                 without pauses: STREAM mode 43, 16.42 MS/s of antenna A, wide on the timeline (radio
+                                 image firmware/open8030-analog-dmawide.patch); on the older variant
+                                 (open8030-analog-dmastream.patch) mode 29, narrow only; on neither the CPU path.
+                                 The environment's AA_SAMPLE_PATH=cpu|dma overrides it, AA_DMA_MODE=29|37|41|43 picks
+                                 the mode (test). */
 } aa_config_t;
 void aa_config_default(aa_config_t *c);
 
@@ -64,6 +67,9 @@ int  aa_start(const aa_config_t *cfg, const aa_sink_t *sink);
  * the setters do nothing and the status reads zeros. */
 void aa_stop(void);
 int  aa_running(void);
+/* The radio's temperature (the NTC at its RF front end, read every 30 s while a run is on; AA_RTEMP=seconds, 0 = never):
+ * whole deg C, -1000 = no reading (yet, or this radio image / board has none). */
+int  aa_radio_temp_c(void);
 void aa_request_stop(void);               /* from a signal handler: makes aa_running() 0 */
 
 /* Tuning. Takes effect within one field; the demodulator acquires afresh. */
@@ -76,9 +82,11 @@ void aa_set_narrow(int mode);
 void aa_set_gain(int gain);               /* -1 = automatic */
 /* Receive chain: 0 = automatic (antenna diversity, the default), 1 = hold antenna A, 2 = hold antenna B. Takes
  * effect within 0.2 s without interrupting the stream, on a radio image that supports it (aa_can_force_antenna();
- * the choice is kept and sent once one does). */
+ * the choice is kept and sent once one does). Sample path DMA on mode 43 (aa_status_t.auto_is_a): AUTO = A (the
+ * stream carries one antenna), B = the stream restarted as mode 29 on chain B with the narrow filter (~0.5 s, the
+ * picture reacquires); A again = mode 43, the Narrow filter setting's filter. */
 void aa_set_antenna(int mode);
-int  aa_can_force_antenna(void);          /* 1 = the loaded radio image can hold one chain (stream mode 27) */
+int  aa_can_force_antenna(void);          /* 1 = the loaded radio image can hold one chain (stream mode 27, or DMA) */
 /* How antenna diversity (aa_set_antenna(0)) decides: 0 = per frame of 6 lines, the radio's probe of both chains in the
  * frame's first line pause choosing the next frame (as before); 1 = per frame, the probe in the frame's last line pause
  * (the decision 1 line old instead of 6); 2 = per line, a probe and a switch in every line's pause (in the horizontal
@@ -97,6 +105,8 @@ void aa_set_fade_hold(int ms);
    the development builds before 0.1.0-beta4); 1, 1, 1 since 0.1.0-beta4: no menu setting any more (ARDSP_RLEV /
    ARDSP_CR / ARDSP_LOWSYNC win). Colour with the narrow filter: 0 off, 1 on (the default; ARDSP_NCOLOUR wins). */
 void aa_set_weak_decoder(int rlev, int cr, int lowsync);
+// Sample path DMA: the weak-signal tracking filter (threshold extension): 0 off, 1 at low C/N, 2 always (engine/dma_wide.inc)
+void aa_set_dma_track(int mode);
 void aa_set_narrow_colour(int on);
 /* (test) where the LO AFC holds the sync tip, MHz above the LO, wide / narrow (0: as it is; AA_AFC_WIDE / _NARROW) */
 void aa_set_afc_target(double wide_mhz, double narrow_mhz);
@@ -109,6 +119,22 @@ void aa_rxlog_display(uint64_t dropped, uint64_t repeated);   /* the display's c
 
 /* Picture settings that live in the demodulator. */
 void aa_set_sharpness(int level);         /* 0 soft .. 3 flat .. 7 strong peaking (2) */
+void aa_set_dma_detail(int mode);         /* DMA wide: 0 as designed, 1 exact notch, 2 + interpolation loss compensated (0) */
+void aa_set_dma_chroma_gate(int lo, int hi); /* DMA wide: colour gate thresholds, hundredths (20, 35) */
+/* Sound: the transmitter's FM sound subcarrier (a VTX with a microphone: 6.5 MHz as a rule, 6.0 MHz some), decoded on
+ * Sample path DMA with the wide filter only (the narrow filter cuts it off; the standard path does not carry it).
+ * aa_set_audio: the subcarrier in kHz (6500, 6000; steps of 100), 0 = off (the default: nothing of it runs and the
+ * picture's processing is exactly as without). aa_audio_read: 48 kHz mono 16-bit samples as they come with the stream
+ * (at most max; call it every few ms from one thread; zeros while no subcarrier is found: the squelch). The samples'
+ * clock is the radio's: aa_audio_trim(ppm) stretches (+) or shrinks (-) the stream by up to 2000 ppm so that a player
+ * on another clock (the HDMI sink's) can hold its buffer level. Costs about 1 % of a core in the demodulator threads and
+ * 2 - 3 % on the reading thread. */
+void aa_set_audio(int khz);
+int  aa_audio_khz(void);
+int  aa_audio_read(int16_t *mono, int max);
+void aa_audio_trim(double ppm);
+typedef struct { int khz, playing; double spread, dev_khz, off_khz; uint64_t samples; } aa_audio_info_t;   /* playing: a subcarrier is found; spread: its amplitude's sd / mean (under 0.4 = a carrier); dev_khz: its deviation of the main carrier, roughly; off_khz: where it was found against khz (the decoder follows it within +-80 kHz) */
+void aa_audio_info(aa_audio_info_t *ai);
 void aa_set_noise_reduction(int on);
 void aa_set_colour(int on);
 /* The picture (docs/COLOUR.md; the fields and their ranges as ardsp_picture_t in ardsp.h): mode 0 = STANDARD (decoded
@@ -143,6 +169,12 @@ typedef struct {
     int narrow;               /* the narrow receive filter is in use */
     int afc_khz;              /* LO correction of the AFC (kHz) */
     int sample_path;          /* the run's sample path: 0 CPU, 1 DMA */
+    int dma_mode;             /* sample path DMA: the radio's stream mode now (43 = the 16 MHz stream, antenna A; 29 = the
+                                 32-bit ring, antenna B on a 43 run), 0 otherwise */
+    int auto_is_a;            /* 1: antenna AUTO stays on A on this path (the 16 MHz DMA stream carries one antenna) */
+    int b_narrow;             /* 1: antenna B (held) is read with the narrow filter on this path */
+    int stalled;              /* 1: no stream from the radio now, or no field for 0.5 s (then locked is 0) */
+    uint64_t stalls;          /* stream stalls so far (the reader's stall guard) */
 } aa_status_t;
 void aa_get_status(aa_status_t *st);
 

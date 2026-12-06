@@ -158,7 +158,14 @@ static struct pending pend[MAX_PENDING];
 static uint32_t next_id = 1;
 static uint64_t next_seq;
 static pthread_mutex_t st_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t st_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t st_cond;                     // (on the monotonic clock: mono_cond_init, from arlink's start)
+// (flight safety) the timed waits on the monotonic clock: on the wall clock, set back while running (time from a
+// phone, GPS or the network: the box has no clock battery), a 2 s wait for the radio lasted as long as the step
+static void mono_cond_init(pthread_cond_t *c) {
+    pthread_condattr_t a; pthread_condattr_init(&a); pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(c, &a); pthread_condattr_destroy(&a);
+}
+__attribute__((constructor)) static void st_cond_init(void) { mono_cond_init(&st_cond); }
 static int hello_seen;
 
 // Open sockets, each with a ring for the data the chip pushes.
@@ -500,7 +507,7 @@ static void *heartbeat(void *arg) {
 
 static void deadline_in(struct timespec *dl, int timeout_ms) {
     if (timeout_ms <= 0) timeout_ms = DEFAULT_TIMEOUT_MS;
-    clock_gettime(CLOCK_REALTIME, dl);
+    clock_gettime(CLOCK_MONOTONIC, dl);
     dl->tv_sec += timeout_ms / 1000;
     dl->tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
     if (dl->tv_nsec >= 1000000000L) { dl->tv_sec++; dl->tv_nsec -= 1000000000L; }
@@ -792,7 +799,7 @@ API int bb_socket_open(bb_dev_handle_t *dev, int slot, uint32_t port, uint32_t f
     struct sock *s = &socks[fd];
     *s = (struct sock){ .slot = slot, .port = port, .sfd = -1 };
     pthread_mutex_init(&s->m, NULL);
-    pthread_cond_init(&s->c, NULL);
+    mono_cond_init(&s->c);
     pthread_mutex_init(&s->rd, NULL);
     pthread_mutex_init(&s->wm, NULL);
     s->resync_hdr = UINT64_MAX;
@@ -963,7 +970,7 @@ API int bb_socket_read(int sockfd, void *buf, uint32_t len, int timeout_ms) {
             while (s->count == 0 && s->used && !gone()) pthread_cond_wait(&s->c, &s->m);
         } else {
             struct timespec dl;
-            clock_gettime(CLOCK_REALTIME, &dl);
+            clock_gettime(CLOCK_MONOTONIC, &dl);
             dl.tv_sec += timeout_ms / 1000;
             dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
             if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }

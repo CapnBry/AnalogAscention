@@ -85,11 +85,15 @@ EOF
 cat > $H/bin/analogascention <<'EOF'
 #!/bin/sh
 echo "receiver $$ up" >> $H/calls
-env | grep -E '^(ARDSP_|AA_DIVERSITY|AA_TESTX)' | sort > $H/receiver.env
+env | grep -E '^(ARDSP_|AA_DIVERSITY|AA_TESTX|AA_RADIO_IMAGE|AA_PATH_)' | sort > $H/receiver.env
 ls -l /proc/$$/fd > $H/receiver.fds 2>&1
 trap 'echo "receiver $$ TERM" >> $H/calls; exit 0' TERM
 case "$(cat $H/receiver_mode 2> /dev/null)" in
-    crash) exit 3 ;;
+    crash) exit 1 ;;
+    noradio) exit 3 ;;
+    # the DMA path does not start (the receiver's exit 5), or a DMA run that dies at once; the standard path runs
+    dmafail) [ "$AA_PATH_LOADED" = dma ] && exit 5 ;;
+    dmadie) [ "$AA_PATH_LOADED" = dma ] && exit 1 ;;
     # the menu's "Back to HD", as the application does it: system("analogascention-ctl stop > /dev/null 2>&1 &")
     backtohd) rm -f $H/receiver_mode; usleep 300000; sh -c "analogascention-ctl stop > /dev/null 2>&1 &" ;;
     # the same with a caller that waits (system() without &): the receiver is blocked while stop kills it
@@ -264,6 +268,13 @@ sleep 0.5
 ok "three receiver starts" '[ $(grep -c "receiver .* up" $H/calls) = 3 ]'
 ok "log says why" 'grep -q "three times" $H/aa.log'
 hd_ok
+fresh_box
+echo noradio > $H/receiver_mode
+$CTL start > /dev/null 2>&1
+wait_for 'kestrel_up' 150
+sleep 0.5
+ok "no radio (exit 3) three runs in a row: HD, and the log says so" '[ $(grep -c "receiver .* up" $H/calls) = 3 ] && grep -q "no radio for three runs" $H/aa.log'
+hd_ok
 
 echo "== $SHELLNAME: 5 radio image missing: HD untouched"
 fresh_box
@@ -374,6 +385,15 @@ AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
 show $H/out
 ok "install exit 0" '[ $rc = 0 ]'
 ok "four files in place" '[ -x $R/usr/bin/analogascention ] && [ -x $R/usr/sbin/analogascention-ctl ] && [ -x $R/etc/init.d/S75analogascention ] && [ -f $R/lib/firmware/analogascention.img ]'
+ok "no DMA image in the kit: none installed" '[ ! -e $R/lib/firmware/analogascention-dmawide.img ]'
+touch $H/kit/analogascention-dmawide.img
+AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
+ok "with the DMA image in the kit: installed too" '[ $rc = 0 ] && [ -f $R/lib/firmware/analogascention-dmawide.img ]'
+rm -f $H/kit/analogascention-dmawide.img
+touch $H/kit/analogascention-dmadiv.img
+AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
+ok "with the diversity DMA image in the kit: installed too" '[ $rc = 0 ] && [ -f $R/lib/firmware/analogascention-dmadiv.img ]'
+rm -f $H/kit/analogascention-dmadiv.img $R/lib/firmware/analogascention-dmadiv.img
 ok "the old radio config removed" '[ ! -e $R/lib/firmware/analogascention.json ]'
 ok "it checked the radio config can be made" 'grep -q "radio config OK" $H/out'
 ok "no temporary files" '[ -z "$(find $R -name "*.new")" ]'
@@ -553,6 +573,109 @@ ok "bad values and names left out" '! grep -q -e ARDSP_BAD -e ARDSP_SPACE -e ARD
 ok "what was taken is in the log" 'grep -q "test setting from $H/etc/analogascention.env: ARDSP_WEAK=1" $H/aa.log'
 $CTL stop > /dev/null 2>&1; sleep 0.3
 hd_ok
+
+echo "== $SHELLNAME: 26 Sample path DMA (the menu's setting): the 16 MHz image, else the older one, named to the receiver"
+fresh_box
+mkdir -p $H/etc
+printf 'antenna: 0\nsample_path: 1\n' > $H/etc/aa.conf
+touch $H/fw/analogascention-dmawide.img $H/fw/analogascention-dmastream.img
+AA_CONF=$H/etc/aa.conf $CTL start > $H/out 2>&1; rc=$?
+ok "start exit 0" '[ $rc = 0 ]'
+wait_for receiver_up
+ok "radio has the 16 MHz DMA image" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmawide.img ]'
+ok "the log says which and why" 'grep -q "from the menu.s setting" $H/aa.log && grep -q "radio image analogascention-dmawide.img (16 MHz stream)" $H/aa.log'
+ok "the receiver is told the image" 'grep -qx AA_RADIO_IMAGE=analogascention-dmawide.img $H/receiver.env'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+fresh_box
+touch $H/fw/analogascention-dmadiv.img
+AA_CONF=$H/etc/aa.conf $CTL start > $H/out 2>&1; rc=$?
+wait_for receiver_up
+ok "with the diversity DMA image there: that one, named to the receiver" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmadiv.img ] && grep -q "radio image analogascention-dmadiv.img (16 MHz stream, antenna diversity)" $H/aa.log && grep -qx AA_RADIO_IMAGE=analogascention-dmadiv.img $H/receiver.env'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+fresh_box
+rm -f $H/fw/analogascention-dmawide.img $H/fw/analogascention-dmadiv.img
+AA_CONF=$H/etc/aa.conf $CTL start > $H/out 2>&1; rc=$?
+wait_for receiver_up
+ok "without it: the older DMA image" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmastream.img ] && grep -q "the older radio image analogascention-dmastream.img (narrow filter only)" $H/aa.log'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+fresh_box
+printf 'settings_version: 8\nsample_path: 0\n' > $H/etc/aa.conf
+AA_CONF=$H/etc/aa.conf $CTL start > $H/out 2>&1; rc=$?
+wait_for receiver_up
+ok "sample path standard: the analog image, named so" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention.img ] && grep -qx AA_RADIO_IMAGE=analogascention.img $H/receiver.env && grep -qx AA_PATH_LOADED=cpu $H/receiver.env'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+rm -f $H/fw/analogascention-dmastream.img
+
+echo "== $SHELLNAME: 27 DMA is the default: no settings file, an older one, STANDARD chosen in version 8"
+fresh_box
+touch $H/fw/analogascention-dmadiv.img
+rm -f $H/etc/aa.conf
+AA_CONF=$H/etc/aa.conf $CTL start > $H/out 2>&1; rc=$?
+ok "start exit 0" '[ $rc = 0 ]'
+wait_for receiver_up
+ok "no settings file: the diversity DMA image, the receiver told DMA" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmadiv.img ] && grep -qx AA_PATH_LOADED=dma $H/receiver.env && grep -q "sample path DMA: the default" $H/aa.log'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+fresh_box
+printf 'settings_version: 7\nsample_path: 0\n' > $H/etc/aa.conf
+AA_CONF=$H/etc/aa.conf $CTL start > /dev/null 2>&1
+wait_for receiver_up
+ok "a version 7 file's STANDARD (the old default): DMA" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmadiv.img ] && grep -qx AA_PATH_LOADED=dma $H/receiver.env'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+fresh_box
+printf 'settings_version: 8\nsample_path: 0\n' > $H/etc/aa.conf
+AA_CONF=$H/etc/aa.conf $CTL start > /dev/null 2>&1
+wait_for receiver_up
+ok "STANDARD chosen in a version 8 file: the standard image" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention.img ] && grep -qx AA_PATH_LOADED=cpu $H/receiver.env && grep -q "sample path standard: from the menu" $H/aa.log'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+fresh_box
+rm -f $H/etc/aa.conf
+AA_SAMPLE_PATH=cpu AA_CONF=$H/etc/aa.conf $CTL start > /dev/null 2>&1
+wait_for receiver_up
+ok "AA_SAMPLE_PATH=cpu: the standard image" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention.img ] && grep -qx AA_PATH_LOADED=cpu $H/receiver.env'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+
+echo "== $SHELLNAME: 28 fallback to the standard path: DMA does not start (exit 5), or fails twice; DMA again after restart / stop"
+fresh_box
+rm -f $H/etc/aa.conf
+echo dmafail > $H/receiver_mode
+AA_CONF=$H/etc/aa.conf $CTL start > /dev/null 2>&1
+wait_for '[ -f $H/run/fallback ] && [ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention.img ] && receiver_up' 100
+sleep 0.5
+ok "the standard image after the DMA one, the receiver running" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention.img ] && receiver_up && grep -q "bringup analogascention-dmadiv.img" $H/calls'
+ok "the receiver told: standard path, a fallback" 'grep -qx AA_PATH_LOADED=cpu $H/receiver.env && grep -qx AA_PATH_FALLBACK=1 $H/receiver.env'
+ok "the log says why" 'grep -q "the fallback after DMA failed (the DMA stream did not start)" $H/aa.log && grep -q "the DMA stream did not start: to the standard path (fallback)" $H/aa.log.prev'
+ok "no HD in between" '! kestrel_up && ! grep -q "S70 start" $H/calls'
+ok "one supervisor" '[ $(pgrep -f "analogascention-ctl _supervise" | wc -l) = 1 ]'
+AA_CONF=$H/etc/aa.conf $CTL restart > /dev/null 2>&1
+wait_for '[ $(grep -c "bringup analogascention-dmadiv.img" $H/calls) = 2 ] && [ -f $H/run/fallback ] && [ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention.img ] && receiver_up' 100
+ok "restart: DMA tried again (and fell back again)" '[ $(grep -c "bringup analogascention-dmadiv.img" $H/calls) = 2 ] && receiver_up'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+fresh_box
+echo dmadie > $H/receiver_mode
+AA_CONF=$H/etc/aa.conf $CTL start > /dev/null 2>&1
+wait_for '[ -f $H/run/fallback ] && [ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention.img ] && receiver_up' 150
+sleep 0.5
+ok "two failed DMA runs: the standard path" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention.img ] && receiver_up && grep -q "2 failed runs in a row, the last exit 1" $H/aa.log'
+ok "and not HD" '! kestrel_up'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+fresh_box
+rm -f $H/receiver_mode
+AA_CONF=$H/etc/aa.conf $CTL start > /dev/null 2>&1
+wait_for receiver_up
+ok "after a stop: DMA again" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmadiv.img ] && grep -qx AA_PATH_LOADED=dma $H/receiver.env'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+rm -f $H/fw/analogascention-dmadiv.img
 
 pkill -f "$H/bin/kestrel-gnd" 2> /dev/null
 echo "== $SHELLNAME: $pass passed, $fail failed"

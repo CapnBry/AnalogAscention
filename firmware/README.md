@@ -207,6 +207,78 @@ bash /tmp/dms/build.sh            # -> /tmp/dms/analogascention.img, checked aga
 
 The build is reproducible: `build.sh` in a fresh workdir gave the same bytes.
 
+## The 16 MHz DMA-stream variant (SIGNAL > Sample path DMA)
+
+`open8030-analog-dmawide.patch` replaces `open8030-analog.patch` (it is the DMA-stream patch above plus the
+zero-copy stream). Its image, installed as `analogascention-dmawide.img` and loaded by `analogascention-ctl` when
+the receiver's Sample path is DMA:
+
+    3a295a1cd0c14167bad760f1279629dd481102812702d8392435ac5548f84e2b  analogascention.img   (16 MHz DMA-stream variant)
+
+This is also in `analogascention-dmawide.img.sha256`. It was the development image "zi" (2026-12-04,
+`sessions/2026-12-04/dma16/radio`, FINDINGS section 5); rebuilt from this patch with `build.sh` in a fresh workdir
+on 2026-12-05: the same bytes.
+
+- **STREAM mode 43 (the receiver's default on the DMA path).** The DMA reads chain A's tap BB+0xe78 as 16-bit
+  items and writes them straight into the USB frame slots (no CPU copy): 16.42 MS/s, frames 'AAD1' of 4032 reads
+  with the level-3 header (78 bytes). The block change is guarded (96 cycles), and each block carries four CPU
+  probes of chain B (header bytes 72 / 74: chain B's and chain A's power). Radio service CPU ~17 %.
+- **Modes 41 / 37 / 39**: the same without the probes / without the guard / marked for the narrow codes (tests).
+- **Modes 29 / 31**: the 32-bit ring of the DMA-stream variant above, any tap. The receiver reads antenna B
+  (held) this way (tap BB+0xe74, the narrow filter), and falls back to mode 29 on the older image.
+- **Chain B in the zero-copy stream is not possible**: its I/Q is the high half of a 32-bit tap, and a 16-bit
+  read cannot reach it; whole B slots at 32 bits (lab modes 47 / 49) are more than the USB takes.
+- **CPU modes (AAS3)** as in the default image. Safety and layout rules as for the DMA-stream variant.
+- **Development requests still in it**: DLAB / CLKL (0x0c5a004c, the DMA lab: one bounded DMA program from the
+  sample taps or the BB counter into `aa_buf`, rules checked before a register is touched, receive only; refused
+  while a stream runs) and the counter-source tap BB+0xe90. The receiver never sends them. A patch without them is a
+  radio-side follow-up (the image's bytes, and so its sha256, would change).
+
+```sh
+mkdir -p /tmp/dmw && cp build.sh /tmp/dmw/
+cp open8030-analog-dmawide.patch /tmp/dmw/open8030-analog.patch
+cp analogascention-dmawide.img.sha256 /tmp/dmw/analogascention.img.sha256
+bash /tmp/dmw/build.sh            # -> /tmp/dmw/analogascention.img; install it as analogascention-dmawide.img
+```
+
+## The DMA-stream variant with antenna diversity (Sample path DMA, Antenna AUTO)
+
+`open8030-analog-dmadiv.patch` replaces `open8030-analog.patch` in the same way. Its image, installed as
+`analogascention-dmadiv.img`; `analogascention-ctl` takes it before `analogascention-dmawide.img` when it is there,
+and the receiver then asks for STREAM mode 59 (on an image without it the request is refused and the receiver runs
+mode 43 as before):
+
+    e34ce9a9bcffce821277aa618f690246bd08ede8d070ac8dec738a9fa56a0d43  analogascention.img   (DMA-stream variant with antenna diversity)
+
+This is also in `analogascention-dmadiv.img.sha256`. It is the development image "r7" (2026-12-06; sources
+`sessions/2026-12-06/divfinal/tools/p_r7.py` on radiodiv's r6, gridw2's g9 and grid's g7; the measurements are in
+`sessions/2026-12-06/divfinal/NOTES.md`).
+
+- **STREAM mode 59, the one-channel grid.** One DMA channel reads the 16-bit tap BB+0xe78 in bursts of 16 reads at
+  exactly 24 cycles (paced by the UART TX request, which is always asserted; the mux word is put back at stop), units
+  of 2016 reads, two a frame ('AAD1', level-5 header with a time stamp a unit). At the radio's default resampler ratio
+  the receiver's timeline is locked to that grid.
+- **Both antennas through the one tap.** BB+0x208 bit 2 swaps the two receive chains at the taps, so antenna B is read
+  exactly as antenna A is (request bit 28). Header byte 25: bit 3 = swap frames, bits 0 / 1 = the units' antennas. The
+  bit is written back to 0 at stop.
+- **Antenna AUTO is decided in the radio.** The other antenna is probed once a unit (the unit stamp's bus read, request
+  bit 26); the antenna in use is measured from its own last 16 samples before every line; the rule is symmetric (change
+  when the other reads over 1.41 x, i.e. 1.5 dB; the receiver sets the factor), never to an antenna that reads under 48.
+- **The change is timed into the line sync.** The receiver sends its line timing ten times a second (LSYNC 0x0c5a004b:
+  a time on the radio's cycle counter, the line period, options); the radio writes the swap bit at the next line target, so
+  the antenna step (1.8 us after the write) falls in the sync tip and is not in the picture. Without line timing (none
+  sent yet, withdrawn by the receiver, or older than 0.5 s) the change is made at the unit change.
+- **Modes 43 / 41 / 37 / 29 and the CPU modes** as in the 16 MHz variant above. The DMA lab request (DLAB) answers
+  -38 in this image (its code is left out: the image would not fit the radio's RAM with it); CLKL and the counter tap
+  are still there.
+
+```sh
+mkdir -p /tmp/dmv && cp build.sh /tmp/dmv/
+cp open8030-analog-dmadiv.patch /tmp/dmv/open8030-analog.patch
+cp analogascention-dmadiv.img.sha256 /tmp/dmv/analogascention.img.sha256
+bash /tmp/dmv/build.sh            # -> /tmp/dmv/analogascention.img; install it as analogascention-dmadiv.img
+```
+
 ## The radio config is not here
 
 The radio driver uploads a JSON config together with the image (`BB_CFG`). That config's content is the radio

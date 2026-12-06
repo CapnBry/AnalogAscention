@@ -114,7 +114,7 @@ static int run(int pal, double dfhz, double setup, int mode, int black, int fiel
         seed = seed * 1103515245u + 12345u;
         const double noise = ((seed >> 16) & 0x7fff) / 32768.0 - 0.5;    // (a little noise: the level tests want some)
         ardsp_smp_t *o = &blk[nb++];
-        o->vt = o->vv = (float)(v + 0.02 * noise); o->cu = (float)cr; o->cv = (float)ci; o->ok = 1; o->ps = 0; o->pc = 0;
+        o->vt = o->vv = ardsp_qv((float)(v + 0.02 * noise)); o->cu = ardsp_qc((float)cr); o->cv = ardsp_qc((float)ci); o->ok = 1; o->pc = 0;
         if (pauses) {
             const long long ln = (long long)(t / H); const int l6 = (int)(ln % 6); const double us_ = tl * 1e6;
             const double p0 = pauses == 1 ? 2.75 : l6 == 5 ? 2.75 : 2.25, p1 = pauses == 1 ? 6.55 : l6 == 4 ? 8.25 : l6 == 5 ? 7.25 : 5.25;

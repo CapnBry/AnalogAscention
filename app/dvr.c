@@ -30,6 +30,7 @@ int  dvr_available(void) { return 0; }
 void dvr_init(const char *dir) { (void)dir; }
 int  dvr_rec_start(int mbit, int pal) { (void)mbit; (void)pal; return -1; }
 void dvr_rec_stop(void) {}
+void dvr_rec_finish(void) {}
 int  dvr_rec_active(void) { return 0; }
 int  dvr_rec_seconds(void) { return 0; }
 void dvr_rec_path(char *buf, size_t n) { if (n) buf[0] = 0; }
@@ -59,6 +60,13 @@ int  dvr_play_total(void) { return 0; }
 #define PREFIX "AnalogAscention_"
 #define TIMESCALE 60000
 #define MIN_FREE_MB 64                 // a recording is not started with less room on the card than this
+// (flight safety) a recording goes on in a new file at a key picture once its file has this many MiB. The box's DVR
+// partition is exFAT (no 4 GiB limit), but a card formatted FAT32 ends a file at 4 GiB - 1 (EFBIG: the recording
+// stopped there, ~95 min at 6 Mbit/s), and a power cut then costs at most the last part.
+// AA_DVR_SPLIT_MB over it (tests). While recording the card's room is looked at every ~5 s: below STOP_FREE_MB the
+// recording ends cleanly (its file closed with its length), before the card is full
+#define SPLIT_MB 3584
+#define STOP_FREE_MB 16
 static char g_dir[200] = "/media/dvr";
 static volatile int g_gen;
 
@@ -234,6 +242,20 @@ static uint64_t mp4_closed_length(const char *path, long *at) {
 
 // ---- the files ---------------------------------------------------------------------------------------------------
 static char rec_name[64];                                              // the file being written (not listed)
+// (flight safety) a new file for the recording, named by the clock. Never over an existing file: on a box without a
+// clock battery the time starts from the same point at every boot, and O_TRUNC wrote over the recording of an earlier
+// flight that had the same name. Such a name gets _2, _3 ... (still ours: is_ours, and the list reads the time from it)
+static int rec_open(char *path, size_t np) {
+    const time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
+    for (int k = 1; k < 1000; k++) {
+        char sfx[8] = ""; if (k > 1) snprintf(sfx, sizeof sfx, "_%d", k);
+        snprintf(rec_name, sizeof rec_name, PREFIX "%04d%02d%02d_%02d%02d%02d%s.mp4", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, sfx);
+        snprintf(path, np, "%s/%s", g_dir, rec_name);
+        const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd >= 0 || errno != EEXIST) return fd;
+    }
+    errno = EEXIST; return -1;
+}
 void dvr_rec_path(char *buf, size_t n) { if (n) { if (rec_name[0]) snprintf(buf, n, "%s/%s", g_dir, rec_name); else buf[0] = 0; } }
 static int is_ours(const char *n) { const size_t l = strlen(n); return !strncmp(n, PREFIX, strlen(PREFIX)) && l > 4 && !strcmp(n + l - 4, ".mp4"); }
 static int newest_first(const void *a, const void *b) {
@@ -434,7 +456,7 @@ static void *sync_thread(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "dvr-sync");
     const char *e = getenv("AA_DVRSYNC"); const int every = e ? atoi(e) * 10 : 10;
     if (every <= 0) return NULL;
-    while (!rec.sync_stop) { for (int i = 0; i < every && !rec.sync_stop; i++) usleep(100000); fdatasync(rec.fd); }
+    while (!rec.sync_stop) { for (int i = 0; i < every && !rec.sync_stop; i++) usleep(100000); const int f = __atomic_load_n(&rec.fd, __ATOMIC_ACQUIRE); if (f >= 0) fdatasync(f); }
     return NULL;
 }
 
@@ -460,6 +482,8 @@ static void *rec_thread(void *arg) {
     uint32_t qh[QN] = {0}, dh = 0;
     buf_t head = {0}, frag = {0}; nalctx_t nc; memset(&nc, 0, sizeof nc);
     uint32_t sizes[256], durs[256]; uint64_t fseqs[256]; int nfrag = 0; uint32_t seq = 1; uint64_t t_frag = 0; size_t mehd_at = 0; int wrote_header = 0;
+    uint64_t fbytes = 0; int nfiles = 1; const char *se = getenv("AA_DVR_SPLIT_MB");
+    const uint64_t split_at = (uint64_t)(se && atoi(se) > 0 ? atoi(se) : SPLIT_MB) << 20;
     stage_t st_scale = {0}, st_enc = {0}, st_write = {0}; double loop_max = 0; unsigned qpeak = 0; int npics = 0, nerr = 0;
     buf_t pk = {0}; uint8_t *cpu_field = NULL;
     // Diagnosis (which part of recording costs the receiver what): AA_DVRTEST=1 the queue only, 2 + scaling, 3 + encoder
@@ -498,10 +522,7 @@ static void *rec_thread(void *arg) {
     {
         struct statvfs vf;
         if (statvfs(g_dir, &vf) == 0 && (uint64_t)vf.f_bavail * vf.f_frsize < (uint64_t)MIN_FREE_MB << 20) { fprintf(stderr, "dvr: card full (%s)\n", g_dir); goto done; }
-        time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
-        snprintf(rec_name, sizeof rec_name, PREFIX "%04d%02d%02d_%02d%02d%02d.mp4", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-        snprintf(path, sizeof path, "%s/%s", g_dir, rec_name);
-        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        fd = rec_open(path, sizeof path);
         if (fd < 0) { fprintf(stderr, "dvr: cannot write %s: %s\n", path, strerror(errno)); rec_name[0] = 0; goto done; }
     }
     rec.fd = fd; rec.sync_stop = 0; have_sync = pthread_create(&sth, NULL, sync_thread, NULL) == 0;
@@ -554,14 +575,29 @@ static void *rec_thread(void *arg) {
         if (got) {
             if (!wrote_header && nc.nsps && nc.npps) {
                 head.n = 0; mp4_header(&head, W, H, nc.sps, nc.nsps, nc.pps, nc.npps, dur, rec.pal, &mehd_at);
-                if (write_all(fd, head.p, head.n, NULL, 0)) failed = errno; else wrote_header = 1;
+                if (write_all(fd, head.p, head.n, NULL, 0)) failed = errno; else { wrote_header = 1; fbytes += head.n; }
             }
             if (wrote_header && nc.sample.n) {
                 if ((nc.key && nfrag) || nfrag == 256) {              // a new group starts: the one before goes to the card
                     const uint64_t len = frag_durations(durs, fseqs, nfrag, fno, dur);
                     head.n = 0; mp4_fragment_head(&head, seq++, t_frag, durs, sizes, nfrag, (uint32_t)frag.n);
                     if (write_all(fd, head.p, head.n, frag.p, frag.n)) failed = errno;
-                    frag.n = 0; nfrag = 0; t_frag += len;
+                    fbytes += head.n + frag.n; frag.n = 0; nfrag = 0; t_frag += len;
+                    if (!failed && nc.key && fbytes >= split_at) {     // (the file full: on in a new one from this key picture)
+                        uint8_t be[8]; for (int i = 0; i < 8; i++) be[i] = (uint8_t)(t_frag >> (56 - 8 * i));
+                        if (pwrite(fd, be, 8, (off_t)mehd_at) != 8) failed = errno;
+                        char old[320]; snprintf(old, sizeof old, "%s", path);
+                        __atomic_store_n(&rec.fd, -1, __ATOMIC_RELEASE); fdatasync(fd); close(fd);
+                        fd = failed ? -1 : rec_open(path, sizeof path);
+                        if (fd < 0) { if (!failed) failed = errno; fprintf(stderr, "dvr: %s full, no next file (%s): recording stopped\n", old, strerror(failed)); rec_name[0] = 0; }
+                        else {
+                            __atomic_store_n(&rec.fd, fd, __ATOMIC_RELEASE); nfiles++; g_gen++;
+                            fprintf(stderr, "dvr: %s full (%llu MiB): the recording goes on in %s\n", old, (unsigned long long)(fbytes >> 20), path);
+                            seq = 1; t_frag = 0; fbytes = 0;
+                            head.n = 0; mp4_header(&head, W, H, nc.sps, nc.nsps, nc.pps, nc.npps, dur, rec.pal, &mehd_at);
+                            if (write_all(fd, head.p, head.n, NULL, 0)) failed = errno; else fbytes = head.n;
+                        }
+                    }
                 }
                 if (nfrag || nc.key) { fseqs[nfrag] = fno; sizes[nfrag++] = (uint32_t)nc.sample.n; b_put(&frag, nc.sample.p, nc.sample.n); rec.frames++; }
             }
@@ -570,6 +606,10 @@ static void *rec_thread(void *arg) {
         stage_add(&st_scale, w0, w1, c0, c1); stage_add(&st_enc, w1, w2, c1, c2); stage_add(&st_write, w2, w3, c2, c3);
         if (w3 - w0 > loop_max) loop_max = w3 - w0;
         npics++;
+        if (!failed && npics % 300 == 0) {                            // (~5 s: the card's room)
+            struct statvfs vf;
+            if (statvfs(g_dir, &vf) == 0 && (uint64_t)vf.f_bavail * vf.f_frsize < (uint64_t)STOP_FREE_MB << 20) { fprintf(stderr, "dvr: the card is nearly full (%s): recording stopped\n", g_dir); break; }
+        }
         if (failed) { fprintf(stderr, "dvr: writing %s failed (%s): recording stopped\n", path, strerror(failed)); rec.stop = 1; break; }
     }
     if (fd >= 0 && nfrag && !failed) {
@@ -587,6 +627,7 @@ done:
         fdatasync(fd); close(fd);
         if (!wrote_header) unlink(path);                              // (not one picture: no empty file in the list)
         const double n = npics ? npics : 1;
+        if (nfiles > 1) fprintf(stderr, "dvr: the recording is in %d files\n", nfiles);
         fprintf(stderr, "dvr: %s closed, %d pictures, %d fields not taken%s; per picture (ms, wall / CPU): scale %.2f / %.2f, encode %.2f / %.2f, write %.2f / %.2f; "
                 "thread CPU %.2f ms per picture; slowest picture %.1f ms (scale %.1f, encode %.1f, write %.1f); queue peak %u of %d; encoder errors %d; scaled by the %s\n",
                 path, rec.frames, rec.dropped, failed ? ", ended by a write error" : "",
@@ -604,9 +645,10 @@ done:
     return NULL;
 }
 static int rec_joinable;
+static int rec_join_ms(int ms);
 int dvr_rec_start(int mbit, int pal) {
     if (dvr_rec_active()) return 0;
-    if (rec_joinable) { pthread_join(rec.th, NULL); rec_joinable = 0; }
+    if (rec_joinable && rec_join_ms(0)) { fprintf(stderr, "dvr: the last recording is still being closed: not started\n"); return -1; }
     if (!rec.q[QN - 1]) {                                              // (once; kept for the next recording)
         if (!rec.qgrp && mpp_buffer_group_get_internal(&rec.qgrp, MPP_BUFFER_TYPE_DRM)) { rec.qgrp = NULL; fprintf(stderr, "dvr: no buffer group for the queue\n"); return -1; }
         for (int i = 0; i < QN; i++) if (!rec.q[i]) {
@@ -624,7 +666,23 @@ int dvr_rec_start(int mbit, int pal) {
     if (rec.state == 0) fprintf(stderr, "dvr: the recorder is not up after 3 s\n");
     return rec.state == 1 ? 0 : -1;
 }
-void dvr_rec_stop(void) { if (!rec_joinable) return; rec.stop = 1; sem_post(&rec.sem); pthread_join(rec.th, NULL); rec_joinable = 0; }
+// (flight safety: the menu thread stops recordings and waits here. A card that hangs in a write (seen: SD writes of
+// seconds) held the menu that long. Now at most AA_DVR_STOP_MS (3000) ms: the recorder then finishes on its own, and
+// the next start or the exit (dvr_rec_finish) waits for it)
+static int rec_join_ms(int ms) {
+    if (!rec_joinable) return 0;
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000; ts.tv_nsec += (long)(ms % 1000) * 1000000; if (ts.tv_nsec >= 1000000000) { ts.tv_nsec -= 1000000000; ts.tv_sec++; }
+    if (ms < 0 ? pthread_join(rec.th, NULL) : pthread_timedjoin_np(rec.th, NULL, &ts)) return -1;
+    rec_joinable = 0; return 0;
+}
+void dvr_rec_stop(void) {
+    if (!rec_joinable) return;
+    rec.stop = 1; sem_post(&rec.sem);
+    const char *e = getenv("AA_DVR_STOP_MS"); const int ms = e ? atoi(e) : 3000;
+    if (rec_join_ms(ms)) fprintf(stderr, "dvr: the recorder has not finished after %d ms (the card?): it closes its file on its own\n", ms);
+}
+void dvr_rec_finish(void) { if (rec_joinable) { rec.stop = 1; sem_post(&rec.sem); rec_join_ms(-1); } }
 int  dvr_rec_active(void) { return rec.state == 1 && !rec.stop; }
 int  dvr_rec_seconds(void) { return (int)(rec.ticks / TIMESCALE); }
 

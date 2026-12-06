@@ -133,9 +133,14 @@ with the engines held restarts the step).
   three candidate frequencies; the decision uses the read phase, the allowed range of each part of the line, and
   the neighbours.
 - Sample path (`aa_config_t.sample_path`, `AA_SAMPLE_PATH=cpu|dma`; default CPU). CPU: the above. DMA (optional,
-  needs the radio image built with `firmware/open8030-analog-dmastream.patch`, which the ctl loads as
-  `analogascention-dmastream.img` when the setting asks for it): the radio's DMA reads one chain's tap without line
-  pauses, 16.15 MS/s in frames 'AAD1' of 4032 reads. `frame_dma.inc` (included by `ardsp.c`, outside the splice)
+  needs the radio image built with `firmware/open8030-analog-dmawide.patch`, which the ctl loads as
+  `analogascention-dmawide.img` when the setting asks for it; the older `analogascention-dmastream.img` if only that
+  is there): the engine asks for STREAM mode 43, the 16-bit zero-copy stream of chain A (16.42 MS/s, frames 'AAD1'
+  level 3 of 4032 reads, decoded wide on the timeline `dma_tl4.c` in the plan thread, the Narrow filter setting as on
+  the CPU path); an image without it gets mode 29. Antenna B (held) is mode 29 of the same image (the 32-bit ring,
+  tap BB+0xe74) with the narrow filter; AUTO stays on A there until the dual-antenna mode 53. Mode 29 (the older
+  image, and B): the radio's DMA reads one chain's tap without line pauses, 16.15 MS/s in frames 'AAD1' of 4032
+  reads. `frame_dma.inc` (included by `ardsp.c`, outside the splice)
   is its stage 1: time base from the frames' stamps, the native index of each read (k = 1 or 2 native samples a
   step, told from the step's frequency and a tracked read phase), de-duplication of the narrow codes' held values,
   then phase -> frequency on a 16.8 MS/s grid, luma / chroma filters and the 8.4 MS/s output the tracker takes
@@ -214,6 +219,9 @@ standard path, and the decision to make it the default ([ROADMAP.md](ROADMAP.md)
   capture devices with an undefined sound track). Kernel PCM interface, 48 kHz stereo, a 200 ms period, run free
   (the kernel silences what was played, so a late writer costs nothing); one idle-class thread on cores 1-3, five
   wakeups a second, 0.1 % of a core (measured). `audio_push()` takes real sound into the same stream.
+  With SIGNAL > Audio ON (`audio_live()`): the same thread and device with 5 ms periods, fed the engine's
+  `aa_audio_read()` (the transmitter's sound subcarrier, `engine/dma_audio.inc`, Sample path DMA) every 4 ms, the
+  buffer held near 15 ms by trimming the engine's resampler.
 
 ## Recording and playback (`app/dvr.c`, built in with MPP)
 

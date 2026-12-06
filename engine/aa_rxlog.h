@@ -12,6 +12,7 @@ typedef struct {
 } aa_rxlog_snap_t;
 typedef void (*aa_rxlog_opts_fn)(char *buf, size_t n);      // the options in use, as text (called by the writer)
 void rxl_frame(const uint8_t *hdr);                     // reader thread: a stream frame's header (bytes 26, 36..41)
+void rxl_dma53(unsigned sw, unsigned lev_a, unsigned lev_b);   // reader thread, STREAM mode 53: the radio's switches since the frame before, its chain levels
 void rxl_field(const aa_rxlog_snap_t *s);               // tracking thread: end of a field (returns at once when off)
 int  rxl_start(const char *path, const char *note, const char *version, aa_rxlog_opts_fn fn);
 void rxl_stop(void);
