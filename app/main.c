@@ -77,7 +77,7 @@ static uint8_t *diag_pic; static volatile int diag_pic_want, diag_pic_lines;   /
 // previous vblank was copied into the buffer being latched, and with a source faster than the display half the
 // fields were never shown.)
 // Lowest-delay mode: the lines are written into the buffer on screen as they come, luma and colour.
-static pthread_mutex_t disp_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t disp_c = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t disp_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t disp_c;   // (monotonic: mono_conds)
 static volatile int scr, prev_scr = -1, queued = -1, ready = -1, older = -1, writing = -1;   // older: the complete one before ready
 static int bvis[DRMOUT_NBUF], bw[DRMOUT_NBUF];     // rows, width (0 = live, AA_COLS) of the picture in each buffer
 static int64_t bready_t[DRMOUT_NBUF];              // when it became complete
@@ -113,7 +113,13 @@ static int cli_sel, mode_by_std = 1, menu_cap_w = 1280, menu_cap_h = 720, max_cl
 static volatile int ui_list_read;                  // the menu just read the list: its next out_apply is its stored mode
 static volatile int hp_pending, hp_from_event, redetect_req;    // a hot-plug to handle; it came from the kernel; re-detect asked
 static int redetect_done_gen = -1;                 // (re-detect at most once per screen change)
-static pthread_mutex_t rq_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t rq_c = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t rq_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t rq_c;   // (monotonic: mono_conds)
+// (flight safety) the timed waits on the monotonic clock: on the wall clock, set back while running (the box has no
+// clock battery; time from a phone, GPS or the network), the display thread's 100 ms wait lasted as long as the step
+static void mono_conds(void) {
+    pthread_condattr_t a; pthread_condattr_init(&a); pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(&disp_c, &a); pthread_cond_init(&rq_c, &a); pthread_condattr_destroy(&a);
+}
 static struct { mp_sel_t sel; unsigned seq, done; int result, repick; } rq;   // mode requests to the display thread
 static int64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 // a buffer to fill (under disp_m): neither on screen, nor committed, nor the newest complete one. If none is free,
@@ -496,7 +502,7 @@ static void handle_requests(void) {
 static int mode_request(const mp_sel_t *s) {
     pthread_mutex_lock(&rq_m);
     rq.sel = *s; const unsigned my = ++rq.seq;
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 5;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); ts.tv_sec += 5;
     while ((int)(rq.done - my) < 0 && aa_running()) if (pthread_cond_timedwait(&rq_c, &rq_m, &ts) == ETIMEDOUT) break;
     const int r = rq.done == my ? rq.result : -1;
     pthread_mutex_unlock(&rq_m);
@@ -523,7 +529,7 @@ static void *display_thread(void *arg) {
         if (!have_vbl) {                                          // (no vblank events: commit each picture as it comes)
             beam_P = 0;
             pthread_mutex_lock(&disp_m);
-            if (ready < 0 && aa_running()) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 100000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } pthread_cond_timedwait(&disp_c, &disp_m, &ts); }
+            if (ready < 0 && aa_running()) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); ts.tv_nsec += 100000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } pthread_cond_timedwait(&disp_c, &disp_m, &ts); }
             const int b = ready >= 0 && (!lowlat || playing) ? ready : -1; if (b >= 0) { queued = b; ready = -1; if (older >= 0) { fields_dropped++; older = -1; } }
             pthread_mutex_unlock(&disp_m);
             if (b >= 0) { show_buffer(b, bvis[b], bw[b]); pthread_mutex_lock(&disp_m); queued = -1; pthread_mutex_unlock(&disp_m); flips++; }
@@ -1730,6 +1736,7 @@ int main(int argc, char **argv) {
         // then runs at the display thread's priority until it lets go
         pthread_mutexattr_t ma; pthread_mutexattr_init(&ma); pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT); pthread_mutex_init(&osd_m, &ma); pthread_mutexattr_destroy(&ma);
     }
+    mono_conds();
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig);
     fprintf(stderr, "AnalogAscention %s on %s\n", AA_VERSION, aa_board.name);
     sched_clean();
