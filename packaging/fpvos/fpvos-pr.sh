@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Make the fpvOS pull request's branch in a clone of fpvOS (https://github.com/gehee/fpvOS): two commits, the
-# package (off by default) and the VRX Pro defconfig line that turns it on. Run it from anywhere:
+# Make the fpvOS pull request's branch in a clone of fpvOS (https://github.com/gehee/fpvOS): three commits: the
+# package (off by default), the VRX Pro defconfig line that turns it on, and the VRX Pro kernel's timer tick (1000 Hz). Run it from anywhere:
 #   packaging/fpvos/fpvos-pr.sh /path/to/fpvOS [BRANCH]          (BRANCH: analogascention)
 # The clone must be clean; the branch starts at its origin/main. Commits get the clone's git identity (user.name,
 # user.email); nothing is pushed. The package files are copied from this repository's packaging/buildroot: so the
@@ -68,4 +68,36 @@ analogascention-ctl start), and the box boots into HD as before unless the
 receiver's own Start-up setting is REMEMBER. About 1 MB in the image (the
 receiver stripped, the two radio images 0.16 MB each, two scripts).
 EOF
-git log --oneline -3
+# 3. the kernel's timer tick: 1000 a second on the VRX Pro (the stock config has 300)
+# Measured on a VRX Pro (README.md "Kernel timer tick"): the receiver's three workers share two cores, and a worker
+# that becomes runnable behind another waits until a timer tick ends the other's slice: 3.3 ms steps at 300 ticks
+# a second. With 1000 ticks (and the radio's USB interrupt off the reader's core, which analogascention-ctl does)
+# Display LOW DELAY's margin went from 8.85 to about 3.3 ms and capture to HDMI from 11.0 to 5.4 ms median, with
+# 0 dropped frames and the same total CPU within 3 %. Only CONFIG_HZ changes: no preemption model change, no boot
+# argument, no device tree change; the CPU clock and voltages are the stock ones. Buildroot builds the in-tree
+# modules and the out-of-tree arlink.ko against the same kernel, as always.
+frag=br-external/board/ascent-vrx-pro/linux.fragment
+if ! grep -q '^CONFIG_HZ_1000=y' "$frag"; then
+    cat >> "$frag" <<'EOT'
+
+# The timer tick: 1000 a second (stock: 300). A thread that becomes runnable
+# behind another of the same class waits until a tick ends the other's slice;
+# at 300 Hz that is 3.3 ms steps, which is what AnalogAscention's low-delay
+# display has to leave room for (its margin: 8.9 ms at 300 Hz, 3.3 ms at
+# 1000 Hz on a VRX Pro). Nothing else depends on the value.
+# CONFIG_HZ_300 is not set
+CONFIG_HZ_1000=y
+EOT
+    git add "$frag"
+    git commit -q -F - <<'EOT'
+VRX Pro kernel: 1000 timer ticks a second
+
+The stock config has CONFIG_HZ=300. AnalogAscention's workers share two
+cores and wait for each other in steps of one tick; at 1000 Hz its
+low-delay display needs a margin of 3.3 ms instead of 8.9 ms (capture to
+HDMI 5.4 ms instead of 11.0 ms median, measured on a VRX Pro, no dropped
+frames). HD mode runs on the same kernel and drivers; only the tick rate
+changes.
+EOT
+fi
+git log --oneline -4

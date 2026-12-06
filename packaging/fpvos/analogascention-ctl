@@ -162,6 +162,7 @@ load_testenv() {
 # each start of the receiver).
 # What it chose goes into the receiver's log after start has moved the last one aside (PICK_NOTE, as SCHED_NOTE).
 PICK_NOTE=
+RADIO_IRQ_DEF=8     # the core mask for the radio's USB interrupt: core 3; with the sample path DMA core 2 (see start)
 pick_note() { PICK_NOTE="${PICK_NOTE:+$PICK_NOTE
 }analogascention-ctl: $*"; }
 pick_image() {
@@ -178,6 +179,7 @@ pick_image() {
         sp=dma; pick_note "sample path DMA: from the menu's setting ($CONF)"
     fi
     [ "$sp" = dma ] || return 0
+    RADIO_IRQ_DEF=4
     if [ -f "$FWDIR/$IMG_DIV" ]; then IMG=$IMG_DIV; pick_note "sample path DMA: radio image $IMG (16 MHz stream, antenna diversity)"
     elif [ -f "$FWDIR/$IMG_DMA" ]; then IMG=$IMG_DMA; pick_note "sample path DMA: radio image $IMG (16 MHz stream)"
     elif [ -f "$FWDIR/$IMG_DMA_OLD" ]; then
@@ -312,16 +314,32 @@ start() {
         mv -f "$STATE/governors.new" "$STATE/governors"
     fi
     while read -r g v; do echo performance > "$g" 2> /dev/null; done < "$STATE/governors"
-    # Interrupts away from core 0, which belongs to the picture thread: the radio's USB (8000 a second) to core 3;
-    # the memory card, the 2D engine and the video codec (recording, playback) to core 1 (with them on core 0 a
-    # recording cost the receiver about twice the dropped blocks, 187 against 98 in 20 s). Each interrupt is saved
-    # once, with the affinity it had before.
+    # The radio's USB host controller, by the bus the radio is on now: the kernel numbers the two EHCI buses in
+    # the order their drivers come up, which is not the same at every boot (seen: the radio on usb1 at one boot,
+    # on usb2 at the next, and its 3700 interrupts a second then stayed on core 0, the picture thread's).
+    rbus=
+    for d in "$SYS"/bus/usb/devices/[0-9]*-[0-9]*; do
+        [ -f "$d/idProduct" ] || continue
+        case "$(cat "$d/idVendor" 2> /dev/null):$(cat "$d/idProduct" 2> /dev/null)" in
+            1d6b:8030|4152:8030) rbus=$(cat "$d/busnum" 2> /dev/null) ;;
+        esac
+    done
+    [ -n "$rbus" ] || rbus=1
+    # Interrupts away from core 0, which belongs to the picture thread. The radio's USB (3700 a second with the
+    # sample path DMA, 11 % of a core with its tasklet): with the sample path DMA to core 2, where the workers have
+    # room, and not to core 3, which belongs to the thread that reads the radio: there the reader had 4 % of its
+    # core left and every interrupt delayed the next read; with the interrupt on core 2 it has 10 % left, and
+    # Display LOW DELAY's margin went from 6.2 to 3.3 ms (mode 59, kernel at 1000 ticks a second, 0 dropped frames
+    # either way; README.md "Kernel timer tick"). With the standard sample path to core 3, as it always was (not
+    # measured elsewhere). AA_RADIO_IRQ_MASK: another core mask for it. The memory card, the 2D engine and the
+    # video codec (recording, playback) to core 1 (with them on core 0 a recording cost the receiver about twice
+    # the dropped blocks, 187 against 98 in 20 s). Each interrupt is saved once, with the affinity it had before.
     if [ ! -f "$STATE/irqs" ]; then
         : > "$STATE/irqs.new"
         while read -r i rest; do
             i=${i%:}
             case "$rest" in
-                *ehci_hcd:usb1*|*dwc3*) m=8 ;;
+                *"hcd:usb$rbus"|*"hcd:usb$rbus,"*|*dwc3*) m=${AA_RADIO_IRQ_MASK:-$RADIO_IRQ_DEF} ;;
                 *dw-mci*|*rga2*|*rkvenc*|*rkvdec*|*vepu*|*vdpu*) m=2 ;;
                 *) continue ;;
             esac
