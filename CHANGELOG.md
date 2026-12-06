@@ -1,6 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-beta5 (unreleased: the date is set when the release is tagged)
+
+The DMA release: the radio's DMA controller reads its sample tap without pauses, the radio picks the better antenna
+before every video line, and that path (Sample path DMA, stream mode 59, radio image `analogascention-dmadiv.img`)
+is now the default; the standard path of 0.1.0-beta4 is the automatic fallback and a menu choice. With it: the
+endless receive step and tuning corrections without a restart, Refresh Sync on, a heat warning on screen, and the
+flight-safety fixes below (a silent radio, a stuck thread, a radio lost on USB, long recordings, counters and
+clocks over long runs). The test image's kernel runs at 1000 timer ticks a second. Settings version 8: a settings
+file of an earlier version is read with Sample path DMA once; STANDARD chosen from then on is kept. Tested on the
+PC (the full test suite) and on one Caddx Ascent VRX Pro with the HDMI capture card (an NTSC camera, one VTX):
+60 minutes with recording, 3.2 hours unattended, the release check started the product's way, a forced DMA failure;
+on the bench, not yet in flight. Still open: small specks at a medium to weak signal (a fix is being tested);
+frames are dropped when the box is hot enough for the kernel to cap the CPU at 1104 MHz (a HOT warning is shown
+from 70 °C); Display LOW DELAY stays experimental and off; PAL on the DMA path has been checked on recordings
+only, not yet live with a PAL camera.
 
 - **AFC moves without a restart** (2026-12-06). In the endless receive step of mode 59 a tuning correction (AFC
   move) now writes the radio's synthesizer fraction directly (baseband register 0x004, timed to a line of the
@@ -79,9 +93,11 @@
   350 -> 325 % of 400 % in mode 59, recording no longer loses fields (it lost 16 - 20 %). All bit-exact
   (dmaperf checksums identical on 13 recordings, x86 / A55 NEON / A55 scalar).
 - **Still open**: a watchdog inside the radio image (a line-time guard is built and tested, not shipped); frames
-  lost at a deep CPU clock cap (1104 MHz); a narrow mode that combines both antennas' samples is in development;
-  LOW DELAY stays experimental and off; the 60-minute soak with every safety change and the hand-cover diversity
-  test are still to be run.
+  lost at a deep CPU clock cap (1104 MHz); a narrow mode that combines both antennas' samples is in development
+  (not in this release); LOW DELAY stays experimental and off. Done since: the 60-minute soak of the release build
+  with recording to the SD card (3656 s locked, 0 lost / 0 dropped frames, memory, threads and files flat, the
+  recording split into four files), and a simulated hand-cover test (one antenna's gain turned down by about 48 dB
+  and 20 dB in the radio: the radio moved to the other antenna, the picture stayed locked, 0 lost / 0 dropped).
 
 - **Display: LOW DELAY** (experimental; docs/LATENCY.md "Low delay: rows ahead of the beam"). Between TEAR-FREE and
   LOWEST DELAY: rows go to the screen as they come, with Refresh Sync holding them a measured margin ahead of the
