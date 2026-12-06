@@ -11,11 +11,13 @@
   is never matched again): no holes, no reloads. The receiver takes over what the restart did: the automatic gain
   writes the two chains' gain words itself (BB+0x014, one byte an antenna: A = byte 1, B = byte 0; a change in the
   field's blanking by the line timing when there is one), a tune / AFC move is one restart with the engines held,
-  timed to the vertical blanking (the receive-filter change of the demodulator at that restart's hole), and a watch
+  timed to the vertical blanking (the wait's end at a real-time priority; the receive-filter change of the demodulator
+  at that restart's hole; the AFC's dead band is 150 kHz for 2 s here, every move being a hole), and a watch
   makes the step endless again if holes come back at a field's rate. The hole control and the step guard idle. A
   channel search and the stop leave it with a held restart. `AA_ESTEP=0`: the restarting step as before. Status line
   "step | endless on: ...". Each antenna's own gain is prepared (`AA_PG=1` "floor", `AA_PG=2` "equal",
-  `AA_PG_FLOOR`, `AA_PG_MAX`; off by default: see the notes for the measurement behind that).
+  `AA_PG_FLOOR`, `AA_PG_MAX`) and stays off: the radio's AUTO compares the levels as read, so the antenna given more
+  gain wins, and that is the weaker one (VTX in pit mode: C/N 21.6 dB off, 19 dB "floor", 17.0 dB "equal").
 - **The radio's temperature** in MENU > INFO ("Temperature 52 °C, radio 49 °C"): the NTC at the radio's RF front end
   (its aux ADC, channel 4, with the stock table), read every 30 s with the DMA sample path, where a request costs the
   stream nothing (`AA_RTEMP=seconds`; with the standard path only when set: a reply interrupts that stream for
