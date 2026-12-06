@@ -850,7 +850,7 @@ int ardsp_dma_evidence(const ardsp_dmahdr_t *h, const uint16_t *s, ardsp_dmaev_t
     }
     return 1;
 }
-static int g4_lam = -1, g4_mu, g4_dbg, g4_seg, g4_segb, g4_jmax, g4_cin, g4_vec = 1; static uint8_t g4_rt[2][4097], g4_gt[2][4097];   // (step into read q of a unit: (168 m(q - 1)) mod 125; a burst gap before it)
+static int g4_lam = -1, g4_mu, g4_dbg, g4_seg, g4_segb, g4_jmax, g4_cin, g4_vec = 1, g4_sum = 1, g4_sc[8]; static uint8_t g4_rt[2][4097], g4_gt[2][4097];   // (step into read q of a unit: (168 m(q - 1)) mod 125; a burst gap before it)
 static uint8_t g4_tbg[G4_NV][8], g4_tbr[G4_NV], g4_tbn[G4_NV]; static int8_t g4_c9[3 * G4_NV];   // (B 8: a burst from remainder r: its reads' gaps, the remainder after, native samples on)
 static void dmaw_g4_init(void) {
     if (g4_lam >= 0) return;
@@ -869,6 +869,15 @@ static void dmaw_g4_init(void) {
     g4_segb = getenv("ARDSP_DMAW_G4SEGB") ? atoi(getenv("ARDSP_DMAW_G4SEGB")) : G4_SEG; if (g4_segb < 16 || (g4_segb & 7)) g4_segb = G4_SEG;
     for (int d = 0; d < 3 * G4_NV; d++) { int c = (9 * (d % G4_NV)) % G4_NV; if (c > G4_NV - 1 - G4_CN) c -= G4_NV; g4_c9[d] = (int8_t)c; }
     for (int t = 0; t < 2; t++) { const int B = t ? 16 : 8; for (int q = 1; q <= 4096; q++) { const int m = (q - 1) + (q - 1) / B; g4_rt[t][q] = (uint8_t)((168 * m) % 125); g4_gt[t][q] = q % B == 0; } }
+    {   // (the sums' constants, from the table itself; ARDSP_DMAW_G4SUM=0: a read at a time, as before)
+        g4_sum = getenv("ARDSP_DMAW_G4SUM") ? atoi(getenv("ARDSP_DMAW_G4SUM")) != 0 : 1;
+        for (int j = 0; j < 8; j++) g4_sc[j] = (g4_rt[0][8 + j] - g4_rt[0][9] + G4_NV) % G4_NV;
+        for (int b = 8; b + 8 <= 4096 && g4_sum; b += 8) {
+            for (int j = 0; j < 8; j++) if ((g4_rt[0][b + j] - g4_rt[0][b + 1] + G4_NV) % G4_NV != g4_sc[j]) g4_sum = 0;
+            for (int b2 = b + 8; b2 < b + 1000 && b2 + 8 <= 4096; b2 += 8) if (g4_rt[0][b2 + 1] == g4_rt[0][b + 1]) g4_sum = 0;
+        }
+        for (int j = 1; j < 8; j++) if ((g4_rt[0][j] - g4_rt[0][1] + G4_NV) % G4_NV != g4_sc[j]) g4_sum = 0;   // (a unit's first burst)
+    }
     for (int r = 0; r < G4_NV; r++) {
         int x = r, n = 0;
         for (int i = 0; i < 8; i++) { x += i ? 168 : 336; const int a = x / G4_NV; x -= a * G4_NV; g4_tbg[r][i] = (uint8_t)(a - 1); n += a; }
@@ -911,6 +920,30 @@ static void dmaw_g4an(dmaw_g4a_t *G, const ardsp_dmahdr_t *h, const int8_t *dc, 
             int32_t S1[G4_NV], S3[G4_NV], C[G4_NV + 3], P1[G4_NV + 1], P3[G4_NV + 1];
             uint64_t k0 = prof ? g4_tk() : 0, k1 = 0, k2 = 0;
             memset(S1, 0, sizeof S1); memset(S3, 0, sizeof S3);
+            if (dc && g4_sum && B == 8 && !(g0 & 7) && g1 - g0 <= 1000) {
+                // (B 8, ARDSP_DMAW_G4SUM, the default: the same sums without a load, add and store a read. Read j of
+                // burst t of a unit has the residue (12 t + 43 (j - 1)) mod 125, its first (over the gap) 12 t + 39: a
+                // segment's bursts have different 12 t mod 125, so each burst's costs are put at u = its second read's
+                // residue, one table a place in the burst, and the tables are added into the sums shifted by the
+                // place's constant: 7 byte stores a burst and 8 short vector passes a segment)
+                int8_t Tj[7][G4_NV + 3]; int16_t D3[G4_NV];
+                memset(Tj, 0, sizeof Tj); memset(D3, 0, sizeof D3);
+                const uint8_t *rt = g4_rt[0]; const int8_t *x = dc + a, *x3 = dc3 + a; int b0 = g0;
+                for (; b0 + 8 <= g1; b0 += 8) {
+                    const int u_ = rt[b0 + 1];
+                    Tj[0][u_] = x[b0 + 1]; Tj[1][u_] = x[b0 + 2]; Tj[2][u_] = x[b0 + 3]; Tj[3][u_] = x[b0 + 4]; Tj[4][u_] = x[b0 + 5]; Tj[5][u_] = x[b0 + 6]; Tj[6][u_] = x[b0 + 7];
+                    if (b0 > g0) D3[u_] = (int16_t)(x3[b0] - x[b0]);
+                }
+                for (int j = 0; j < 7; j++) {
+                    const int c = g4_sc[j + 1]; const int8_t *restrict T_ = Tj[j];
+                    for (int u_ = 0; u_ < G4_NV - c; u_++) S1[u_ + c] += T_[u_];
+                    for (int u_ = G4_NV - c; u_ < G4_NV; u_++) S1[u_ + c - G4_NV] += T_[u_];
+                }
+                { const int c = g4_sc[0];
+                  for (int u_ = 0; u_ < G4_NV - c; u_++) S3[u_ + c] += D3[u_];
+                  for (int u_ = G4_NV - c; u_ < G4_NV; u_++) S3[u_ + c - G4_NV] += D3[u_]; }
+                if (b0 < g1) { if (b0 > g0) S3[rt[b0]] += x3[b0] - x[b0]; for (int q = b0 + 1; q < g1; q++) S1[rt[q]] += x[q]; }   // (the unit's last, short burst)
+            } else
             if (dc) for (int b0 = g0; b0 < g1; b0 += B) {               // (a burst: its first read's step over the gap, then B - 1 in it)
                 if (b0 > g0) S3[g4_rt[tb][b0]] += dc3[a + b0] - dc[a + b0];
                 const int e = b0 + B < g1 ? b0 + B : g1; const uint8_t *rt = g4_rt[tb]; const int8_t *x = dc + a;
