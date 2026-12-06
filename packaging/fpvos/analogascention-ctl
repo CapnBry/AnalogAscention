@@ -123,7 +123,7 @@ make_config() {
 
 # Is process $1 the one meant: $2 is one of the words of its command line, exactly (a pid can be reused after a
 # crash; and a substring would also find this script, analogascention-ctl).
-is() { tr '\0' '\n' < "/proc/$1/cmdline" 2> /dev/null | grep -qxF -- "$2"; }
+is() { { tr '\0' '\n' < "/proc/$1/cmdline"; } 2> /dev/null | grep -qxF -- "$2"; }
 alive() {
     p=$(cat "$1" 2> /dev/null)
     [ -n "$p" ] && is "$p" "$2" && echo "$p"
@@ -170,6 +170,7 @@ load_testenv() {
 # (dma | cpu): it runs that path, whatever its settings file says, and ends with exit 5 if DMA was loaded but does
 # not start. What it chose goes into the receiver's log after start has moved the last one aside (PICK_NOTE).
 PICK_NOTE=
+RADIO_IRQ_DEF=8     # the core mask for the radio's USB interrupt: core 3; core 2 when a DMA image is loaded (pick_image, start)
 pick_note() { PICK_NOTE="${PICK_NOTE:+$PICK_NOTE
 }analogascention-ctl: $*"; }
 conf_path() {
@@ -181,7 +182,8 @@ conf_path() {
 }
 pick_image() {
     # (an image given by hand, AA_IMG: the receiver as its settings say, without the fallback)
-    [ -z "$AA_IMG" ] || { unset AA_PATH_LOADED AA_PATH_FALLBACK; return 0; }
+    RADIO_IRQ_DEF=8
+    [ -z "$AA_IMG" ] || { unset AA_PATH_LOADED AA_PATH_FALLBACK; case "$AA_IMG" in *dma*) RADIO_IRQ_DEF=4 ;; esac; return 0; }
     AA_PATH_LOADED=cpu; export AA_PATH_LOADED; unset AA_PATH_FALLBACK
     sp=$AA_SAMPLE_PATH
     [ -z "$sp" ] || pick_note "sample path $sp: from the environment (AA_SAMPLE_PATH)"
@@ -208,7 +210,7 @@ pick_image() {
     elif [ -f "$FWDIR/$IMG_DMA_OLD" ]; then
         IMG=$IMG_DMA_OLD; pick_note "sample path DMA: $FWDIR/$IMG_DMA missing: the older radio image $IMG (narrow filter only)"
     else pick_note "sample path DMA asked for, but no DMA radio image ($FWDIR/$IMG_DIV) is there: $IMG, the standard path"; return 0; fi
-    AA_PATH_LOADED=dma
+    AA_PATH_LOADED=dma; RADIO_IRQ_DEF=4     # (the interrupt follows the path actually loaded: a fallback gets core 3)
 }
 
 # The receiver, restarted if it dies; after three quick deaths back to HD, or after three runs that found no radio
@@ -366,16 +368,32 @@ start() {
         mv -f "$STATE/governors.new" "$STATE/governors"
     fi
     while read -r g v; do echo performance > "$g" 2> /dev/null; done < "$STATE/governors"
-    # Interrupts away from core 0, which belongs to the picture thread: the radio's USB (8000 a second) to core 3;
-    # the memory card, the 2D engine and the video codec (recording, playback) to core 1 (with them on core 0 a
-    # recording cost the receiver about twice the dropped blocks, 187 against 98 in 20 s). Each interrupt is saved
-    # once, with the affinity it had before.
+    # The radio's USB host controller, by the bus the radio is on now: the kernel numbers the two EHCI buses in
+    # the order their drivers come up, which is not the same at every boot (seen: the radio on usb1 at one boot,
+    # on usb2 at the next, and its 3700 interrupts a second then stayed on core 0, the picture thread's).
+    rbus=
+    for d in "$SYS"/bus/usb/devices/[0-9]*-[0-9]*; do
+        [ -f "$d/idProduct" ] || continue
+        case "$(cat "$d/idVendor" 2> /dev/null):$(cat "$d/idProduct" 2> /dev/null)" in
+            1d6b:8030|4152:8030) rbus=$(cat "$d/busnum" 2> /dev/null) ;;
+        esac
+    done
+    [ -n "$rbus" ] || rbus=1
+    # Interrupts away from core 0, which belongs to the picture thread. The radio's USB (3700 a second with the
+    # sample path DMA, 11 % of a core with its tasklet): with the sample path DMA to core 2, where the workers have
+    # room, and not to core 3, which belongs to the thread that reads the radio: there the reader had 4 % of its
+    # core left and every interrupt delayed the next read; with the interrupt on core 2 it has 10 % left, and
+    # Display LOW DELAY's margin went from 6.2 to 3.3 ms (mode 59, kernel at 1000 ticks a second, 0 dropped frames
+    # either way; README.md "Kernel timer tick"). With the standard sample path to core 3, as it always was (not
+    # measured elsewhere). AA_RADIO_IRQ_MASK: another core mask for it. The memory card, the 2D engine and the
+    # video codec (recording, playback) to core 1 (with them on core 0 a recording cost the receiver about twice
+    # the dropped blocks, 187 against 98 in 20 s). Each interrupt is saved once, with the affinity it had before.
     if [ ! -f "$STATE/irqs" ]; then
         : > "$STATE/irqs.new"
         while read -r i rest; do
             i=${i%:}
             case "$rest" in
-                *ehci_hcd:usb1*|*dwc3*) m=8 ;;
+                *"hcd:usb$rbus"|*"hcd:usb$rbus,"*|*dwc3*) m=${AA_RADIO_IRQ_MASK:-$RADIO_IRQ_DEF} ;;
                 *dw-mci*|*rga2*|*rkvenc*|*rkvdec*|*vepu*|*vdpu*) m=2 ;;
                 *) continue ;;
             esac

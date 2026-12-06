@@ -618,6 +618,7 @@ AA_CONF=$H/etc/aa.conf $CTL start > $H/out 2>&1; rc=$?
 ok "start exit 0" '[ $rc = 0 ]'
 wait_for receiver_up
 ok "no settings file: the diversity DMA image, the receiver told DMA" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmadiv.img ] && grep -qx AA_PATH_LOADED=dma $H/receiver.env && grep -q "sample path DMA: the default" $H/aa.log'
+ok "DMA: the radio's USB interrupt on core 2" '[ "$(irq 45)" = 4 ]'
 $CTL stop > /dev/null 2>&1; sleep 0.3
 hd_ok
 fresh_box
@@ -632,6 +633,7 @@ printf 'settings_version: 8\nsample_path: 0\n' > $H/etc/aa.conf
 AA_CONF=$H/etc/aa.conf $CTL start > /dev/null 2>&1
 wait_for receiver_up
 ok "STANDARD chosen in a version 8 file: the standard image" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention.img ] && grep -qx AA_PATH_LOADED=cpu $H/receiver.env && grep -q "sample path standard: from the menu" $H/aa.log'
+ok "standard path: the radio's USB interrupt on core 3" '[ "$(irq 45)" = 8 ]'
 $CTL stop > /dev/null 2>&1; sleep 0.3
 hd_ok
 fresh_box
@@ -651,6 +653,7 @@ wait_for '[ -f $H/run/fallback ] && [ "$(cat $H/sys/module/arlink/parameters/fw_
 sleep 0.5
 ok "the standard image after the DMA one, the receiver running" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention.img ] && receiver_up && grep -q "bringup analogascention-dmadiv.img" $H/calls'
 ok "the receiver told: standard path, a fallback" 'grep -qx AA_PATH_LOADED=cpu $H/receiver.env && grep -qx AA_PATH_FALLBACK=1 $H/receiver.env'
+ok "the fallback: the radio's USB interrupt back on core 3" '[ "$(irq 45)" = 8 ]'
 ok "the log says why" 'grep -q "the fallback after DMA failed (the DMA stream did not start)" $H/aa.log && grep -q "the DMA stream did not start: to the standard path (fallback)" $H/aa.log.prev'
 ok "no HD in between" '! kestrel_up && ! grep -q "S70 start" $H/calls'
 ok "one supervisor" '[ $(pgrep -f "analogascention-ctl _supervise" | wc -l) = 1 ]'
@@ -670,11 +673,15 @@ $CTL stop > /dev/null 2>&1; sleep 0.3
 hd_ok
 fresh_box
 rm -f $H/receiver_mode
+mkdir -p $H/sys/bus/usb/devices/2-1; echo 1d6b > $H/sys/bus/usb/devices/2-1/idVendor; echo 8030 > $H/sys/bus/usb/devices/2-1/idProduct; echo 2 > $H/sys/bus/usb/devices/2-1/busnum
 AA_CONF=$H/etc/aa.conf $CTL start > /dev/null 2>&1
 wait_for receiver_up
 ok "after a stop: DMA again" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmadiv.img ] && grep -qx AA_PATH_LOADED=dma $H/receiver.env'
+ok "the radio on bus 2 at this boot: that bus's interrupt to core 2, usb1's left alone" '[ "$(irq 46)" = 4 ] && [ "$(irq 45)" = f ]'
 $CTL stop > /dev/null 2>&1; sleep 0.3
 hd_ok
+ok "interrupts restored" '[ "$(irq 45)$(irq 46)" = ff ]'
+rm -rf $H/sys/bus/usb/devices/2-1
 rm -f $H/fw/analogascention-dmadiv.img
 
 pkill -f "$H/bin/kestrel-gnd" 2> /dev/null
