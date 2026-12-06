@@ -457,10 +457,10 @@ static void rdiv_tick(void) {
         // Word 3 bits 10 / 11 and 16 .. 23; image r6 ignores them)
         pl = getenv("AA_RDIV_PL") ? atoi(getenv("AA_RDIV_PL")) != 0 : 1; hy = getenv("AA_RDIV_HY") ? atoi(getenv("AA_RDIV_HY")) & 255 : 41;
         opt = 4u | (pe ? 0x100u : 0x200u) | (pl ? 0x400u : 0x800u) | (uint32_t)hy << 16; }
-    if (debug_hooks && rd_mc_ok) {   // (hook "lsbad": MS, one line time that many ms ahead of the radio's clock: the radio image's fence, r8)
+    if (debug_hooks && rd_mc_ok) {   // (hook "lsbad": MS, one line time that many ms ahead of the radio's clock, or time 0 for MS < 0: the radio image's fence, r8)
         FILE *f = fopen(AA_HOOK "lsbad", "r");
         if (f) { int ms = 0; const int ok = fscanf(f, "%d", &ms) == 1; fclose(f); unlink(AA_HOOK "lsbad");
-                 if (ok && ms > 0 && ms < 2000) { uint32_t w[4] = {rd_mc + (uint32_t)ms * 400000u, 25422u, 0, opt}; pthread_mutex_lock(&req_mu); arlink_post(0x0c5a004b, w, 16); pthread_mutex_unlock(&req_mu); fprintf(stderr, "rdiv | test: a line time %d ms ahead of the radio's clock sent (hook) at %.3f\n", ms, now_s()); } }
+                 if (ok && ms != 0 && ms < 2000) { uint32_t w[4] = {ms > 0 ? rd_mc + (uint32_t)ms * 400000u : 0u, 25422u, 0, opt};   /* (negative: time 0, a garbage value) */ pthread_mutex_lock(&req_mu); arlink_post(0x0c5a004b, w, 16); pthread_mutex_unlock(&req_mu); fprintf(stderr, "rdiv | test: a line time %d ms ahead of the radio's clock sent (hook) at %.3f\n", ms, now_s()); } }
     }
     const double now = now_s(); if (now - t_last < 0.1) return;
     double t, per; int fl, pal; const int n = ardsp_line_timing(dsp, &t, &per, &fl, &pal);
