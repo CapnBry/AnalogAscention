@@ -72,6 +72,7 @@ static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, doubl
 
 static volatile int fw_level;                      // the radio image's feature level, from the stream frames (byte 27)
 static aa_config_t cfg; static aa_sink_t sink;
+static int cpu_cap_pct;                           // aa_set_cpu_capped: how far the CPU clock is capped below its top, %
 static int debug_hooks;                            // AA_DEBUG_HOOKS=1: the /tmp files below are looked for (aa_engine.h)
 
 // Wake-on-work (AA_WAKE=1; on by default on the sample path DMA (aa_start), off on the standard path, as measured in
@@ -456,6 +457,11 @@ static void rdiv_tick(void) {
         // Word 3 bits 10 / 11 and 16 .. 23; image r6 ignores them)
         pl = getenv("AA_RDIV_PL") ? atoi(getenv("AA_RDIV_PL")) != 0 : 1; hy = getenv("AA_RDIV_HY") ? atoi(getenv("AA_RDIV_HY")) & 255 : 41;
         opt = 4u | (pe ? 0x100u : 0x200u) | (pl ? 0x400u : 0x800u) | (uint32_t)hy << 16; }
+    if (debug_hooks && rd_mc_ok) {   // (hook "lsbad": MS, one line time that many ms ahead of the radio's clock: the radio image's fence, r8)
+        FILE *f = fopen(AA_HOOK "lsbad", "r");
+        if (f) { int ms = 0; const int ok = fscanf(f, "%d", &ms) == 1; fclose(f); unlink(AA_HOOK "lsbad");
+                 if (ok && ms > 0 && ms < 2000) { uint32_t w[4] = {rd_mc + (uint32_t)ms * 400000u, 25422u, 0, opt}; pthread_mutex_lock(&req_mu); arlink_post(0x0c5a004b, w, 16); pthread_mutex_unlock(&req_mu); fprintf(stderr, "rdiv | test: a line time %d ms ahead of the radio's clock sent (hook) at %.3f\n", ms, now_s()); } }
+    }
     const double now = now_s(); if (now - t_last < 0.1) return;
     double t, per; int fl, pal; const int n = ardsp_line_timing(dsp, &t, &per, &fl, &pal);
     extern double ardsp_rdiv_off; extern unsigned long ardsp_rdiv_offn; extern int ardsp_rdiv_offj;
@@ -691,10 +697,13 @@ static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, ardsp_
     // AA_DMA_SHED (6 = 1.6 ms; 0: no shedding) -> without any weak-signal stage (another 95 us less; a fifth of the
     // workers' time at low C/N): more sparkle in 272 us of picture instead of a growing queue (delay) and, at its end,
     // dropped frames)
+    // (the CPU clock capped by the thermal limit, aa_set_cpu_capped: every lag counts, 1 and 3 frames)
     {
-        static int shed_at = -1; if (shed_at < 0) shed_at = getenv("AA_DMA_SHED") ? atoi(getenv("AA_DMA_SHED")) : 6;
+        static int shed_at0 = -1; if (shed_at0 < 0) shed_at0 = getenv("AA_DMA_SHED") ? atoi(getenv("AA_DMA_SHED")) : 6;
         const uint64_t behind = hs - __atomic_load_n(&job_seq, __ATOMIC_RELAXED);
-        static int shed_trk = -1; if (shed_trk < 0) shed_trk = getenv("AA_DMA_SHED_TRK") ? atoi(getenv("AA_DMA_SHED_TRK")) : 2;
+        static int shed_trk0 = -1; if (shed_trk0 < 0) shed_trk0 = getenv("AA_DMA_SHED_TRK") ? atoi(getenv("AA_DMA_SHED_TRK")) : 2;
+        const int capped = __atomic_load_n(&cpu_cap_pct, __ATOMIC_RELAXED) > 0;
+        const int shed_at = capped && shed_at0 > 3 ? 3 : shed_at0, shed_trk = capped && shed_at0 > 0 ? 1 : shed_trk0;
         if (shed_at > 0 && behind >= (uint64_t)shed_at && pl.lowcn) { d_shed2++; pl.lowcn = 0; pl.cr = -1; }
         else if (shed_at > 0 && behind >= (uint64_t)shed_trk && (ardsp_dma_track() >= 2 || (ardsp_dma_track() == 1 && pl.lowcn))) { if (pl.lowcn) pl.lowcn = 3; else pl.cr = -1; d_shed++; }
     }
@@ -1270,6 +1279,26 @@ static void es_gain_out(int timed) {
 // A write that needs the step's restart (n triples, or none: only the restart), the step endless again behind it
 static int es_land_n; static double es_land_abs, es_land_max;         // (timed restarts whose hole was seen: count, sum and largest |lines from the target|)
 static int es_rf, es_rf_narrow; static double es_rf_mhz;          // (rx_move: the demodulator is told at the restart, after the wait)
+// The LO without a restart (fwre2, radio lab 2026-12-06 s2): BB+0x000[31:16] / 0x004[23:0] hold the synthesizer word the
+// last restart loaded, in 0x908 / 0x90c's format; a write to 0x004's fraction bytes in the endless step retunes the LO at
+// once, no hole, no band search (the VCO band stays: only inside one integer step of 20 MHz and within es_lo_span kHz of
+// the LO the last restart loaded; else a held restart as before). 0x90c is written with it, so a later restart loads the
+// same LO. lo_word_khz: the LO last written to 0x908 / 0x90c; es_band_khz: the one the last held restart loaded.
+static int lo_word_khz = -1, es_band_khz = -1, es_lo_span = 3000, es_lo_on = 1; static uint64_t es_lo_moves, es_lo_held;
+// The channel filter without a restart (fwdeep): BB+0x010[31:29] in the endless step selects the filter alone, the tap
+// rate stays (code 4: 5 = the wide +-8.7 MHz, 4 = +-5 MHz, 3 = +-2.5 MHz); every restart loads bw code + 1 again, so a
+// restart writes es_flt once more behind it. 0 = the default (nothing written).
+static volatile int es_flt; static uint64_t es_flt_writes;
+static int es_flt_force = -1, es_flt_mode = 4; static double es_flt_dn = 13.0, es_flt_up = 16.0;   // (es_flt_tick: AA_ES_FLT / the "esflt" hook; the narrow mode; AUTO's levels)
+static void es_flt_env(void) {
+    static int done; if (done) return; done = 1;
+    if (getenv("AA_ES_FLT")) es_flt_force = atoi(getenv("AA_ES_FLT"));
+    if (getenv("AA_ES_FLT_MODE")) es_flt_mode = atoi(getenv("AA_ES_FLT_MODE"));
+    if (getenv("AA_ES_FLT_DN")) es_flt_dn = atof(getenv("AA_ES_FLT_DN"));
+    if (getenv("AA_ES_FLT_UP")) es_flt_up = atof(getenv("AA_ES_FLT_UP"));
+    if (es_flt_mode < 1 || es_flt_mode > 5) es_flt_mode = 4;
+}
+static void es_filter(int mode);
 static int es_restart(int n, const uint32_t *tr) {
     uint32_t t[3 * 5]; int k = 0;
     for (int i = 0; i < 3 * n && i < 9; i++) t[k++] = tr[i];
@@ -1283,8 +1312,11 @@ static int es_restart(int n, const uint32_t *tr) {
     // them the step went on restarting after 3 of 30 restarts on 2026-12-06)
     const int r = poke(1, k / 3, t, NULL);
     vbi_done();
-    const uint32_t a[6] = {0x980, 1, 0xffffu, 0x014, es_hint[0] >= 0 && es_hint[1] >= 0 ? es_word() : 0, es_hint[0] >= 0 && es_hint[1] >= 0 ? 0xffffu : 0};
-    const int r2 = poke(0, 2, a, NULL);
+    const int fl = es_flt;
+    const uint32_t a[9] = {0x980, 1, 0xffffu, 0x014, es_hint[0] >= 0 && es_hint[1] >= 0 ? es_word() : 0, es_hint[0] >= 0 && es_hint[1] >= 0 ? 0xffffu : 0,
+                           0x010, (uint32_t)fl << 29, 0xe0000000u};
+    const int r2 = poke(0, fl ? 3 : 2, a, NULL);
+    if (!r) es_band_khz = lo_word_khz;
     if (r || r2) fprintf(stderr, "aa: endless step: restart -> %d, length write -> %d\n", r, r2);
     es_fix_t = now_s() + 0.03; es_on = 1; es_restarts++;
     if (timed) { es_land_h0 = h0; es_land_t = now_s(); } else es_land_h0 = -1;
@@ -1297,6 +1329,38 @@ static void es_enter(const char *why) {
     pthread_mutex_unlock(&es_mu);
     es_restart(0, NULL); es_enters++;
     fprintf(stderr, "aa: endless step (%s): the step no longer restarts; gain by BB+0x014 (antenna A byte %d), a tune by one held restart\n", why, es_bytea);
+}
+static int rx_narrow, wide_code;
+// An LO move by a direct write (above), timed to field line es_line like a restart; the demodulator's levels move at
+// that line (ardsp_set_rxfilter_line). 0 = written; -1 = not possible here (the caller restarts).
+static int es_lo_direct(int lo_khz, double shift_mhz) {
+    if (!es_on || !es_lo_on || es_band_khz < 0 || lo_khz < 4900000 || lo_khz > 6100000) return -1;
+    const uint64_t n = (uint64_t)lo_khz * 16777216ull / 20000ull, nb = (uint64_t)es_band_khz * 16777216ull / 20000ull;
+    if ((n >> 24) != (nb >> 24) || abs(lo_khz - es_band_khz) > es_lo_span) return -1;
+    const uint32_t fr = (uint32_t)(n & 0xffffffu), w = ((fr >> 16) & 255u) | ((fr >> 8) & 255u) << 8 | (fr & 255u) << 16;
+    const uint32_t t[6] = {0x004, w, 0x00ffffffu, 0x90c, w, 0x00ffffffu};
+    pthread_mutex_lock(&es_mu);
+    const int timed = !vbi_wait(es_line, es_lead_us);
+    ardsp_set_rxfilter_line(dsp, rx_narrow, shift_mhz, timed ? (int)lrint(es_line) : -1);
+    const int r = poke(0, 2, t, NULL);
+    vbi_done();
+    if (!r) { lo_word_khz = lo_khz; es_lo_moves++; }
+    pthread_mutex_unlock(&es_mu);
+    if (r) fprintf(stderr, "aa: endless step: direct LO write -> %d\n", r);
+    return r ? -1 : 0;
+}
+// The filter select (above): mode 0 / wide_code + 1 = the default, else written un-held in the blanking
+static void es_filter(int mode) {
+    if (!es_on) { es_flt = mode == wide_code + 1 ? 0 : mode; return; }
+    const int m = mode ? mode : wide_code + 1;
+    const uint32_t t[3] = {0x010, (uint32_t)m << 29, 0xe0000000u};
+    pthread_mutex_lock(&es_mu);
+    vbi_wait(es_line, es_lead_us);
+    const int r = poke(0, 1, t, NULL);
+    vbi_done();
+    es_flt = m == wide_code + 1 ? 0 : m; es_flt_writes++;
+    pthread_mutex_unlock(&es_mu);
+    fprintf(stderr, "aa: endless step: channel filter BB+0x010[31:29] = %d (%s) -> %d\n", m, m == wide_code + 1 ? "wide" : m == 4 ? "+-5 MHz" : m == 3 ? "+-2.5 MHz" : "?", r);
 }
 static void es_leave(const char *why) {
     pthread_mutex_lock(&es_mu);
@@ -1381,6 +1445,8 @@ static void es_tick(void) {
             FILE *f = fopen(AA_HOOK "esd", "r");
             if (f) { int a = 0, b = 0; if (fscanf(f, "%d %d", &a, &b) == 2 && (a != es_delta[0] || b != es_delta[1])) { es_delta[0] = a; es_delta[1] = b; if (es_common >= 0) es_set_common(es_common, 0); fprintf(stderr, "esl | deltas A %+d B %+d\n", a, b); } fclose(f); }
             f = fopen(AA_HOOK "eslog", "r"); lg = f != NULL; if (f) fclose(f);
+            f = fopen(AA_HOOK "esflt", "r");                            // ("esflt": "C [M]", the channel filter choice 0 / 1 / 2 (-1: the setting) [and the narrow mode], es_flt_tick)
+            if (f) { int k = -1, m = 0; const int got = fscanf(f, "%d %d", &k, &m); fclose(f); unlink(AA_HOOK "esflt"); if (got >= 1) { es_flt_env(); es_flt_force = k; if (got == 2 && m >= 1 && m <= 5 && m != es_flt_mode) { es_flt_mode = m; if (es_flt) es_filter(m); } fprintf(stderr, "esl | channel filter choice %d mode %d (hook) at %.3f\n", k, es_flt_mode, now); } }
             f = fopen(AA_HOOK "esafc", "r");                            // ("esafc": kHz, one LO move by that much, as an AFC move (a held restart))
             if (f) { int k = 0; const int ok = fscanf(f, "%d", &k) == 1; fclose(f); unlink(AA_HOOK "esafc"); if (ok && k && es_on) { fprintf(stderr, "esl | LO move %+d kHz (hook) at %.3f\n", k, now); rx_move(rx_narrow, afc_khz + k); } }
         }
@@ -1895,6 +1961,7 @@ static int rx_tune_code(int khz) {
     // the wide place, because the choice was already OFF and rx_narrow 0 when the words went out)
     const int code = rx_narrow ? narrow_code : wide_code;
     const int three = sweep_ok && (narrow_want || narrow_env > 0 || rx_narrow || wide_code != 4 || (code_sent >= 0 && code_sent != code));
+    lo_word_khz = khz + rx_lo_off();                                  // (es_restart: the LO it loads)
     const int r = es_on ? es_restart(three ? 3 : 2, t) : poke(2, three ? 3 : 2, t, NULL);   // (the endless step: one held restart takes them)
     if (three && !r) code_sent = code;
     return r;
@@ -1921,7 +1988,10 @@ static void rx_move(int narrow, int afc) {
     const int hole = es_on ? 0 : rx_after_hole();
     if (narrow != rx_narrow) narrow_switches++; else afc_moves++;
     rx_narrow = narrow; afc_khz = afc;
-    if (es_on) { es_rf_narrow = narrow; es_rf_mhz = (rx_lo_off() - old) / 1000.0; es_rf = 1; told_narrow = narrow; rx_tune_code(cur_khz); return; }   // (the endless step: es_restart tells the demodulator)
+    // (the endless step: an LO move alone by the direct write, no restart, no hole (es_lo_direct); else one held
+    // restart, which tells the demodulator)
+    if (es_on && narrow == told_narrow && !es_lo_direct(cur_khz + rx_lo_off(), (rx_lo_off() - old) / 1000.0)) return;
+    if (es_on) { es_rf_narrow = narrow; es_rf_mhz = (rx_lo_off() - old) / 1000.0; es_rf = 1; told_narrow = narrow; es_lo_held++; rx_tune_code(cur_khz); return; }   // (the endless step: es_restart tells the demodulator)
     ardsp_set_rxfilter_at(dsp, narrow, (rx_lo_off() - old) / 1000.0, hole);   // (vt = LO - f: the levels move with the LO)
     told_narrow = narrow;
     rx_tune_code(cur_khz);
@@ -2017,6 +2087,34 @@ static void g1_check(const char *why) {
 // recording: the "line loop tracking without the picture flag" log line says which half was missing).
 static int picture_flag(const ardsp_stats_t *st) { return (sample_dma ? st->locked : st->solid) && st->lev_ok; }
 
+// Mode 59 in the endless step (polish, 2026-12-06): the radio's own channel filter, BB+0x010[31:29] (es_filter: no
+// restart, no retune, no CPU; both antennas as before). A LAB SWITCH, not tied to the Narrow filter setting: measured
+// in pit mode (C/N 10 - 12 dB, box session s2) mode 4 (+-5 MHz) breaks the white OSD characters and the sharp edges up
+// (the FM deviation of white reaches beyond +-5 MHz) and gains no hsync (97 % both), mode 3 (+-2.5 MHz) loses the
+// picture; the wide filter is better there. AA_ES_FLT=0 / 1 / 2 (wide / AUTO by the level / narrow; hook "esflt"),
+// AA_ES_FLT_MODE the narrow mode (4), AUTO: narrow below AA_ES_FLT_DN (13) dB of rx_cn (which reads the wide filter's
+// C/N either way) for 0.3 s, wide above AA_ES_FLT_UP (16) dB for 1 s, not while the converter clips.
+static void es_flt_tick(double now, double clip_pct) {
+    static double t_dn = -1, t_up = -1;
+    es_flt_env();
+    if (!es_on || scanning()) { t_dn = t_up = -1; return; }
+    if (es_flt_force < 0 && !es_flt) return;                          // (not tied to the Narrow filter setting: see above)
+    const int choice = es_flt_force >= 0 ? es_flt_force : 0;
+    const int nar = es_flt != 0;
+    int want = nar;
+    if (choice == 0) want = 0;
+    else if (choice == 2) want = 1;
+    else {
+        if (!nar && narrow_cn < es_flt_dn) { if (t_dn < 0) t_dn = now; } else t_dn = -1;
+        if (nar && narrow_cn > es_flt_up && clip_pct <= 1) { if (t_up < 0) t_up = now; } else t_up = -1;   // (rx_cn says 40 dB while the converter clips: not a level; the narrow filter's higher gain clipped at 1 - 6 % in pit mode, s1)
+        if (t_dn >= 0 && now - t_dn >= 0.3) want = 1;
+        if (t_up >= 0 && now - t_up >= 1.0) want = 0;
+    }
+    if (want != nar) {
+        fprintf(stderr, "aa: AUTO channel filter (mode 59): %s at a level of %.1f dB (t %.3f)\n", want ? "narrow" : "wide", narrow_cn, now);
+        es_filter(want ? es_flt_mode : 0); t_dn = t_up = -1;
+    }
+}
 static void rx_tick(const ardsp_stats_t *st) {
     static double t_pic, t_nopic; static int dn_n, up_n, hold_n, afc_n, afc_hold;
     const double now = now_s();
@@ -2046,6 +2144,7 @@ static void rx_tick(const ardsp_stats_t *st) {
         static int te = -2; if (te == -2) te = getenv("AA_DMA_TRK") ? atoi(getenv("AA_DMA_TRK")) : -1;
         ardsp_set_dma_track(te >= 0 ? te : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want);
     }
+    if (grid_wide_only() && es_want) es_flt_tick(now, st->clip_pct);
     // narrow filter
     const int mode = grid_wide_only() ? 0 : dma_narrow_only() ? 2 : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
     if (mode == 0 && rx_narrow) { rx_set_narrow(0); hold_n = 20; return; }
@@ -2471,9 +2570,9 @@ static void *tracker(void *arg) {
                             !d53_swap() ? "" : !rdiv_mode() ? " | changes at the unit change" : rdiv_live ? " | changes line-timed" : " | changes at the unit change (no line timing)");
                     p_u = d53_units; p_ub = d53_unitsb; p_sw = d53_sw; p_st = d53_st;
                 }
-                if (es_want) fprintf(stderr, "%6.1fs step | endless %s: entered %llu, held restarts %llu (landed %+.1f lines, %d seen: mean %.1f max %.0f off; lead %.0f us), re-armed %llu | gain A %d B %d (BB+0x014 0x%04x), writes %llu (%llu in the blanking) | amplitude A %.0f B %.0f, at a rail A %.1f B %.1f %% | AFC %+d kHz, %d moves | sync tip %.3f MHz | holes %d\n",
+                if (es_want) fprintf(stderr, "%6.1fs step | endless %s: entered %llu, held restarts %llu (landed %+.1f lines, %d seen: mean %.1f max %.0f off; lead %.0f us), re-armed %llu | gain A %d B %d (BB+0x014 0x%04x), writes %llu (%llu in the blanking) | amplitude A %.0f B %.0f, at a rail A %.1f B %.1f %% | AFC %+d kHz, %d moves (%llu direct, %llu held) | filter %d (%llu writes) | sync tip %.3f MHz | holes %d\n",
                                      now - t0, es_on ? "on" : "off", (unsigned long long)es_enters, (unsigned long long)es_restarts, es_land, es_land_n, es_land_n ? es_land_abs / es_land_n : 0.0, es_land_max, es_lead_us, (unsigned long long)es_rearms, es_hint[0], es_hint[1], es_hint[0] >= 0 && es_hint[1] >= 0 ? es_word() : 0,
-                                     (unsigned long long)es_gain_writes, (unsigned long long)es_timed, pa_amp[0], pa_amp[1], pa_clip_pct[0], pa_clip_pct[1], afc_khz, afc_moves, st.sync_mhz, holes_now());
+                                     (unsigned long long)es_gain_writes, (unsigned long long)es_timed, pa_amp[0], pa_amp[1], pa_clip_pct[0], pa_clip_pct[1], afc_khz, afc_moves, (unsigned long long)es_lo_moves, (unsigned long long)es_lo_held, es_flt ? es_flt : wide_code + 1, (unsigned long long)es_flt_writes, st.sync_mhz, holes_now());
             }
             if (sample_dma) {   // (the picture samples against the 8.40 MS/s grid: on the 16 MHz stream ~8.35 (99.4 %) is all of
                 // them, the rest the block changes; below that, frames dropped. Chain B's level from mode 43's probes)
@@ -2523,6 +2622,7 @@ static void start_fresh(void) {
     last_ant = 0; fw_level = 0;                    // (the radio image may have been loaded again meanwhile)
     cur_gain = -1; agc_hint = AGC_HINT0;
     sweep_ok = 0; sweep_err = 0; sweep_pokes = sweep_holes = sweep_cur = 0;
+    es_lo_moves = es_lo_held = es_flt_writes = 0; es_band_khz = -1; es_flt = 0;
     es_want = 0; es_on = 0; es_fix_t = 0; es_enters = es_restarts = es_rearms = es_gain_writes = es_timed = es_untimed = 0; es_hint[0] = es_hint[1] = es_common = -1; es_delta[0] = es_delta[1] = 0; es_land_h0 = -1; es_land = 0; es_lead_us = 1000; es_land_n = 0; es_land_abs = es_land_max = 0;
     pa_sum[0] = pa_sum[1] = pa_cnt[0] = pa_cnt[1] = pa_clip[0] = pa_clip[1] = 0;
     lsync_sent = 0; rtemp_dc = -10000; rtemp_n = 0; rtemp_started = 0; rtemp_every = getenv("AA_RTEMP") ? atof(getenv("AA_RTEMP")) : -1;
@@ -2738,6 +2838,8 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     es_want = sample_dma && sweep_ok && dma_base == 53 && dma_grid == 59 && d53_swap() && (getenv("AA_ESTEP") ? atoi(getenv("AA_ESTEP")) != 0 : 1);
     es_bytea = getenv("AA_ES_GMAP") ? atoi(getenv("AA_ES_GMAP")) != 0 : 1;
     if (getenv("AA_ES_LINE")) es_line = atof(getenv("AA_ES_LINE"));
+    es_lo_on = getenv("AA_ES_LODIRECT") ? atoi(getenv("AA_ES_LODIRECT")) != 0 : 1;   // (0: an AFC move is a held restart, as before)
+    if (getenv("AA_ES_LOSPAN")) es_lo_span = atoi(getenv("AA_ES_LOSPAN"));
     pg_mode = getenv("AA_PG") ? atoi(getenv("AA_PG")) : 0; if (getenv("AA_PG_FLOOR")) pg_floor = atof(getenv("AA_PG_FLOOR")); if (getenv("AA_PG_MAX")) pg_max = atoi(getenv("AA_PG_MAX"));
     if (!sample_dma) {
         if (stream(1)) { fprintf(stderr, "aa: stream start failed\n"); return start_failed(); }
@@ -2808,6 +2910,7 @@ void aa_stop(void) {
     if (set_env_dmaw) { unsetenv("ARDSP_DMAW"); set_env_dmaw = 0; }
 }
 int  aa_running(void) { return running; }
+void aa_set_cpu_capped(int pct) { __atomic_store_n(&cpu_cap_pct, pct < 0 ? 0 : pct, __ATOMIC_RELAXED); }
 int  aa_radio_temp_c(void) { const int v = rtemp_dc; return v <= -10000 ? -1000 : (v + (v >= 0 ? 5 : -5)) / 10; }
 int  aa_debug_hooks(void) { return debug_hooks; }
 void aa_request_stop(void) { running = 0; }
