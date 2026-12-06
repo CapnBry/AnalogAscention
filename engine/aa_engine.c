@@ -696,7 +696,7 @@ static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, ardsp_
 // fewer slots in turn may stay in the shared cache from one use to the next)
 #define PQN 16
 typedef struct { ardsp_dmahdr_t h; int64_t t_rd; int fresh, has_ev; ardsp_dmaev_t *ev; uint16_t s[4096]; } pframe_t;
-static pframe_t *pq; static uint64_t pq_head, pq_tail; static uint32_t pq_word; static int plan_thread, pqn = PQN;
+static pframe_t *pq; static uint64_t pq_head, pq_tail; static uint32_t pq_word; static int plan_thread, plan_inline, pqn = PQN;
 static void *planner(void *arg) {
     (void)arg;
     // Core 1 with the first worker, real-time priority 5: under the reader (10) and the tracker (9), over the workers
@@ -913,6 +913,12 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
         if (--rec_left <= 0) { FILE *t_ = rec_f; rec_f = NULL; fclose(t_); rename(AA_HOOK "rec.tmp", AA_HOOK "rec.bin"); }
     }
     if (fw_level != h.level) fw_level = h.level;
+    if (plan_inline && h.k <= 4096) {
+        // (the plan in this thread, the evidence and the grid's timeline first as with the plan thread: a frame dropped at
+        // the block queue has had them, so the timeline goes on across it)
+        static ardsp_dmaev_t *iev; if (!iev) iev = ardsp_dmaev_new();
+        if (iev) { const int has = ardsp_dma_evidence(&h, smp, iev) > 0; dma_plan_queue(&h, smp, has ? iev : NULL, t_rd, fresh); return; }
+    }
     if (!plan_thread || h.k > 4096) { dma_plan_queue(&h, smp, NULL, t_rd, fresh); return; }
     const uint64_t ph = pq_head;
     if (ph - __atomic_load_n(&pq_tail, __ATOMIC_ACQUIRE) >= (uint64_t)pqn) { dma_drop(1); return; }   // (the plan thread is behind)
@@ -1024,7 +1030,8 @@ static void *worker(void *arg) {
       for (int i = 1; wc && i < c; i++) { wc = strchr(wc, ','); if (wc) wc++; }
       // (the one-channel grid, modes 57 / 59: the reader's evidence and timeline take 60 - 76 % of core 3 and the tracker
       // leaves ~20 % of core 0: the third worker (and a fourth, -j 4) on either, "1,2,03,03")
-      if (!wc && sample_dma && (dma_grid == 57 || dma_grid == 59) && c >= 3) wc = "03";
+      // (with the plan in the reader's thread, plan_inline: core 3 is the reader's, the third worker on core 1 or 2)
+      if (!wc && sample_dma && (dma_grid == 57 || dma_grid == 59) && c >= 3) wc = plan_inline ? "12" : "03";
       if (!wc || pin_list(wc)) pin(sample_dma && c == 3 && !w3c3 ? 0 : c); }
     // ahead of everything ordinary on the box (shells, loggers, network): a worker that loses its core for a few
     // milliseconds means dropped blocks. Not real-time: a worker may use its whole core, and the kernel stops
@@ -2242,12 +2249,19 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     // so 40 blocks are half the time; 80 there, and 16 at the plan queue. AA_QN up to 96)
     { const char *e = getenv("AA_QN"); const int v = !sample_dma ? 18 : e ? atoi(e) : dma_grid == 57 || dma_grid == 59 ? 80 : 40; qn = v < 2 ? 2 : v > QN ? QN : v; }
     // (the plan in its own thread: the timeline modes, or AA_DMA_PLANTHREAD=1 / 0)
-    plan_thread = sample_dma && (getenv("AA_DMA_PLANTHREAD") ? atoi(getenv("AA_DMA_PLANTHREAD")) != 0 : dma_base != 29);
+    // (the one-channel grid at code 4's own rate, modes 57 / 59: its timeline is made in the reader's thread with the
+    // evidence and the plan only writes it out, ~100 us a frame on the box; in a thread of its own the plan cost 27 points
+    // of a core more than in the reader's, in the thread changes on core 1 (3200 wake-ups a second) and the frame's 8 KB
+    // moved from core to core (cpu, 2026-12-06 p3: 366 -> 339 % of 400 with the counters on). There the plan runs in the
+    // reader's thread (plan_inline), the workers on cores 1 and 2. AA_DMA_PLANTHREAD=1: the plan thread as before;
+    // =0: the plan in the reader without the evidence apart (the old AA_DMA_PLANTHREAD=0))
+    plan_inline = sample_dma && !getenv("AA_DMA_PLANTHREAD") && (dma_grid == 57 || dma_grid == 59) && cfg.bwcode == 4 && !dma_rate_on;
+    plan_thread = sample_dma && !plan_inline && (getenv("AA_DMA_PLANTHREAD") ? atoi(getenv("AA_DMA_PLANTHREAD")) != 0 : dma_base != 29);
+    { const char *e = getenv("AA_DMA_WARM_MS"); const double ms = e ? atof(e) : 300; warm_frames = sample_dma && (plan_thread || plan_inline) && ms > 0 ? (uint64_t)(ms * 1000.0 / 245.6) : 0; }
     if (plan_thread) {
         if (!pq) { pq = calloc(PQN, sizeof *pq); for (int i = 0; pq && i < PQN; i++) if (!(pq[i].ev = ardsp_dmaev_new())) { free(pq); pq = NULL; } }
         pq_head = pq_tail = 0;
         { const char *e = getenv("AA_DMA_PQN"); const int v = e ? atoi(e) : dma_grid == 57 || dma_grid == 59 ? 16 : 8; pqn = v < 1 ? 1 : v > PQN ? PQN : v; }
-        { const char *e = getenv("AA_DMA_WARM_MS"); const double ms = e ? atof(e) : 300; warm_frames = ms > 0 ? (uint64_t)(ms * 1000.0 / 245.6) : 0; }
         if (!pq || start_thread(&th_plan, &have_plan, planner, NULL)) return start_failed();
     }
     if (start_thread(&th_reader, &have_reader, reader, NULL)) return start_failed();
