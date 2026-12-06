@@ -672,7 +672,9 @@ static void dma_drop(int at_pq) {                  // (a frame dropped: at the p
 static volatile int dma_wd_req, dma_wdt_on; static uint64_t dma_wd_n; static double dma_wdt_s = -1; static int dma_wdt_l = 1;
 static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, ardsp_dmaev_t *ev, int64_t t_rd, int fresh) {
     static ardsp_tbd_t tbd; static uint64_t lat_hi; static uint32_t lat_last;
-    if (fresh) { memset(&tbd, 0, sizeof tbd); lat_hi = 0; lat_last = 0; }
+    // (a new stream: the time base afresh; the narrow layer's memory kept and reset, as ardsp_dma_restart does: the
+    // memset alone lost it at every stream restart and stall, a new one allocated at the next narrow frame)
+    if (fresh) { struct dtl *tl = tbd.tl; memset(&tbd, 0, sizeof tbd); tbd.tl = tl; if (tl) dtl_reset(tl); lat_hi = 0; lat_last = 0; }
     if (__atomic_exchange_n(&dma_wd_req, 0, __ATOMIC_ACQ_REL)) ardsp_dma_restart(&tbd);   // (the engine's watchdog, above)
     const ardsp_dmahdr_t h = *hp;
     uint64_t hs = head_seq;
