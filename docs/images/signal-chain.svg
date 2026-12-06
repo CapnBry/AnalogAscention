@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="452" viewBox="0 0 980 452" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="12">
+  <title>AnalogAscention signal chain: from the antennas to HDMI</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
+    </marker>
+    <style>
+      .grp { fill: #f6f8fa; stroke: #d0d7de; stroke-width: 1; }
+      .box { fill: #ffffff; stroke: #8c959f; stroke-width: 1.2; }
+      .hl  { fill: #eaf2fd; stroke: #257de0; stroke-width: 1.4; }
+      .alt { fill: #fff4ec; stroke: #f47230; stroke-width: 1.4; }
+      .t   { fill: #191919; font-weight: 600; }
+      .s   { fill: #57606a; font-size: 10.5px; }
+      .g   { fill: #57606a; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; }
+      .ln  { stroke: #555; stroke-width: 1.4; fill: none; marker-end: url(#a); }
+      .dl  { stroke: #555; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; marker-end: url(#a); }
+    </style>
+  </defs>
+
+  <!-- Radio -->
+  <rect class="grp" x="10" y="10" width="420" height="410" rx="8"/>
+  <text class="g" x="22" y="30">AR8030 RADIO  (analog image, in RAM)</text>
+
+  <rect class="box" x="24" y="46" width="92" height="44" rx="5"/>
+  <text class="t" x="70" y="65" text-anchor="middle">Antenna A</text>
+  <text class="s" x="70" y="80" text-anchor="middle">chain A</text>
+  <rect class="box" x="24" y="104" width="92" height="44" rx="5"/>
+  <text class="t" x="70" y="123" text-anchor="middle">Antenna B</text>
+  <text class="s" x="70" y="138" text-anchor="middle">chain B</text>
+
+  <rect class="box" x="140" y="46" width="128" height="102" rx="5"/>
+  <text class="t" x="204" y="68" text-anchor="middle">RF front end</text>
+  <text class="s" x="204" y="86" text-anchor="middle">LNA, mixer, ADC</text>
+  <text class="s" x="204" y="101" text-anchor="middle">LO a few MHz below</text>
+  <text class="s" x="204" y="115" text-anchor="middle">the channel</text>
+  <text class="s" x="204" y="134" text-anchor="middle">gain by register</text>
+
+  <rect class="box" x="292" y="46" width="124" height="102" rx="5"/>
+  <text class="t" x="354" y="68" text-anchor="middle">Channel filter</text>
+  <text class="s" x="354" y="86" text-anchor="middle">wide  ±8.85 MHz</text>
+  <text class="s" x="354" y="101" text-anchor="middle">narrow ±5 MHz</text>
+  <text class="s" x="354" y="120" text-anchor="middle">→ I/Q sample taps,</text>
+  <text class="s" x="354" y="134" text-anchor="middle">one per chain</text>
+
+  <path class="ln" d="M116,68 H140"/>
+  <path class="ln" d="M116,126 H140"/>
+  <path class="ln" d="M268,97 H292"/>
+
+  <!-- Two read paths -->
+  <rect class="hl" x="24" y="178" width="392" height="92" rx="6"/>
+  <text class="t" x="36" y="198">Standard path  (stable, 0.1.0-beta4)</text>
+  <text class="s" x="36" y="216">The radio's CPU reads the tap in a tight loop: one read every 46 cycles</text>
+  <text class="s" x="36" y="231">(~8.7 M reads/s), stamped with the cycle counter. Loop pauses are placed</text>
+  <text class="s" x="36" y="246">in each line's blanking; the antenna can be switched in every pause.</text>
+  <text class="s" x="36" y="261">Wide or narrow filter, chosen automatically.</text>
+
+  <rect class="alt" x="24" y="282" width="392" height="92" rx="6"/>
+  <text class="t" x="36" y="302">DMA path  (in development)</text>
+  <text class="s" x="36" y="320">The radio's DMA engine copies the tap on a fixed cycle grid, with no</text>
+  <text class="s" x="36" y="335">pauses (~15-16 M reads/s), stamped per block. Antenna diversity by swapping</text>
+  <text class="s" x="36" y="350">the chains at the tap, timed into the sync tip. Wide filter with colour.</text>
+  <text class="s" x="36" y="365">Branches dmadata / dmadiv; radio images dmawide, dmadiv.</text>
+
+  <path class="ln" d="M354,148 V178"/>
+  <path class="ln" d="M404,148 V160 H423 V300 H417"/>
+
+  <text class="s" x="490" y="442" text-anchor="middle">Dashed: requests from the host (tuning, gain, filter, antenna, line timing). Solid: samples and pictures.</text>
+
+  <!-- USB -->
+  <path class="ln" d="M416,224 H486"/>
+  <path class="ln" d="M416,346 H486"/>
+  <text class="s" x="451" y="216" text-anchor="middle">USB</text>
+  <text class="s" x="456" y="338" text-anchor="middle">USB</text>
+  
+  <!-- Host -->
+  <rect class="grp" x="486" y="10" width="484" height="410" rx="8"/>
+  <text class="g" x="498" y="30">RK3568 HOST  (fpvOS, 4 × Cortex-A55)</text>
+
+  <rect class="box" x="500" y="178" width="132" height="196" rx="5"/>
+  <text class="t" x="566" y="200" text-anchor="middle">Reader</text>
+  <text class="s" x="566" y="218" text-anchor="middle">places each frame</text>
+  <text class="s" x="566" y="232" text-anchor="middle">on the time axis</text>
+  <text class="s" x="566" y="246" text-anchor="middle">from its stamps</text>
+  <text class="t" x="566" y="282" text-anchor="middle">FM demodulator</text>
+  <text class="s" x="566" y="300" text-anchor="middle">phase step → frequency,</text>
+  <text class="s" x="566" y="314" text-anchor="middle">luma / chroma filters;</text>
+  <text class="s" x="566" y="328" text-anchor="middle">3 worker threads</text>
+  <text class="s" x="566" y="342" text-anchor="middle">(DMA: a timeline</text>
+  <text class="s" x="566" y="356" text-anchor="middle">thread, NEON)</text>
+
+  <rect class="box" x="656" y="178" width="140" height="196" rx="5"/>
+  <text class="t" x="726" y="200" text-anchor="middle">Tracker</text>
+  <text class="s" x="726" y="220" text-anchor="middle">line lock on sync edges</text>
+  <text class="s" x="726" y="234" text-anchor="middle">field lock, NTSC / PAL</text>
+  <text class="s" x="726" y="248" text-anchor="middle">fade flywheel</text>
+  <text class="t" x="726" y="282" text-anchor="middle">Colour decoder</text>
+  <text class="s" x="726" y="300" text-anchor="middle">burst phase loop,</text>
+  <text class="s" x="726" y="314" text-anchor="middle">PAL V switch,</text>
+  <text class="s" x="726" y="328" text-anchor="middle">picture controls</text>
+  <text class="s" x="726" y="342" text-anchor="middle">in the tables</text>
+  <text class="s" x="726" y="362" text-anchor="middle">→ 720-wide YUV fields</text>
+
+  <rect class="box" x="820" y="178" width="138" height="88" rx="5"/>
+  <text class="t" x="889" y="200" text-anchor="middle">Display</text>
+  <text class="s" x="889" y="218" text-anchor="middle">DRM/KMS: picture plane</text>
+  <text class="s" x="889" y="232" text-anchor="middle">+ menu plane, scaled</text>
+  <text class="s" x="889" y="246" text-anchor="middle">by the display engine;</text>
+  <text class="s" x="889" y="260" text-anchor="middle">Refresh Sync</text>
+
+  <rect class="box" x="820" y="286" width="138" height="88" rx="5"/>
+  <text class="t" x="889" y="308" text-anchor="middle">DVR</text>
+  <text class="s" x="889" y="326" text-anchor="middle">RGA scaler → hardware</text>
+  <text class="s" x="889" y="340" text-anchor="middle">H.264 encoder → MP4</text>
+  <text class="s" x="889" y="354" text-anchor="middle">on the SD card</text>
+
+  <rect class="hl" x="820" y="52" width="138" height="56" rx="5"/>
+  <text class="t" x="889" y="76" text-anchor="middle">HDMI out</text>
+  <text class="s" x="889" y="94" text-anchor="middle">720p … 1440p, 59.94 / 50 Hz</text>
+
+  <rect class="box" x="656" y="52" width="140" height="56" rx="5"/>
+  <text class="t" x="726" y="76" text-anchor="middle">Menu and OSD</text>
+  <text class="s" x="726" y="94" text-anchor="middle">idle-priority thread</text>
+
+  <rect class="box" x="500" y="52" width="132" height="98" rx="5"/>
+  <text class="t" x="566" y="74" text-anchor="middle">Control</text>
+  <text class="s" x="566" y="92" text-anchor="middle">gain, AUTO filter,</text>
+  <text class="s" x="566" y="106" text-anchor="middle">antenna, search,</text>
+  <text class="s" x="566" y="120" text-anchor="middle">line timing to</text>
+  <text class="s" x="566" y="134" text-anchor="middle">the radio</text>
+
+  <path class="ln" d="M632,276 H656"/>
+  <path class="ln" d="M796,222 H820"/>
+  <path class="ln" d="M796,330 H820"/>
+  <path class="ln" d="M889,178 V108"/>
+  <path class="ln" d="M796,80 H820"/>
+  <path class="dl" d="M500,101 H418"/>
+  <text class="s" x="458" y="94" text-anchor="middle">requests</text>
+</svg>
