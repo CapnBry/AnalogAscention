@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0-beta5 (unreleased: the date is set when the release is tagged)
+## 0.1.0-beta5 (2026-12-07)
 
 The DMA release: the radio's DMA controller reads its sample tap without pauses, the radio picks the better antenna
 before every video line, and that path (Sample path DMA, stream mode 59, radio image `analogascention-dmadiv.img`)
