@@ -5015,6 +5015,7 @@ int ardsp_line_timing(const ardsp_t *d, double *t, double *per, int *field_line,
     *t = d->lt_t; *per = d->lt_per; *field_line = d->lt_fl; *pal = d->pal;
     return d->lt_fl > -2 ? d->lt_n : 0;
 }
+int64_t ardsp_ring_head(const ardsp_t *d) { return __atomic_load_n(&d->w_n, __ATOMIC_RELAXED); }
 int ardsp_hole(const ardsp_t *d, float *field_line, int *valid, int *pal, double *pos) {
     *field_line = d->hole_fl; *valid = d->hole_valid; *pal = d->pal; *pos = d->hole_pos;
     return d->hole_cnt;

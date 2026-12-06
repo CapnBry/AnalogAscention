@@ -66,6 +66,9 @@ int  aa_start(const aa_config_t *cfg, const aa_sink_t *sink);
  * the setters do nothing and the status reads zeros. */
 void aa_stop(void);
 int  aa_running(void);
+/* The radio's temperature (the NTC at its RF front end, read every 30 s while a run is on; AA_RTEMP=seconds, 0 = never):
+ * whole deg C, -1000 = no reading (yet, or this radio image / board has none). */
+int  aa_radio_temp_c(void);
 void aa_request_stop(void);               /* from a signal handler: makes aa_running() 0 */
 
 /* Tuning. Takes effect within one field; the demodulator acquires afresh. */

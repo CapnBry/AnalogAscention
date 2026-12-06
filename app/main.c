@@ -1317,6 +1317,7 @@ static void ui_fill(ui_state_t *s) {
     s->rec_changed = dvr_generation();
     // A play request that failed: the player screen has been opened and leaves on `playing` going 1 -> 0, so it is
     // shown 1 once (the next fill says 0, as for the end of a file).
+    { const int rt = aa_radio_temp_c(); s->radio_temp_c = rt <= -1000 ? 0 : rt == 0 ? 1 : rt; }
     s->dvr_free_mb = free_mb; s->temp_c = temp; s->radio_image = radio_image_name(); s->version = AA_VERSION;
     s->can_force_antenna = aa_can_force_antenna(); s->can_diversity = aa_can_diversity_scheme();
     // (sample path DMA on the 16 MHz stream: one antenna in the stream, said under the Antenna row)

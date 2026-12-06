@@ -7,6 +7,36 @@
   scan-out, so every refresh still shows one whole field; whole fields (as TEAR-FREE) whenever that cannot be
   guaranteed. Capture to HDMI output on Sample path DMA with diversity: 12 ms against 26 ms (TEAR-FREE). TEAR-FREE
   stays the default. `AA_FIELD_MARK=1` (a test): a bar whose level counts the fields, for capture-card checks.
+- **Sample path DMA with antenna diversity: the endless step** (mode 59; sessions/2026-12-06/step/NOTES.md). The
+  radio's receive step restarted once a field: 45 us of dark stream (the "sweep hole", parked in the vertical
+  blanking by the hole control) and a reload of gain and tuning. On the raw stream half of those holes were followed by
+  an antenna change of the radio's AUTO (54 % of all its changes fell within 0.3 ms after a hole, 2 % of the time), which
+  then stayed on the other antenna until the rule let it back. Now the step is made endless once the gain has settled
+  (BB+0x980 written to 1 behind the running count, and back to the field's length 30 ms later: the count is past it and
+  is never matched again): no holes, no reloads. The receiver takes over what the restart did: the automatic gain
+  writes the two chains' gain words itself (BB+0x014, one byte an antenna: A = byte 1, B = byte 0; a change in the
+  field's blanking by the line timing when there is one), a tune / AFC move is one restart with the engines held,
+  timed to the vertical blanking (the wait's end at a real-time priority; the receive-filter change of the demodulator
+  at that restart's hole; the AFC's dead band is 150 kHz for 2 s here, every move being a hole), and a watch
+  makes the step endless again if holes come back at a field's rate. The hole control and the step guard idle. A
+  channel search and the stop leave it with a held restart. `AA_ESTEP=0`: the restarting step as before. Status line
+  "step | endless on: ...". Each antenna's own gain is prepared (`AA_PG=1` "floor", `AA_PG=2` "equal",
+  `AA_PG_FLOOR`, `AA_PG_MAX`) and stays off: the radio's AUTO compares the levels as read, so the antenna given more
+  gain wins, and that is the weaker one (VTX in pit mode: C/N 21.6 dB off, 19 dB "floor", 17.0 dB "equal").
+- **The radio's temperature** in MENU > INFO ("Temperature 52 °C, radio 49 °C"): the NTC at the radio's RF front end
+  (its aux ADC, channel 4, with the stock table), read every 30 s with the DMA sample path, where a request costs the
+  stream nothing (`AA_RTEMP=seconds`; with the standard path only when set: a reply interrupts that stream for
+  ~0.2 ms). `aa_radio_temp_c()`; "aa: radio temperature ..." in the log.
+- Fix: "measurement step stalled" (the radio's receive step stopped restarting: gain and tuning frozen until the
+  guard's restart, up to 3 s later; radio lab 2026-12-06, sessions/2026-12-06/fwdeep/NOTES.md). The step ends when its
+  tick counter equals the length register and the counter does not wrap, so a shorter length that the radio takes in
+  the last ticks before a restart is never matched. The hole control (sweepctl) wrote its lengths at any moment:
+  d / 25912 a write for d ticks shorter (0.6 % for a walk's 150 counts, 20 % for a change from PAL to NTSC). A shorter
+  length now goes out only where the step is known to be clear of those ticks (the last hole's place against the
+  stream's head, and its field line against the radio's main-loop moment at field line 10); where that is not known
+  (no hole seen in the last 40 ms, no vertical lock) it goes out with the radio's engines held, which cannot stall
+  (POKE flags 3: held, no reply; the hole is then walked back to its place as usual). Longer lengths as before.
+  engine/tests/restart_test.c checks the plan (step_len_plan). The guard stays.
 - **Sample path DMA with antenna diversity** (experimental; sessions/2026-12-06/divfinal/NOTES.md). With the radio
   image `analogascention-dmadiv.img` installed (firmware/README.md; `analogascention-ctl` takes it before
   `analogascention-dmawide.img`), SIGNAL > Sample path DMA runs STREAM mode 59: one 16-bit tap read on an exact

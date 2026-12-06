@@ -210,6 +210,28 @@ int main(int argc, char **argv) {
         printf("run 1: %d frames, %d fields, hash %016llx\n", n_fr, nf, (unsigned long long)h);
         return fails ? 1 : 0;
     }
+    // the step-length write's plan (step_len_plan): a shorter length never goes out un-held where the radio could take it
+    // in the step's last ticks
+    {
+        CHECK(step_len_plan(25912, 25913, 0, 0, 0, -1) == 0, "step length: a longer one must go out at once");
+        CHECK(step_len_plan(25912, 25911, 0, 14.5, 0, 5000) == -1, "step length: shorter without a vertical lock must be held");
+        CHECK(step_len_plan(25912, 25911, 1, 14.5, 0, -1) == -1 && step_len_plan(25912, 25911, 1, 14.5, 0, 1e6) == -1, "step length: shorter without a recent hole must be held");
+        CHECK(step_len_plan(25912, 25911, 1, 14.5, 0, 5000) == 0, "step length: one count shorter 5 ms after the restart, hole at line 14.5: at once");
+        CHECK(step_len_plan(25912, 25911, 1, 12.0, 0, 5000) == -1 && step_len_plan(25912, 25911, 1, 9.0, 0, 5000) == -1, "step length: hole next to field line 10 must be held");
+        CHECK(step_len_plan(25912, 25762, 1, 100.0, 0, 5000) == 0 && step_len_plan(25912, 25762, 1, 11.2, 0, 5000) == -1, "step length: a walk's 150 counts");
+        const int w = step_len_plan(25912, 25911, 1, 14.5, 0, 15000), w0 = step_len_plan(25912, 25911, 1, 14.5, 0, 100);
+        CHECK(w > 1600 && w < 2500, "step length: 15 ms into the step must wait for the restart (%d us)", w);
+        CHECK(w0 > 0 && w0 <= 400, "step length: right at the restart must wait a little (%d us)", w0);
+        CHECK(step_len_plan(31088, 25912, 1, 100.0, 1, 5000) == 0 && step_len_plan(31088, 25912, 1, 100.0, 1, 14000) > 0 && step_len_plan(31088, 25912, 1, 40.0, 1, 5000) == -1, "step length: PAL to NTSC");
+        // every moment of the step: an un-held go-ahead only where the count stays below the new length for 3 ms more
+        int bad = 0;
+        for (int nd = 20000; nd < 25912; nd += 97) for (double el = 0; el < 40000; el += 37.0) {
+            if (step_len_plan(25912, (uint32_t)nd, 1, 150.0, 0, el) != 0) continue;
+            const double per = 25912 * 0.6409 + 76.4, ph = fmod(el, per);
+            if (ph + 3000.0 > nd * 0.6409) bad++;
+        }
+        CHECK(!bad, "step length: %d un-held go-aheads within 3 ms of the new length", bad);
+    }
     // 0: no radio after connecting
     no_radio = 1; run_no++;
     { aa_config_t c; aa_config_default(&c); const aa_sink_t s = {on_field, NULL, NULL}; CHECK(aa_start(&c, &s) == -1, "run 0: started without a radio"); }

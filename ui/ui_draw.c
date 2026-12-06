@@ -613,7 +613,10 @@ static void row_value(dc_t *c, const ui_row_t *r, char *buf, int n, uint32_t *co
             break;
         case INFO_ABOUT: snprintf(buf, (size_t)n, "%s", v->version[0] ? v->version : "-"); break;
         case INFO_IMAGE: snprintf(buf, (size_t)n, "%s", v->radio_image[0] ? v->radio_image : "-"); break;
-        case INFO_TEMP:  snprintf(buf, (size_t)n, "%d \xC2\xB0" "C", v->temp_c); break;
+        case INFO_TEMP:
+            if (v->radio_temp_c) snprintf(buf, (size_t)n, "%d \xC2\xB0" "C, radio %d \xC2\xB0" "C", v->temp_c, v->radio_temp_c);
+            else snprintf(buf, (size_t)n, "%d \xC2\xB0" "C", v->temp_c);
+            break;
         }
         break;
     }
