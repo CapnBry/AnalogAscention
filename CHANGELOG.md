@@ -34,12 +34,15 @@ on the bench (LOCK PAL, 50 Hz display, colour right, DVR at 50 fps), not yet in 
 - **PICTURE > DMA detail stays STANDARD by default.** FINE (less dot crawl on colour edges) was considered as the
   default, but measured about 17 % more single-frame specks than STANDARD on the same recordings (CRISP about twice
   as many); FINE and CRISP stay in the menu.
-- **Release check of the add-on** (0.1.0-beta5 candidate, on the box, its card's kernel at 1000 Hz): the bundle
-  installed with `install-addon.sh` into a fresh directory, no settings file, started with `analogascention-ctl
-  start`: DMA mode 59 chosen by default, LOCK in colour, 0 lost / 0 dropped frames over 165 s, capture-card frames
-  clean (0 torn, OSD still); SYSTEM > About 0.1.0-beta5, Radio image `analogascention-dmadiv.img`, DMA detail FINE (a candidate default at the time);
-  a forced DMA start failure fell back to the standard path without HD (Radio image "analogascention.img (DMA
-  fallback)"). docs/INSTALL.md: the bundle is unpacked through `gunzip` (BusyBox `tar` on fpvOS has no `-z`).
+- **Release check of the add-on** (0.1.0-beta5 candidate with radio image tb1, on the box, its card's kernel at
+  1000 Hz, a PAL camera at C/N 26 - 31 dB): the bundle installed with `install-addon.sh` into a fresh directory, no
+  settings file, started with `analogascention-ctl start`: DMA mode 59 chosen by default, the radio loaded
+  `analogascention-dmadiv.img` = tb1 (its SHA-256 checked on the box), LOCK PAL in colour for 169 of 169 s, 0 lost
+  frames, 17 frames dropped in the first second while the display changed to 50 Hz and none after, capture-card
+  frames clean. The candidate before (radio image r7, NTSC): 0 lost / 0 dropped frames over 165 s; SYSTEM > About
+  0.1.0-beta5; a forced DMA start failure fell back to the standard path without HD (Radio image
+  "analogascention.img (DMA fallback)"). docs/INSTALL.md: the bundle is unpacked through `gunzip` (BusyBox `tar`
+  on fpvOS has no `-z`).
 - **AFC moves without a restart** (2026-12-06). In the endless receive step of mode 59 a tuning correction (AFC
   move) now writes the radio's synthesizer fraction directly (baseband register 0x004, timed to a line of the
   vertical interval, the host's channel shift moved at the same line) instead of a held restart of the receive
