@@ -1303,6 +1303,48 @@ static void *lsyncctl(void *arg) {
 // (38 ppm), so the hole drifts by up to 0.3 line per second; when it reaches the edge of that band the duration is
 // changed by one count and it drifts back. A register write costs a 0.19 ms gap in the sample stream (3 lines,
 // somewhere in the picture), so there must be few: one every 10 s or more once the hole is parked.
+// A new step length while the step runs (0x980). The step ends when its tick counter EQUALS the length register, and
+// the counter does not wrap (radio lab, 2026-12-06): a length written below the running count is never matched, and
+// the step stops restarting for good ("measurement step stalled": gain and tuning frozen until a write with the
+// radio's engines held). A longer length can never do that. A shorter one, by d ticks, does when the radio takes the
+// write in the last d ticks before a restart; written at any moment that is d / 25912 a write (2.6 % for the 1 s
+// "stand still" write after a walk, 20 % for a change from PAL to NTSC). The radio takes a write at once, or, in the
+// line-synchronous stream with a field moment, at field line 10 (its main loop's moment). So a shorter length goes out
+// without the engines held only when both moments are known to be clear of those last ticks: the place of the last
+// hole in the stream against the stream's head (the same clock as the step's) says where the step is now, its field
+// line where it is at field line 10. Otherwise (no hole seen in the last 40 ms, no vertical lock, or the hole within d +
+// 3 lines after field line 10) the write goes out with the engines held (POKE flags 3: held, no reply): that restarts
+// the step at the write, which cannot stall; the hole is then wherever the write fell and is walked to its place as
+// usual (a window started afresh). step_len_plan: 0 = write now, not held; > 0 = wait that many us and ask again;
+// -1 = held. el_us: the stream's time since the last hole seen (< 0: none).
+static int step_len_plan(uint32_t cur, uint32_t nd, int valid, double fl, int pal, double el_us) {
+    const double tick = 0.6409, ovh = 76.4, lpt = (pal ? 64.0 : 63.5556) / tick, flines = pal ? 312.5 : 262.5;
+    if (nd >= cur) return 0;                                         // (longer, or the same: never below the count)
+    if (!valid || el_us < 0 || el_us > 40000.0) return -1;            // (older: a walking hole is lines away from where it was seen)
+    const double d = (double)(cur - nd);
+    double lb = fl - 10.0; while (lb < 0) lb += flines; while (lb >= flines) lb -= flines;   // field line 10 -> the hole, lines
+    if (lb * lpt <= d + 3.0 * lpt || lb > flines - 2.0) return -1;    // (field line 10 in the last d ticks, or too near the restart to say)
+    const double per = (double)cur * tick + ovh, ph = fmod(el_us, per), safe_end = (double)nd * tick - 3000.0;   // (3 ms: the stream's head, the request's way, the radio's main loop)
+    if (safe_end < 1000.0) return -1;
+    if (ph < 300.0) return (int)(300.0 - ph) + 100;
+    if (ph < safe_end) return 0;
+    return (int)(per - ph) + 400;                                    // (after the next restart)
+}
+static volatile int sweep_held;                                      // step-length writes that went out held
+static int step_len_write(uint32_t cur, uint32_t nd, int *held) {
+    const uint32_t t[3] = {0x980, nd, 0xffff};
+    *held = 0;
+    for (int i = 0; i < 4 && running; i++) {
+        float fl; int valid, pal; double pos; const int c = ardsp_hole(dsp, &fl, &valid, &pal, &pos);
+        const double el = c > 0 ? (double)(ardsp_ring_head(dsp) - (int64_t)pos) / FS_OUT * 1e6 : -1.0;
+        const int w = step_len_plan(cur, nd, c > 0 && valid, fl, pal, el);
+        if (w == 0) return poke(2, 1, t, NULL);
+        if (w < 0) break;
+        usleep((useconds_t)w);
+    }
+    *held = 1; sweep_held++;
+    return poke(3, 1, t, NULL);
+}
 #define NLC "\n"
 static volatile float sweep_err; static volatile int sweep_pokes, sweep_holes, sweep_cur;
 static void *sweepctl(void *arg) {
@@ -1327,9 +1369,9 @@ static void *sweepctl(void *arg) {
             const double nom = ((pal_cur ? 20000.0 : 16683.33) - ovh) / tick;
             const uint32_t nd = (uint32_t)lrint(dstar != 0 ? dstar : nom);
             if (nd != cur) {
-                const uint32_t t[3] = {0x980, nd, 0xffff};
-                if (!poke(2, 1, t, NULL)) {
-                    if (getenv("AA_HOLEDBG")) fprintf(stderr, "sweep: no hole seen for 1 s at %u: no drift at %.2f -> %u" NLC, cur, dstar, nd);
+                int held;
+                if (!step_len_write(cur, nd, &held)) {
+                    if (getenv("AA_HOLEDBG")) fprintf(stderr, "sweep: no hole seen for 1 s at %u: no drift at %.2f -> %u%s" NLC, cur, dstar, nd, held ? " (held)" : "");
                     cur = nd; sweep_cur = (int)cur; sweep_pokes++;
                 }
             }
@@ -1342,7 +1384,7 @@ static void *sweepctl(void *arg) {
         if (pal != pal_cur) {                                       // standard known or changed: the nominal length
             pal_cur = pal; n = 0; dstar = 0; dstar_n = 0;           // (the other standard's no-drift length is no use)
             const uint32_t nd = (uint32_t)lrint((field_us - ovh) / tick);
-            if (nd != cur) { const uint32_t t[3] = {0x980, nd, 0xffff}; if (!poke(2, 1, t, NULL)) { cur = nd; sweep_cur = (int)cur; sweep_pokes++; } }
+            if (nd != cur) { int held; if (!step_len_write(cur, nd, &held)) { cur = nd; sweep_cur = (int)cur; sweep_pokes++; if (held) flp = -1e9f; } }
             continue;
         }
         if (!valid) { n = 0; flp = -1e9f; continue; }
@@ -1384,10 +1426,11 @@ static void *sweepctl(void *arg) {
         }
         const uint32_t nd = (uint32_t)lrint(want);
         if (nd != cur && nd > 1000 && nd < 0xfff0) {
-            const uint32_t t[3] = {0x980, nd, 0xffff};
-            if (!poke(2, 1, t, NULL)) {
-                if (getenv("AA_HOLEDBG")) fprintf(stderr, "sweep: hole at line %.2f (%+.2f), drift %+.4f lines/field over %.0f fields at %u, no drift at %.2f -> %u" NLC, fl, err, v, fields, cur, dstar, nd);
+            int held;
+            if (!step_len_write(cur, nd, &held)) {
+                if (getenv("AA_HOLEDBG")) fprintf(stderr, "sweep: hole at line %.2f (%+.2f), drift %+.4f lines/field over %.0f fields at %u, no drift at %.2f -> %u%s" NLC, fl, err, v, fields, cur, dstar, nd, held ? " (held)" : "");
                 cur = nd; sweep_cur = (int)cur; sweep_pokes++;
+                if (held) flp = -1e9f;                                                   // (the hole is where the write fell)
             }
             n = 0;                                                                   // a new window with the new length
         }

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Fix: "measurement step stalled" (the radio's receive step stopped restarting: gain and tuning frozen until the
+  guard's restart, up to 3 s later; radio lab 2026-12-06, sessions/2026-12-06/fwdeep/NOTES.md). The step ends when its
+  tick counter equals the length register and the counter does not wrap, so a shorter length that the radio takes in
+  the last ticks before a restart is never matched. The hole control (sweepctl) wrote its lengths at any moment:
+  d / 25912 a write for d ticks shorter (0.6 % for a walk's 150 counts, 20 % for a change from PAL to NTSC). A shorter
+  length now goes out only where the step is known to be clear of those ticks (the last hole's place against the
+  stream's head, and its field line against the radio's main-loop moment at field line 10); where that is not known
+  (no hole seen in the last 40 ms, no vertical lock) it goes out with the radio's engines held, which cannot stall
+  (POKE flags 3: held, no reply; the hole is then walked back to its place as usual). Longer lengths as before.
+  engine/tests/restart_test.c checks the plan (step_len_plan). The guard stays.
 - **Sample path DMA with antenna diversity** (experimental; sessions/2026-12-06/divfinal/NOTES.md). With the radio
   image `analogascention-dmadiv.img` installed (firmware/README.md; `analogascention-ctl` takes it before
   `analogascention-dmawide.img`), SIGNAL > Sample path DMA runs STREAM mode 59: one 16-bit tap read on an exact

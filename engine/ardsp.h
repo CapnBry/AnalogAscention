@@ -219,6 +219,7 @@ void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st);
 // last one, the field line it started on (valid only with vertical lock), the standard, and its place on the
 // sample grid (samples at the output rate since the start).
 int ardsp_hole(const ardsp_t *d, float *field_line, int *valid, int *pal, double *pos);
+int64_t ardsp_ring_head(const ardsp_t *d);                    // (the stream's head: the ring position after the last block reserved; the unit of ardsp_hole's pos)
 // Line timing in the radio's clock, for line-synchronous capture: start time of the tracker's last line (CPU cycles,
 // 64-bit count as a double), cycles per line, that line's number in its field (-1: no vertical lock). Returns 0
 // while the horizontal loop is not steady, otherwise a counter that goes up with every new value.
