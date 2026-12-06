@@ -85,7 +85,7 @@ struct ardsp {
     volatile unsigned gap_gen; volatile int64_t gap_ps, gap_pe; unsigned gap_seen; int64_t gap_s, gap_e; int gap_have, gapll;
     double ll_slow, ll_prev; uint64_t ll_slow_n, s_gapll;
     uint64_t s_fallback; const char *lost_why;      // (for the log: fall-backs to the template, reason of the last lock loss)
-    int linedbg, blankstale; int hd_mid, mp_quiet, mp_age, mp_mis, mp_prevclear, mp_ever, mp_run, mp_prevp, wd_lines, wd_found; int64_t mp_last, mp_last2, mp_hist[2][2]; int pll_fast, pll_big, pll_age, pll_noedge, tfix, useedge, hd_scan; double toff, hd_c0, hd_h0, hd_terr; uint64_t s_edge; double ls_exact, le_exact, tedge, tedge_sum; int tedge_ok, tedge_n; double edge_cur, edge_rel, edge_sum, edge_sq; int edge_cur_ok, edge_rel_ok, edge_n; int vdbg, bad_run, fzA_blank, vrun, vrun_blank, vrun_len, vrun_p, inv_age; int64_t fzA_start, last_fz, fz_fire_line;
+    int linedbg, blankstale; int hd_mid, mp_quiet, mp_age, mp_mis, mp_prevclear, mp_ever, mp_run, mp_prevp, wd_lines, wd_found; int64_t mp_last, mp_last2, mp_hist[2][2]; int pll_fast, pll_big, pll_age, pll_noedge, tfix, useedge, hd_scan, hump_ok, hump_c; double toff, hd_c0, hd_h0, hd_terr; uint64_t s_edge; double ls_exact, le_exact, tedge, tedge_sum; int tedge_ok, tedge_n; double edge_cur, edge_rel, edge_sum, edge_sq; int edge_cur_ok, edge_rel_ok, edge_n; int vdbg, bad_run, fzA_blank, vrun, vrun_blank, vrun_len, vrun_p, inv_age; int64_t fzA_start, last_fz, fz_fire_line;
     uint8_t field[ARDSP_MAX_FIELD_LINES][ARDSP_COLS];
     uint8_t fieldc[ARDSP_MAX_FIELD_LINES][ARDSP_COLS];   // 360 (Cb, Cr) pairs per row
     int16_t fcs[ARDSP_MAX_FIELD_LINES][ARDSP_COLS / 2];  // running chroma per 4-pixel cell (U, V), 1/16 level
@@ -148,7 +148,7 @@ static uint8_t gamma_lut[1024];
 static inline int R(int64_t i) { return (int)(i & (RING - 1)); }
 // mean of the valid vt in [a, b) (MHz), their count in *cnt: summed in the ring's integer units (exact; the windows
 // are a few samples, at most a line)
-static inline double wmean(const ardsp_t *d, int64_t a, int64_t b, int *cnt) {
+static inline int32_t wsum(const ardsp_t *d, int64_t a, int64_t b, int *cnt) {   // (the samples with data in [a, b): their count, the sum of their vt)
     int32_t s = 0; int c = 0;
     const int r0 = R(a);
     if (b > a && r0 + (b - a) <= RING) {                                    // (no wrap: one pointer)
@@ -167,6 +167,10 @@ static inline double wmean(const ardsp_t *d, int64_t a, int64_t b, int *cnt) {
         for (; k < n; k++) { const int v = p[k].ok != 0; s += v ? p[k].vt : 0; c += v; }
     } else for (int64_t k = a; k < b; k++) { const ardsp_smp_t *p = &d->rb[R(k)]; if (p->ok) { s += p->vt; c++; } }
     *cnt = c;
+    return s;
+}
+static inline double wmean(const ardsp_t *d, int64_t a, int64_t b, int *cnt) {
+    const int32_t s = wsum(d, a, b, cnt); const int c = *cnt;
     return c ? (double)s / ((double)ARDSP_KV * c) : 0;
 }
 static inline double wrapdiff(const ardsp_t *d, double x) { return x - d->wrap_mhz * floor(x / d->wrap_mhz + 0.5); }
@@ -578,7 +582,7 @@ ardsp_t *ardsp_new(double fs, ardsp_field_cb fcb, ardsp_line_cb lcb, void *user)
     d->gain = getenv("ARDSP_GAIN") ? atof(getenv("ARDSP_GAIN")) : 1.0;
     d->black_ire_legacy = getenv("ARDSP_BLACK") ? atof(getenv("ARDSP_BLACK")) : 2.8;   // LEGACY: IRE above blanking shown as 0 (with 0 the picture was 7 - 10 levels brighter than the reference receiver over the whole range)
     d->pgain = getenv("ARDSP_PGAIN") ? atof(getenv("ARDSP_PGAIN")) : 0.004;
-    d->tfix = getenv("ARDSP_TFIX") ? atoi(getenv("ARDSP_TFIX")) : 0; d->useedge = getenv("ARDSP_USEEDGE") != NULL;
+    d->tfix = getenv("ARDSP_TFIX") ? atoi(getenv("ARDSP_TFIX")) : 0; d->hump_c = getenv("ARDSP_HUMPC") ? atoi(getenv("ARDSP_HUMPC")) != 0 : 1; d->useedge = getenv("ARDSP_USEEDGE") != NULL;
     d->dc_off = getenv("ARDSP_NODC") != NULL;
     d->colour = getenv("ARDSP_COLOR") ? atoi(getenv("ARDSP_COLOR")) : 1;
     d->zlead = getenv("ARDSP_ZLEAD") ? atof(getenv("ARDSP_ZLEAD")) : 1.0;   // us before the predicted sync edge where the sync range starts
@@ -3952,6 +3956,7 @@ static void gap_coast(ardsp_t *d, double start) {
         d->gap_have = 2; d->line_len = d->ll_slow;
     }
 }
+static __attribute__((noinline)) double hump_sum(const float *T, int w) { double sm = 0; for (int j = 0; j < w; j++) sm += T[j]; return sm; }
 static void track(ardsp_t *d) {
     if (d->rf_seen) rf_step(d);
     if (d->fade) { track_fade(d); return; }
@@ -4172,21 +4177,39 @@ static void track(ardsp_t *d) {
         static int tpart = -1; if (tpart < 0) tpart = getenv("ARDSP_TPART") ? atoi(getenv("ARDSP_TPART")) : 0;   // off: with line-locked sampling the same template samples are missing on every line, the rest drifted away from them and the lock was lost every 15 s
         const int okall = nv_ == d->TL || (tpart && nv_ > d->TL * 0.6 && d->s_lines > 4000);
         if (okall && !invbi && use && !(d->tfix && d->s_lines > (uint64_t)d->tfix)) {
-            for (int j = 0; j < d->TL; j++) { int r = R(k0 + j); if (!d->rb[r].ok) continue; mm += ardsp_vt(&d->rb[r]); mo += ardsp_vt(&d->rb[r]) - d->T[j]; }
+            // (the window complete and in one piece in the ring: the mean from the samples' integers, which is what the
+            // sum of their values (each a multiple of 1 / ARDSP_KV, exact in a double) is; wmean's loop)
+            if (d->hump_c && nv_ == d->TL && R(k0) + d->TL <= RING) { int c_; mm = (double)wsum(d, k0, k0 + d->TL, &c_) * (1.0 / (double)ARDSP_KV); }
+            else for (int j = 0; j < d->TL; j++) { int r = R(k0 + j); if (!d->rb[r].ok) continue; mm += ardsp_vt(&d->rb[r]); mo += ardsp_vt(&d->rb[r]) - d->T[j]; }
             mm = nv_ == d->TL ? mm / d->TL : mo / nv_;
-            if (d->s_lines & 1) for (int j = 0; j < d->TL; j++) { const ardsp_smp_t *p_ = &d->rb[R(k0 + j)]; if (p_->ok) d->T[j] = 0.94f * d->T[j] + 0.06f * (ardsp_vt(p_) - (float)mm); }
+            if (d->s_lines & 1) { d->hump_ok = 0; for (int j = 0; j < d->TL; j++) { const ardsp_smp_t *p_ = &d->rb[R(k0 + j)]; if (p_->ok) d->T[j] = 0.94f * d->T[j] + 0.06f * (ardsp_vt(p_) - (float)mm); } }
             if (d->tdump) for (int j = 0; j < d->TL; j++) { const ardsp_smp_t *p_ = &d->rb[R(k0 + j)]; if (p_->ok) d->Tv[j] = 0.98f * d->Tv[j] + 0.02f * ardsp_vv(p_); }
             int w = (int)d->Ls, hb = d->TPRE; double bm = -1e30;
-            for (int i = d->TPRE - 12; i <= d->TPRE + 12; i++) {
-                if (i < 0 || i + w > d->TL) continue;
-                double sm = 0; for (int j = 0; j < w; j++) sm += d->T[i + j];
-                if (sm > bm) { bm = sm; hb = i; }
+            // (the hump: the window of w samples with the largest sum, 25 places. The template changes on every second
+            // line only: where it has not since a search that found the hump in place (hump_ok), the answer is that
+            // one's. Else the 25 sums as one sliding sum, and the places within 1e-9 of its largest summed again as
+            // before (hump_sum) for the decision: the same place as 25 plain sums give. ARDSP_HUMPC=0: those)
+            if (!d->hump_c) {
+                for (int i = d->TPRE - 12; i <= d->TPRE + 12; i++) {
+                    if (i < 0 || i + w > d->TL) continue;
+                    const double sm = hump_sum(d->T + i, w);
+                    if (sm > bm) { bm = sm; hb = i; }
+                }
+            } else if (!d->hump_ok) {
+                int i0 = d->TPRE - 12 < 0 ? 0 : d->TPRE - 12, i1 = d->TPRE + 12; if (i1 + w > d->TL) i1 = d->TL - w;
+                if (i1 >= i0) {
+                    double sl[25], mx; sl[0] = mx = hump_sum(d->T + i0, w);
+                    for (int i = i0 + 1; i <= i1; i++) { const double v_ = sl[i - i0 - 1] - (double)d->T[i - 1] + (double)d->T[i - 1 + w]; sl[i - i0] = v_; if (v_ > mx) mx = v_; }
+                    const double tol = 1e-9 * (fabs(mx) + 1.0);
+                    for (int i = i0; i <= i1; i++) if (sl[i - i0] >= mx - tol) { const double sm = hump_sum(d->T + i, w); if (sm > bm) { bm = sm; hb = i; } }
+                }
             }
             int sh = hb - d->TPRE; sh = sh > 2 ? 1 : sh < -2 ? -1 : 0;
+            d->hump_ok = !sh;
             if (sh) {
                 float tmp[TMAX];
                 for (int j = 0; j < d->TL; j++) { int q = j + sh; tmp[j] = (q >= 0 && q < d->TL) ? d->T[q] : 0; }
-                memcpy(d->T, tmp, sizeof(float) * d->TL);
+                memcpy(d->T, tmp, sizeof(float) * d->TL); d->hump_ok = 0;
                 if (fast) start += sh; else d->toff += sh;      // the template moved by sh
                 m0 += sh; d->tedge -= sh;
             }
@@ -4360,7 +4383,7 @@ static void fade_snap(ardsp_t *d, int save) {
     } else if (d->fsnap.ok && d->fsnap.TL == d->TL && d->fsnap.TPRE == d->TPRE) {
         d->Sc = d->fsnap.Sc; d->g = d->fsnap.g; d->line_len = d->fsnap.line_len; d->toff = d->fsnap.toff; d->tedge = d->fsnap.tedge;
         d->tip_avg = d->fsnap.tip_avg; d->ldc = d->fsnap.ldc; d->S = d->fsnap.S; d->B = d->fsnap.B; d->cref = d->fsnap.cref;
-        memcpy(d->T, d->fsnap.T, sizeof(float) * (size_t)d->TL);
+        memcpy(d->T, d->fsnap.T, sizeof(float) * (size_t)d->TL); d->hump_ok = 0;
     }
 }
 // (tracking, every line with a vote): the last 32 lines' votes; a good stretch is kept, a dead one starts the fade
@@ -4664,11 +4687,12 @@ static void acquire(ardsp_t *d) {
     // by a few tenths of a sample; tried, but it does not hold its place: ARDSP_TPRE=1.4 ARDSP_TLEN=10.4.)
     {
         double pre = getenv("ARDSP_TPRE") ? atof(getenv("ARDSP_TPRE")) : 5.0, len = getenv("ARDSP_TLEN") ? atof(getenv("ARDSP_TLEN")) : 18.0;
-        d->TPRE = (int)(pre * us); d->TL = (int)(len * us); if (d->TL > TMAX) d->TL = TMAX;
+        d->TPRE = (int)(pre * us); d->TL = (int)(len * us); if (d->TL > TMAX) d->TL = TMAX; d->hump_ok = 0;
     }
     double m = 0;
     for (int j = 0; j < d->TL; j++) m += P[((si - d->TPRE + j) % Li + Li) % Li];
     m /= d->TL;
+    d->hump_ok = 0;
     for (int j = 0; j < d->TL; j++) d->T[j] = P[((si - d->TPRE + j) % Li + Li) % Li] - (float)m;
     d->cref = 0; d->line_len = L;
     double first = a + si, kk = floor((d->n - first) / L) - 1;
