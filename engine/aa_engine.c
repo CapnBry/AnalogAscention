@@ -483,6 +483,14 @@ static void rdiv_tick(void) {
     }
     if (now - t_log > 5.0) { t_log = now; fprintf(stderr, "rdiv | line timing %s, sent %llu, withdrawn %llu, period %.3f cycles (%.4f us), write at %+.2f us, radio clock - timeline %+.1f cycles (%lu stamps), probes every %s, decisions %s\n", rdiv_live ? "live" : "none", (unsigned long long)rdiv_sent, (unsigned long long)rdiv_wdrawn, per, per / 400.0, at_us, off, ardsp_rdiv_offn, pe ? "unit" : "8th unit", pl ? "before every line target" : "once a unit"); }
 }
+// (flight safety: the DMA watchdog's stream request is made here, not on the tracker: a request waits for the radio's
+// answer up to 2 s, twice if refused, and the tracker makes the pictures: every request froze the screen that long)
+static volatile int dma_wd_rq; static uint64_t dma_wd_streams;
+static void dma_wd_service(void) {
+    if (!__atomic_exchange_n(&dma_wd_rq, 0, __ATOMIC_ACQ_REL) || !running) return;
+    const int r = dma_request(dma_chain); dma_wd_streams++;
+    fprintf(stderr, "aa: DMA watchdog: the stream requested again%s (%llu)\n", r ? ": refused" : "", (unsigned long long)dma_wd_streams);
+}
 static void *dmadiv(void *arg) {
     (void)arg; pin(3);
     double t_sw = 0, t_probe = now_s(), ref_t = 0; float ref_amp = 0; int probing = 0, last_n = 0;
@@ -490,6 +498,7 @@ static void *dmadiv(void *arg) {
     const int swtest_ms = getenv("AA_DMA_SWTEST") ? atoi(getenv("AA_DMA_SWTEST")) : 0;   // (test: switch every N ms, blind)
     while (running) {
         usleep(2000);
+        dma_wd_service();
         if (dma_base == 53) {                                           // (the radio switches; a changed antenna setting is sent)
             rdiv_tick();
             static int gon = -1, bon = -1, bn_in = 20; static double g_t0, g_until, g_hold = 3, g_last; static uint64_t g_dr, g_fr, g_u, g_ub, g_wd;
@@ -660,7 +669,7 @@ static void dma_drop(int at_pq) {                  // (a frame dropped: at the p
 // read, 0 kept, picture 0.00 MS/s for 30 minutes after 3293 s (the wide timeline's node count, dma_tl4.c new_node).
 // AA_DMA_WDTEST=S[:L] (test): from S s after the start the plan's samples are dropped before the tracker (a picture of
 // 0.00 MS/s) until the watchdog's first action (L 1) or its stream request (L 2).
-static volatile int dma_wd_req, dma_wdt_on; static uint64_t dma_wd_n, dma_wd_streams; static double dma_wdt_s = -1; static int dma_wdt_l = 1;
+static volatile int dma_wd_req, dma_wdt_on; static uint64_t dma_wd_n; static double dma_wdt_s = -1; static int dma_wdt_l = 1;
 static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, ardsp_dmaev_t *ev, int64_t t_rd, int fresh) {
     static ardsp_tbd_t tbd; static uint64_t lat_hi; static uint32_t lat_last;
     if (fresh) { memset(&tbd, 0, sizeof tbd); lat_hi = 0; lat_last = 0; }
@@ -1994,14 +2003,17 @@ static void dma_watch(double now, double t_run, int first) {   // (above dma_pla
     fires++; dma_wd_n++;
     __atomic_store_n(&dma_wd_req, 1, __ATOMIC_RELEASE);
     ardsp_retune(dsp);
-    int r = 1; const int again = fires >= 3 && (!bo || rq_row < 4);
-    if (again) { r = dma_request(dma_chain); dma_wd_streams++; rq_row++; }
+    // (flight safety, without the back-off too: after 4 stream requests in a row one every ~10 s (13 fires), not one every
+    // 0.75 s for good: such request storms took the radio off USB on mode 53. The timelines and the acquisition start
+    // afresh at every fire as before)
+    int r = 1; const int again = fires >= 3 && (rq_row < 4 || (!bo && fires % 13 == 0));
+    if (again) { __atomic_store_n(&dma_wd_rq, 1, __ATOMIC_RELEASE); r = 0; rq_row++; }   // (made by the dmadiv thread: dma_wd_service)
     if (bo) { w_s *= 2; if (w_s > 30) w_s = 30; }
     if (dma_wdt_on == 1 && (dma_wdt_l < 2 || again)) dma_wdt_on = 2;
     const double span = now - t_ok;
     fprintf(stderr, "aa: DMA watchdog at %.1fs: %.2f MS/s read, picture %.2f MS/s for %.2f s: the plan's timelines and acquisition afresh%s (%llu)\n", t_run,
             (double)(d_reads - rb) / span / 1e6, (double)(st.samples - sb) / span / 1e6, span,
-            again ? (r ? ", the stream requested again: refused" : ", the stream requested again") : bo && fires >= 3 ? " (stream requests: 4 in a row done)" : "", (unsigned long long)dma_wd_n);
+            again ? (r ? ", the stream requested again: refused" : ", the stream to be requested again") : bo && fires >= 3 ? " (stream requests: 4 in a row done)" : "", (unsigned long long)dma_wd_n);
     if (bo && fires >= 2) fprintf(stderr, "aa: DMA watchdog: next look in %.1f s\n", w_s);
     t_ok = now; rb = d_reads; sb = st.samples;
 }
@@ -2127,7 +2139,7 @@ static void start_fresh(void) {
     sweep_ok = 0; sweep_err = 0; sweep_pokes = sweep_holes = sweep_cur = 0;
     lsync_sent = 0;
     d_flagged = d_badw = d_errs = d_switch = d_lost_radio = d_kept = d_reads = d_narrowf = 0;   // (sample path DMA)
-    dma_wd_req = 0; dma_wdt_on = 0; dma_wd_n = dma_wd_streams = 0;                        // (its watchdog: dma_watch)
+    dma_wd_req = 0; dma_wd_rq = 0; dma_wdt_on = 0; dma_wd_n = dma_wd_streams = 0;                        // (its watchdog: dma_watch)
     { const char *e = getenv("AA_DMA_WDTEST"); dma_wdt_s = -1; dma_wdt_l = 1; if (e) { dma_wdt_s = atof(e); const char *c = strchr(e, ':'); if (c) dma_wdt_l = atoi(c + 1); } }
     memset(&dma_l4st, 0, sizeof dma_l4st); d53_units = d53_unitsb = d53_sw = d53_st = 0; d53_swlast = -1; d53_lv[0] = d53_lv[1] = 0; d53_lsum[0] = d53_lsum[1] = 0; d53_ln = 0; d53_guard = 0; d53_guards = 0; d53_lab[0] = d53_lab[1] = 0; d53_lab_f = 0; d53_bn = 0; d53_bns = 0; d53_pic = 1;
     dv_amp[0] = dv_amp[1] = 0; dv_seen[0] = dv_seen[1] = 0; dv_active = -1; dv_off = 0; dv_have_off = 0; dv_mc_hi = 0; dv_mc_last = 0;
