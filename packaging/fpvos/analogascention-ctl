@@ -170,7 +170,7 @@ load_testenv() {
 # (dma | cpu): it runs that path, whatever its settings file says, and ends with exit 5 if DMA was loaded but does
 # not start. What it chose goes into the receiver's log after start has moved the last one aside (PICK_NOTE).
 PICK_NOTE=
-RADIO_IRQ_DEF=8     # the core mask for the radio's USB interrupt: core 3; with the sample path DMA core 2 (see start)
+RADIO_IRQ_DEF=8     # the core mask for the radio's USB interrupt: core 3; core 2 when a DMA image is loaded (pick_image, start)
 pick_note() { PICK_NOTE="${PICK_NOTE:+$PICK_NOTE
 }analogascention-ctl: $*"; }
 conf_path() {
@@ -182,7 +182,8 @@ conf_path() {
 }
 pick_image() {
     # (an image given by hand, AA_IMG: the receiver as its settings say, without the fallback)
-    [ -z "$AA_IMG" ] || { unset AA_PATH_LOADED AA_PATH_FALLBACK; return 0; }
+    RADIO_IRQ_DEF=8
+    [ -z "$AA_IMG" ] || { unset AA_PATH_LOADED AA_PATH_FALLBACK; case "$AA_IMG" in *dma*) RADIO_IRQ_DEF=4 ;; esac; return 0; }
     AA_PATH_LOADED=cpu; export AA_PATH_LOADED; unset AA_PATH_FALLBACK
     sp=$AA_SAMPLE_PATH
     [ -z "$sp" ] || pick_note "sample path $sp: from the environment (AA_SAMPLE_PATH)"
@@ -204,13 +205,12 @@ pick_image() {
         pick_note "sample path standard: the fallback after DMA failed ($(cat "$STATE/fallback" 2> /dev/null)); DMA again after a stop or restart"
     fi
     [ "$sp" = dma ] || return 0
-    RADIO_IRQ_DEF=4
     if [ -f "$FWDIR/$IMG_DIV" ]; then IMG=$IMG_DIV; pick_note "sample path DMA: radio image $IMG (16 MHz stream, antenna diversity)"
     elif [ -f "$FWDIR/$IMG_DMA" ]; then IMG=$IMG_DMA; pick_note "sample path DMA: radio image $IMG (16 MHz stream)"
     elif [ -f "$FWDIR/$IMG_DMA_OLD" ]; then
         IMG=$IMG_DMA_OLD; pick_note "sample path DMA: $FWDIR/$IMG_DMA missing: the older radio image $IMG (narrow filter only)"
     else pick_note "sample path DMA asked for, but no DMA radio image ($FWDIR/$IMG_DIV) is there: $IMG, the standard path"; return 0; fi
-    AA_PATH_LOADED=dma
+    AA_PATH_LOADED=dma; RADIO_IRQ_DEF=4     # (the interrupt follows the path actually loaded: a fallback gets core 3)
 }
 
 # The receiver, restarted if it dies; after three quick deaths back to HD, or after three runs that found no radio
