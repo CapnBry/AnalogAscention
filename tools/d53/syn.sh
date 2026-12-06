@@ -3,8 +3,8 @@
 # s53 (mode 53 on the w53r schedule, chain B = chain A's data), d53 (mode 53, two chains: own noise, phase, DC).
 # Per stream: dtl4 against the truth (k53cmp.py), the decode's pattern measures (patmeas), rxfile's stats.
 cn=$1; sd=${2:-1}
-W=/mnt/h/AscentAnalog-scratch/wt-plan-dual/build/d53; B=$W/bin; S=/mnt/d/Documents/Work/AscentAnalog/sessions
-R=$S/2026-11-25/ls12.bin; PM=/mnt/h/AscentAnalog-scratch/dma16/dec/py/patmeas.py
+W=${AA_SRC:-.}/build/d53; B=$W/bin; S=${AA_SESSIONS:?the sessions directory}
+R=$S/2026-11-25/ls12.bin; PM=${AA_PATMEAS:?patmeas.py}
 T=$W/tmp; mkdir -p $T; cd $T; export TMPDIR=$T
 for v in zn s53 d53; do
   N=${v}_${cn}_$sd

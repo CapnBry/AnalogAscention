@@ -1,6 +1,6 @@
 #!/bin/bash
 # real.sh: decode the dd2 recordings (base = plan-dual's start 2876820, d53 = the prototype); stats + CPU
-W=/mnt/h/AscentAnalog-scratch/wt-plan-dual/build; R=/mnt/h/AscentAnalog-scratch/dualdma/rec; T=$W/d53/tmp; cd $T
+W=${AA_SRC:-.}/build; R=${AA_REC:?the dd2 recordings directory}; T=$W/d53/tmp; cd $T
 for r in d51g40 d53g40 d53g20 c53 d53all; do
  for b in base d53; do
   mkdir -p r_${r}_$b

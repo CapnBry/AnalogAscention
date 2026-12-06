@@ -2,7 +2,8 @@
 python3 mklab.py TREE"""
 import sys
 tree = sys.argv[1]
-H = '/mnt/d/Documents/Work/AscentAnalog/sessions/2026-12-04/dmaradio/fw/'
+import os
+H = os.path.join(os.environ['AA_DMARADIO'], 'fw') + '/'   # (the DMA radio lab directory, as mklab.sh)
 
 def rep(s, a, b, n=1):
     assert s.count(a) == n, (a[:80], s.count(a))
