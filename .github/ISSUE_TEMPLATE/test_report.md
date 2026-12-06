@@ -4,7 +4,7 @@ about: Results of a test build's sessions (docs/TESTERS.txt), with the recording
 labels: test report
 ---
 
-**Build:** (SYSTEM > About, e.g. 0.1.0-beta4)
+**Build:** (SYSTEM > About, e.g. 0.1.0-beta5; test image or add-on; SYSTEM > Radio image, "DMA fallback" seen?)
 
 **Hardware**
 - Camera:
@@ -19,10 +19,11 @@ labels: test report
 
 | Session | Range / picture against S1 (better / same / worse) | Worst moment (time in the recording) | Anything odd |
 |---|---|---|---|
-| S1 the defaults (Narrow filter AUTO; narrow switches seen?) | - | | |
-| S2 Narrow filter OFF (wide only) | | | |
-| S3 bench: hand over antennas, VTX off, channel change, lens covered, PAL, still picture and OSD | | | |
-| S4 bench, optional: Sample path DMA once, then STANDARD again | | | |
+| S1 range and fades, the defaults (Sample path DMA; optional second battery on STANDARD) | - | | |
+| S2 bench: hand over each antenna, both covered, VTX off | | | |
+| S3 bench: channel changes, AUTO SEARCH, lens covered, still picture and OSD, specks, PAL | | | |
+| S4 a long recording (25 min or more): plays to the end, colour at the end | | | |
+| S5 heat: 30 min or more; HOT / CPU 1104 MHz seen (when), picture stuttered | | | |
 
 **Files** (attach, or link if they are too big for GitHub's 25 MB: a cloud folder is fine)
 - the recording (.mp4) and its reception log (.csv, same name) of each session

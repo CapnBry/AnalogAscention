@@ -8,8 +8,8 @@ what to send.
 
 | Build | Where | Notes |
 |---|---|---|
-| Public pre-releases (0.1.0-beta1 to beta4) | [Releases](https://github.com/abdukir/AnalogAscention/releases), marked *Pre-release* | the test image `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz`, its `SHA256SUMS-image` and `INSTALL-image.txt`; also the fpvOS add-on |
-| The current pre-release, 0.1.0-beta4 | [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta4/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4.img.xz) on [its release page](https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta4) | its session plan: [TESTERS.txt](TESTERS.txt) |
+| Public pre-releases (0.1.0-beta1 to beta5) | [Releases](https://github.com/abdukir/AnalogAscention/releases), marked *Pre-release* | the test image `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz`, its `SHA256SUMS-image` and `INSTALL-image.txt`; also the fpvOS add-on |
+| The current pre-release, 0.1.0-beta5 | [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta5.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta5/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta5.img.xz) on [its release page](https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta5) | its session plan: [TESTERS.txt](TESTERS.txt) |
 | Test builds between releases (for example 0.1.0-beta4-test1 and -test2, before 0.1.0-beta4) | a private download link from the maintainer | may come with their own session plan |
 
 Install as in [INSTALL.md](INSTALL.md), part A. A spare SD card is best: you can go back to your normal setup by
@@ -47,12 +47,12 @@ description.
 11. [ ] Note where the picture starts to break up and where it is lost, and how that compares with your usual
     receiver if you know it.
 12. [ ] At the edge of range, with SIGNAL > Narrow filter AUTO (the default): did the picture hold further than with
-    OFF? Did you see the switches (a short disturbance, then a softer, paler picture; colour back when the signal
-    recovers)? Did it switch back and forth often in one place?
-13. [ ] Optional, on the bench: SIGNAL > Sample path DMA (EXPERIMENTAL) once. The receiver restarts (about 30 s);
-    compare the picture for a minute, then set STANDARD again (another restart). Fly with STANDARD. (On `main` and
-    the releases after 0.1.0-beta4 it is the other way round: DMA with antenna diversity is the default; compare
-    with STANDARD once, and report a picture or a fallback, MENU > INFO "(DMA fallback)", that looks wrong.)
+    OFF? (On the DMA path, the default from 0.1.0-beta5, AUTO is a tracking filter in the box and the radio's
+    filter stays wide; on the standard path it is the radio's narrow filter: a short disturbance, then a softer,
+    paler picture, colour back when the signal recovers.)
+13. [ ] Optional: SIGNAL > Sample path STANDARD once (0.1.0-beta4's path; the receiver restarts, about 30 s),
+    compare, then DMA again. Report a picture or a fallback, SYSTEM > Radio image "(DMA fallback)", that looks
+    wrong. (In 0.1.0-beta4 it was the other way round: STANDARD the default, DMA an experiment.)
 
 Do not switch between HD and analog in flight.
 

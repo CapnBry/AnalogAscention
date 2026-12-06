@@ -27,13 +27,13 @@ the analog mode inside fpvOS's own program, is under review (gehee/kestrel-gnd#2
 
 A test image is fpvOS (a development snapshot, not an fpvOS release) with AnalogAscention and the menu row built in,
 made by this project. It is not an official fpvOS build: report problems here, not to fpvOS.
-From the release after 0.1.0-beta4 on, the test image also carries the DMA radio images (the DMA path with antenna
-diversity is then the default) and a kernel at 1000 timer ticks a second (`CONFIG_HZ_1000`, the only kernel change;
+From 0.1.0-beta5 on, the test image also carries the DMA radio images (the DMA path with antenna diversity is the
+default) and a kernel at 1000 timer ticks a second (`CONFIG_HZ_1000`, the only kernel change;
 it makes Display LOW DELAY's delay smaller). The add-on (part B) keeps the card's own kernel.
 
 1. **Download** from the [Releases page](https://github.com/abdukir/AnalogAscention/releases). The image is the
-   file named `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz`. For 0.1.0-beta4:
-   [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta4/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4.img.xz)
+   file named `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz`. For 0.1.0-beta5:
+   [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta5.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta5/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta5.img.xz)
    (about 63 MB). The release's `INSTALL-image.txt` says the same as this page for that image.
 2. **Check it** (optional): `SHA256SUMS-image` on the same page lists its checksum.
    ```sh
@@ -58,21 +58,21 @@ To return to your previous setup, put your old card back, or flash an official f
 For fpvOS 2026.10.beta4 and later on the VRX Pro. It adds four files to the card and changes nothing else.
 
 1. From the [Releases page](https://github.com/abdukir/AnalogAscention/releases), download
-   `analogascention-<version>-fpvos-addon.tar.gz` (for 0.1.0-beta4:
-   `analogascention-0.1.0-beta4-fpvos-addon.tar.gz`) and, if you like, `SHA256SUMS` to check it.
+   `analogascention-<version>-fpvos-addon.tar.gz` (for 0.1.0-beta5:
+   `analogascention-0.1.0-beta5-fpvos-addon.tar.gz`) and, if you like, `SHA256SUMS` to check it.
 2. Copy it to the box and unpack it there. `<box address>` is how you reach the box over ssh (see fpvOS's
    documentation); the box has no sftp, so `scp` needs `-O`.
    ```sh
-   scp -O analogascention-0.1.0-beta4-fpvos-addon.tar.gz root@<box address>:/tmp/
+   scp -O analogascention-0.1.0-beta5-fpvos-addon.tar.gz root@<box address>:/tmp/
    ssh root@<box address>
-   cd /tmp && tar xzf analogascention-0.1.0-beta4-fpvos-addon.tar.gz && cd analogascention-0.1.0-beta4-fpvos-addon
+   cd /tmp && tar xzf analogascention-0.1.0-beta5-fpvos-addon.tar.gz && cd analogascention-0.1.0-beta5-fpvos-addon
    sh install-addon.sh
    ```
    `install-addon.sh` copies `analogascention` to `/usr/bin`, `analogascention-ctl` to `/usr/sbin`,
    `S75analogascention` to `/etc/init.d` and the radio image `analogascention.img` to `/lib/firmware`. It then
    checks that the radio config for analog mode can be made from the box's own HD config, and says so. The DMA
    radio images (`analogascention-dmadiv.img`, `analogascention-dmawide.img`) are installed too when they are in
-   the directory; from the release after 0.1.0-beta4 the add-on carries them, and the receiver then runs the DMA
+   the directory; from 0.1.0-beta5 on the add-on carries them, and the receiver then runs the DMA
    path with antenna diversity by default. Without them it runs the standard path.
 3. Start analog mode:
    - from fpvOS's menu, RADIO > Analog Receiver, if your fpvOS build has that row (fpvOS's `next` branch since

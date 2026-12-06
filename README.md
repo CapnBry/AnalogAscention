@@ -2,7 +2,7 @@
 
 **An analog 5.8 GHz FPV video receiver, implemented in software on a digital HD ground station.**
 
-`release 0.1.0-beta4 (public beta)` · `main: DMA sample path with diversity by default` · `hardware: Caddx Ascent VRX Pro (Artosyn AR8030 + Rockchip RK3568)` ·
+`release 0.1.0-beta5 (public beta)` · `DMA sample path with diversity by default` · `hardware: Caddx Ascent VRX Pro (Artosyn AR8030 + Rockchip RK3568)` ·
 `runs on: fpvOS` · `licence: GPL-3.0-or-later`
 
 <p align="center">
@@ -60,15 +60,15 @@ reports; **on `main`** means it is merged, works on the box and is measured ther
 | | PAL colour | beta (checked with one PAL camera) |
 | | Picture controls in the decoder (brightness to white balance), presets, 4:3 / 16:9 / zoom | stable |
 | Output | HDMI at the screen's native mode, 59.94 / 50 Hz by the camera, hot-plug | stable |
-| | Refresh Sync: the screen's refresh locked to the camera for a steady, lower delay | on `main`, on by default (hidden in 0.1.0-beta4) |
-| | Display LOW DELAY: rows put on the screen as they come, a margin ahead of the scan-out, whole fields per refresh | on `main`, experimental, off by default |
+| | Refresh Sync: the screen's refresh locked to the camera for a steady, lower delay | beta (0.1.0-beta5), on by default (hidden in 0.1.0-beta4) |
+| | Display LOW DELAY: rows put on the screen as they come, a margin ahead of the scan-out, whole fields per refresh | in 0.1.0-beta5, experimental, off by default |
 | DVR | H.264 MP4 recording with the hardware encoder, playback on the box, reception log | stable (known issue: levels, see [limits](#safety-and-limits)) |
-| Sample path | **DMA path, "DMA wide"**: the radio's DMA engine reads the tap twice as fast, no pauses, wide filter with colour | on `main`, **the default** since 2026-12-06 |
-| | Antenna diversity on the DMA path: the radio decides before every line and swaps its chains at the tap inside the sync tip | on `main`, the default (stream mode 59, radio image `analogascention-dmadiv.img`) |
-| | **Standard path**: radio CPU reads the sample tap, line-locked pauses | stable; the default in 0.1.0-beta4; on `main` the automatic fallback and a menu choice |
-| | Flight-safety watchdogs: silent radio, stuck engine thread, radio lost on USB, long recordings | on `main` |
+| Sample path | **DMA path, "DMA wide"**: the radio's DMA engine reads the tap twice as fast, no pauses, wide filter with colour | beta (0.1.0-beta5), **the default** |
+| | Antenna diversity on the DMA path: the radio decides before every line and swaps its chains at the tap inside the sync tip | beta (0.1.0-beta5), the default (stream mode 59, radio image `analogascention-dmadiv.img`) |
+| | **Standard path**: radio CPU reads the sample tap, line-locked pauses | stable; the default in 0.1.0-beta4; from 0.1.0-beta5 the automatic fallback and a menu choice |
+| | Flight-safety watchdogs: silent radio, stuck engine thread, radio lost on USB, long recordings | beta (0.1.0-beta5) |
 | System | fpvOS integration: menu row, mode switch, automatic fall-back to HD | merged into fpvOS `next`; test images published here |
-| Audio | the analog audio subcarrier | not recoverable on the standard path; on the DMA path a decoder is on `main` (SIGNAL > Audio, off by default), proven only with a synthetic subcarrier so far ([why](#safety-and-limits)) |
+| Audio | the analog audio subcarrier | not recoverable on the standard path; on the DMA path a decoder is in 0.1.0-beta5 (SIGNAL > Audio, off by default), proven only with a synthetic subcarrier so far ([why](#safety-and-limits)) |
 
 The full list of what is open, with branches, is in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
@@ -93,7 +93,7 @@ receive step tuned to the analog channel. In that step:
 
 There are two ways to read the tap, and the project has both:
 
-| | Standard path (0.1.0-beta4's default; fallback on `main`) | DMA path, "DMA wide" (the default on `main`) |
+| | Standard path (0.1.0-beta4's default; the fallback from 0.1.0-beta5) | DMA path, "DMA wide" (the default from 0.1.0-beta5) |
 |---|---|---|
 | Who reads the tap | the radio's CPU, in a tight loop | the radio's DMA controller, from the tap into a ring of USB buffers |
 | Read rate | one read every 46 - 48 CPU cycles at 400 MHz: about 8.6 - 8.7 M reads/s | one read every ~24 cycles: 14.8 - 16.4 M reads/s depending on the mode |
@@ -210,8 +210,8 @@ a TBS Unify Pro32 Nano VTX; BetaFPV Air / C03 cameras (a tester).
 
 **Quick start** (details and the other ways to install in [docs/INSTALL.md](docs/INSTALL.md)):
 
-1. Download the test image from [Releases](https://github.com/abdukir/AnalogAscention/releases) (for 0.1.0-beta4:
-   [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta4/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta4.img.xz)).
+1. Download the test image from [Releases](https://github.com/abdukir/AnalogAscention/releases) (for 0.1.0-beta5:
+   [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta5.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta5/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta5.img.xz)).
 2. Flash it to a microSD card as you would an fpvOS release
    ([fpvOS install guide](https://github.com/gehee/fpvOS/blob/main/docs/INSTALL.md)) and boot. The box comes up in HD.
 3. fpvOS's menu > RADIO > Analog Receiver. After about 15 s the analog picture appears; OK opens the channel panel.
@@ -292,19 +292,18 @@ switch modes in flight.
 - **No sound in practice yet.** The audio subcarrier sits 6.0 / 6.5 MHz from the video carrier. On the standard
   path's sample stream it folds into the picture and cannot be recovered. The DMA path carries it, and `main` has a
   decoder (SIGNAL > Audio, off by default), but it has only been tried with a synthetic subcarrier.
-- **Heat.** The box's SoC throttles at 75 °C; a long session in a hot place can cost frames. On `main` the live
+- **Heat.** The box's SoC throttles at 75 °C; a long session in a hot place can cost frames. Since 0.1.0-beta5 the live
   picture shows a HOT / CPU mark top left from 70 °C and whenever the CPU clock is capped; at a deep cap (1104 MHz)
   the DMA path still loses frames.
 - **Latency** is higher than a plain analog receiver's, because the HDMI chain waits for the display.
 - **Switching modes takes about 15 s**, because the radio firmware is reloaded each way.
 - **One unit measured.** A few constants were measured on the development unit; other units are expected to behave
   the same.
-- **Known issues in 0.1.0-beta4**: DVR files are clamped to video levels (16 - 235) while tagged full range, so
-  players crush blacks slightly; a few dots at the picture's left edge with Diversity PER LINE; the narrow filter can
-  leave dark patches on bright OSD lettering with some transmitters; the DMA sample path in the release is an early,
-  narrow-only experiment (on `main` it is the full DMA path with diversity, and the default).
-- **Known issues on `main`**: the radio has no watchdog of its own yet (a line-time guard was built and tested, but
-  the fault it guards against has not been reproduced).
+- **Known issues in 0.1.0-beta5**: small specks at a medium to weak signal on the DMA path (a fix is being tested);
+  frames are lost at a deep CPU clock cap (1104 MHz, see Heat); PAL on the DMA path has been checked on recordings
+  only, not live with a PAL camera; Display LOW DELAY is experimental and off; DVR files are clamped to video levels
+  (16 - 235) while tagged full range, so players crush blacks slightly; the radio has no watchdog of its own yet (a
+  line-time guard was built and tested, but the fault it guards against has not been reproduced).
 
 ## FAQ
 
