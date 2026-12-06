@@ -4162,7 +4162,7 @@ static void track(ardsp_t *d) {
         if (lus > 62.5 && lus < 65.0 && fabs(err) < 0.4 * us && best > 0.6 * d->cref) {
             double gn = d->avg_n < 500 ? 0.02 : 0.002;
             d->avg_line_us = d->avg_line_us == 0 ? lus : d->avg_line_us + gn * (lus - d->avg_line_us);
-            d->avg_n++;
+            if (d->avg_n < 1000000000) d->avg_n++;
             if (d->std_force) { /* standard set by hand: no switching */ }
             else if (d->pal && d->avg_line_us < 63.70) d->pal = 0;
             else if (!d->pal && d->avg_line_us > 63.86) d->pal = 1;
@@ -4277,7 +4277,7 @@ static void track(ardsp_t *d) {
                     double al = d->lev_good < 100 ? 0.1 : 0.01;
                     d->Sc += al * wrapdiff(d, tip - d->Sc); d->g += al * (gl - d->g);
                 }
-                d->lev_good++; d->lev_bad = 0;
+                if (d->lev_good < 1000000000) { d->lev_good++; } d->lev_bad = 0;   // (capped: 37.9 h of lock reached INT_MAX)
                 if (d->lev_good >= 30) set_windows(d);
             } else d->lev_bad++;
         }

@@ -160,7 +160,7 @@ static void anchor_add(dtl_t *t, double r) {
     if (t->an_n < 4) { t->an_m = t->an_n ? t->an_m + (r - t->an_m) / (t->an_n + 1) : r; t->an_v = 900; t->an_n++; return; }
     const double e = r - t->an_m;
     if (fabs(e) > 6 * sqrt(t->an_v) + 20) return;                                  // (a stall: not the anchor)
-    t->an_m += e / 64; t->an_v += (e * e - t->an_v) / 64; t->an_n++;
+    t->an_m += e / 64; t->an_v += (e * e - t->an_v) / 64; if (t->an_n < 1000000000) t->an_n++;
 }
 
 static void emit(dtl_out_t *o, uint16_t x, int64_t nat, int gap, int conf, int64_t src) {

@@ -1130,7 +1130,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     const int64_t mc = dma_unwrap(&tb->mc_hi, &tb->mc_last, &tb->mc_have, h->mcycle);
     const int64_t it = s0 + (int64_t)(uint32_t)(h->items - h->first);      // (items written, on the same 64-bit count)
     int contig = tb->have && s0 == tb->s_next && !(h->flags & 8) && (h->nu || h->chain == tb->chain);   // (level 4: a chain change is no break)
-    if (h->nu) for (int u = 0; u < h->nu; u++) { const int q = tb->ub_n++ & 7; tb->ub_r[q] = s0 + (u ? h->u0n : 0) + ((h->mode == 57 || h->mode == 59) && (h->chain & 8) ? 30 : 0); tb->ub_c[q] = h->ub[u]; }   // (the tap swap, image g9: the other antenna reaches the tap 29 - 30 reads after the write at the unit change, combine 2026-12-06)
+    if (h->nu) for (int u = 0; u < h->nu; u++) { const int q = tb->ub_n++ & 7; if (tb->ub_n >= 16) tb->ub_n -= 8; tb->ub_r[q] = s0 + (u ? h->u0n : 0) + ((h->mode == 57 || h->mode == 59) && (h->chain & 8) ? 30 : 0); tb->ub_c[q] = h->ub[u]; }   // (the tap swap, image g9: the other antenna reaches the tap 29 - 30 reads after the write at the unit change, combine 2026-12-06)
     tb->w4_lost = tb->have && s0 > tb->s_next && s0 - tb->s_next < 4000000 && (h->nu || h->chain == tb->chain);   // (frames lost before this one: dma_wide.inc)
     // (the stamps: mcycle is when `items` samples were written; the rate from consecutive stamps, smoothed; the anchor
     // follows each stamp a quarter of the way: the stamps jitter by the packing's delay, the reads themselves wander)
@@ -1145,7 +1145,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         // lost every few seconds (the live recording replayed: 9 fades and 4 lock losses in 0.75 s before, 1 and 1 now,
         // the same as with the stamps replaced by a straight line). Now the anchor 1/128 a frame, the rate g1^2 / 4
         // (critically damped); faster for its first frames. ARDSP_DMATB=0: the earlier smoothing; ARDSP_DMATBG: 1/g1.)
-        const int ag = tb->nst++; static double gs = -1; if (gs < 0) gs = getenv("ARDSP_DMATBG") ? atof(getenv("ARDSP_DMATBG")) : 128;
+        const int ag = tb->nst; if (tb->nst < 1000000000) tb->nst++; static double gs = -1; if (gs < 0) gs = getenv("ARDSP_DMATBG") ? atof(getenv("ARDSP_DMATBG")) : 128;
         const double g1 = ag < 64 ? 1.0 / 16 : ag < 256 ? 1.0 / 64 : 1.0 / gs, g2 = g1 * g1 / 4;
         const int64_t di = it - tb->S;
         const double pred = tb->A + (double)di * tb->T, err = (double)mc - pred;
@@ -1160,7 +1160,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         const int64_t di = it - tb->it_p;
         if (di > 500 && di < 4000000) {
             const double Tm = (double)(mc - tb->mc_p) / (double)di;
-            if (Tm >= 15 && Tm <= 40) { tb->T = tb->nst == 0 ? Tm : tb->nst < 4 ? 0.5 * (tb->T + Tm) : tb->T + 0.05 * (Tm - tb->T); tb->nst++; }
+            if (Tm >= 15 && Tm <= 40) { tb->T = tb->nst == 0 ? Tm : tb->nst < 4 ? 0.5 * (tb->T + Tm) : tb->T + 0.05 * (Tm - tb->T); if (tb->nst < 1000000000) tb->nst++; }
         }
         tb->it_p = it; tb->mc_p = mc;
         const double pred = tb->A + (double)(it - tb->S) * tb->T, err = (double)mc - pred;

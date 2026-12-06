@@ -60,7 +60,7 @@ static inline void dl5_update(dl5_line_t *l, int64_t t, double P) {
     l->p0 = pr + g1 * e; l->t0 = t;
     const double nd = l->d + g2 * e / (7.0 * dt);
     if (fabs(nd) < 50e-6) l->d = nd;                   // (the clocks' drift is ~0.3 ppm: anything near 50 is a bad stamp run)
-    l->n++;
+    if (l->n < 1000000000) l->n++;                   // (capped: level 8 passed INT_MAX after ~3 h)
 }
 // cycles from a unit's first read to its stamped read r: (r - 1 - h) x 24 + h x 34 + 48 (h of the unit's usual long
 // spacings come before the CPU's slot: A after reads 31, 61, ..; B after 15, 30, ..)

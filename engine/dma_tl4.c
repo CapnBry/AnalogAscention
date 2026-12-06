@@ -832,7 +832,7 @@ static inline void c7_update(dl5_line_t *l, int64_t t, double P) {
     if (!l->have) { l->have = 1; l->p0 = P; l->t0 = t; l->d = 0; l->n = 1; return; }
     if (t <= l->t0) return;
     const double pr = dl5_pred(l, t), g = l->n < 8 ? 0.5 : l->n < 64 ? 0.25 : 0.125;
-    l->p0 = pr + g * (P - pr); l->t0 = t; l->n++;
+    l->p0 = pr + g * (P - pr); l->t0 = t; if (l->n < 1000000000) l->n++;
 }
 // (level 8) a stamp put the count right by kf (b): the path since the stamp before (pJ) missed (or took) a native at
 // one of its long spacings, not at the stamped read's slot. The nodes since then: the long spacing where a native
@@ -927,7 +927,7 @@ static void l5_quiet_add(dtl4_t *t, uint32_t it, uint32_t mc, int isb, int probe
             const int q = t->qthr > 0 && (fabs(x) <= t->qthr || (probes && (fabs(x - 28.0) <= t->qthr || fabs(x + 28.0) <= t->qthr)));
             for (int i = 0; i < 2; i++) { t->q5a[i] = t->q5a[i + 1]; t->q5b[i] = t->q5b[i + 1]; t->q5q[i] = t->q5q[i + 1]; }
             t->q5a[2] = t->q5_it; t->q5b[2] = it; t->q5q[2] = (uint8_t)q;
-            t->q5_e[t->q5_n % 9] = E; t->q5_n++;
+            t->q5_e[t->q5_n % 9] = E; if (++t->q5_n >= 18) t->q5_n -= 9;   // (kept in [9, 18) once full: % 9 and >= 9 as before, no overflow)
         }
     }
     t->q5_it = it; t->q5_mc = mc; t->q5_b = isb; t->q5_have = 1;
@@ -961,7 +961,7 @@ static void busy_gate(dtl4_t *t, const dtl4_evf_t *in) {
                 t->bwb[1] = (int)lrint((x + (t->bwopen ? t->blate : -t->blate)) / 14.5) + t->bmarg; t->bwi[1] = ++t->bwn ? t->bwn : ++t->bwn;
                 t->bwopen = 1;
             } else t->bwopen = 0;
-            t->st_e[t->st_n % 9] = E; t->st_n++;
+            t->st_e[t->st_n % 9] = E; if (++t->st_n >= 18) t->st_n -= 9;   // (the same)
         } else {
             // (frames dropped between the two stamps, or not one frame's reads: this spacing says nothing, but the
             // median of the spacings before still holds, so the next one is judged at once. Forgotten (as before), it
