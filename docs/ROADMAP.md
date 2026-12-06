@@ -30,7 +30,7 @@ stays as the fallback and as a menu choice.
 | 1. A correct picture on one antenna | timeline, gap bridging, colour, no sideways jumps, start-up drops | done; 72-minute soak in mode 43 |
 | 2. Headroom | NEON timeline, the plan in the reader's thread, fewer hand-offs | done to 324 - 328 % of 400 % in mode 59 (340 % recording), 0 drops; the target of under 300 % with 25 % idle on every core is not reached |
 | 3. Every feature on DMA | menu start, antenna hold, status lines, diagnostic capture, DVR (60 pictures/s, none skipped), LOW DELAY display (experimental) | done; the narrow filter is replaced in mode 59 by a host-side tracking filter that the CPU can run on only part of the frames |
-| 4. Diversity on DMA | the radio decides before every line (image r7) and swaps its chains at the tap inside the sync tip; the endless receive step removes the once-a-field restart hole | done: 3.2 h AUTO with 0 lost / 0 dropped frames |
+| 4. Diversity on DMA | the radio decides before every line (image r7, now tb1) and swaps its chains at the tap inside the sync tip; the endless receive step removes the once-a-field restart hole | done: 3.2 h AUTO with 0 lost / 0 dropped frames |
 | 5. The product's path | the default in settings, the mode switch and the packages; automatic fallback to the standard path; release check started the product's way | done on `main` (2026-12-06); testers' results open |
 
 How the path is chosen: the settings file's `sample_path` (SIGNAL > Sample path) is DMA by default; files written
@@ -67,7 +67,7 @@ changed in the menu ([packaging/fpvos/README.md](../packaging/fpvos/README.md)).
   channels, about ±3.5 MHz) and combines them (maximal ratio combining).
 - **Radio watchdog**: a guard inside the radio image against a stuck receive loop. A line-time guard (development
   image r8: refuses line times far from the radio's clock, caps the deferred wait) is built and ran clean on the
-  box, but garbage line times did not stall the shipped image r7 either; not shipped until the fault is shown.
+  box, but garbage line times did not stall image r7 (the base of the shipped tb1) either; not shipped until the fault is shown.
 
 Known open items on the DMA path:
 

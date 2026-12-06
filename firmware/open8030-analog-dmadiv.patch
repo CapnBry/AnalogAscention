@@ -11,7 +11,7 @@ index f7f0901..f36b295 100644
  const struct ar_usb_stats *ar_usb_statistics(void);
  void ar_usb_record_fault(uint32_t reason, uint32_t cause, uint32_t pc, uint32_t value);
 diff --git a/src/main.c b/src/main.c
-index de30477..82909c4 100644
+index de30477..5f2c6f2 100644
 --- a/src/main.c
 +++ b/src/main.c
 @@ -90,6 +90,647 @@ void k_sys_fatal_error_handler(unsigned int reason, const struct arch_esf *esf)
@@ -821,7 +821,7 @@ index de30477..82909c4 100644
 +		const uint8_t *p = frame->payload; const unsigned nw = frame->length / 4;
 +		for (unsigned k = 0; k < nw; k++) { dw[k] = p[4*k] | (uint32_t)p[4*k+1] << 8 | (uint32_t)p[4*k+2] << 16 | (uint32_t)p[4*k+3] << 24; }
 +		extern int ar_aa_clkl(const uint32_t *w, unsigned nw, uint32_t out[16]);
-+		int status = aa_stream_on >= 29 ? -16 : dw[0] == UINT32_C(0x4c4b4c43) ? ar_aa_clkl(dw, nw, o) : -38;   /* (divfinal r7: no DMA lab in this image) */
++		int status = aa_stream_on >= 29 ? -16 : dw[0] == UINT32_C(0x4c4b4c43) ? ar_aa_clkl(dw, nw, o) : ar_aa_dlab(dw, nw, o);
 +		for (unsigned i = 0; i < 16; i++) {
 +			for (unsigned byte = 0; byte < 4; byte++) { transformed[4 * i + byte] = o[i] >> (8 * byte); }
 +		}
@@ -856,7 +856,15 @@ index de30477..82909c4 100644
  #ifdef CONFIG_SOC_AR8030_BRINGUP
  	/* Stock 0x2174b0 runs with the caches on: dcache.iall, mhcr |= 0x103e,
  	 * icache.iall, mhcr |= 1 (T-Head: IE bit 0, DE 1, WA 2, WB 3, RS 4,
-@@ -760,6 +1581,7 @@ int main(void)
+@@ -731,6 +1552,7 @@ int main(void)
+ 	if (bus->init_after_boot) { bus->init(); }
+ 	unsigned completion_first = 1;
+ 	for (;;) {
++		if (aa_stream_on >= 29) { extern void ar_aa_zs_gate(void); ar_aa_zs_gate(); }   /* (image tb1) mode 59: wait for the unit-change window */
+ 		uint32_t loop_started = *(volatile uint32_t *)0xe000bff8u;
+ 		if (loop_stats[0]) { uint32_t us = (loop_started - loop_previous) / 40; if (us > loop_stats[3]) { loop_stats[3] = us; } }
+ 		loop_previous = loop_started;
+@@ -760,6 +1582,7 @@ int main(void)
  		ar_socket_close_service(&sockets);
  		ar_rf_note_host_stage(2, (*(volatile uint32_t *)0xe000bff8u - stage) / 40);
  		ar_rf_poll();
@@ -865,7 +873,7 @@ index de30477..82909c4 100644
  		/* Leave one entry for a reply to an already granted host request. */
  		if (bus->tx_room() > 1) {
 diff --git a/src/rf_device.c b/src/rf_device.c
-index 5806f20..843e6e7 100644
+index 5806f20..dfee990 100644
 --- a/src/rf_device.c
 +++ b/src/rf_device.c
 @@ -39,6 +39,8 @@ static void progress(uint32_t stage, uint32_t a, uint32_t b, uint32_t c) { (void
@@ -877,6 +885,15 @@ index 5806f20..843e6e7 100644
  static struct ar_rf_info information;
  static uint8_t calibration[5];
  static unsigned pins_configured;
+@@ -50,7 +52,7 @@ static struct ar_rf_rx_info receiver;
+ /* An air unit receives only the ground's slot (a report and short streams). */
+ static uint8_t receive_buffers[4][4096] __attribute__((aligned(512)));
+ #else
+-static uint8_t receive_buffers[4][49152] __attribute__((aligned(512)));
++static uint8_t receive_buffers[4][4096] __attribute__((aligned(512)));   /* (image tb1) the analog image takes no HD packets: 4 KiB as the air build */
+ #endif
+ /* Receive DMAs in flight, oldest at receive_head: up to four, as stock
+  * queues them. With one, a block whose event came before the last block's
 @@ -1218,6 +1220,7 @@ int ar_rf_host_distance(const uint8_t *payload, size_t length, uint8_t output[32
  static void distance_push(void)
  {
@@ -922,7 +939,7 @@ index 5806f20..843e6e7 100644
  		monitor_poll(timer_ticks()/40000);
  		if (recovery.pending) { recover_host(); return; }
  		if (recovery_reset_pending) {
-@@ -6109,3 +6115,1724 @@ int ar_rf_read_registers(unsigned offset, unsigned length, uint8_t *output)
+@@ -6109,3 +6115,1738 @@ int ar_rf_read_registers(unsigned offset, unsigned length, uint8_t *output)
  	}
  	return 0;
  }
@@ -2515,6 +2532,20 @@ index 5806f20..843e6e7 100644
 +	}
 +}
 +
++/* (image tb1) mode 59: hold the main loop until the guard's window (zs_tnext) opens: mcycle only, and the AUTO line
++   decision (bus only at its targets). Not if the window is far off or stale (a stopped or other stream). */
++uint32_t zs_gaten, zs_gatecy;
++AA_DOPT void ar_aa_zs_gate(void)
++{
++	struct aa_dms *const s = AA_DMS;
++	if (!zs_tvalid || s->mode != 59u) { return; }
++	const uint32_t t0 = aa_dcyc();
++	const int32_t d = (int32_t)(zs_tnext - t0);
++	if (d <= 0 || d > 120000) { return; }
++	while ((int32_t)(zs_tnext - aa_dcyc()) > 0) { if (zs_lpl) { AA_CALL(ar_aa_zs_ldec)(); } }
++	zs_gaten++; zs_gatecy += aa_dcyc() - t0;
++}
++
 +AA_DOPT int ar_aa_zs_service(void)
 +{
 +	extern int ar_usb_zc_busy(const uint8_t *data);
@@ -2648,7 +2679,7 @@ index 5806f20..843e6e7 100644
 +	zs_lper = per; zs_lfrac = frac; zs_lnext = t; zs_lacc = a; zs_lage = 0; zs_lt0 = now; zs_lok = 1;
 +}
 diff --git a/src/usb_device.c b/src/usb_device.c
-index e9587bd..964f2b7 100644
+index e9587bd..5e5cc9e 100644
 --- a/src/usb_device.c
 +++ b/src/usb_device.c
 @@ -181,6 +181,8 @@ static uint8_t setup_buf[64] __attribute__((aligned(32)));   /* up to 3 back-to-
@@ -2682,7 +2713,27 @@ index e9587bd..964f2b7 100644
  	barrier();
  	usbwr(DIEPCTL(BULK_IN_EP), usbreg(DIEPCTL(BULK_IN_EP)) | DEPCTL_EPENA | DEPCTL_CNAK);
  	tx_pending = 1;
-@@ -574,6 +580,7 @@ int ar_usb_send(const uint8_t *data, size_t length)
+@@ -458,12 +464,14 @@ void ar_usb_init(void)
+ 	usbwr(GINTMSK, GINTSTS_WKUPINT | GINTSTS_IPXFR | GINTSTS_IISOIXFR | GINTSTS_OEPINT | GINTSTS_IEPINT |
+ 		GINTSTS_ENUMDNE | GINTSTS_USBRST | GINTSTS_USBSUSP | GINTSTS_SRQINT | GINTSTS_OTGINT);
+ 
+-	/* Stock FIFO layout: RX 1024, FIFO0 128 @1024, FIFO1 768, FIFO2/3 256,
++	/* Stock FIFO layout (replaced below): RX 1024, FIFO0 128 @1024, FIFO1 768, FIFO2/3 256,
+ 	 * FIFO4..10 64; the endpoint-info area follows and ends at DfifoDepth. */
+-	usbwr(GRXFSIZ, 0x400u);
+-	usbwr(GNPTXFSIZ, (0x80u << 16) | 0x400u);
+-	set_tx_fifo(1, 0x300); set_tx_fifo(2, 0x100); set_tx_fifo(3, 0x100);
+-	for (unsigned n = 4; n <= 10; n++) { set_tx_fifo(n, 0x40); }
++	/* (image tb1) bulk IN FIFO = one whole stream frame (8448 B): the core fetches a frame from RAM in one train
++	   right after EPENA; RX 512 words (3 bulk OUT packets), EP0 IN 64, unused FIFOs 16 each. */
++	usbwr(GRXFSIZ, 0x200u);
++	usbwr(GNPTXFSIZ, (0x40u << 16) | 0x200u);
++	set_tx_fifo(1, 0x840); set_tx_fifo(2, 0x10); set_tx_fifo(3, 0x10);
++	for (unsigned n = 4; n <= 10; n++) { set_tx_fifo(n, 0x10); }
+ 	uint32_t ep_info = usbreg(GRXFSIZ) + (usbreg(GNPTXFSIZ) >> 16);
+ 	for (unsigned n = 1; n <= 10; n++) { ep_info += usbreg(DIEPTXF(n)) >> 16; }
+ 	usbwr(GDFIFOCFG, (ep_info << 16) | (usbreg(GHWCFG3) >> 16));
+@@ -574,6 +582,7 @@ int ar_usb_send(const uint8_t *data, size_t length)
  	if (tx_count == AR_USB_TX_DEPTH) { stats.tx_backpressure++; return -1; }
  	unsigned tail = (tx_head + tx_count) % AR_USB_TX_DEPTH;
  	memcpy(transmit_buffers[tail], data, length);
@@ -2690,7 +2741,7 @@ index e9587bd..964f2b7 100644
  	transmit_lengths[tail] = length;
  	tx_count++;
  	if (tx_count > stats.tx_queue_high_water) stats.tx_queue_high_water = tx_count;
-@@ -631,3 +638,44 @@ void ar_usb_pulse_diag(void)
+@@ -631,3 +640,44 @@ void ar_usb_pulse_diag(void)
  	for (;;) { barrier(); }
  }
  #endif

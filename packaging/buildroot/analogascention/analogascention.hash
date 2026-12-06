@@ -1,7 +1,7 @@
 # Locally computed
 sha256  33b712bcfa24776fe8aa79ed62e0fceb2a9e0387e3cdf0613ecfd18b0f13fc64  analogascention.img
 sha256  3a295a1cd0c14167bad760f1279629dd481102812702d8392435ac5548f84e2b  analogascention-dmawide.img
-sha256  e34ce9a9bcffce821277aa618f690246bd08ede8d070ac8dec738a9fa56a0d43  analogascention-dmadiv.img
+sha256  62af3c59ca690f50fa6e02c769949a304534c42177a8e2f2571014367c204e73  analogascention-dmadiv.img
 # The release's source tarball (an asset of the release, made by git archive of the tag)
 # The 0.1.0-beta5 tarball's line follows in the commit after the release (docs/RELEASING.md part 3)
 # Licence files

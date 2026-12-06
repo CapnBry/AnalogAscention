@@ -12,6 +12,9 @@ the box reads the radio: the new DMA path (SIGNAL > RECEPTION > Sample path DMA)
   tracking filter (see below).
 - Tuning corrections no longer restart the radio's receive step, so the picture keeps its lock while the receiver
   follows a drifting VTX.
+- Far fewer specks (single dots) at a medium signal than the earlier test builds: the radio's DMA image now times
+  its USB transfers and housekeeping so they no longer disturb the reads, and the decoder fills its small gaps from
+  the right field.
 - If the DMA path cannot start, the receiver falls back by itself to the old path ("standard path"), without going
   through HD. SYSTEM > Radio image then says "(DMA fallback)". You can also choose STANDARD in the menu.
 - A HOT warning in the top left corner when the box gets hot (see KNOWN ISSUES), and many safety fixes for long
@@ -142,7 +145,8 @@ the picture is clean, below about 10 dB it breaks up.
 
 
 KNOWN ISSUES
-- Small specks or sparkle dots in the picture at a medium to weak signal. A fix is being tested.
+- Some small specks or sparkle dots remain in the picture at a medium to weak signal: the noise of the FM signal
+  itself. There are far fewer than in the earlier test builds (a new DMA radio image and a decoder fix).
 - When the box gets hot, the system lowers the CPU clock. From 70 degrees C the picture shows "HOT" with the
   temperature in the top left corner; if the clock is lowered to 1104 MHz, "CPU 1104 MHz" is shown too and the
   receiver cannot keep up: frames are dropped (stutter, torn pictures) until the box cools down. Give the box air.

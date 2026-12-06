@@ -11,11 +11,26 @@ clocks over long runs). The test image's kernel runs at 1000 timer ticks a secon
 file of an earlier version is read with Sample path DMA once; STANDARD chosen from then on is kept. Tested on the
 PC (the full test suite) and on one Caddx Ascent VRX Pro with the HDMI capture card (an NTSC camera, one VTX):
 60 minutes with recording, 3.2 hours unattended, the release check started the product's way, a forced DMA failure;
-on the bench, not yet in flight. Still open: small specks at a medium to weak signal (a fix is being tested);
-frames are dropped when the box is hot enough for the kernel to cap the CPU at 1104 MHz (a HOT warning is shown
+on the bench, not yet in flight. Specks: far fewer than in the earlier candidates (radio image tb1 and the hole
+fix below); some remain at a medium to weak signal, from the FM signal's own noise. Still open: frames are dropped when the box is hot enough for the kernel to cap the CPU at 1104 MHz (a HOT warning is shown
 from 70 °C); Display LOW DELAY stays experimental and off; PAL on the DMA path was checked live with a PAL camera
 on the bench (LOCK PAL, 50 Hz display, colour right, DVR at 50 fps), not yet in flight.
 
+- **Fewer specks on the DMA path: radio image tb1, and hole runs keep the same-parity field** (2026-12-06). The
+  specks are single dots (one row, 2 - 3 pixels, mostly one sign, never in the same place twice) at a medium signal
+  (C/N 25 - 34 dB). Most came from two places. (1) The radio's read timeline: its USB core fetched each stream frame
+  from RAM 512 bytes at a time while the box drained it, and the radio's main loop ran anywhere in a unit, so the
+  stream DMA's reads jumped inside a unit where the receiver could not place them. `analogascention-dmadiv.img` is
+  now development image tb1: r7 with a USB FIFO that holds a whole stream frame (fetched in one train), the main loop
+  held to the unit-change window in mode 59, and smaller HD packet buffers (firmware/README.md). Still RAM only.
+  (2) The tracker's hole runs (once a frame) were filled from the field before, i.e. the other field's rows: now from
+  the field two before (same parity) where the picture is still. The rest is the FM discriminator's own noise and
+  stays. Measured on the box with paired decodes of the same live recordings: PAL camera at 27 - 30 dB about 5 x
+  fewer specks with tb1 than with r7 (60 - 90 -> 6 - 9 a still field); NTSC at 31 - 33 dB the cluster at the start of
+  each radio unit is gone (70 -> 5 in 30 fields) and the hole fix takes another 25 - 50 % off; in the VTX's pit mode
+  (about 9 dB) tb1 and r7 are equal. Lock, lost / dropped frames (0 / 0), colour and the box's CPU unchanged. Also:
+  the tracking filter (Narrow AUTO at a weak signal, ALWAYS) gives its loss of sharpness back in the luma taps;
+  tracking at every signal level is a lab switch (`ARDSP_DMAW_TKALL=1`; the box has no CPU room for it yet).
 - **PICTURE > DMA detail stays STANDARD by default.** FINE (less dot crawl on colour edges) was considered as the
   default, but measured about 17 % more single-frame specks than STANDARD on the same recordings (CRISP about twice
   as many); FINE and CRISP stay in the menu.
@@ -48,11 +63,11 @@ on the bench (LOCK PAL, 50 Hz display, colour right, DVR at 50 fps), not yet in 
 - **Radio line-time guard (development image r8): built and tested, not shipped.** It refuses line times far from
   the radio's clock, caps the deferred wait and checks the swap target. On the box r8 ran clean (lost 0, drop 0,
   up to 419 antenna changes a second), but garbage line times (300 ms ahead, or 0) did not stall r7 either, so the
-  fault it guards against is not reproduced; r7 stays the shipped image.
+  fault it guards against is not reproduced; r8 is not shipped (the shipped image is tb1, above, without the guard).
 
 - **The DMA sample path with antenna diversity is the default; the standard path is the fallback** (2026-12-06).
   What runs: the radio's DMA controller reads the sample tap without pauses (stream mode 59, radio image
-  `analogascention-dmadiv.img` = development image r7), the radio decides the antenna before every video line and
+  `analogascention-dmadiv.img` = development image r7, since replaced by tb1 above), the radio decides the antenna before every video line and
   swaps its two chains at the tap inside the sync tip, and its receive step runs endless (no restart hole once a
   field). Why: it reads about twice as many of the radio's samples, without pauses and at known times, and now
   has every feature of the standard path (diversity per line, colour, recording) within the box's CPU. Measured on the box:

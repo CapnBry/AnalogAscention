@@ -299,9 +299,10 @@ switch modes in flight.
 - **Switching modes takes about 15 s**, because the radio firmware is reloaded each way.
 - **One unit measured.** A few constants were measured on the development unit; other units are expected to behave
   the same.
-- **Known issues in 0.1.0-beta5**: small specks at a medium to weak signal on the DMA path (a fix is being tested);
-  frames are lost at a deep CPU clock cap (1104 MHz, see Heat); PAL on the DMA path has been checked on recordings
-  only, not live with a PAL camera; Display LOW DELAY is experimental and off; DVR files are clamped to video levels
+- **Known issues in 0.1.0-beta5**: some small specks remain at a medium to weak signal on the DMA path (from the FM
+  signal's own noise; far fewer than in the earlier candidates since radio image tb1 and the hole fix);
+  frames are lost at a deep CPU clock cap (1104 MHz, see Heat); PAL on the DMA path has been checked live on the
+  bench with a PAL camera, not yet in flight; Display LOW DELAY is experimental and off; DVR files are clamped to video levels
   (16 - 235) while tagged full range, so players crush blacks slightly; the radio has no watchdog of its own yet (a
   line-time guard was built and tested, but the fault it guards against has not been reproduced).
 

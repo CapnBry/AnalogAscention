@@ -251,11 +251,13 @@ workflow rebuilds it from this patch, checks the sha256 below and ships it, and 
 and the receiver then asks for STREAM mode 59 (on an image without it the request is refused and the receiver runs
 mode 43 as before):
 
-    e34ce9a9bcffce821277aa618f690246bd08ede8d070ac8dec738a9fa56a0d43  analogascention.img   (DMA-stream variant with antenna diversity)
+    62af3c59ca690f50fa6e02c769949a304534c42177a8e2f2571014367c204e73  analogascention.img   (DMA-stream variant with antenna diversity)
 
-This is also in `analogascention-dmadiv.img.sha256`. It is the development image "r7" (2026-12-06; sources
-`sessions/2026-12-06/divfinal/tools/p_r7.py` on radiodiv's r6, gridw2's g9 and grid's g7; the measurements are in
-`sessions/2026-12-06/divfinal/NOTES.md`).
+This is also in `analogascention-dmadiv.img.sha256`. It is the development image "tb1" (2026-12-06), built from
+this patch byte for byte as tested on the box: the image "r7" (sources `sessions/2026-12-06/divfinal/tools/p_r7.py`
+on radiodiv's r6, gridw2's g9 and grid's g7; measurements in `sessions/2026-12-06/divfinal/NOTES.md`) plus the
+USB and main-loop timing below (`sessions/2026-12-06/fwre3/NOTES.md`, `twoant/NOTES.md` G, `specks/NOTES.md`).
+The 0.1.0-beta5 candidates before tb1 carried r7 (e34ce9a9...).
 
 - **STREAM mode 59, the one-channel grid.** One DMA channel reads the 16-bit tap BB+0xe78 in bursts of 16 reads at
   exactly 24 cycles (paced by the UART TX request, which is always asserted; the mux word is put back at stop), units
@@ -271,9 +273,21 @@ This is also in `analogascention-dmadiv.img.sha256`. It is the development image
   a time on the radio's cycle counter, the line period, options); the radio writes the swap bit at the next line target, so
   the antenna step (1.8 us after the write) falls in the sync tip and is not in the picture. Without line timing (none
   sent yet, withdrawn by the receiver, or older than 0.5 s) the change is made at the unit change.
-- **Modes 43 / 41 / 37 / 29 and the CPU modes** as in the 16 MHz variant above. The DMA lab request (DLAB) answers
-  -38 in this image (its code is left out: the image would not fit the radio's RAM with it); CLKL and the counter tap
-  are still there.
+- **A whole stream frame in the USB bulk-IN FIFO** (tb1). The FIFO layout gives bulk IN endpoint 1 0x840 words
+  (8448 bytes, one 8161-byte mode-59 frame; RX 0x200, EP0 IN 0x40, the unused FIFOs 0x10 each), so the USB core's
+  buffer DMA fetches a frame from RAM in one short train right after it is queued, not 512 bytes each time the host
+  takes a packet. Those fetches competed with the stream DMA for RAM and moved its reads inside a unit, which the
+  receiver could not place: a main source of the single-frame specks at a medium signal.
+- **The main loop waits for the unit-change window in mode 59** (tb1, `ar_aa_zs_gate`). Between windows the loop
+  spins on the cycle counter only (the AUTO line decision still runs, touching the bus only at its line targets);
+  USB, `ar_rf_poll`, sockets, host requests and the stream service run from the guard's time (about 200 reads
+  before a unit's end) until one pass is made, so their RAM and bus traffic falls where the receiver expects jumps.
+  Not when the window is far off or stale (another mode, a stopped stream).
+- **Receive buffers for HD packets 4 x 4 KiB** (as the air build; the analog image takes no HD packets, a longer
+  one is refused by `receive_event()`'s length check). This gives back the RAM the DMA lab request needs.
+- **Modes 43 / 41 / 37 / 29 and the CPU modes** as in the 16 MHz variant above. The DMA lab request (DLAB) is
+  answered again (r7 left it out for RAM), and as everywhere refused (-16) while a stream runs; CLKL and the counter
+  tap are there.
 
 ```sh
 mkdir -p /tmp/dmv && cp build.sh /tmp/dmv/
