@@ -100,6 +100,7 @@ typedef struct {
     int del_armed;
     int pl_bar, pl_paused, pl_secs, pl_total;
     int rl_msg, rec_mark;
+    int heat, heat_c, heat_mhz;        /* the heat mark (live view): shown; SoC temperature; the CPU clock's cap (0 = not capped) */
     int out_w, out_h, out_mhz, oc_active, oc_secs, out_msg;
     char display_hint[96];
     char antenna_hint[96];
@@ -131,6 +132,7 @@ struct ui {
     unsigned banner_until;
     int banner_on;                     /* banner_until is meaningful */
     int was_locked, nosig_shown;
+    int heat_on;                       /* the heat mark's state (hysteresis, ui_build_view) */
     unsigned lost_since;
     int cn_shown;
     unsigned cn_ms;

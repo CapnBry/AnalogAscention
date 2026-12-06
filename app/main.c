@@ -1317,7 +1317,7 @@ static void rxlog_poll(void) {
     }
 }
 static void ui_fill(ui_state_t *s) {
-    static int slow; static int free_mb, temp;
+    static int slow; static int free_mb, temp, cap_mhz;
     aa_status_t st; aa_get_status(&st);
     aa_search_t se; aa_search_get(&se);
     memset(s, 0, sizeof *s);
@@ -1331,6 +1331,12 @@ static void ui_fill(ui_state_t *s) {
         slow = 40;
         struct statvfs vf; free_mb = !aa_board.dvr_path || statvfs(aa_board.dvr_path, &vf) ? 0 : (int)((uint64_t)vf.f_bavail * vf.f_frsize >> 20);
         temp = read_int_file(aa_board.temp_path) / 1000;
+        // (the CPU clock's cap: the thermal limit lowers policy0's scaling_max_freq below cpuinfo_max_freq; the engine
+        // sheds load by it too, aa_set_cpu_capped)
+        const int fmax = read_int_file("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq") / 1000, fcap = read_int_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq") / 1000;
+        const int c2 = fmax > 0 && fcap > 0 && fcap < fmax ? fcap : 0;
+        if (c2 != cap_mhz) { fprintf(stderr, "app: CPU clock %s (%d of %d MHz; SoC %d C)\n", c2 ? "capped" : "no longer capped", c2 ? c2 : fmax, fmax, temp); aa_set_cpu_capped(c2 ? 100 - 100 * c2 / fmax : 0); }
+        cap_mhz = c2;
     }
     s->recording = dvr_rec_active(); s->rec_seconds = dvr_rec_seconds();
     s->playing = playing; s->play_paused = dvr_play_paused(); s->play_seconds = dvr_play_seconds(); s->play_total_seconds = dvr_play_total();
@@ -1338,7 +1344,7 @@ static void ui_fill(ui_state_t *s) {
     // A play request that failed: the player screen has been opened and leaves on `playing` going 1 -> 0, so it is
     // shown 1 once (the next fill says 0, as for the end of a file).
     { const int rt = aa_radio_temp_c(); s->radio_temp_c = rt <= -1000 ? 0 : rt == 0 ? 1 : rt; }
-    s->dvr_free_mb = free_mb; s->temp_c = temp; s->radio_image = radio_image_name(); s->version = AA_VERSION;
+    s->dvr_free_mb = free_mb; s->temp_c = temp; s->cpu_cap_mhz = cap_mhz; s->radio_image = radio_image_name(); s->version = AA_VERSION;
     s->can_force_antenna = aa_can_force_antenna(); s->can_diversity = aa_can_diversity_scheme();
     // (sample path DMA on the 16 MHz stream: one antenna in the stream, said under the Antenna row)
     s->antenna_hint = !st.auto_is_a ? "" : st.b_narrow ? "DMA: AUTO stays on antenna A; B uses the narrow filter" : "DMA: antenna A only on this radio image";

@@ -381,6 +381,7 @@ static void sc_live_rec_mark_nosig(ui_t *ui)
     go_live(ui); ui->val[UI_SET_BANNER] = 0;
     st.recording = 1; st.rec_seconds = 3725; st.locked = 0; adv(ui, 4300);
 }
+static void sc_live_heat(ui_t *ui) { go_live(ui); st.temp_c = 76; st.cpu_cap_mhz = 1416; adv(ui, 4200); }
 static void sc_channels_open(ui_t *ui) { go_live(ui); fill_levels(ui); key(ui, UI_KEY_OK); tick(ui); }
 
 /* ------------------------------------------------------------------ fake display (modes) */
@@ -519,6 +520,7 @@ static const struct { const char *name; scene_fn fn; } scenes[] = {
     { "41_menu_system_diag_saved", sc_menu_diag_saved },
     { "42_menu_signal_dma_antenna", sc_menu_dma_antenna },
     { "43_menu_picture_dma_detail", sc_menu_dma_detail },
+    { "44_live_heat_throttled", sc_live_heat },
 };
 #define NSCENES (int)(sizeof scenes / sizeof scenes[0])
 
@@ -1375,6 +1377,25 @@ static void test_followups(void)
     key(ui, UI_KEY_ESC);
     st.playing = 0; tick(ui);
     CHECK(!ui->v.rl_msg, "no message after a normal stop");
+    ui_free(ui);
+
+    /* heat: HOT from 70 C (off below 67 C) or whenever the CPU clock is capped, in the live view only */
+    ui = fresh(NULL);
+    go_live(ui);
+    ui->val[UI_SET_BANNER] = 0;
+    adv(ui, 5000);
+    CHECK(!ui->v.heat && ui_overlay_empty(ui), "47 C: no heat mark");
+    st.temp_c = 70; tick(ui);
+    CHECK(ui->v.heat && ui->v.heat_c == 70 && !ui->v.heat_mhz && !ui_overlay_empty(ui), "70 C: HOT");
+    st.temp_c = 68; tick(ui);
+    CHECK(ui->v.heat, "68 C: still HOT (hysteresis)");
+    st.temp_c = 66; tick(ui);
+    CHECK(!ui->v.heat, "66 C: off");
+    st.cpu_cap_mhz = 1416; tick(ui);
+    CHECK(ui->v.heat && ui->v.heat_mhz == 1416, "the CPU clock capped: HOT with the clock");
+    key(ui, UI_KEY_OK); tick(ui);
+    CHECK(!ui->v.heat, "not over the channel list");
+    st.cpu_cap_mhz = 0; st.temp_c = 47;
     ui_free(ui);
 
     /* REC always shows the banner, even with Banner OFF; the REC mark while recording */

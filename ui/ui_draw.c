@@ -1260,6 +1260,22 @@ static void draw_rec_mark(dc_t *c)
     text(c, SB, 20, 0, x + 10 + 14 + 8, base_mid(mid, 20), C_RECTXT, buf);
 }
 
+/* live view, the SoC hot (from 70 C; its trip is 75 C) or the CPU clock capped by the thermal limit: a warning in the
+ * top left corner of the picture, over the banner too: "HOT 72 C", "HOT 76 C  CPU 1416 MHz" */
+static void draw_heat_mark(dc_t *c)
+{
+    const ui_view_t *v = c->v;
+    char buf[48];
+    if (v->heat_mhz > 0 && v->heat_c < 70) snprintf(buf, sizeof buf, "CPU %d MHz", v->heat_mhz);   /* (capped, not hot: another limit) */
+    else if (v->heat_mhz > 0) snprintf(buf, sizeof buf, "HOT %d \xC2\xB0" "C  CPU %d MHz", v->heat_c, v->heat_mhz);
+    else snprintf(buf, sizeof buf, "HOT %d \xC2\xB0" "C", v->heat_c);
+    float w = 12 + tw(c, SB, 20, 0, buf) + 12, h = 6 + 26 + 6;
+    float x = c->PL + 24, y = 24, mid = y + h / 2;
+    fill(c, x, y, w, h, C_PANEL);
+    fill(c, x, y, 4, h, C_WARN);
+    text(c, SB, 20, 0, x + 12, base_mid(mid, 20), C_WARN, buf);
+}
+
 /* the player's bar: in the banner's place and style */
 static void draw_player(dc_t *c)
 {
@@ -1358,6 +1374,7 @@ void ui_render(ui_t *ui, ui_surface_t *dst)
         if (ui->v.nosig) draw_nosig(&c, c.PL, c.PR);
         if (ui->v.banner) draw_banner(&c);
         if (ui->v.rec_mark) draw_rec_mark(&c);
+        if (ui->v.heat) draw_heat_mark(&c);
         break;
     case ST_CHANNELS:
     case ST_MENU: {
