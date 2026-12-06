@@ -24,7 +24,9 @@ int  dvr_rec_start(int mbit, int pal);          /* 0 = started. pal: the standar
                                                    colour description); each field's time in the file follows its own
                                                    row count (286 = PAL), and fields the recorder could not take
                                                    lengthen the picture before them, so the file always keeps time */
-void dvr_rec_stop(void);
+void dvr_rec_stop(void);                          /* waits for the recorder up to AA_DVR_STOP_MS (3000) ms; a recorder held
+                                                   longer by the card closes its file on its own */
+void dvr_rec_finish(void);                        /* the same, waiting for it to the end (at exit, before a restart) */
 int  dvr_rec_active(void);
 int  dvr_rec_seconds(void);
 /* the file being recorded: its full path ("" until the recorder has opened it, and when not recording) */

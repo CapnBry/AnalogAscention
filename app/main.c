@@ -1151,7 +1151,7 @@ static void sample_path_poll(void) {
     const char *ctl = getenv("AA_CTL") ? getenv("AA_CTL") : aa_board.restart;
     if (!ctl) { fprintf(stderr, "app: sample path %s asked: this board has no restart command (taken at the next start)\n", sp_menu ? "DMA" : "standard"); return; }
     if (g_ui) ui_save_now(g_ui);
-    dvr_rec_stop();
+    dvr_rec_finish();
     fprintf(stderr, "app: sample path %s asked: restarting the receiver (%s restart)\n", sp_menu ? "DMA" : "standard", ctl);
     char cmd[320]; snprintf(cmd, sizeof cmd, "setsid %s restart < /dev/null > /dev/null 2>&1 &", ctl);
     if (system(cmd)) {}
@@ -1221,7 +1221,7 @@ static void ops_action(void *u, int id) {
         case UI_ACT_DIAG_CAPTURE:  diag_request(); break;
         case UI_ACT_BACK_TO_HD:
             fprintf(stderr, "app: back to HD requested\n");
-            dvr_rec_stop();                             // (an open recording would otherwise be handed to the programs started next)
+            dvr_rec_finish();                           // (an open recording would otherwise be handed to the programs started next)
             if (aa_board.back_to_hd) { char cmd[256]; snprintf(cmd, sizeof cmd, "setsid %s < /dev/null > /dev/null 2>&1 &", aa_board.back_to_hd); if (system(cmd)) {} }
             break;
         default: break;
@@ -1774,7 +1774,7 @@ int main(int argc, char **argv) {
         if (secs > 0 && ((double)now_ms() - t0) > secs * 1000.0) aa_request_stop();
     }
     pthread_join(ut, NULL); pthread_join(kt, NULL);   // (the menu thread starts and stops recordings: first that one)
-    dvr_rec_stop(); play_stop();
+    dvr_rec_finish(); play_stop();
     pthread_mutex_lock(&rq_m); pthread_cond_broadcast(&rq_c); pthread_mutex_unlock(&rq_m);
     pthread_cond_signal(&disp_c); pthread_join(ft, NULL);
     if (out_open) pthread_join(wt, NULL);
