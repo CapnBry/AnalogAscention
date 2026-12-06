@@ -1636,7 +1636,8 @@ static void app_poll(void *u) {
     if (app_verbose && ++n10 >= 10) { n10 = 0; display_report("app: display"); }
 }
 
-static void on_sig(int s) { (void)s; aa_request_stop(); }
+static volatile sig_atomic_t sig_stop;
+static void on_sig(int s) { (void)s; sig_stop = 1; aa_request_stop(); }
 
 // At start, with the board's sink_id hook: the screen's identity straight over DDC against the EDID the kernel has.
 // Different (the kernel missed a re-plug and kept the old screen: seen on this box for an hour): the board's
@@ -1758,7 +1759,20 @@ int main(int argc, char **argv) {
     cfg.poll = app_poll;
     const aa_sink_t sink = {on_field, on_line, NULL};
     if (getenv("AA_BWCODE")) { cfg.bwcode = atoi(getenv("AA_BWCODE")); fprintf(stderr, "app: radio bandwidth code %d (AA_BWCODE)\n", cfg.bwcode); }
-    if (aa_start(&cfg, &sink)) { fprintf(stderr, "app: the engine did not start\n"); return 1; }
+    {   // (flight safety) the engine not started, as when the radio is not there (yet): tried again every second for
+        // AA_START_WAIT (15) s before giving up (exit 3). The radio lost in flight (USB) ends the run; the supervisor starts
+        // the next one a second later, while the radio may still be coming back: it gave up at once, three such runs in a
+        // row inside 10 s each and the supervisor went back to HD for good, without the analog picture
+        const char *e = getenv("AA_START_WAIT"); const double wait_s = e ? atof(e) : 15;
+        const unsigned ts0 = now_ms(); int tries = 0;
+        while (aa_start(&cfg, &sink)) {
+            aa_stop();
+            if (sig_stop || (double)(now_ms() - ts0) >= wait_s * 1000.0) { fprintf(stderr, "app: the engine did not start%s\n", tries ? " (no radio?): giving up" : ""); return 3; }
+            if (!tries++) fprintf(stderr, "app: the engine did not start (the radio not there yet?): trying again every second for %.0f s\n", wait_s);
+            usleep(1000000);
+        }
+        if (tries) fprintf(stderr, "app: the engine started at try %d (%.1f s)\n", tries + 1, (now_ms() - ts0) / 1000.0);
+    }
     engine_up = 1;
     pthread_t ft, ut, kt, vt, wt;
     vl_init();

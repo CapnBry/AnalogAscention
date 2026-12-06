@@ -185,22 +185,25 @@ pick_image() {
     else pick_note "sample path DMA asked for, but $FWDIR/$IMG_DMA is missing: $IMG (the receiver uses the CPU path)"; fi
 }
 
-# The receiver, restarted if it dies; after three quick deaths back to HD. Runs in a session of its own
+# The receiver, restarted if it dies; after three quick deaths back to HD, or after three runs that found no radio
+# (exit 3: each waited 15 s for it; the radio lost in flight comes back in seconds). Runs in a session of its own
 # (started by start), so it outlives whoever ran start.
 supervise() {
     echo $$ > "$STATE/supervisor"
-    fails=0
+    fails=0; noradio=0
     while [ -f "$STATE/want" ]; do
         t0=$(cut -d. -f1 /proc/uptime)
         load_testenv
         # (the receiver runs this script again for "restart": the same one, with the same variables)
         AA_CTL=$SELF "$BIN" $AA_ARGS >> "$LOG" 2>&1 &
         echo $! > "$STATE/pid"
-        wait $!
+        wait $!; rc=$?
         [ -f "$STATE/want" ] || break
         if [ $(($(cut -d. -f1 /proc/uptime) - t0)) -lt 10 ]; then fails=$((fails + 1)); else fails=0; fi
-        if [ $fails -ge 3 ]; then
-            echo "receiver died three times in a row: back to HD" >> "$LOG"
+        if [ $rc = 3 ]; then noradio=$((noradio + 1)); else noradio=0; fi
+        if [ $fails -ge 3 ] || [ $noradio -ge 3 ]; then
+            if [ $noradio -ge 3 ]; then echo "no radio for three runs in a row: back to HD" >> "$LOG"
+            else echo "receiver died three times in a row: back to HD" >> "$LOG"; fi
             # stop kills this supervisor, so it runs as a process of its own (it waits for the lock if a start
             # or stop is under way)
             AA_CTL_INNER=1 setsid "$SELF" stop < /dev/null >> "$LOG" 2>&1 &
