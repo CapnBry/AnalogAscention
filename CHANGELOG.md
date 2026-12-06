@@ -27,7 +27,7 @@
     recordings unchanged or better (dmacorpus std / stdf / cpuw / cpun: same hsync within 0.01 %, a false fade and lock
     loss fewer on f_std_1); acqtest, snowtest (0 % on snow) as before.
   - make whooptest (engine/tests/whoops.py): the two captures against those limits; skipped without them
-    (AA_TESTER_DIR, by default H:\AscentAnalog-scratch\tester1). rxfile RX_FADES=1: the fade and fade-hold counts.
+    (AA_TESTER_DIR, a local directory outside the repository). rxfile RX_FADES=1: the fade and fade-hold counts.
 
 ## 0.1.0-beta4 (2026-12-04, pre-release)
 
@@ -190,8 +190,8 @@ path DMA (experimental) gives a grainier black-and-white picture and uses far mo
   worse); lock held to 4 dB and cold acquisition from 4 dB as in the weak-signal entry below. Byte-identical at strong
   signal (13 recordings). ARDSP_LOWSYNC stays on.
   - make snowtest (engine/tests/snowlock.py): the snow recordings through build/rxfile, at most 2 % locked per kind;
-    the corpus is too large for the repository (AA_SNOW_CORPUS, default H:\AscentAnalog-scratch\snowlock\corpus as
-    /mnt/h/...): skipped without it. rxfile with RX_LOCKLOG prints a lock summary (locked time, status seconds).
+    the corpus is too large for the repository (AA_SNOW_CORPUS, a local directory outside the
+    repository): skipped without it. rxfile with RX_LOCKLOG prints a lock summary (locked time, status seconds).
 
 - Sample path DMA (expert option, off by default; sessions/2026-12-04/dmaengine/NOTES.md). `aa_config_t.sample_path` /
   `AA_SAMPLE_PATH=cpu|dma`: with the radio image's DMA-stream variant (`firmware/open8030-analog-dmastream.patch`,

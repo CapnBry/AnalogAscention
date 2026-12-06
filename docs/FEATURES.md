@@ -4,6 +4,10 @@ Every setting in the receiver's menu, what it does and what it starts at. The de
 receiver shows under each row (`ui/ui.c`); the defaults and ranges come from `ui/settings.c`. This page describes
 0.1.0-beta4. Rows that are new since 0.1.0-beta3 are marked *new*.
 
+Features in development (the DMA sample path with antenna diversity, Refresh Sync on by default) change a few rows
+on the development branch; they are listed in [ROADMAP.md](ROADMAP.md) and will be described here when they are
+released.
+
 Settings are kept on the card in `/etc/analogascention.conf` (one `key: value` line each; the *Key* column). They
 are saved a moment after each change and survive a power cut. A key missing from the file takes its default.
 
@@ -110,7 +114,7 @@ Chain A is the box's right antenna port, chain B the left one (the side of the p
 
 | Row | Choices | Default | Key | What it does |
 |---|---|---|---|---|
-| Display | TEAR-FREE, LOWEST DELAY | TEAR-FREE | `display` | TEAR-FREE waits for whole frames; LOWEST DELAY shows them sooner and may tear ([latency](../README.md#latency)). |
+| Display | TEAR-FREE, LOWEST DELAY | TEAR-FREE | `display` | TEAR-FREE waits for whole frames; LOWEST DELAY shows them sooner and may tear ([latency](LATENCY.md)). |
 | Resolution | AUTO, the screen's modes | AUTO | `out_w`, `out_h` | AUTO uses the screen's own size at the camera's rate, else 1080p, else 720p (at most 1080p on the VRX Pro). A new mode is undone after 10 s unless you press OK. |
 | Refresh rate | AUTO, the screen's rates | AUTO | `out_millihz` | Frames per second sent to the screen; AUTO follows the camera (59.94 Hz NTSC, 50 Hz PAL). Undone after 10 s unless you press OK. |
 | Refresh Sync | OFF, ON | OFF | `vsync_lock` | Keeps the screen in step with the camera for a steady, lower delay. **Experimental and hidden** (it made one monitor flicker); shown only with `AA_VSYNC_LOCK_MENU=1`. |

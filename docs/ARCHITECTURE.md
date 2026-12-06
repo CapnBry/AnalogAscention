@@ -1,19 +1,70 @@
 # How it is put together
 
+This page describes the whole receiver: the radio image, the two ways samples get from the radio to the host, the
+engine's threads, the display, recording and the menu. The radio's internals (sample taps, filters, antenna swap,
+DMA) are in [HARDWARE.md](HARDWARE.md); two-antenna reception in [DIVERSITY.md](DIVERSITY.md). Sections marked
+*development branch* describe work that is not in a release yet ([ROADMAP.md](ROADMAP.md)).
+
+## Overview
+
+```mermaid
+flowchart LR
+    subgraph radio["AR8030 radio (analog image in RAM)"]
+        RF["2 antennas, 2 receive chains<br/>channel filter wide / narrow"] --> TAP[("sample tap<br/>8-bit I/Q")]
+        TAP -->|"standard: CPU loop<br/>~8.7 M reads/s, pauses in blanking"| USB1[USB frames 'AAS3']
+        TAP -->|"DMA: ~15-16 M reads/s<br/>no pauses"| USB2[USB frames 'AAD1']
+    end
+    subgraph host["RK3568 host (fpvOS)"]
+        RD[reader] --> DM[FM demodulator<br/>workers]
+        DM --> TR[tracker<br/>sync, fields, colour]
+        TR --> DSP[display thread<br/>DRM planes]
+        TR --> DVR[recorder<br/>RGA + MPP H.264]
+        MENU[menu thread] --> DSP
+        CTL[gain, AUTO filter, antenna,<br/>search, line timing]
+    end
+    USB1 --> RD
+    USB2 --> RD
+    CTL -.->|requests| radio
+    DSP --> HDMI[HDMI]
 ```
- AR8030 radio (analog image, RAM)                    host CPU
- ┌──────────────────────────────┐   USB   ┌─────────────────────────────────────────────────────────┐
- │ sample tap read in a loop,   │ ──────► │ engine/                                                 │
- │ stamped, line-locked pauses  │ frames  │  reader (core 3)  ─► 3 workers (cores 1-3) ─► tracker   │
- │ tuning / gain by register    │ ◄────── │  time base, plan     FM demodulation,         (core 0)  │
- │ writes from the host         │ requests│                      chroma products          lines,    │
- └──────────────────────────────┘         │  gain, sweep lock, line-sync, search threads   fields   │
-                                          └───────────────┬─────────────────────────────────────────┘
-                                                          │ aa_engine.h: fields out, tune / settings in
-                                          ┌───────────────▼───────────────┐      ┌──────────────────┐
-                                          │ app/  DRM planes, keys, glue  │ ◄──► │ ui/  menu library│
-                                          └───────────────────────────────┘      └──────────────────┘
-```
+
+| Layer | Directory | What it is |
+|---|---|---|
+| Radio image | `firmware/` | patches against [Open8030](https://github.com/gehee/Open8030); loaded into the radio's RAM at each analog start |
+| Engine | `engine/` | radio link, tuning, gain, filter and antenna control, channel search, demodulator, tracker, colour; API in `aa_engine.h` |
+| Application | `app/` | the program on the box: engine + menu + HDMI output (DRM/KMS) + keys + DVR + mode switch hooks |
+| Menu | `ui/` | the on-screen menu, settings file and channel table; a library with no dependencies |
+| Packaging | `packaging/` | Buildroot package; fpvOS mode switch (`analogascention-ctl`), start-up script, installer |
+| Tools | `tools/` | replay (`rxfile`), benchmarks (`rxbench`, `acqbench`, `dmaperf`), log and capture analysis |
+
+### Threads and cores
+
+The RK3568 has four Cortex-A55 cores. Real-time work is pinned; everything else runs in the idle class so that it
+can never delay a picture line.
+
+| Thread | Standard path | DMA path (*development branch*) |
+|---|---|---|
+| `aa-reader` | core 3, real-time: reads USB frames, places them on the time grid | core 3, real-time: reads USB frames; in the paced mode also builds the whole sample timeline |
+| `aa-plan` | - | core 1, real-time: maps each read to its native sample index (the "timeline") |
+| `aa-worker1..3` | cores 1 - 3: FM demodulation of whole frames, any worker any frame | the same, from the timeline's records; NEON throughout |
+| `aa-track` | core 0, real-time: line and field lock, NTSC / PAL, colour, picture lines | the same |
+| display | core 0, real-time: commits the newest complete field just before each refresh; Refresh Sync | the same; mode changes run on core 2 |
+| gain, AUTO filter, line timing, search, antenna | housekeeping threads | the same, plus the antenna thread |
+| menu, recorder, audio | idle class, cores 1 - 3 | the same |
+
+CPU at a strong signal, % of one core (400 % = the whole chip), measured on the box over 30 s:
+
+| | readers and timeline | workers | tracker | total |
+|---|---|---|---|---|
+| standard path | 25 | 206 | 68 | about 306 |
+| DMA, free-running reads (mode 43) | 122 | 157 | 74 | about 360 |
+| DMA, paced reads with diversity (mode 59) | about 105 | about 166 | 72 | 348 - 354 |
+
+<p align="center"><img src="images/chart-cpu.png" width="640" alt="Host CPU per sample path"></p>
+
+The box is memory-bound rather than compute-bound (32 KB of L1 per core, one shared 512 KB cache, no private L2),
+which is why the work is organised in cache-sized chunks and why moving parts of it to the GPU or the radio's CPU
+was judged not worth it ([LATENCY.md](LATENCY.md), "GPU" and "NPU").
 
 ## Radio side (`firmware/`)
 
@@ -95,6 +146,51 @@ with the engines held restarts the step).
   does. A lock needs a sync pulse in the folded line and measurable sync edges; colour needs a coherent burst. The
   sync-pulse test counts only folded bins with samples of their own, away from the capture's line pause (on snow the
   samples next to a pause are not noise-like; `make snowtest` checks real snow from the box).
+
+## The DMA path, "DMA wide" (*development branch*)
+
+What the release has: SIGNAL > Sample path DMA (EXPERIMENTAL) loads `analogascention-dmastream.img`, whose DMA reads
+one chain in the narrow filter only (stream mode 29, above). Since then the DMA path has been rebuilt as the
+intended main path, on the development branches `dmadata` and `dmadiv` (not merged yet):
+
+- **Stream mode 43, free-running.** Image `analogascention-dmawide.img`. The DMA controller reads chain A's tap as
+  16-bit items straight into USB frame buffers ("zero copy"), about 16.4 M reads/s in frames of 4032 reads (about
+  246 µs each). The wide filter (code 4) is decoded with colour. The radio's CPU only services the ring, stamps
+  each frame with its cycle counter and probes chain B's level between blocks (about 17 % of its time).
+- **Stream mode 59, paced.** Image `analogascention-dmadiv.img`. One DMA channel is paced by a borrowed peripheral
+  handshake: bursts of 16 reads exactly 24 cycles apart, about 14.8 M reads/s. At the wide filter's rate the read
+  clock and the native sample clock are then locked, so the native index of every read follows from the clock and
+  a per-unit stamp; the host's timeline needs no search. Both antennas come through the same tap: the radio swaps
+  its chains with one register bit, decided before every video line and written so that the switch lands in the
+  sync tip ([DIVERSITY.md](DIVERSITY.md)). The engine asks for mode 59 when this image is present, otherwise mode 43,
+  otherwise mode 29.
+
+On the host the DMA frames go through a **timeline** stage before demodulation:
+
+```mermaid
+flowchart LR
+    F["AAD1 frames<br/>reads + stamps"] --> T["timeline<br/>native index of every read<br/>(k = 1 or 2 natives a step)"]
+    T --> G["gap bridging<br/>block changes, lost frames"]
+    G --> W["workers: phase to frequency<br/>on the native 22.4 MS/s grid,<br/>luma / chroma filters"]
+    W --> O["8.4 MS/s samples<br/>(the tracker's input,<br/>same as the standard path)"]
+    O --> TR[tracker]
+```
+
+- **Timeline.** Each read is one or two native samples after the one before. In mode 43 the plan thread decides
+  which, by a search over the read phase that uses the step frequencies and the frame stamps; the frame stamps also
+  steer the time axis slowly (1/256 of the error a frame) so that it cannot drift. In mode 59 the decision is a
+  fixed 125-state phase model run in the reader thread.
+- **Gaps.** A block change every 4032 reads skips 5 - 6 native samples; they are filled on the native grid, and on
+  still parts of the picture the previous field's value is kept. Lost frames (a full queue) are bridged by coasting
+  the line timing at its measured spacing; up to about 100 ms the picture continues in place.
+- **Same tracker.** The output is the standard path's 8.4 MS/s sample grid, so the tracker, colour decoder,
+  display and DVR are shared. `docs/DECODER_INTERFACE.md` on the development branch documents the timeline's
+  guarantees for anyone writing another decoder on it.
+
+Status on the box (development branch): a 72-minute soak in mode 43 (build with recording support, started
+from the menu) had no dropped frames after start-up, no lock loss and no watchdog restart, with the SoC at 61 - 64 °C; mode 59 ran 10 minutes with antenna AUTO and no drops. Still open: CPU headroom (cores 1 and 3 are nearly
+full in mode 59), the narrow filter in mode 59, PAL colour on DMA, a side-by-side picture comparison with the
+standard path, and the decision to make it the default ([ROADMAP.md](ROADMAP.md)).
 
 ## Application (`app/`)
 

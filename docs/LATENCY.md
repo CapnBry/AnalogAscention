@@ -1,5 +1,32 @@
 # Latency and CPU: where the time goes, and whether the GPU or NPU can help
 
+## Summary (current figures)
+
+"Latency" on this page is **capture to HDMI output**: from the moment the radio sampled a picture line to the moment
+the display controller sends that line out of the HDMI port, from the receiver's own time stamps and the display's
+vblank times. The camera before it and the screen after it come on top; a glass-to-glass measurement has not been
+made yet.
+
+<p align="center"><img src="images/chart-latency.png" width="680" alt="Latency per display mode"></p>
+
+| Display mode | Capture to HDMI out | Measured |
+|---|---|---|
+| TEAR-FREE, Refresh Sync off (release default) | 19 - 36 ms, depending on the slowly drifting phase between camera and screen | box, 720p59.94, 2026-11-26 |
+| LOWEST DELAY, Refresh Sync off | about 10 ms mean; a tear line wanders through the picture | box, 2026-11-26 |
+| TEAR-FREE, Refresh Sync on | 21.0 - 21.8 ms (top to bottom row) on the standard path; 22.4 - 23.2 ms on DMA wide | box, 1080p59.94, 2026-12-05 |
+| LOWEST DELAY, Refresh Sync on | 4.4 ms mean, tears in about 0.3 % of refreshes | box, 2026-11-27 |
+
+- The receiver's own processing (radio to USB, demodulation, tracking) is about 2 ms; the rest is waiting for the
+  display. That is why Refresh Sync, which moves the screen's refresh to just after each field is ready, matters
+  more than any speed-up in the decoder.
+- Refresh Sync is hidden and off in 0.1.0-beta4 (one monitor flickered with it). On the development branch it is on
+  by default with a gentler lock that changes the HDMI frame length by one line at a time ("the lock's styles"
+  there).
+- The DMA path costs about 1.4 ms more than the standard path in TEAR-FREE with Refresh Sync, mostly a larger
+  safety margin because its fields arrive less regularly.
+
+The rest of this page is the measurement log the figures come from, oldest study last.
+
 Study of 2026-11-26 on the reference box (and the changes made from it: next section) (Caddx Ascent VRX Pro: RK3568, 4 x Cortex-A55 at 1.99 GHz, Mali-G52,
 RKNPU), repository build of that night, tuned to 5740 MHz, **transmitter off: no signal**. The receiver then shows
 snow on its free-running raster, but every stage still runs at full rate (2622 USB frames a second, 15 700 lines and
