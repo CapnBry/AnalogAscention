@@ -2046,6 +2046,7 @@ static void *tracker(void *arg) {
     (void)arg; pin(0); rt_prio(9);
     const unsigned nap_us = getenv("AA_NAP") ? (unsigned)atoi(getenv("AA_NAP")) : 600;
     double t0 = now_s(), tl = t0, tk = t0, twd = t0; int was_pic = 0; uint64_t k_hlost = 0, k_fb = 0;
+    const double stuck_s = getenv("AA_STUCKTEST") ? atof(getenv("AA_STUCKTEST")) : 0;   // (test: the tracker stops at S s: the app's engine watchdog)
     ardsp_stats_t prev = {0};
     uint64_t pv_lines = 0, pv_linesb = 0;          // (chain B's share of the stream lines since the last status line)
     while (running) {
@@ -2067,6 +2068,7 @@ static void *tracker(void *arg) {
             __atomic_store_n(&tail_seq, t + 1, __ATOMIC_RELEASE);
         }
         double now = now_s();
+        if (stuck_s > 0 && now - t0 >= stuck_s) { fprintf(stderr, "aa: AA_STUCKTEST: the tracker stops at %.1f s\n", now - t0); while (running) usleep(100000); break; }
         if (sample_dma && (now - twd >= 0.25 || twd == t0)) { dma_watch(now, now - t0, twd == t0); twd = now; }   // (the engine's DMA watchdog)
         if (now - tk >= 1.0) {                    // the picture lock, checked once a second; its changes always go out
             tk = now;

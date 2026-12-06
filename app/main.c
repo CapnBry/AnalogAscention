@@ -1790,9 +1790,24 @@ int main(int argc, char **argv) {
     pthread_create(&ut, NULL, uithread, NULL);
     pthread_create(&kt, NULL, keythread, NULL);
     const double t0 = (double)now_ms();
+    // (flight safety) the engine watchdog: the engine makes fields at all times (a picture, snow, or, with the radio
+    // silent, the stall guard's empty samples), so no new field for AA_FIELD_WD (5) s means a stuck engine thread (the
+    // tracker, a worker, a lock). Then the run ends at once (_exit 4: a join could hang on the stuck thread; an open
+    // recording keeps what reached the card, the list counts it) and the supervisor starts the receiver again a second
+    // later (a fresh engine; the radio keeps its image). AA_FIELD_WD=0: off. Test: AA_STUCKTEST=S (the tracker stops at S s)
+    const double fwd_s = getenv("AA_FIELD_WD") ? atof(getenv("AA_FIELD_WD")) : 5;
+    uint64_t fwd_n = 0; double fwd_t = (double)now_ms(); int fwd_tick = 0;
     while (aa_running()) {
         usleep(100000);
         if (secs > 0 && ((double)now_ms() - t0) > secs * 1000.0) aa_request_stop();
+        if (fwd_s > 0 && ++fwd_tick % 5 == 0) {
+            aa_status_t es; aa_get_status(&es); const double tn = (double)now_ms();
+            if (es.fields != fwd_n) { fwd_n = es.fields; fwd_t = tn; }
+            else if (tn - fwd_t > fwd_s * 1000.0) {
+                fprintf(stderr, "app: no field from the engine for %.1f s: the engine is stuck: ending the run (the supervisor starts it again)\n", (tn - fwd_t) / 1000.0);
+                fflush(NULL); _exit(4);
+            }
+        }
     }
     pthread_join(ut, NULL); pthread_join(kt, NULL);   // (the menu thread starts and stops recordings: first that one)
     dvr_rec_finish(); play_stop();
