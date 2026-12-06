@@ -147,7 +147,7 @@ struct dtl4 {
                                                    // unwrapped counter -> P), the unwrap; DTL4_C7=0: counters not used; a count's price; range; a run of counts put right
     int16_t c7s[4][C7X], c7c[4][C7N]; int8_t c7o[4][C7N];   // (level 7) prior costs by cycle (C7H smoothed), the least by tick, the ticks in order
     int lv5, b48, mbu5, mbun, mbb, dpb_rr;       // (level 5 frame; B units: 48 spacings searched, beams after / without the stamp, at the block change)
-    int dpb, dpb_thr, dpb_w, dpb_ref, dpb_n, dpb_lmin; int16_t dpb_pr[16]; int32_t *dpb_v; uint8_t *dpb_bp;   // (level 5, B units) the Viterbi after the stamp (dpb_run)
+    int dpb, dpba, dpb_thr, dpb_w, dpb_ref, dpb_n, dpb_lmin; int16_t dpb_pr[16]; int32_t *dpb_v; uint8_t *dpb_bp;   // (level 5, B units) the Viterbi after the stamp (dpb_run)
     dtl4_stats_t st;
 };
 
@@ -234,6 +234,7 @@ dtl4_t *dtl4_new(void) {
     e = getenv("TL4_B48"); t->b48 = e ? atoi(e) : 0; e = getenv("DTL4_MBU5"); t->mbu5 = e ? atoi(e) : 2; e = getenv("DTL4_MBUN"); t->mbun = e ? atoi(e) : 24;
     e = getenv("DTL4_MBB"); t->mbb = e ? atoi(e) : 4; e = getenv("DTL4_DPBRR"); t->dpb_rr = e ? atoi(e) : 0;
     e = getenv("DTL4_DPBN"); t->dpb_n = e ? atoi(e) : 100;
+    e = getenv("DTL4_DPBA"); t->dpba = e ? atoi(e) : 160;   // (AUTO: the Viterbi up to the probe window where it spans this many reads; 0 off)
     e = getenv("DTL4_DPBR"); t->dpb_ref = (e ? atoi(e) : 2) * QC;
     e = getenv("DTL4_DPBW"); t->dpb_w = e ? atoi(e) : 48; if (t->dpb_w < 16) t->dpb_w = 16; if (t->dpb_w > DPB_W) t->dpb_w = DPB_W;
     {   // the group lengths' priors against 15 (as lbpr, and the rare 10 / 9: d53sched.py on dd3's B units 0.003 / 0.002)
@@ -1532,6 +1533,14 @@ int dtl4_push_ev(dtl4_t *t, dtl4_evf_t *in, dtl4_out_t *o) {
             }
             pJ = J; wide -= gl;
             if (isB && t->lv5 && t->dpb && !all && !p53 && nh > 0) { t->nh = nh; nh = dpb_run(t, J, se); break; }   // (the rest of the unit: dpb_run)
+            if (isB && t->lv5 && t->dpb && t->dpba && !all && p53 && nh > 0) {
+                // (antenna AUTO: the radio probes the other chain in the unit's guard window, 170 .. 45 reads before its end,
+                // where 48 spacings come that the Viterbi does not model: it runs up to the window, the beam on from there.
+                // Without this every AUTO B unit went through the beam alone: ~4.4x the plan's time a second of chain B on
+                // the live dd8 runaway recordings. DTL4_DPBA=0: the beam alone, as before)
+                const int64_t de = segE[sg] - 170 < se ? segE[sg] - 170 : se;
+                if (de - J >= t->dpba) { t->nh = nh; nh = dpb_run(t, J, de); t->st.dpba++; continue; }
+            }
             continue;
         }
         if (isB && t->bcoast && nh > 1 && !all && !noisy) {

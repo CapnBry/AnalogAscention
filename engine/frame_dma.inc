@@ -101,6 +101,24 @@ static inline dma_v4 dma_scan4(dma_v4 x) {                              // runni
 }
 static inline uint32_t dma_u32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 #include "dma_l45.inc"                            // (format levels 4 / 5, mode 53: unit stamps, the read count)
+// (modes 57 / 59, image g7: the grid on one channel, the reads already in time order.)
+// Mode 55 (radio image g1, sessions/2026-12-05/grid): mode 53 on the handshake grid. Two DMA channels read the tap in
+// strict turns of four reads, 24 cycles a read; each unit's first half of samples is channel 0's, the second channel
+// 1's. Here, in place (the caller's frame buffer, once: byte 25 bit 6 says it is done, so a frame parsed again or recorded
+// after the parse is read the same way): each unit's reads in time order, channel 0's four, then channel 1's.
+static void dma_grid_order(const uint8_t *pc, const ardsp_dmahdr_t *h) {
+    uint8_t *p = (uint8_t *)(uintptr_t)pc;
+    if (p[25] & 0x40) return;
+    uint16_t *s = (uint16_t *)(void *)(p + 78), t[2016];
+    for (int u = 0, o = 0; u < 2; o += u ? 0 : h->u0n, u++) {
+        const int n = u ? (int)h->k - h->u0n : h->u0n, hn = n / 2, g = hn / 4;
+        if (n > 2016 || (n & 7)) continue;
+        memcpy(t, s + o, 2 * (size_t)n);
+        for (int q = 0; q < g; q++) { memcpy(s + o + 8 * q, t + 4 * q, 8); memcpy(s + o + 8 * q + 4, t + hn + 4 * q, 8); }
+    }
+    p[25] |= 0x40;
+}
+unsigned long ardsp_rdiv_offn; double ardsp_rdiv_off; int ardsp_rdiv_offj;   // (radiodiv: the radio's clock minus the wide timeline's axis, cycles; dma_wide.inc)
 int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t **smp) {
     if (len < 46 || memcmp(p, "AAD1", 4)) return 0;
     h->seq = dma_u32(p + 4); h->k = dma_u32(p + 8); h->first = dma_u32(p + 12); h->mcycle = dma_u32(p + 16); h->items = dma_u32(p + 20);
@@ -114,13 +132,17 @@ int ardsp_dma_parse(const uint8_t *p, int len, ardsp_dmahdr_t *h, const uint16_t
     h->b_level = hl == 78 && len >= 78 ? p[72] | p[73] << 8 : 0; h->a_level = hl == 78 && len >= 78 ? p[74] | p[75] << 8 : 0;
     if (h->k > 8192 || hl + 2 * (int)h->k > len) return 0;
     h->nu = 0; h->u0n = 0; h->ub[0] = h->ub[1] = 0; h->raw_first = h->first; h->raw_items = h->items; h->raw_mcycle = h->mcycle; h->stamp = 1; h->nst = 0; h->sg.n = 0; h->nx_ok = 0;
-    if (h->level >= 4 && h->mode == 53) {
+    if (h->level >= 4 && (h->mode == 53 || ((h->mode == 55 || h->mode == 57 || h->mode == 59) && h->level == 5))) {
         // (two units a frame: chain A n0 / 2 samples, chain B n0 / 4; B compacted to 16-bit samples (bit 2) by the radio)
         const int n0 = DMA_L4N0, b0 = h->chain & 1, b1 = (h->chain >> 1) & 1;
-        if ((b0 || b1) && !(h->chain & 4)) return 0;                  // (uncompacted B words: not taken)
-        h->nu = 2; h->ub[0] = (uint8_t)b0; h->ub[1] = (uint8_t)b1; h->u0n = b0 ? n0 / 4 : n0 / 2;
-        if (h->u0n + (b1 ? n0 / 4 : n0 / 2) != (int)h->k) return 0;
+        // (image g9, modes 57 / 59, byte 25 bit 3: the units' antennas by the tap swap (BB+0x208 bit 2, gridw2): every
+        // unit n0 / 2 16-bit reads of the one tap; ub[] says which antenna it carried)
+        const int sw = (h->mode == 57 || h->mode == 59) && (h->chain & 8);
+        if ((b0 || b1) && !(h->chain & 4) && !sw) return 0;           // (uncompacted B words: not taken)
+        h->nu = 2; h->ub[0] = (uint8_t)b0; h->ub[1] = (uint8_t)b1; h->u0n = b0 && !sw ? n0 / 4 : n0 / 2;
+        if (h->u0n + (b1 && !sw ? n0 / 4 : n0 / 2) != (int)h->k) return 0;
         h->stamp = 0;
+        if (h->mode == 55) dma_grid_order(p, h);                      // (the handshake grid: each unit's reads in time order)
         if (h->level == 7 && !dma_parse_l7(p, h)) return 0;           // (dma_l45.inc: the counters out of the samples)
         if (h->level >= 5) dma_parse_l5(p, len, h);                         // (dma_l45.inc: the unit stamps)
     }
@@ -1095,7 +1117,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     const int64_t mc = dma_unwrap(&tb->mc_hi, &tb->mc_last, &tb->mc_have, h->mcycle);
     const int64_t it = s0 + (int64_t)(uint32_t)(h->items - h->first);      // (items written, on the same 64-bit count)
     int contig = tb->have && s0 == tb->s_next && !(h->flags & 8) && (h->nu || h->chain == tb->chain);   // (level 4: a chain change is no break)
-    if (h->nu) for (int u = 0; u < h->nu; u++) { const int q = tb->ub_n++ & 7; tb->ub_r[q] = s0 + (u ? h->u0n : 0); tb->ub_c[q] = h->ub[u]; }
+    if (h->nu) for (int u = 0; u < h->nu; u++) { const int q = tb->ub_n++ & 7; tb->ub_r[q] = s0 + (u ? h->u0n : 0) + ((h->mode == 57 || h->mode == 59) && (h->chain & 8) ? 30 : 0); tb->ub_c[q] = h->ub[u]; }   // (the tap swap, image g9: the other antenna reaches the tap 29 - 30 reads after the write at the unit change, combine 2026-12-06)
     tb->w4_lost = tb->have && s0 > tb->s_next && s0 - tb->s_next < 4000000 && (h->nu || h->chain == tb->chain);   // (frames lost before this one: dma_wide.inc)
     // (the stamps: mcycle is when `items` samples were written; the rate from consecutive stamps, smoothed; the anchor
     // follows each stamp a quarter of the way: the stamps jitter by the packing's delay, the reads themselves wander)
@@ -1368,10 +1390,12 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
         // the signal (the middle of sync tip .. white, or the boot's window centre) and holds every overshoot; a
         // two-native step's 11.2 MHz cannot hold both the sync edge's overshoot and white's: below w4z2 (v3's sync-zone
         // top, ztop x 40 IRE over the tip, less 11.2 MHz) its value may be that overshoot wrapped, and the neighbours decide)
-        double t1 = pl->lev_ok ? Sc_ - 1.75 * G + 11.2 : Ct_ * (double)d->unit_mhz + 11.2;
+        // (matched native rate: its window fs wide, the same centre)
+        double t1 = dmaw_mt ? (pl->lev_ok ? Sc_ - 1.75 * G + 0.5 * dmaw_fsd : Ct_ * (double)d->unit_mhz + 0.5 * dmaw_fsd)
+                            : pl->lev_ok ? Sc_ - 1.75 * G + 11.2 : Ct_ * (double)d->unit_mhz + 11.2;
         if (rf_pend) t1 += 0.5 * rf_dl;
         pl->w4top1 = (float)t1;
-        pl->w4z2 = pl->lev_ok && !rf_pend ? (float)(Sc_ + d->ztop * G - 11.2) : -1e9f;
+        pl->w4z2 = pl->lev_ok && !rf_pend ? (float)(dmaw_mt ? Sc_ + d->ztop * G - 0.5 * dmaw_fsd : Sc_ + d->ztop * G - 11.2) : -1e9f;
     }
     {   // reception options: as v3
         const int wk = d->weak_assist, weak = v3_rx_weak(d);
@@ -1402,7 +1426,7 @@ int ardsp_dma_plan_ev(ardsp_t *d, ardsp_tbd_t *tb, const ardsp_dmahdr_t *h, cons
     // ---- grid bookkeeping, as v3: the output continues exactly from the frame before; after a hole in the stream the
     // missing stretch is filled with empty samples (pl->fill), so that line and field timing stay right
     const double step = 400e6 / d->fs, hf = 0.5 * step;
-    const double margin = pl->w4 ? DMAW_HALO * (double)V3_NATIVE_CYC : (DMA_FL + 4) * hf;   // (the filters' reach on the fine grid; wide on the timeline: on the native samples)
+    const double margin = pl->w4 ? (dmaw_mt ? DMAW_HALO * dmaw_tnd : DMAW_HALO * (double)V3_NATIVE_CYC) : (DMA_FL + 4) * hf;   // (the filters' reach on the fine grid; wide on the timeline: on the native samples)
     const double tfirst = (double)tt[0] + margin + (pl->npre ? 0 : hf), tend = (double)tt[n - 1] - margin;
     double tg = tb->gh ? tb->t_next : (double)t0 + tfirst;
     {

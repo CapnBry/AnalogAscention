@@ -257,6 +257,9 @@ void ardsp_set_standard(ardsp_t *d, int mode);
 void ardsp_set_sharpness(ardsp_t *d, int level);
 void ardsp_set_dma_detail(ardsp_t *d, int mode);              // DMA wide only: the luma taps (dma_wide.inc dmaw_lshape): 0 as designed (default)
 void ardsp_set_dma_chroma_gate(ardsp_t *d, int lo, int hi);   // DMA wide only: the colour gate's thresholds in hundredths (20, 35)
+void ardsp_set_dma_native(double tn);                         // DMA wide only: the tap's native period in radio cycles at the matched rate (the engine
+                                                              // wrote BB+0x20c, AA_DMA_RATE); 0: the default 22.4 MS/s. Before the stream starts
+double ardsp_dma_native(void);                                // (the period set, 0 for the default)
 void ardsp_set_noise_reduction(ardsp_t *d, int on);
 void ardsp_set_colour(ardsp_t *d, int on);
 // Reception options (research/reception). Weak-signal assist: 0 = off, 1 = automatic (below about 15 dB of video SNR,

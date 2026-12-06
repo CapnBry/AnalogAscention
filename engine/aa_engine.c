@@ -31,7 +31,7 @@
 #include <arm_neon.h>
 #endif
 
-#define QN 40                      // block slots made; qn of them used: 18 (18 x BLK = ARDSP_RING_AHEAD), rides out ~10 ms hiccups;
+#define QN 96                      // block slots made (40 until gridw2; the one-channel grid: 80, below); qn of them used: 18 (18 x BLK = ARDSP_RING_AHEAD), rides out ~10 ms hiccups;
                                    // sample path DMA: 40, AA_QN=2 .. 40 (past 18 the ring's room is checked a block: dma_room)
 #define BLK 8192                   // grid samples per block (a frame gives ~4600, plus up to ~2000 for a long gap before it)
 #define FS_OUT 8.4e6
@@ -166,7 +166,8 @@ static int dma_wide_ok;
 static int dma_mode = 43, dma_base = 43;
 static volatile int dma_b_narrow;                  // (43 run, antenna B: the narrow filter asked for, before / while on B)
 static volatile int dma_b_fail;                    // (43 run: the image refused mode 29 with chain B: A only)
-static int dma_narrow_only(void) { return sample_dma && (!dma_wide_ok || dma_b_narrow); }
+static volatile int d53_bn;                        // (mode 53 AUTO: the narrow filter while chain B is in use, below)
+static int dma_narrow_only(void) { return sample_dma && (!dma_wide_ok || dma_b_narrow || d53_bn); }
 // AA_DMA_MODE=53 (radio image dd3, AAD1 level 5): both chains on one stream, the radio picking each unit's (two units
 // a frame) from its probes; the request's n = 4032 | pattern: 0 the radio's choice (antenna AUTO), 4 always A, 5 always
 // B (the menu's antenna A / B: no mode 29, no narrow filter). No switching from here (the dmadiv thread only sends a
@@ -176,17 +177,52 @@ static volatile int dma_pat53;                      // (mode 53: the pattern in 
 static ardsp_dmal4_t dma_l4st;                      // (modes 51 / 53: ardsp_dma_l4's state, every frame in order)
 static uint64_t d53_units, d53_unitsb, d53_sw, d53_st; static int d53_swlast = -1; static volatile int d53_lv[2];
 static volatile uint64_t d53_lsum[2], d53_ln;   // (the radio's A / B levels summed over frames: the B-runaway guard's means)
-// (mode 53, antenna AUTO: the CPU guard. The wide timeline's plan costs grow with the chain-B share (B units: twice
-// the long spacings a second, irregular groups; all-B ~7x all-A on x86): where the plan thread falls behind (over
-// 5 % of the frames dropped at the plan queue in half a second) the request goes to pattern 4 (chain A) for a hold
-// (3 s, doubled each time it comes back within 30 s, up to 60 s), then AUTO again. AA_D53_GUARD=0: off)
+// (mode 53, antenna AUTO: the wide timeline's plan costs ~4.4x as much a second of chain B as of chain A (x86, the live
+// dd8 B recordings: B units carry half the reads, so twice the unit changes and stamps a second, and their reads come in
+// irregular groups (11 - 15) that must be searched at every long spacing, where 93 % of A's long spacings need no
+// search; dma16 NOTES RESUME 32). The box's plan thread has no room for that: a few % of B share sustained, or a B stint
+// of a few ms, overflows the plan queue. The CPU guard no longer forces chain A blindly (2026-12-05 owner test: A
+// covered, the guard forced the covered A, the picture went):
+// - the CPU guard (AA_D53_GUARD=0: off): plan-queue drops over 5 % of 0.5 s: chain A (pattern 4) for a hold only while
+//   the radio's last AUTO levels say A is at least as strong as B; else nothing (B stays, the drops are the cost).
+// - the B-runaway guard (below) as before; both holds end when the picture has been gone 1.5 s or the DMA watchdog
+//   fires (never held on a dead antenna). In pattern 4 / 5 the radio does not probe: its levels read 0 (status "n/a").
+// - "B-narrow" (AA_D53_BN=1; off by default): the NARROW filter (code 3, the narrow layer, no search) while chain B is
+//   in over AA_D53_BN_IN % (20) of the units of 25 ms or the plan queue drops; wide again once B was under 3 % for 1 s,
+//   after a hold of 1.5 s (doubling within 15 s, up to 12 s). Live 2026-12-05 (RESUME 32) it is no fix: each filter
+//   change lost the picture ~1 s, the narrow layer starts afresh at every chain change (no lock with mixed units), and
+//   chain B held narrow ran at ~8 plan drops a second.)
 static volatile int d53_guard; static uint64_t d53_guards;
 // (d53_guard: 1 the CPU guard, 2 the B-runaway guard: both hold chain A (pattern 4) for a while, then AUTO again)
-static int d53_pat(void) { return ant_want == 1 ? 4 : ant_want == 2 ? 5 : d53_guard ? 4 : 0; }
-// (AA_D53_APREF=1, radio image dd6 and later (dualdma NOTES 11): request bit 3, the A-preferring rule in AUTO: to B only
-// when B is 4 dB the stronger, back to A as soon as A is (default: 2 dB either way). On noise: B 5 % of the units and
-// 285 switches a second against 41 % and 1965. Older images ignore the bit)
-static int d53_apref(void) { static int v = -1; if (v < 0) v = getenv("AA_D53_APREF") && atoi(getenv("AA_D53_APREF")) == 1; return v; }
+// (AA_D53_TSEQ="s:p,s:p,..." (test only): in AUTO from second s of the run the request's pattern p (4 always A, 5 always
+// B, 3 pseudo-random, 0 the radio's choice), as if the radio had chosen so (a cover of one antenna, emulated); the
+// guards still take precedence)
+static volatile int d53_tpat;
+// (d53_guard 3, the watchdog fallback (AA_D53_FB=0: off): in AUTO a DMA watchdog fire (no picture for 0.75 s while the
+// stream is read) holds the chain the last second's units mostly were NOT on (pattern 4 or 5: d53_fbpat) for 3 s
+// (doubling within 30 s, up to 30 s); a fire while held, or no picture on it for 1.5 s: AUTO again (never held on a dead
+// chain); the hold's end: AUTO)
+static volatile int d53_fbpat = 4;
+static int d53_pat(void) { return ant_want == 1 ? 4 : ant_want == 2 ? 5 : d53_guard == 3 ? d53_fbpat : d53_guard ? 4 : d53_tpat; }
+static uint64_t d53_bns;                                // (B-narrow (d53_bn, above dma_narrow_only): the times it went on)
+static volatile int d53_pic = 1;                        // (the picture flag, from the tracker's once-a-second check)
+static int sweep_ok; static uint64_t dma_wd_n;          // (defined below)
+static volatile double d53_lab[2]; static volatile uint64_t d53_lab_f;   // (the radio's AUTO levels A / B, smoothed over ~50 frames; r_frames at the last)
+static int d53_lv_ok(void) { return d53_lab_f && r_frames - d53_lab_f < 4000 && d53_lab[0] > 0 && d53_lab[1] > 0; }   // (seen within ~0.5 - 1 s)
+// (radio image dd6 and later (dualdma NOTES 11): request bit 3, the A-preferring rule in AUTO: to B only when B is 4 dB
+// the stronger, back to A as soon as A is (dd9: while B is clean, once A is 3 dB the stronger). On noise: B 5 % of the
+// units and 285 switches a second against 41 % and 1965 without it. On by default since chain B costs the host so much
+// more (B-narrow, above): the hysteresis keeps the radio off B where the two are about equal. AA_D53_APREF=0: off
+// (2 dB either way). Older images ignore the bit)
+// (the tap swap, images g9 / r6 (d53_swap): antenna B costs what A costs, so the default there is the symmetric rule, 2 dB
+// either way: 2.2 / 2.7 / 3.8 % outage against 2.5 / 3.1 / 4.2 % A-preferring, radiodiv sim; AA_D53_APREF=1: A-preferring)
+static int dma_grid;
+static int d53_swap(void);
+// (divfinal: mode 59's timeline is the wide filter's (code 4) read grid. With the narrow filter (code 3) on it the picture
+// broke up on the box (7.8 MS/s, ~20 template fall-backs and 1 - 2 lock losses a second, session s3), so the Narrow filter
+// setting is not taken there: the two antennas are this path's help with a weak signal. AA_DMA_GRIDNARROW=1: as before)
+static int grid_wide_only(void) { static int e = -1; if (e < 0) e = getenv("AA_DMA_GRIDNARROW") ? atoi(getenv("AA_DMA_GRIDNARROW")) != 0 : 0; return sample_dma && dma_base == 53 && dma_grid == 59 && !e; }
+static int d53_apref(void) { const char *e = getenv("AA_D53_APREF"); return e ? atoi(e) != 0 : !d53_swap(); }
 // (AA_D53_BV=v, images dd5 and later: request bits [14:12], the B units' DMA variant; 1 = dd3's (level 5, what this host
 // reads). Unset: not sent (dd3 takes those bits as the frame size; dd5 / dd6 then default to the same-master variant,
 // level 6, which this host does not read))
@@ -195,10 +231,29 @@ static int d53_apref(void) { static int v = -1; if (v < 0) v = getenv("AA_D53_AP
 // (AA_D53_TRL=1, image dd8: bit 25, each frame also carries the next frame's unit-0 stamp (header byte 25 bit 7): dtl4
 // judges the frame's last unit quiet or not as it comes, not only unit 0. Older images refuse the request (dd7) or
 // take the bit as something else: unset, not sent)
-static uint32_t d53_ds(void) { static int v = -1; if (v < 0) { const int d = getenv("AA_D53_DS") ? atoi(getenv("AA_D53_DS")) : 0, f = getenv("AA_D53_DFER") ? atoi(getenv("AA_D53_DFER")) : 0, x = getenv("AA_D53_TRL") ? atoi(getenv("AA_D53_TRL")) : 0; v = (d >= 1 && d <= 4 ? d << 21 : 0) | (f == 1 ? 1 << 24 : 0) | (x == 1 ? 1 << 25 : 0); } return (uint32_t)v; }
+// (AA_D53_GST=bits, image g9 (gridw2), modes 57 / 59: request bits 26 .. 28. 1 = the one-channel grid's unit stamps: AUTO's
+// probe made as the stamp's read just after the unit change (every 8th unit); 2 = a stamp every unit; dma_wide.inc
+// dmaw_g4out pins the native count on them. 4 = the units' antennas by the tap swap (BB+0x208 bit 2 swaps the two receive
+// chains at the taps, combine 2026-12-06): every unit is 2016 16-bit reads of the one tap, the radio writes the bit at a
+// unit change, so antenna B costs what A costs (stamps as 1 with it; aa_stop writes the bit back to 0). g8 and older
+// grid images ignore the bits)
+// (mode 59, the product's diversity mode: AA_D53_GST unset = 5, the tap swap with the probe stamps; AA_D53_GST=0: none)
+
+static uint32_t d53_ds(void) { const int d = getenv("AA_D53_DS") ? atoi(getenv("AA_D53_DS")) : 0, f = getenv("AA_D53_DFER") ? atoi(getenv("AA_D53_DFER")) : 0, x = getenv("AA_D53_TRL") ? atoi(getenv("AA_D53_TRL")) : 0, g = getenv("AA_D53_GST") ? atoi(getenv("AA_D53_GST")) : dma_grid == 59 ? 5 : 0; return (uint32_t)((d >= 1 && d <= 4 ? d << 21 : 0) | (f == 1 ? 1 << 24 : 0) | (x == 1 ? 1 << 25 : 0) | (g >= 1 && g <= 7 ? g << 26 : 0)); }
+static int d53_swap(void) { return (dma_grid == 57 || dma_grid == 59) && (d53_ds() >> 28 & 1u); }
 static uint32_t d53_bv(void) { static int v = -2; if (v == -2) v = getenv("AA_D53_BV") ? atoi(getenv("AA_D53_BV")) & 7 : -1; return v < 0 ? 0u : (uint32_t)v << 12; }
+// AA_DMA_MODE=55 (radio image g1, sessions/2026-12-05/grid; test): mode 53 on the "handshake grid": the radio's two DMA
+// channels, paced by the UART TX request that is always asserted, read the tap in strict turns of four, exactly 24
+// cycles a read, chain A and B units alike (B's 32-bit reads too). The engine runs it as mode 53 (dma_base 53: the
+// same diversity, guards, patterns), the request goes out as 55; with AA_DMA_RATE the tap's native period is just
+// over 24 cycles and the wide stage's grid timeline (dma_wide.inc dmaw_grec) takes A and B units at one cost.
+// AA_DMA_TAPS="off:val,off:val,..." (test, hex BB offsets and words): written (RAM, no reply) after every stream request
+// and the rate word, the radio's own values read first and written back at the end: a receive filter (block 0x200's
+// taps) other than the radio's, for the matched rate (its channel filter is the default rate's, too narrow there).
+// "@file": the same pairs from a file (whitespace or commas between them).
+static uint32_t dma_taps[2 * 48], dma_taps_old[48]; static int dma_ntaps, dma_taps_have_old;
 static int dma_send(int mode, int chain) {
-    uint8_t in[12] = {0}; in[0] = (uint8_t)mode;
+    uint8_t in[12] = {0}; in[0] = (uint8_t)(mode == 53 && dma_grid ? dma_grid : mode);
     const uint32_t tap = chain ? 0x0a110e74u : 0x0a110e78u;
     in[4] = (uint8_t)tap; in[5] = (uint8_t)(tap >> 8); in[6] = (uint8_t)(tap >> 16); in[7] = (uint8_t)(tap >> 24);
     if (mode == 53) {
@@ -211,10 +266,50 @@ static int dma_send(int mode, int chain) {
     pthread_mutex_unlock(&req_mu);
     return r;
 }
+// AA_DMA_RATE (test switch, sample path DMA wide on the timeline, modes 37 / 41 / 43, chain A): the radio's receive
+// resampler ratio BB+0x20c set so that the tap's native rate is the DMA's own read rate (fwlive, 2026-12-05: at code 4
+// the native rate is 200 / (4 (1 + w / 2^29)) MS/s, live and without a glitch). "match": w = 0x4162018f, 16.43 MS/s at
+// code 4, almost every native sample read once (1.3 % read twice) where the tap's default 22.4 MS/s leaves 27 % unread;
+// the channel filter narrows with it (+-8.85 -> +-6.5 MHz). With AA_BWCODE=3, "match" is 0x10b100c7 (code 3 sped up:
+// 200 / (8 (1 + w / 2^29)), +-7.3 MHz). A hex word: that ratio. The demodulator takes the native period (ardsp_set_dma_native,
+// dma_wide.inc's own timeline); written once the stream runs and again after each stream request, RAM only; aa_stop
+// writes the default back (as does every radio image load). The narrow filter is off with it (its layer is the
+// default rate's).
+static uint32_t dma_rate_w, dma_rate_old = 0x276db6dcu; static int dma_rate_on;   // (old: the radio's own, read before the first write; 0x276db6dc: code 4's 22.4 MS/s)
+static int poke(int flags, int n, const uint32_t *triples, uint32_t *back);
+static int peek_word(uint32_t off, uint32_t *v);
+static int dma_rate_write(uint32_t w, int reply) {
+    const uint32_t t[3] = {0x20c, w, 0xffffffffu}; uint32_t back[1] = {0};
+    const int r = poke(reply ? 1 : 2, 1, t, reply ? back : NULL);
+    if (reply) fprintf(stderr, "aa: DMA native rate: BB+0x20c <- 0x%08x -> %d, read back 0x%08x\n", w, r, back[0]);
+    return r;
+}
+static int dma_taps_write(int old) {   // (AA_DMA_TAPS, above dma_send: ours, or (old) the radio's own back)
+    uint32_t t[3 * 48]; int n = 0;
+    for (int i = 0; i < dma_ntaps; i++) { t[3 * n] = dma_taps[2 * i]; t[3 * n + 1] = old ? dma_taps_old[i] : dma_taps[2 * i + 1]; t[3 * n + 2] = 0xffffffffu; n++; }
+    return n ? poke(2, n, t, NULL) : 0;
+}
+static void dma_taps_init(void) {
+    dma_ntaps = 0; dma_taps_have_old = 0;
+    const char *e = getenv("AA_DMA_TAPS"); if (!e || !*e) return;
+    char buf[4096]; const char *src = e;
+    if (*e == '@') { FILE *f = fopen(e + 1, "r"); size_t m = f ? fread(buf, 1, sizeof buf - 1, f) : 0; if (f) fclose(f); buf[m] = 0; src = buf; }
+    for (const char *c = src; *c && dma_ntaps < 48;) {
+        char *x; const unsigned long o = strtoul(c, &x, 16); if (x == c || *x != ':') { c++; continue; }
+        const char *y = x + 1; char *z; const unsigned long v = strtoul(y, &z, 16); if (z == y) break;
+        dma_taps[2 * dma_ntaps] = (uint32_t)o & 0xfffcu; dma_taps[2 * dma_ntaps + 1] = (uint32_t)v; dma_ntaps++; c = z;
+    }
+    int ok = 1; for (int i = 0; i < dma_ntaps; i++) if (peek_word(dma_taps[2 * i], &dma_taps_old[i])) ok = 0;
+    if (!ok) { fprintf(stderr, "aa: AA_DMA_TAPS: the radio's own words not read: not taken\n"); dma_ntaps = 0; return; }
+    dma_taps_have_old = 1;
+    fprintf(stderr, "aa: AA_DMA_TAPS: %d words from BB+0x%03x (radio's 0x%08x -> 0x%08x ...)\n", dma_ntaps, dma_ntaps ? dma_taps[0] : 0, dma_ntaps ? dma_taps_old[0] : 0, dma_ntaps ? dma_taps[1] : 0);
+}
 static int dma_request(int chain) {
     if (dma_base == 53) chain = 0;                                    // (mode 53: the radio picks the chain; tap A in the request)
     const int mode = dma_base == 29 || chain ? 29 : dma_base;          // (chain B: mode 29 of the same image, above)
     const int r = dma_send(mode, chain);
+    if (!r && dma_rate_on && !chain) dma_rate_write(dma_rate_w, 0);   // (AA_DMA_RATE: again after each request)
+    if (!r && dma_ntaps) dma_taps_write(0);                           // (AA_DMA_TAPS: the same)
     if (!r) { dma_mode = mode; dma_chain = chain; }
     else if (mode != dma_mode && running) {                            // (a mode the image refused: the stream as it was)
         const int r2 = dma_send(dma_mode, dma_chain);
@@ -328,7 +423,51 @@ static void dmadiv_frame(int chain, float amp, uint32_t mc, int64_t host_ns) {
     else dv_amp[chain] += 0.06f * (amp - dv_amp[chain]);
     dv_seen[chain] = now_s();
 }
+static int dma_mode_shown(void); static const char *dma_ant_shown(void);
 static void dmadiv_held(double *t_sw);                 // (a 43 run: antenna A / B held, AUTO = A; with the receive filter)
+// ---- radiodiv (image r6 = g9 + the line-timed antenna change; AA_RDIV=1, swap mode AA_D53_GST bit 2): the tracker's
+// line timing goes to the radio 10 times a second (LSYNC 0x0c5a004b {t, period, frac, opt}); the radio then issues its
+// BB+0x208 write at t + k lines, so the antenna change (1.8 us after the write at code 4) falls in the sync tip, not in
+// the picture. t = the tracked line start + AA_RDIV_AT us (default +0.4: the change at ~+2.3 us, mid tip), moved from
+// the wide timeline's axis to the radio's clock by ardsp_rdiv_off (the unit stamps). AA_RDIV_PE=1: the radio probes the
+// other antenna at every unit (g9: every 8th). No LSYNC (AA_RDIV unset): g9's behaviour.
+// divfinal: on by default in the tap-swap mode (AA_RDIV=0: g9's own timing), probes at every unit by default (AA_RDIV_PE=0:
+// every 8th). The timing is withdrawn (a message with period 0: the radio changes at the unit change again, g9's way)
+// when the tracker has given none for 0.3 s (lock lost, no signal, the stream stalled) or the clock offset is being
+// measured again; while there is none, that message is repeated twice a second so that the radio keeps the every-unit
+// probes after a stream request (which resets them). The radio extrapolates the last timing on a 32-bit cycle count:
+// 5.4 s after the last message its "next line" would be seconds away and image r6 would wait for it with interrupts
+// masked, hence the withdrawal.
+static int rdiv_mode(void) { const char *e = getenv("AA_RDIV"); return e ? atoi(e) != 0 : 1; }
+static volatile int rdiv_live; static uint64_t rdiv_sent, rdiv_wdrawn;
+static void rdiv_tick(void) {
+    static double t_last, t_log, t_fresh, at_us = 1e9; static int last_n, pe = -1, use_off, pl, hy; static uint32_t opt;
+    if (!rdiv_mode() || !d53_swap()) return;
+    if (at_us > 1e8) { at_us = getenv("AA_RDIV_AT") ? atof(getenv("AA_RDIV_AT")) : 0.4; pe = getenv("AA_RDIV_PE") ? atoi(getenv("AA_RDIV_PE")) != 0 : 1; use_off = !getenv("AA_RDIV_OFF") || atoi(getenv("AA_RDIV_OFF")) != 0;
+        // (image r7: AA_RDIV_PL=0: no decision before every line target (r6's one a unit); AA_RDIV_HY=p: the symmetric rule
+        // changes when the other antenna reads over (100 + p) % of the one in use, 1 .. 255 (unset: 41 = 1.5 dB; 0: the image's own 58 = 2 dB; divfinal sim: 2.3 / 2.6 / 3.5 % outage at 1.5 dB, 2.4 / 2.7 / 3.7 at 2).
+        // Word 3 bits 10 / 11 and 16 .. 23; image r6 ignores them)
+        pl = getenv("AA_RDIV_PL") ? atoi(getenv("AA_RDIV_PL")) != 0 : 1; hy = getenv("AA_RDIV_HY") ? atoi(getenv("AA_RDIV_HY")) & 255 : 41;
+        opt = 4u | (pe ? 0x100u : 0x200u) | (pl ? 0x400u : 0x800u) | (uint32_t)hy << 16; }
+    const double now = now_s(); if (now - t_last < 0.1) return;
+    double t, per; int fl, pal; const int n = ardsp_line_timing(dsp, &t, &per, &fl, &pal);
+    extern double ardsp_rdiv_off; extern unsigned long ardsp_rdiv_offn; extern int ardsp_rdiv_offj;
+    const int fresh = n && n != last_n && per >= 20000 && per <= 32000 && (!use_off || (ardsp_rdiv_offn >= 16 && !ardsp_rdiv_offj));   // (not before the clocks' offset is known)
+    const double off = use_off ? ardsp_rdiv_off : 0.0;
+    if (fresh) {
+        last_n = n; t_last = t_fresh = now;
+        const double tl = t + off + at_us * 400.0;
+        uint32_t w[4] = {(uint32_t)(uint64_t)llround(tl), (uint32_t)floor(per), (uint32_t)((per - floor(per)) * 65536.0), opt};
+        pthread_mutex_lock(&req_mu); arlink_post(0x0c5a004b, w, 16); pthread_mutex_unlock(&req_mu);
+        rdiv_sent++; rdiv_live = 1;
+    } else if (rdiv_live ? now - t_fresh > 0.3 : now - t_last > 0.5) {
+        uint32_t w[4] = {0, 0, 0, opt};
+        pthread_mutex_lock(&req_mu); arlink_post(0x0c5a004b, w, 16); pthread_mutex_unlock(&req_mu);
+        if (rdiv_live) { rdiv_wdrawn++; fprintf(stderr, "rdiv | line timing withdrawn (none from the tracker for %.1f s): antenna changes at the unit change until it is back (%llu times)\n", now - t_fresh, (unsigned long long)rdiv_wdrawn); }
+        rdiv_live = 0; t_last = now;
+    }
+    if (now - t_log > 5.0) { t_log = now; fprintf(stderr, "rdiv | line timing %s, sent %llu, withdrawn %llu, period %.3f cycles (%.4f us), write at %+.2f us, radio clock - timeline %+.1f cycles (%lu stamps), probes every %s, decisions %s\n", rdiv_live ? "live" : "none", (unsigned long long)rdiv_sent, (unsigned long long)rdiv_wdrawn, per, per / 400.0, at_us, off, ardsp_rdiv_offn, pe ? "unit" : "8th unit", pl ? "before every line target" : "once a unit"); }
+}
 static void *dmadiv(void *arg) {
     (void)arg; pin(3);
     double t_sw = 0, t_probe = now_s(), ref_t = 0; float ref_amp = 0; int probing = 0, last_n = 0;
@@ -337,18 +476,75 @@ static void *dmadiv(void *arg) {
     while (running) {
         usleep(2000);
         if (dma_base == 53) {                                           // (the radio switches; a changed antenna setting is sent)
-            static int gon = -1; static double g_t0, g_until, g_hold = 3, g_last; static uint64_t g_dr, g_fr;
-            if (gon < 0) gon = !getenv("AA_D53_GUARD") || atoi(getenv("AA_D53_GUARD")) != 0;
+            rdiv_tick();
+            static int gon = -1, bon = -1, bn_in = 20; static double g_t0, g_until, g_hold = 3, g_last; static uint64_t g_dr, g_fr, g_u, g_ub, g_wd;
+            static double b_t0, bn_t, bn_hold = 1.5, bn_low_t, bn_last = -99; static uint64_t b_u, b_ub, l_u, l_ub, l_dr;
+            if (gon < 0) { gon = !getenv("AA_D53_GUARD") || atoi(getenv("AA_D53_GUARD")) != 0; bon = getenv("AA_D53_BN") && atoi(getenv("AA_D53_BN")) == 1;
+                           if (getenv("AA_D53_BN_IN")) bn_in = atoi(getenv("AA_D53_BN_IN")); }
             const double now = now_s();
-            if (now - g_t0 >= 0.5) {                                    // (the CPU guard, above)
-                const uint64_t dr = r_drop_pq - g_dr, fr = r_frames - g_fr; g_dr = r_drop_pq; g_fr = r_frames; g_t0 = now;
-                if (gon && !d53_guard && ant_want == 0 && now - t_probe > 5.0 && fr > 200 && dr * 20 > fr) {   // (not in the first 5 s: on the box a re-request 1 s after the start lost the radio once)
-                    if (now - g_last > 30) g_hold = 3; else if ((g_hold *= 2) > 60) g_hold = 60;
-                    d53_guard = 1; d53_guards++; g_until = now + g_hold; g_last = now;
-                    fprintf(stderr, "aa: mode 53 CPU guard: %llu of %llu frames dropped at the plan queue in 0.5 s: chain A (pattern 4) for %.0f s\n",
-                            (unsigned long long)dr, (unsigned long long)fr, g_hold);
+            const int can_bn = bon && sweep_ok && dma_wide_ok && ant_want == 0;   // (B-narrow: AUTO, with the sweep there to set the filter)
+            if (d53_bn && !can_bn) { d53_bn = 0; l_u = 0; rxl_options_changed(); fprintf(stderr, "aa: mode 53 B-narrow: off (%s)\n", ant_want ? "antenna held" : "not possible"); }
+            if (now - b_t0 >= 0.025) {                                  // (B-narrow on, above: the units of 25 ms)
+                const uint64_t du = d53_units - b_u, dub = d53_unitsb - b_ub; b_u = d53_units; b_ub = d53_unitsb; b_t0 = now;
+                if (!d53_bn && can_bn && now - t_probe > 2.0 && du >= 40 && dub * 100 >= du * (uint64_t)bn_in) {
+                    if (now - bn_last < 15) { if ((bn_hold *= 2) > 12) bn_hold = 12; } else bn_hold = 1.5;
+                    d53_bn = 1; d53_bns++; bn_t = now; bn_last = now; l_u = 0; rxl_options_changed();
+                    fprintf(stderr, "aa: mode 53 B-narrow: chain B in %llu of %llu units in 25 ms: the narrow filter while on B (hold %.1f s)\n",
+                            (unsigned long long)dub, (unsigned long long)du, bn_hold);
                 }
             }
+            if (d53_bn) {                                               // (B-narrow off: B under 3 % of a second's units, no plan-queue drops in it)
+                if (!l_u) { l_u = d53_units; l_ub = d53_unitsb; l_dr = r_drop_pq; bn_low_t = now; }
+                const uint64_t lu = d53_units - l_u, lub = d53_unitsb - l_ub;
+                if (lub * 100 > lu * 3 + 100 || r_drop_pq != l_dr) { l_u = d53_units; l_ub = d53_unitsb; l_dr = r_drop_pq; bn_low_t = now; }
+                else if (now - bn_low_t >= 1.0) {
+                    if (now - bn_t >= bn_hold) {
+                        d53_bn = 0; rxl_options_changed();
+                        fprintf(stderr, "aa: mode 53 B-narrow: chain B in %llu of %llu units in the last second: the wide filter again (after %.1f s)\n",
+                                (unsigned long long)lub, (unsigned long long)lu, now - bn_t);
+                    }
+                    l_u = d53_units; l_ub = d53_unitsb; l_dr = r_drop_pq; bn_low_t = now;
+                }
+            }
+            if (now - g_t0 >= 0.5) {                                    // (the CPU guard, above)
+                const uint64_t dr = r_drop_pq - g_dr, fr = r_frames - g_fr, gu = d53_units - g_u, gub = d53_unitsb - g_ub;
+                g_dr = r_drop_pq; g_fr = r_frames; g_u = d53_units; g_ub = d53_unitsb; g_t0 = now;
+                if (gon && !d53_swap() && !d53_guard && ant_want == 0 && now - t_probe > 5.0 && fr > 200 && dr * 20 > fr) {   // (the tap swap: B costs what A costs, no CPU guard)   // (not in the first 5 s: on the box a re-request 1 s after the start lost the radio once)
+                    if (can_bn && !d53_bn) {
+                        if (now - bn_last < 15) { if ((bn_hold *= 2) > 12) bn_hold = 12; } else bn_hold = 1.5;
+                        d53_bn = 1; d53_bns++; bn_t = now; bn_last = now; l_u = 0; rxl_options_changed();
+                        fprintf(stderr, "aa: mode 53 CPU guard: %llu of %llu frames dropped at the plan queue in 0.5 s (chain B in %llu of %llu units): the narrow filter (B-narrow, hold %.1f s)\n",
+                                (unsigned long long)dr, (unsigned long long)fr, (unsigned long long)gub, (unsigned long long)gu, bn_hold);
+                    } else if (!can_bn && d53_lv_ok() && d53_lab[0] >= d53_lab[1]) {   // (chain A only where it is not the weaker)
+                        if (now - g_last > 30) g_hold = 3; else if ((g_hold *= 2) > 60) g_hold = 60;
+                        d53_guard = 1; d53_guards++; g_until = now + g_hold; g_last = now;
+                        fprintf(stderr, "aa: mode 53 CPU guard: %llu of %llu frames dropped at the plan queue in 0.5 s, chain A %+.1f dB against B: chain A (pattern 4) for %.0f s\n",
+                                (unsigned long long)dr, (unsigned long long)fr, 10.0 * log10(d53_lab[0] / d53_lab[1]), g_hold);
+                    }
+                }
+            }
+            {   // (the watchdog fallback, d53_guard 3 above d53_pat)
+                static int fon = -1; static uint64_t f_wd, f_u[2], f_ub[2]; static double f_t, f_hold = 3, f_last = -99;
+                if (fon < 0) { fon = !getenv("AA_D53_FB") || atoi(getenv("AA_D53_FB")) != 0; f_wd = dma_wd_n; }
+                if (now - f_t >= 0.5) { f_u[1] = f_u[0]; f_ub[1] = f_ub[0]; f_u[0] = d53_units; f_ub[0] = d53_unitsb; f_t = now; }
+                if (dma_wd_n != f_wd) {
+                    f_wd = dma_wd_n;
+                    const uint64_t du = d53_units - f_u[1], dub = d53_unitsb - f_ub[1];
+                    if (fon && ant_want == 0 && !d53_guard && du > 0) {
+                        if (now - f_last < 30) { if ((f_hold *= 2) > 30) f_hold = 30; } else f_hold = 3;
+                        d53_fbpat = dub * 2 > du ? 4 : 5; d53_guard = 3; d53_guards++; g_until = now + f_hold; f_last = now; g_wd = dma_wd_n;
+                        fprintf(stderr, "aa: mode 53 watchdog fallback: no picture with chain B in %.0f %% of the units: chain %c (pattern %d) for %.0f s\n",
+                                100.0 * (double)dub / (double)du, d53_fbpat == 4 ? 'A' : 'B', d53_fbpat, f_hold);
+                    }
+                }
+            }
+            static double np_t = -1;                                     // (since when a held guard has had no picture)
+            if (!d53_guard || d53_pic) np_t = -1; else if (np_t < 0) np_t = now;
+            if (d53_guard && (dma_wd_n != g_wd || (np_t >= 0 && now - np_t >= 1.5))) {   // (never held on a dead antenna: no picture for 1.5 s, or the stream)
+                fprintf(stderr, "aa: mode 53 %s guard: %s: AUTO again\n", d53_guard == 3 ? "watchdog-fallback" : d53_guard == 2 ? "B-runaway" : "CPU", dma_wd_n != g_wd ? "the DMA watchdog fired" : "no picture on the held chain for 1.5 s");
+                d53_guard = 0; np_t = -1;
+            }
+            g_wd = dma_wd_n;
             {   // (the B-runaway guard: in AUTO the radio's rule took chain B for over half the units of 0.5 s while its own
                 // levels said A was the stronger by over 3 dB (radio image dd8, live 2026-12-05: B 75 - 94 % of the units, 900 -
                 // 1300 switches a second, for 4 - 60 s with A 2.5 - 4x B; the plan, ~7x the cost on B, then dropped 95 % of
@@ -359,7 +555,7 @@ static void *dmadiv(void *arg) {
                     const uint64_t du = d53_units - r_u, dub = d53_unitsb - r_ub, dn = d53_ln - r_ln;
                     const double la = dn ? (double)(d53_lsum[0] - r_l0) / (double)dn : 0, lb = dn ? (double)(d53_lsum[1] - r_l1) / (double)dn : 0;
                     r_u = d53_units; r_ub = d53_unitsb; r_l0 = d53_lsum[0]; r_l1 = d53_lsum[1]; r_ln = d53_ln; r_t0 = now;
-                    if (ron && !d53_guard && ant_want == 0 && now - t_probe > 5.0 && du > 1000 && dub * 2 > du && lb > 0 && la > 2.0 * lb) {
+                    if (ron && !d53_swap() && !d53_guard && ant_want == 0 && now - t_probe > 5.0 && du > 1000 && dub * 2 > du && lb > 0 && la > 2.0 * lb) {
                         if (now - g_last > 30) g_hold = 3; else if ((g_hold *= 2) > 60) g_hold = 60;
                         d53_guard = 2; d53_guards++; g_until = now + g_hold; g_last = now;
                         fprintf(stderr, "aa: mode 53 B-runaway guard: chain B %.0f %% of %llu units in 0.5 s, A %.1f dB the stronger: chain A (pattern 4) for %.0f s\n",
@@ -367,11 +563,17 @@ static void *dmadiv(void *arg) {
                     }
                 }
             }
-            if (d53_guard && (now >= g_until || ant_want != 0)) { const int w = d53_guard; d53_guard = 0; if (ant_want == 0) fprintf(stderr, "aa: mode 53 %s guard: AUTO again\n", w == 2 ? "B-runaway" : "CPU"); }
+            if (d53_guard && (now >= g_until || ant_want != 0)) { const int w = d53_guard; d53_guard = 0; if (ant_want == 0) fprintf(stderr, "aa: mode 53 %s guard: AUTO again\n", w == 3 ? "watchdog-fallback" : w == 2 ? "B-runaway" : "CPU"); }
+            {   // (AA_D53_TSEQ, above)
+                static int ns = -1; static double ts[16]; static int tp[16];
+                if (ns < 0) { ns = 0; const char *e = getenv("AA_D53_TSEQ"); while (e && *e && ns < 16) { double a; int b, k = 0; if (sscanf(e, "%lf:%d%n", &a, &b, &k) != 2) break; ts[ns] = a; tp[ns] = b & 7; ns++; e += k; if (*e == ',') e++; } }
+                int v = 0; for (int i = 0; i < ns; i++) if (now - t_probe >= ts[i]) v = tp[i];
+                if (v != d53_tpat) { d53_tpat = v; fprintf(stderr, "aa: mode 53 test sequence: pattern %d in AUTO from %.1f s\n", v, now - t_probe); }
+            }
             const int pat = d53_pat();
             if (pat != dma_pat53 && now - t_sw > 0.05) {
                 const int r = dma_request(0); t_sw = now;
-                fprintf(stderr, "aa: antenna %s: DMA STREAM mode 53 pattern %d -> %d\n", ant_want == 1 ? "A" : ant_want == 2 ? "B" : d53_guard == 2 ? "AUTO (B-runaway guard: A)" : d53_guard ? "AUTO (CPU guard: A)" : "AUTO", pat, r);
+                fprintf(stderr, "aa: antenna %s: DMA STREAM mode 53 pattern %d -> %d\n", ant_want == 1 ? "A" : ant_want == 2 ? "B" : d53_guard == 3 ? (d53_fbpat == 4 ? "AUTO (watchdog fallback: A)" : "AUTO (watchdog fallback: B)") : d53_guard == 2 ? "AUTO (B-runaway guard: A)" : d53_guard ? "AUTO (CPU guard: A)" : "AUTO", pat, r);
             }
             continue;
         }
@@ -426,9 +628,14 @@ static void *dmadiv(void *arg) {
 // The plan of one frame and its block on the workers' queue: the reader thread, or (DMA wide on the timeline, modes
 // 37 / 41 / 43: the timeline's search is too much for the reader's core) the plan thread, which the reader hands the
 // frame and its evidence (ardsp_dma_evidence) in order.
+static uint64_t r_drop_w, r_drop_t, r_drop_ring;   // (of the block queue's drops: most blocks waiting for a worker / worked on or waiting for the tracker; the ring's room)
 static void dma_drop(int at_pq) {                  // (a frame dropped: at the plan queue or at the block queue)
     if (__atomic_load_n(&r_frames, __ATOMIC_RELAXED) <= warm_frames) { __atomic_add_fetch(&r_warm, 1, __ATOMIC_RELAXED); return; }
     r_dropped++; r_drop_pq += at_pq != 0;
+    if (!at_pq) {
+        const uint64_t hs = head_seq, j = __atomic_load_n(&job_seq, __ATOMIC_RELAXED), t = __atomic_load_n(&tail_seq, __ATOMIC_RELAXED);
+        if (hs - t < (uint64_t)qn - 1) r_drop_ring++; else if (hs - j > j - t) r_drop_w++; else r_drop_t++;
+    }
 }
 // The engine's DMA watchdog (dma_watch, the tracker thread, every 0.25 s): the stream read on, and the picture (the
 // tracker's samples) at under 1 % of the reads for 0.75 s or more. The plan's own (ardsp_dma_plan_ev: reads and no sample
@@ -487,7 +694,7 @@ static void dma_plan_queue(const ardsp_dmahdr_t *hp, const uint16_t *smp, ardsp_
 // The plan thread's queue: frames (header, samples, evidence) from the reader, one writer and one reader.
 // (PQN slots made; pqn of them used, AA_DMA_PQN=1 .. 8: a slot is about 16 KB moved a frame (reads, evidence), and
 // fewer slots in turn may stay in the shared cache from one use to the next)
-#define PQN 8
+#define PQN 16
 typedef struct { ardsp_dmahdr_t h; int64_t t_rd; int fresh, has_ev; ardsp_dmaev_t *ev; uint16_t s[4096]; } pframe_t;
 static pframe_t *pq; static uint64_t pq_head, pq_tail; static uint32_t pq_word; static int plan_thread, pqn = PQN;
 static void *planner(void *arg) {
@@ -678,10 +885,12 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
     d_flagged += (h.flags & 1) != 0; d_badw = h.bad; d_errs += (h.flags & 4) != 0; d_lost_radio = h.lost;
     if (h.nu) {                                                       // (mode 53: per unit, by time: a B unit's 1008 32-bit reads take as long as 1008 A reads)
         d_reads += h.k; last_ant = h.ub[h.nu - 1];
-        for (int u = 0; u < h.nu; u++) { d53_units++; d53_unitsb += h.ub[u]; const int nl_ = h.ub[u] ? 67 : 134; r_lines += (uint64_t)nl_; r_linesb += h.ub[u] ? (uint64_t)nl_ : 0; }
+        for (int u = 0; u < h.nu; u++) { d53_units++; d53_unitsb += h.ub[u]; const int nl_ = (u ? (int)h.k - h.u0n : h.u0n) <= 1008 ? 67 : 134; r_lines += (uint64_t)nl_; r_linesb += h.ub[u] ? (uint64_t)nl_ : 0; }
         d53_st += (uint64_t)h.nst;
         const int sw = p[76] | p[77] << 8;                           // (the radio's switches, 16-bit wrap)
-        const unsigned dsw = d53_swlast >= 0 ? (unsigned)((sw - d53_swlast) & 0xffff) : 0; d53_swlast = sw; d53_sw += dsw;
+        if (restarted) d53_swlast = -1;                               // (a new stream counts from 0: no 65000 switches a second)
+        unsigned dsw = d53_swlast >= 0 ? (unsigned)((sw - d53_swlast) & 0xffff) : 0; if (dsw > 32768) dsw = 0; d53_swlast = sw; d53_sw += dsw;
+        if (h.a_level || h.b_level) { d53_lab[0] += 0.02 * ((double)h.a_level - d53_lab[0]); d53_lab[1] += 0.02 * ((double)h.b_level - d53_lab[1]); d53_lab_f = r_frames; }
         d53_lv[0] = h.a_level; d53_lv[1] = h.b_level; d53_lsum[0] += h.a_level; d53_lsum[1] += h.b_level; d53_ln++;
         rxl_dma53(dsw, (unsigned)h.a_level, (unsigned)h.b_level);    // (reception log: switches, levels as the probe columns)
     } else {
@@ -813,6 +1022,9 @@ static void *worker(void *arg) {
       // or missing entry: the placement above)
       const char *wc = sample_dma ? getenv("AA_DMA_WCORES") : NULL;
       for (int i = 1; wc && i < c; i++) { wc = strchr(wc, ','); if (wc) wc++; }
+      // (the one-channel grid, modes 57 / 59: the reader's evidence and timeline take 60 - 76 % of core 3 and the tracker
+      // leaves ~20 % of core 0: the third worker (and a fourth, -j 4) on either, "1,2,03,03")
+      if (!wc && sample_dma && (dma_grid == 57 || dma_grid == 59) && c >= 3) wc = "03";
       if (!wc || pin_list(wc)) pin(sample_dma && c == 3 && !w3c3 ? 0 : c); }
     // ahead of everything ordinary on the box (shells, loggers, network): a worker that loses its core for a few
     // milliseconds means dropped blocks. Not real-time: a worker may use its whole core, and the kernel stops
@@ -1373,7 +1585,7 @@ static void rx_tick(const ardsp_stats_t *st) {
     }
     if (scanning() || ardsp_rxfilter_pending(dsp)) return;           // (one change at a time; the search tunes wide)
     // narrow filter
-    const int mode = dma_narrow_only() ? 2 : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
+    const int mode = grid_wide_only() ? 0 : dma_narrow_only() ? 2 : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
     if (mode == 0 && rx_narrow) { rx_set_narrow(0); hold_n = 20; return; }
     if (mode == 2 && !rx_narrow) { rx_set_narrow(1); hold_n = 20; return; }
     if (mode == 1 && !narrow_auto_old) {
@@ -1460,6 +1672,7 @@ static void rx_fast(const ardsp_stats_t *st) {
     }
     if (t_ask > 0 && now - t_ask > 3.0) t_ask = 0;
     if (cur_gain < 0 || scanning() || ardsp_rxfilter_pending(dsp)) { t_bad0 = t_up0 = t_dn0 = -1; return; }
+    if (d53_bn && !rx_narrow) { rx_set_narrow(1); t_sw = now_s(); t_bad0 = t_up0 = t_dn0 = -1; return; }   // (mode 53 B-narrow: now, not at rx_tick's next)
     // the level: the lower of the two estimates. rx_cn (amplitude against the receiver's noise at the gain in use) does
     // not see noise the receiver adds after its gain (a carrier sunk into the radio's own floor: the box's gain-held
     // fades read 16 dB there); the envelope's ripple (ardsp, ~20 ms) sees every noise but cannot go below ~7 dB. In the
@@ -1469,7 +1682,7 @@ static void rx_fast(const ardsp_stats_t *st) {
     const double cn_rip = st->cn_db > 0 ? st->cn_db - (rx_narrow ? n_off : 0.0) : 99, cl = rx_cn(st), cn = cl < cn_rip ? cl : cn_rip;
     cnf += 0.35 * (cn - cnf);                                         // (~25 ms)
     const double ago = hist[hi]; hist[hi] = cnf; hi = (hi + 1) % 25;   // (0.25 s ago)
-    const int mode = dma_narrow_only() ? 2 : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
+    const int mode = grid_wide_only() ? 0 : dma_narrow_only() ? 2 : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
     if (narrow_toggle_s > 0 && !dma_narrow_only()) {                  // (test switch AA_NARROW_TOGGLE)
         if (now - t_sw >= narrow_toggle_s) { fprintf(stderr, "aa: AUTO: toggle to %s (t %.3f)\n", rx_narrow ? "wide" : "narrow", now); rx_set_narrow(!rx_narrow); t_sw = now_s(); t_ask = t_sw; ask_to = rx_narrow; }
         return;
@@ -1661,26 +1874,32 @@ static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, t
 static int have_reader, have_worker[4], have_agc, have_sweep_th, have_lsync_th, have_scan, have_track, have_dmadiv, have_plan;
 static int connected, streaming, set_env_sweep, set_env_debug, set_env_dmaw;
 static void dma_watch(double now, double t_run, int first) {   // (above dma_plan_queue; first: the tracker's first call of a run)
-    static uint64_t r0, s0, rb, sb; static double t_ok, t_p; static int fires;
+    static uint64_t r0, s0, rb, sb; static double t_ok, t_p, w_s = 0.75; static int fires, rq_row, bo = -1;
+    // (the back-off, AA_DMA_WD_BACKOFF=1 / 0; on by default on mode 53 / 55: a dead or undecodable chain there re-requested
+    // the stream every 0.75 s for good, and once the radio went off USB (dma16 NOTES RESUME 32). With it the wait after
+    // each fire doubles (0.75 s .. 30 s), at most 4 stream requests in a row; the picture back: as before)
+    if (bo < 0) bo = getenv("AA_DMA_WD_BACKOFF") ? atoi(getenv("AA_DMA_WD_BACKOFF")) != 0 : dma_base == 53;
     ardsp_stats_t st; ardsp_stats(dsp, &st);
-    if (first) { r0 = rb = d_reads; s0 = sb = st.samples; t_ok = t_p = now; fires = 0; return; }
+    if (first) { r0 = rb = d_reads; s0 = sb = st.samples; t_ok = t_p = now; fires = 0; w_s = 0.75; rq_row = 0; return; }
     if (dma_wdt_s >= 0 && t_run >= dma_wdt_s && !dma_wdt_on) { dma_wdt_on = 1; fprintf(stderr, "aa: AA_DMA_WDTEST: the plan's samples dropped from %.1fs\n", t_run); }
     const uint64_t dr = d_reads - r0, ds = st.samples - s0; r0 = d_reads; s0 = st.samples;
     const double dt = now - t_p; t_p = now;
     if (dr < (uint64_t)(4e6 * dt) || ds * 100 >= dr || scanning()) {    // (the stream not read on, the picture moving, a search)
-        t_ok = now; rb = d_reads; sb = st.samples; if (ds * 100 >= dr) fires = 0; return;
+        t_ok = now; rb = d_reads; sb = st.samples; if (ds * 100 >= dr) { fires = 0; w_s = 0.75; rq_row = 0; } return;
     }
-    if (now - t_ok < 0.75) return;
+    if (now - t_ok < (bo ? w_s : 0.75)) return;
     fires++; dma_wd_n++;
     __atomic_store_n(&dma_wd_req, 1, __ATOMIC_RELEASE);
     ardsp_retune(dsp);
-    int r = 1; const int again = fires >= 3;
-    if (again) { r = dma_request(dma_chain); dma_wd_streams++; }
+    int r = 1; const int again = fires >= 3 && (!bo || rq_row < 4);
+    if (again) { r = dma_request(dma_chain); dma_wd_streams++; rq_row++; }
+    if (bo) { w_s *= 2; if (w_s > 30) w_s = 30; }
     if (dma_wdt_on == 1 && (dma_wdt_l < 2 || again)) dma_wdt_on = 2;
     const double span = now - t_ok;
     fprintf(stderr, "aa: DMA watchdog at %.1fs: %.2f MS/s read, picture %.2f MS/s for %.2f s: the plan's timelines and acquisition afresh%s (%llu)\n", t_run,
             (double)(d_reads - rb) / span / 1e6, (double)(st.samples - sb) / span / 1e6, span,
-            again ? (r ? ", the stream requested again: refused" : ", the stream requested again") : "", (unsigned long long)dma_wd_n);
+            again ? (r ? ", the stream requested again: refused" : ", the stream requested again") : bo && fires >= 3 ? " (stream requests: 4 in a row done)" : "", (unsigned long long)dma_wd_n);
+    if (bo && fires >= 2) fprintf(stderr, "aa: DMA watchdog: next look in %.1f s\n", w_s);
     t_ok = now; rb = d_reads; sb = st.samples;
 }
 static void *tracker(void *arg) {
@@ -1718,6 +1937,7 @@ static void *tracker(void *arg) {
                 t_why = now; fprintf(stderr, "aa: line loop tracking without the picture flag: %s%s\n", st.solid ? "" : "not steady on the sync edge ", st.lev_ok ? "" : "levels not found");
             }
             if (pic != was_pic) {
+                d53_pic = pic;
                 if (pic) fprintf(stderr, "aa: picture locked at %.1fs, %s, C/N %.0f dB, %d MHz\n", now - t0, st.pal ? "PAL" : "NTSC", st.cn_db, cur_khz / 1000);
                 else fprintf(stderr, "aa: picture lost at %.1fs, %d MHz\n", now - t0, cur_khz / 1000);
                 was_pic = pic;
@@ -1745,17 +1965,21 @@ static void *tracker(void *arg) {
                     st.lev_ok, (unsigned long long)st.hlost, (unsigned long long)st.vresync, (unsigned long long)st.vshift, st.amp, st.clip_pct, cur_gain, st.cn_db, st.burst_mhz, ci_.sc_hz, ci_.chroma_gain, sweep_holes, sweep_err, sweep_pokes, sweep_cur, (unsigned long long)r_gaps, (unsigned long long)r_gap_us, r_lines > pv_lines ? 100.0 * (double)(r_linesb - pv_linesb) / (double)(r_lines - pv_lines) : 0.0, lsync_sent, rx_cn(&st));
             if (sample_dma) {                                       // (sample path DMA: its own line)
                 static uint64_t p_reads, p_kept;
-                fprintf(stderr, "%6.1fs dma | chain %c | %.2f MS/s read, %.2f kept (%s) | flagged %llu bad %llu err %llu lost(radio) %llu | switches %llu (probes %llu, back %llu) lead %.0f us landed %+.1f lines | drop at the plan queue %llu | warm-up drops %llu\n",
-                        now - t0, dma_chain ? 'B' : 'A', (double)(d_reads - p_reads) / dt / 1e6, (double)(d_kept - p_kept) / dt / 1e6,
+                char ch_[40]; if (dma_base == 53) snprintf(ch_, sizeof ch_, "mode %d antenna %s", dma_mode_shown(), dma_ant_shown()); else snprintf(ch_, sizeof ch_, "chain %c", dma_chain ? 'B' : 'A');
+                fprintf(stderr, "%6.1fs dma | %s | %.2f MS/s read, %.2f kept (%s) | flagged %llu bad %llu err %llu lost(radio) %llu | switches %llu (probes %llu, back %llu) lead %.0f us landed %+.1f lines | drop at the plan queue %llu, block queue: workers %llu tracker %llu ring %llu | warm-up drops %llu\n",
+                        now - t0, ch_, (double)(d_reads - p_reads) / dt / 1e6, (double)(d_kept - p_kept) / dt / 1e6,
                         d_narrowf ? "narrow codes: de-duplicated" : "wide", (unsigned long long)d_flagged, (unsigned long long)d_badw, (unsigned long long)d_errs,
-                        (unsigned long long)d_lost_radio, (unsigned long long)dv_switches, (unsigned long long)dv_probes, (unsigned long long)dv_backs, dv_lead_us, dv_land_err, (unsigned long long)r_drop_pq, (unsigned long long)r_warm);
+                        (unsigned long long)d_lost_radio, (unsigned long long)dv_switches, (unsigned long long)dv_probes, (unsigned long long)dv_backs, dv_lead_us, dv_land_err, (unsigned long long)r_drop_pq, (unsigned long long)r_drop_w, (unsigned long long)r_drop_t, (unsigned long long)r_drop_ring, (unsigned long long)r_warm);
                 p_reads = d_reads; p_kept = d_kept; d_narrowf = 0;
                 if (dma_mode == 53) {                               // (mode 53: the radio's chain choice)
                     static uint64_t p_u, p_ub, p_sw, p_st;
                     const uint64_t du = d53_units - p_u;
-                    fprintf(stderr, "%6.1fs d53 | pattern %d%s | units %llu, chain B %.1f %% | radio switches %.0f/s | level A %d B %d | stamped %.1f %%\n",
-                            now - t0, dma_pat53, d53_guard == 2 ? " (B-runaway guard)" : d53_guard ? " (CPU guard)" : "", (unsigned long long)du, du ? 100.0 * (double)(d53_unitsb - p_ub) / (double)du : 0.0,
-                            (double)(d53_sw - p_sw) / dt, d53_lv[0], d53_lv[1], du ? 100.0 * (double)(d53_st - p_st) / (double)du : 0.0);
+                    char lv[48];   // (patterns 4 / 5: the radio does not probe, its levels read 0)
+                    if (d53_lv[0] || d53_lv[1]) snprintf(lv, sizeof lv, "level A %d B %d", d53_lv[0], d53_lv[1]); else snprintf(lv, sizeof lv, "levels n/a (pattern %d)", dma_pat53);
+                    fprintf(stderr, "%6.1fs d53 | pattern %d%s%s | units %llu, %s B %.1f %% | radio switches %.0f/s | %s | stamped %.1f %%%s\n",
+                            now - t0, dma_pat53, d53_guard == 3 ? " (watchdog fallback)" : d53_guard == 2 ? " (B-runaway guard)" : d53_guard ? " (CPU guard)" : "", d53_bn ? " B-narrow" : "", (unsigned long long)du, d53_swap() ? "antenna" : "chain", du ? 100.0 * (double)(d53_unitsb - p_ub) / (double)du : 0.0,
+                            (double)(d53_sw - p_sw) / dt, lv, du ? 100.0 * (double)(d53_st - p_st) / (double)du : 0.0,
+                            !d53_swap() ? "" : !rdiv_mode() ? " | changes at the unit change" : rdiv_live ? " | changes line-timed" : " | changes at the unit change (no line timing)");
                     p_u = d53_units; p_ub = d53_unitsb; p_sw = d53_sw; p_st = d53_st;
                 }
             }
@@ -1767,8 +1991,8 @@ static void *tracker(void *arg) {
                 char wd[96] = "";                                       // (the watchdogs, once one has acted: dma_watch)
                 if (st.dma_restarts || dma_wd_n) snprintf(wd, sizeof wd, " | watchdog: plan %llu, engine %llu (stream %llu)", (unsigned long long)st.dma_restarts,
                                                           (unsigned long long)dma_wd_n, (unsigned long long)dma_wd_streams);
-                fprintf(stderr, "%6.1fs dma | stream mode %d, antenna %c%s | picture %.2f MS/s = %.1f %% of the %.2f MS/s grid%s%s\n", now - t0, dma_mode,
-                        dma_chain ? 'B' : 'A', dma_base == 53 ? (ant_want == 0 ? " (AUTO: the radio picks per unit)" : "") : dma_base != 29 && ant_want == 0 ? " (AUTO: A on this stream)" : dma_b_narrow ? " (narrow filter)" : "",
+                fprintf(stderr, "%6.1fs dma | stream mode %d, antenna %s%s | picture %.2f MS/s = %.1f %% of the %.2f MS/s grid%s%s\n", now - t0, dma_mode_shown(),
+                        dma_ant_shown(), dma_base == 53 ? (ant_want == 0 ? " (AUTO: the radio picks per unit)" : "") : dma_base != 29 && ant_want == 0 ? " (AUTO: A on this stream)" : dma_b_narrow ? " (narrow filter)" : "",
                         ms, 100.0 * ms / (FS_OUT / 1e6), FS_OUT / 1e6, bl, wd);
                 dv_pa = dv_pb = 0; dv_pn = 0;
             }
@@ -1802,7 +2026,7 @@ static void start_fresh(void) {
     d_flagged = d_badw = d_errs = d_switch = d_lost_radio = d_kept = d_reads = d_narrowf = 0;   // (sample path DMA)
     dma_wd_req = 0; dma_wdt_on = 0; dma_wd_n = dma_wd_streams = 0;                        // (its watchdog: dma_watch)
     { const char *e = getenv("AA_DMA_WDTEST"); dma_wdt_s = -1; dma_wdt_l = 1; if (e) { dma_wdt_s = atof(e); const char *c = strchr(e, ':'); if (c) dma_wdt_l = atoi(c + 1); } }
-    memset(&dma_l4st, 0, sizeof dma_l4st); d53_units = d53_unitsb = d53_sw = d53_st = 0; d53_swlast = -1; d53_lv[0] = d53_lv[1] = 0; d53_lsum[0] = d53_lsum[1] = 0; d53_ln = 0; d53_guard = 0; d53_guards = 0;
+    memset(&dma_l4st, 0, sizeof dma_l4st); d53_units = d53_unitsb = d53_sw = d53_st = 0; d53_swlast = -1; d53_lv[0] = d53_lv[1] = 0; d53_lsum[0] = d53_lsum[1] = 0; d53_ln = 0; d53_guard = 0; d53_guards = 0; d53_lab[0] = d53_lab[1] = 0; d53_lab_f = 0; d53_bn = 0; d53_bns = 0; d53_pic = 1;
     dv_amp[0] = dv_amp[1] = 0; dv_seen[0] = dv_seen[1] = 0; dv_active = -1; dv_off = 0; dv_have_off = 0; dv_mc_hi = 0; dv_mc_last = 0;
     dv_sw_new = 0; dv_switches = dv_probes = dv_backs = 0; dv_lead_us = 400; dv_land_err = 0; dv_pa = dv_pb = 0; dv_pn = 0;
     memset((void *)&scan, 0, sizeof scan);         // a search cut short by aa_stop is gone, and so are its results
@@ -1850,7 +2074,16 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_SAMPLE_PATH")) sample_dma = !strcmp(getenv("AA_SAMPLE_PATH"), "dma");
     int dma_fixed = 0;                                                // (AA_DMA_MODE: that mode only, test)
     dma_base = 43;
-    if (getenv("AA_DMA_MODE")) { const int m = atoi(getenv("AA_DMA_MODE")); if (m == 29 || m == 37 || m == 41 || m == 43 || m == 53) { dma_base = m; dma_fixed = 1; } }
+    dma_grid = 0;
+    if (getenv("AA_DMA_MODE")) { const int m = atoi(getenv("AA_DMA_MODE")); if (m == 29 || m == 37 || m == 41 || m == 43 || m == 53) { dma_base = m; dma_fixed = 1; } else if (m == 55 || m == 57 || m == 59) { dma_base = 53; dma_grid = m; dma_fixed = 1; } }
+    // (divfinal: without AA_DMA_MODE the diversity mode first: STREAM mode 59 with the tap swap (radio image
+    // analogascention-dmadiv.img, development image r7): antenna AUTO = the radio picks per unit with the change timed into
+    // the sync tip, A / B = patterns 4 / 5. An image without it refuses the request: mode 43 as before (below), then 29.
+    // AA_DMA_DIV59=0: mode 43 first, as before. Only at the wide filter's default code 4 (the grid timeline is that rate's))
+    int dma_try59 = 0;
+    if (sample_dma && !dma_fixed && (getenv("AA_DMA_DIV59") ? atoi(getenv("AA_DMA_DIV59")) != 0 : 1) && !(cfg.bwcode >= 0 && cfg.bwcode <= 5 && cfg.bwcode != 4) && !getenv("AA_DMA_RATE")) {
+        dma_base = 53; dma_grid = 59; dma_try59 = 1;
+    }
     dma_mode = dma_base; dma_b_narrow = 0; dma_b_fail = 0;
     dma_chain = dma_base == 29 && ant_want == 2; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;
     n_workers = cfg.workers < 1 ? 1 : cfg.workers > 4 ? 4 : cfg.workers; fixed_gain = cfg.fixed_gain; lo_off_khz = cfg.lo_offset_khz;
@@ -1941,6 +2174,21 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (sample_dma && (getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : 1) && dma_base != 29 && !getenv("ARDSP_DMAW")) {
         setenv("ARDSP_DMAW", "1", 0); set_env_dmaw = 1;
     }
+    dma_rate_on = 0;
+    {   // AA_DMA_RATE (above dma_rate_write): the native period before ardsp_new and the prewarm (the filters are designed for it)
+        const char *e = sample_dma ? getenv("AA_DMA_RATE") : NULL;
+        if (e && *e && strcmp(e, "0") && strcmp(e, "off")) {
+            const int c3 = wide_code == 3;
+            const uint32_t w = !strcmp(e, "match") ? (c3 ? 0x10b100c7u : 0x4162018fu) : (uint32_t)strtoul(e, NULL, 16);
+            const double tn = (c3 ? 16.0 : 8.0) * (1.0 + (double)w / 536870912.0);
+            if (dma_base == 29 || (dma_base == 53 && !dma_grid) || (wide_code != 3 && wide_code != 4) || !(tn > 15.0 && tn < 40.0) || (getenv("AA_DMA_WIDE") && atoi(getenv("AA_DMA_WIDE")) != 1))
+                fprintf(stderr, "aa: AA_DMA_RATE=%s not taken (stream mode %d, code %d: wide modes 37 / 41 / 43, code 3 or 4 only; 53 on the grid: AA_DMA_MODE=55)\n", e, dma_base, wide_code);
+            else {
+                dma_rate_w = w; dma_rate_on = 1; narrow_env = 0; ardsp_set_dma_native(tn);
+                fprintf(stderr, "aa: DMA native rate %.4f MS/s (BB+0x20c 0x%08x, code %d: native period %.4f cycles); narrow filter off\n", 400.0 / tn, w, wide_code, tn);
+            }
+        }
+    }
     dsp = ardsp_new(FS_OUT, aa_eng_field, (ardsp_line_cb)sink.line, sink.user);
     if (!dsp) return start_failed();
     if (weak_want) ardsp_set_weak_assist(dsp, 1);                    // (reception options set before the start: kept)
@@ -1949,22 +2197,34 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_DIVERSITY")) div_want = atoi(getenv("AA_DIVERSITY"));   // (test switch: 0 / 1 / 2, as aa_set_diversity)
     if (sample_dma) {
         ardsp_dma_prewarm(dsp);                                      // (the wide stage's filters, before any frame comes)
+        if (dma_rate_on) {                                             // (AA_DMA_RATE: the radio's own word, read before the stream request writes ours)
+            uint32_t v = 0; if (!peek_word(0x20c, &v) && v) dma_rate_old = v;
+            fprintf(stderr, "aa: DMA native rate: BB+0x20c was 0x%08x\n", v);
+        }
+        if (dma_rate_on || getenv("AA_DMA_TAPS")) dma_taps_init();   // (AA_DMA_TAPS: the radio's own words, before ours)
         int r = stream(1);
         if (!r) r = dma_probe();
+        if (r && dma_try59) {                                          // (an image without the diversity mode: mode 43, as before)
+            fprintf(stderr, "aa: sample path DMA: STREAM mode 59 (antenna diversity) -> %d (not in this radio image): mode 43\n", r);
+            dma_base = dma_mode = 43; dma_grid = 0; dma_chain = 0;
+            r = stream(1);
+            if (!r) r = dma_probe();
+        }
         if (r && dma_base != 29 && !dma_fixed) {                     // (the older DMA-stream image: mode 29, narrow only)
             fprintf(stderr, "aa: sample path DMA: STREAM mode %d -> %d (not in this radio image): mode 29\n", dma_base, r);
             dma_base = dma_mode = 29; dma_chain = ant_want == 2;
             r = stream(1);
             if (!r) r = dma_probe();
         }
-        fprintf(stderr, "aa: sample path DMA (STREAM mode %d, chain %c) -> %d%s\n", dma_mode, dma_chain ? 'B' : 'A', r,
+        fprintf(stderr, "aa: sample path DMA (STREAM mode %d, %s %s) -> %d%s\n", dma_mode_shown(), dma_base == 53 ? "antenna" : "chain", dma_ant_shown(), r,
                 r ? ": this radio image has no DMA stream (the DMA-stream variant is needed); sample path CPU" : "");
         if (r) { sample_dma = 0; stream(0); if (!getenv("AA_WAKE")) wake_on_work = 0; }   // (an image without it: the CPU path, as always)
         else streaming = 1;
+        if (!r && dma_rate_on) dma_rate_write(dma_rate_w, 1);           // (AA_DMA_RATE: the ratio word, read back)
         // (the wide filter: on the 16-bit modes by default, on the timeline; on mode 29 narrow only, as before)
         dma_wide_ok = getenv("AA_DMA_WIDE") ? atoi(getenv("AA_DMA_WIDE")) == 1 : dma_base != 29;
         if (!r) fprintf(stderr, "aa: sample path DMA: receive filter %s; antenna %s\n",
-                        dma_wide_ok ? "as the Narrow filter setting (wide on the timeline)" : "NARROW (code 3) whatever the Narrow filter setting",
+                        grid_wide_only() ? "wide (mode 59: the Narrow filter setting is not used)" : dma_wide_ok ? "as the Narrow filter setting (wide on the timeline)" : "NARROW (code 3) whatever the Narrow filter setting",
                         dma_base == 29 ? "A / B / AUTO (per field) on the 32-bit stream" : dma_base == 53 ? "both chains in this stream: AUTO = the radio picks per unit, A / B = patterns 4 / 5" : "A in this stream; B held = mode 29 with the narrow filter; AUTO = A");
     }
     if (!sample_dma) {
@@ -1978,13 +2238,15 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     // a hole to fill): with 26, live, 2.9 drops a second at 11 dB and at 7 dB a runaway (300 -> 970 a second within a
     // minute); with 40, 0.2 a second and a steady ~100. The standing queue does not change (median 9 -> 11 at 11 dB); a burst may now
     // wait 14 blocks (3.4 ms) longer before a drop. AA_QN=2 .. 40)
-    { const char *e = getenv("AA_QN"); const int v = !sample_dma ? 18 : e ? atoi(e) : 40; qn = v < 2 ? 2 : v > QN ? QN : v; }
+    // (the one-channel grid, modes 57 / 59: a frame of two chain-B units is half a frame of chain-A units (2016 reads, 136 us),
+    // so 40 blocks are half the time; 80 there, and 16 at the plan queue. AA_QN up to 96)
+    { const char *e = getenv("AA_QN"); const int v = !sample_dma ? 18 : e ? atoi(e) : dma_grid == 57 || dma_grid == 59 ? 80 : 40; qn = v < 2 ? 2 : v > QN ? QN : v; }
     // (the plan in its own thread: the timeline modes, or AA_DMA_PLANTHREAD=1 / 0)
     plan_thread = sample_dma && (getenv("AA_DMA_PLANTHREAD") ? atoi(getenv("AA_DMA_PLANTHREAD")) != 0 : dma_base != 29);
     if (plan_thread) {
         if (!pq) { pq = calloc(PQN, sizeof *pq); for (int i = 0; pq && i < PQN; i++) if (!(pq[i].ev = ardsp_dmaev_new())) { free(pq); pq = NULL; } }
         pq_head = pq_tail = 0;
-        { const char *e = getenv("AA_DMA_PQN"); const int v = e ? atoi(e) : PQN; pqn = v < 1 ? 1 : v > PQN ? PQN : v; }
+        { const char *e = getenv("AA_DMA_PQN"); const int v = e ? atoi(e) : dma_grid == 57 || dma_grid == 59 ? 16 : 8; pqn = v < 1 ? 1 : v > PQN ? PQN : v; }
         { const char *e = getenv("AA_DMA_WARM_MS"); const double ms = e ? atof(e) : 300; warm_frames = ms > 0 ? (uint64_t)(ms * 1000.0 / 245.6) : 0; }
         if (!pq || start_thread(&th_plan, &have_plan, planner, NULL)) return start_failed();
     }
@@ -2004,6 +2266,9 @@ void aa_stop(void) {
     running = 0;
     join(th_track, &have_track);
     if (streaming) { stream(0); streaming = 0; }
+    if (sample_dma && (d53_ds() >> 28 & 1u)) { const uint32_t t[3] = {0x208, 0, 4}; const int r = poke(1, 1, t, NULL); fprintf(stderr, "aa: tap swap off (BB+0x208 bit 2 <- 0) -> %d\n", r); }   // (AA_D53_GST bit 2)
+    if (dma_rate_on) { dma_rate_write(dma_rate_old, 1); dma_rate_on = 0; ardsp_set_dma_native(0); }   // (AA_DMA_RATE: the radio's own ratio back)
+    if (dma_ntaps && dma_taps_have_old) { dma_taps_write(1); fprintf(stderr, "aa: AA_DMA_TAPS: the radio's own %d words back\n", dma_ntaps); dma_ntaps = 0; }
     join(th_reader, &have_reader); for (int i = 0; i < 4; i++) join(th_worker[i], &have_worker[i]);
     join(th_agc, &have_agc); join(th_scan, &have_scan); join(th_sweep, &have_sweep_th); join(th_lsync, &have_lsync_th); join(th_dmadiv, &have_dmadiv); join(th_plan, &have_plan);
     // (no engine thread from here on)
@@ -2110,11 +2375,16 @@ static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, doubl
     if (sink.field) sink.field(u, luma, lines, pal, line_us, parity, no);
 }
 static char rxlog_note[256];
+// (what the status lines call the stream: the grid's mode number (the engine runs 55 / 57 / 59 as mode 53), and on mode
+// 53 and the grid the antenna setting, not the tap in the request (always tap A there: the radio picks))
+static int dma_mode_shown(void) { return dma_mode == 53 && dma_grid ? dma_grid : dma_mode; }
+static const char *dma_ant_shown(void) { return dma_base == 53 ? (ant_want == 1 ? "A" : ant_want == 2 ? "B" : "AUTO") : dma_chain ? "B" : "A"; }
 static void rxlog_opts(char *b, size_t n) {
     const int nm = narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
     char sp[96] = "STANDARD";                                          // (DMA: the stream mode and the chain read)
-    if (sample_dma) snprintf(sp, sizeof sp, "DMA (stream mode %d, chain %c%s)", dma_mode, dma_chain ? 'B' : 'A',
-                             dma_base == 53 ? (ant_want == 0 ? ", AUTO = the radio's choice per unit" : ant_want == 1 ? ", pattern 4 = A" : ", pattern 5 = B") : dma_base != 29 ? (dma_chain ? ", narrow filter" : ant_want == 0 ? ", AUTO = A on this stream" : "") : "");
+    if (sample_dma && dma_base == 53) snprintf(sp, sizeof sp, "DMA (stream mode %d, antenna %s)", dma_mode_shown(), ant_want == 0 ? "AUTO = the radio's choice per unit" : ant_want == 1 ? "A (pattern 4)" : "B (pattern 5)");
+    else if (sample_dma) snprintf(sp, sizeof sp, "DMA (stream mode %d, chain %c%s)", dma_mode, dma_chain ? 'B' : 'A',
+                             dma_base == 53 ? "" : dma_base != 29 ? (dma_chain ? ", narrow filter" : ant_want == 0 ? ", AUTO = A on this stream" : "") : "");
     snprintf(b, n, "diversity %s, antenna %s, weak signal assist %s, fade hold %d ms, narrow filter %s, narrow colour %s, robust levels %s, click repair %s, low-signal sync %s, sample path %s, bandwidth code %d, radio image level %d, tuned %d kHz, LO %+d kHz, gain %s%s%s",
              div_want == 2 ? "PER LINE" : div_want == 1 ? "LAST-LINE PROBE" : "FRAME", ant_want == 1 ? "A" : ant_want == 2 ? "B" : "AUTO",
              weak_want ? "AUTO" : "OFF", hold_want, nm == 2 ? "ALWAYS" : nm == 1 ? "AUTO" : "OFF", ncol_want ? "ON" : "OFF", ws_rlev ? "AUTO" : "OFF",

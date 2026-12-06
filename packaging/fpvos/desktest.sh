@@ -379,6 +379,10 @@ touch $H/kit/analogascention-dmawide.img
 AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
 ok "with the DMA image in the kit: installed too" '[ $rc = 0 ] && [ -f $R/lib/firmware/analogascention-dmawide.img ]'
 rm -f $H/kit/analogascention-dmawide.img
+touch $H/kit/analogascention-dmadiv.img
+AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
+ok "with the diversity DMA image in the kit: installed too" '[ $rc = 0 ] && [ -f $R/lib/firmware/analogascention-dmadiv.img ]'
+rm -f $H/kit/analogascention-dmadiv.img $R/lib/firmware/analogascention-dmadiv.img
 ok "the old radio config removed" '[ ! -e $R/lib/firmware/analogascention.json ]'
 ok "it checked the radio config can be made" 'grep -q "radio config OK" $H/out'
 ok "no temporary files" '[ -z "$(find $R -name "*.new")" ]'
@@ -573,7 +577,14 @@ ok "the receiver is told the image" 'grep -qx AA_RADIO_IMAGE=analogascention-dma
 $CTL stop > /dev/null 2>&1; sleep 0.3
 hd_ok
 fresh_box
-rm -f $H/fw/analogascention-dmawide.img
+touch $H/fw/analogascention-dmadiv.img
+AA_CONF=$H/etc/aa.conf $CTL start > $H/out 2>&1; rc=$?
+wait_for receiver_up
+ok "with the diversity DMA image there: that one, named to the receiver" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmadiv.img ] && grep -q "radio image analogascention-dmadiv.img (16 MHz stream, antenna diversity)" $H/aa.log && grep -qx AA_RADIO_IMAGE=analogascention-dmadiv.img $H/receiver.env'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+fresh_box
+rm -f $H/fw/analogascention-dmawide.img $H/fw/analogascention-dmadiv.img
 AA_CONF=$H/etc/aa.conf $CTL start > $H/out 2>&1; rc=$?
 wait_for receiver_up
 ok "without it: the older DMA image" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmastream.img ] && grep -q "the older radio image analogascention-dmastream.img (narrow filter only)" $H/aa.log'
