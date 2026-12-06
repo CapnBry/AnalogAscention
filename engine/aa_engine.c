@@ -439,7 +439,13 @@ static void dmadiv_held(double *t_sw);                 // (a 43 run: antenna A /
 // 5.4 s after the last message its "next line" would be seconds away and image r6 would wait for it with interrupts
 // masked, hence the withdrawal.
 static int rdiv_mode(void) { const char *e = getenv("AA_RDIV"); return e ? atoi(e) != 0 : 1; }
-static volatile int rdiv_live; static uint64_t rdiv_sent, rdiv_wdrawn;
+static volatile int rdiv_live; static uint64_t rdiv_sent, rdiv_wdrawn, rdiv_refused;
+// (flight safety: the radio waits in its main loop - USB, the stream, everything - until the line time it was sent, on a
+// 32-bit cycle count: a time ahead by E holds it for E, up to 5.4 s, once per message while a change is pending; images
+// r6 / r7 do not check it. So a time is only sent when it lies between 2 s before and 0.25 ms after the radio clock of
+// the last stream frame (a tracked line start is always before that: its samples have come in); else the timing is
+// withdrawn. The reader keeps that clock: rd_mc, rd_mc_ok.)
+static volatile uint32_t rd_mc; static volatile int rd_mc_ok;
 static void rdiv_tick(void) {
     static double t_last, t_log, t_fresh, at_us = 1e9; static int last_n, pe = -1, use_off, pl, hy; static uint32_t opt;
     if (!rdiv_mode() || !d53_swap()) return;
@@ -457,7 +463,16 @@ static void rdiv_tick(void) {
     if (fresh) {
         last_n = n; t_last = t_fresh = now;
         const double tl = t + off + at_us * 400.0;
-        uint32_t w[4] = {(uint32_t)(uint64_t)llround(tl), (uint32_t)floor(per), (uint32_t)((per - floor(per)) * 65536.0), opt};
+        const uint32_t t32 = tl >= 0 && tl < 1.8e19 ? (uint32_t)(uint64_t)llround(tl) : 0u;
+        const int32_t ahead = (int32_t)(t32 - rd_mc);                // (cycles past the last frame's radio clock)
+        if (!rd_mc_ok || tl < 0 || tl >= 1.8e19 || ahead > 100000 || ahead < -800000000) {
+            if (rdiv_refused++ % 50 == 0) fprintf(stderr, "rdiv | line time not sent: %+.3f ms from the radio's clock (%llu times): timing withdrawn\n", ahead / 400000.0, (unsigned long long)rdiv_refused);
+            last_n = n; t_last = now;
+            uint32_t w0[4] = {0, 0, 0, opt};
+            pthread_mutex_lock(&req_mu); arlink_post(0x0c5a004b, w0, 16); pthread_mutex_unlock(&req_mu);
+            rdiv_live = 0; return;
+        }
+        uint32_t w[4] = {t32, (uint32_t)floor(per), (uint32_t)((per - floor(per)) * 65536.0), opt};
         pthread_mutex_lock(&req_mu); arlink_post(0x0c5a004b, w, 16); pthread_mutex_unlock(&req_mu);
         rdiv_sent++; rdiv_live = 1;
     } else if (rdiv_live ? now - t_fresh > 0.3 : now - t_last > 0.5) {
@@ -900,6 +915,7 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
         dv_pb += (double)(p[72] | p[73] << 8); dv_pa += (double)(p[74] | p[75] << 8); dv_pn++;
     }
     }
+    rd_mc = h.mcycle; rd_mc_ok = h.mcycle != 0;                       // (rdiv_tick: the radio clock now, roughly)
     if (h.flags & 8) { d_switch++; dv_sw_land = (int64_t)(dv_mc_hi | h.mcycle) - (int64_t)(4032.0 * 24.77); dv_sw_new = 1; }
     {   // (for the diversity thread: this frame's level, |I| + |Q| of every 16th sample, and the radio clock against
         // the host's: the earliest arrival of a frame stamp, a lower envelope that rises by 1 us a frame)
