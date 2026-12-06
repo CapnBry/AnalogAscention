@@ -140,7 +140,7 @@ typedef struct {
     int c_ok; volatile float *c_out;                       // (wide: the native clock's phase, from and for the frames around)
     int unif; float tu0;                                   // narrow: the samples are uniform, tt[i] = tu0 + i Tn (the hold count)
     int ngap; int16_t gap_i[48]; uint8_t gap_n[48];        // narrow, timeline: native samples put in (not read) at buf[gap_i] .. + gap_n (ARDSP_DMAGAPMASK)
-    int w4; const void *w4fir;                             // wide on the timeline (dma_wide.inc); its luma filter
+    int w4; const void *w4fir, *w4fir_eq;                             // wide on the timeline (dma_wide.inc); its luma filter
     int nseg; int16_t seg_i[6]; uint8_t seg_c[6]; float seg_dI[6], seg_dQ[6];   // (wide, level 4: buf[seg_i[s] ..] read chain with DC seg_dI / dQ (s < nseg; 0: pl->dI / dQ throughout)
     int w4c; float w4tb, w4tf;                             // (wide, timeline: tt compact, the run's first time and native period: dmaw_plan_samples)
     double w4e;                                            // (wide on the timeline: the frame stamps' read time minus the native count's, cycles)
@@ -154,7 +154,7 @@ typedef struct {
 } ardsp_dplan_t;
 // DMA wide's weak-signal stage, the tracking filter (dma_wide.inc dmaw_track): 0 off, 1 at low C/N (with the weak-signal
 // decoder), 2 always. Any thread, takes effect at the next frame. ARDSP_DMAW_TRK set wins.
-void ardsp_set_dma_track(int mode); int ardsp_dma_track(void); unsigned long ardsp_dma_track_frames(void);
+void ardsp_set_dma_track(int mode); int ardsp_dma_track(void); int ardsp_dma_track_runs(int lowcn); unsigned long ardsp_dma_track_frames(void);
 // The FM sound subcarrier on DMA wide (engine/dma_audio.inc; off by default, and then nothing of it runs).
 // ardsp_audio_set: the subcarrier in kHz (6500, 6000; steps of 100), 0 = off. ardsp_audio_done: in frame order, after a
 // frame's work is in the ring (its part of the sound is summed). ardsp_audio_read: 48 kHz mono 16-bit samples of what
