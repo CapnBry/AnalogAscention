@@ -62,13 +62,15 @@ Leave them as they are unless a session below says otherwise.
 - SIGNAL > RECEPTION > Audio OFF (sound from the VTX's microphone over HDMI, DMA only; not yet tried with a real VTX
   microphone: if yours has one, you may try ON once and tell us).
 - SIGNAL > OUTPUT > Display TEAR-FREE, Refresh Sync ON (turn it OFF only if your screen flickers).
-- PICTURE > DMA detail STANDARD, Field display STEADY.
+- PICTURE > DMA detail FINE (less dot crawl on colour edges; CRISP is sharper, STANDARD as in earlier builds),
+  Field display STEADY.
 - DVR > Quality 6 Mbit/s, Reception log WITH DVR (a small .csv next to every recording).
 - SYSTEM > Start-up ALWAYS HD.
 
 BACK TO THE DEFAULTS
 SIGNAL > RECEPTION: Sample path DMA, Narrow filter AUTO, Weak signal assist AUTO, Fade hold 1 s, Audio OFF;
-SIGNAL > Antenna AUTO, Gain AUTO; SIGNAL > OUTPUT: Display TEAR-FREE, Refresh Sync ON; PICTURE > Reset picture.
+SIGNAL > Antenna AUTO, Gain AUTO; SIGNAL > OUTPUT: Display TEAR-FREE, Refresh Sync ON; PICTURE > Reset picture (it
+puts DMA detail back to FINE too).
 
 
 WHAT MATTERS MOST TO US, IN THIS ORDER

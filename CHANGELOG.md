@@ -16,6 +16,10 @@ frames are dropped when the box is hot enough for the kernel to cap the CPU at 1
 from 70 °C); Display LOW DELAY stays experimental and off; PAL on the DMA path has been checked on recordings
 only, not yet live with a PAL camera.
 
+- **PICTURE > DMA detail FINE by default** (0.1.0-beta5). The least-squares luma taps (less dot crawl on colour
+  edges) were judged the best picture on the capture card. A settings file without the `dma_detail` key starts at
+  FINE; a file that has it keeps its value; Reset picture puts FINE back. STANDARD (the taps as designed) and CRISP
+  stay in the menu.
 - **AFC moves without a restart** (2026-12-06). In the endless receive step of mode 59 a tuning correction (AFC
   move) now writes the radio's synthesizer fraction directly (baseband register 0x004, timed to a line of the
   vertical interval, the host's channel shift moved at the same line) instead of a held restart of the receive
