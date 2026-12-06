@@ -1644,7 +1644,14 @@ static __attribute__((noinline)) int v3_chroma_products(ardsp_v3scratch_t *sc, c
             const int64_t ti = t1 + (int64_t)(j - 1) * rc;
             // native n is taken at t = (125 n - c) / 7: subtract c/125 of a native step
             if (c >= 0) s = (uint32_t)((uint64_t)((7 * ti + c) / 125) * kn) - (uint32_t)((uint64_t)c * kn / 125);
-            else s = (uint32_t)(uint64_t)((double)ti * (7.0 / 125.0) * (double)kn);
+            else {
+                // (ti counts radio cycles since the stream began: this product passes 2^64 after 20 min (NTSC; PAL 16
+                // min) and a double that large has no uint64. From there on the phase in integers, modulo 2^32 as
+                // the line above: floor(7 ti / 125) native steps and the rest; before, as always (the same values))
+                const double x = (double)ti * (7.0 / 125.0) * (double)kn;
+                if (x < 1.8e19) s = (uint32_t)(uint64_t)x;
+                else { int64_t nn = (7 * ti) / 125, fr = (7 * ti) % 125; if (fr < 0) { fr += 125; nn--; } s = (uint32_t)((uint64_t)nn * kn) + (uint32_t)((uint64_t)fr * kn / 125); }
+            }
             cprev = c;
         } else if (c >= 0) { int q = ph[i - 1] + c; if (q >= 125) q -= 125; s += (q >= thr ? 3u : 2u) * kn; }
         else s += kread;
