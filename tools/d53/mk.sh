@@ -1,6 +1,6 @@
 #!/bin/bash
 set -e
-cd /mnt/h/AscentAnalog-scratch/wt-plan-dual
+cd "${AA_SRC:-$(dirname "$0")/../..}"
 mkdir -p build/d53/bin
 gcc -O2 -Wall -Iengine -o build/d53/bin/rxbench tools/rxbench.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm
 gcc -O2 -w -o build/d53/bin/rxfile engine/rxfile.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm

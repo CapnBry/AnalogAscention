@@ -2,8 +2,8 @@
 # WSL: the DMA lab image (env XS_ARGS: xstamp.py options; OUT: subdirectory of img/). Sources: /root/dmas/var (DMA-stream variant 121c035b, read only) + fw/dlab.inc (+ fw/x_*.inc),
 # tree /root/dmar/lab, full patch /root/dmar/tree/firmware, build in /root/dmar/wlab (reused), image + patch to img/.
 set -e
-H=/mnt/d/Documents/Work/AscentAnalog/sessions/2026-12-04/dmaradio
-R=/mnt/d/Documents/Work/AscentAnalog/AnalogAscention/firmware
+H=${AA_DMARADIO:?the DMA radio lab directory (its wsl/ and fw/)}
+R=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p /root/dmar && cd /root/dmar
 [ -d lab ] && mv lab lab.old.$$
 cp -a /root/dmas/var lab
