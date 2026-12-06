@@ -2,7 +2,7 @@
 
 **An analog 5.8 GHz FPV video receiver, implemented in software on a digital HD ground station.**
 
-`release 0.1.0-beta4 (public beta)` · `hardware: Caddx Ascent VRX Pro (Artosyn AR8030 + Rockchip RK3568)` ·
+`release 0.1.0-beta4 (public beta)` · `main: DMA sample path with diversity by default` · `hardware: Caddx Ascent VRX Pro (Artosyn AR8030 + Rockchip RK3568)` ·
 `runs on: fpvOS` · `licence: GPL-3.0-or-later`
 
 <p align="center">
@@ -24,7 +24,7 @@ on-screen menu, an 88-channel band scan and a DVR. Analog mode runs next to the 
 
 <p align="center">
   <img src="docs/images/signal-chain.svg" width="920"
-       alt="Signal chain: antennas, the radio's RF front end and channel filter, the sample taps read either by the radio CPU (standard path) or by DMA (in development), USB to the host, reader, FM demodulator, tracker and colour decoder, then the display and the DVR">
+       alt="Signal chain: antennas, the radio's RF front end and channel filter, the sample taps read either by the radio CPU (standard path) or by DMA (the default), USB to the host, reader, FM demodulator, tracker and colour decoder, then the display and the DVR">
 </p>
 
 ## Contents
@@ -45,7 +45,8 @@ on-screen menu, an 88-channel band scan and a DVR. Analog mode runs next to the 
 ## Status at a glance
 
 **Stable** means released and flown with; **beta** means released, working, but still being tuned from testers'
-reports; **in development** means it works on the box on a development branch (named below) and is not in a release yet.
+reports; **on `main`** means it is merged, works on the box and is measured there, and is not in a release yet;
+**in development** means it works on the box on a development branch (named below) and is not merged yet.
 
 | Area | Feature | Status |
 |---|---|---|
@@ -59,13 +60,15 @@ reports; **in development** means it works on the box on a development branch (n
 | | PAL colour | beta (checked with one PAL camera) |
 | | Picture controls in the decoder (brightness to white balance), presets, 4:3 / 16:9 / zoom | stable |
 | Output | HDMI at the screen's native mode, 59.94 / 50 Hz by the camera, hot-plug | stable |
-| | Refresh Sync: the screen's refresh locked to the camera for a steady, lower delay | in development (on by default on branch `dmadiv`; hidden in 0.1.0-beta4) |
+| | Refresh Sync: the screen's refresh locked to the camera for a steady, lower delay | on `main`, on by default (hidden in 0.1.0-beta4) |
+| | Display LOW DELAY: rows put on the screen as they come, a margin ahead of the scan-out, whole fields per refresh | on `main`, experimental, off by default |
 | DVR | H.264 MP4 recording with the hardware encoder, playback on the box, reception log | stable (known issue: levels, see [limits](#safety-and-limits)) |
-| Sample path | **Standard path**: radio CPU reads the sample tap, line-locked pauses | stable, the default |
-| | **DMA path, "DMA wide"**: the radio's DMA engine reads the tap twice as fast, no pauses, wide filter with colour | in development (branches `dmadata`, `dmadiv`) |
-| | Antenna diversity on the DMA path: the radio swaps its chains at the tap, timed into the sync tip | in development (branch `dmadiv`) |
+| Sample path | **DMA path, "DMA wide"**: the radio's DMA engine reads the tap twice as fast, no pauses, wide filter with colour | on `main`, **the default** since 2026-12-06 |
+| | Antenna diversity on the DMA path: the radio decides before every line and swaps its chains at the tap inside the sync tip | on `main`, the default (stream mode 59, radio image `analogascention-dmadiv.img`) |
+| | **Standard path**: radio CPU reads the sample tap, line-locked pauses | stable; the default in 0.1.0-beta4; on `main` the automatic fallback and a menu choice |
+| | Flight-safety watchdogs: silent radio, stuck engine thread, radio lost on USB, long recordings | on `main` |
 | System | fpvOS integration: menu row, mode switch, automatic fall-back to HD | merged into fpvOS `next`; test images published here |
-| Audio | the analog audio subcarrier | not recoverable on the standard path; not evaluated on the DMA path ([why](#safety-and-limits)) |
+| Audio | the analog audio subcarrier | not recoverable on the standard path; on the DMA path a decoder is on `main` (SIGNAL > Audio, off by default), proven only with a synthetic subcarrier so far ([why](#safety-and-limits)) |
 
 The full list of what is open, with branches, is in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
@@ -90,22 +93,27 @@ receive step tuned to the analog channel. In that step:
 
 There are two ways to read the tap, and the project has both:
 
-| | Standard path (released) | DMA path, "DMA wide" (in development) |
+| | Standard path (0.1.0-beta4's default; fallback on `main`) | DMA path, "DMA wide" (the default on `main`) |
 |---|---|---|
 | Who reads the tap | the radio's CPU, in a tight loop | the radio's DMA controller, from the tap into a ring of USB buffers |
 | Read rate | one read every 46 - 48 CPU cycles at 400 MHz: about 8.6 - 8.7 M reads/s | one read every ~24 cycles: 14.8 - 16.4 M reads/s depending on the mode |
 | Gaps | the loop pauses to hand buffers to USB; the host steers every pause into a line's horizontal blanking | no pauses; a block change every 4032 reads leaves a gap of a few samples, rebuilt on the host from the stamps |
-| Filter | wide, or narrow with AUTO switching | wide with colour; narrow AUTO so far only in the free-running mode |
-| Antenna diversity | the loop compares both antennas in every line pause and continues on the stronger one | the radio swaps its two chains at the tap with one register bit, timed into a line's sync tip |
-| Host CPU at a strong signal | about 306 % of one core (of 400 %) | about 350 - 360 % |
+| Filter | wide, or narrow with AUTO switching | wide with colour; at a weak signal the Narrow filter setting drives a host-side tracking filter instead (CPU-limited, see the roadmap) |
+| Antenna diversity | the loop compares both antennas in every line pause and continues on the stronger one | the radio compares the antennas before every line and swaps its two chains at the tap with one register bit, inside the line's sync tip |
+| Host CPU at a strong signal | about 306 % of one core (of 400 %) | about 325 % (mode 59 with diversity), 340 % while recording |
 
 Why a second path: the DMA controller reads twice as fast and without pauses, so the host sees most of the
 radio's native samples at exactly known times instead of an irregular two-or-three-sample stride. Offline, on
 synthetic test signals, that gives about 2 dB less noise and a quarter of the sync-edge jitter. On the box the
 results so far are closer: on a still scene at a strong signal the newest DMA mode matches the standard path's
 temporal noise, with slightly paler colour. It also makes antenna switching inside the radio possible without
-line pauses. Its cost is host CPU, which is where most of the current work goes. The DMA path becomes the default
-only after a side-by-side comparison on the capture card says so ([ROADMAP](docs/ROADMAP.md)).
+line pauses. Its cost is host CPU: about 20 points more than the standard path.
+
+Since 2026-12-06 the DMA path with antenna diversity is the default on `main`: the mode switch loads the diversity
+image and the receiver runs stream mode 59 whenever the radio image supports it. The standard path is kept
+unchanged as the fallback: the receiver goes back to it by itself when the DMA stream does not start or a DMA run
+fails twice in a row, and SIGNAL > Sample path STANDARD chooses it (the receiver restarts, about 30 s). Settings
+files written before this change held STANDARD for everybody, because it was the default; they move to DMA once.
 
 ### 2. The host (RK3568, engine)
 
@@ -173,15 +181,18 @@ the linked documents and the [changelog](CHANGELOG.md).
   colour noise everywhere. Right: narrow filter, a usable black-and-white picture.</sub>
 </p>
 
-On the development branch (DMA path), measured on the box unless stated:
+The DMA path with antenna diversity (stream mode 59, the default on `main`), measured on the box unless stated:
 
 | What | Result | How |
 |---|---|---|
-| Endurance, DMA wide (mode 43) | 72 minutes: no dropped frames after start-up, no lock loss, no watchdog restart, SoC 61 - 64 °C | box, strong signal |
-| Diversity, DMA paced mode with the antenna swap (mode 59) | 10 minutes antenna AUTO, no dropped frames; forced switching at ~7300 switches/s: switches 2.0 - 3.5 µs after the sync edge, no torn rows | box, HDMI capture |
-| Diversity outage, fading model at 14 dB C/N | one antenna 14 - 15 %; standard path (idealised) 2.0 - 2.7 %; DMA design 2.3 - 3.5 % | simulation ([DIVERSITY](docs/DIVERSITY.md)) |
-| Latency, DMA wide (mode 43), TEAR-FREE with Refresh Sync | 22.4 - 23.2 ms (standard path 21.0 - 21.8 ms) | box, 1080p59.94 |
-| Host CPU at a strong signal | 348 - 360 % of 400 % (standard path about 306 %) | box ([ARCHITECTURE](docs/ARCHITECTURE.md#threads-and-cores)) |
+| Endurance, mode 59 antenna AUTO with the endless receive step | 3.2 h unattended: picture locked 11650 of 11650 s, 0 lost and 0 dropped frames, radio at 55 °C | box, strong signal |
+| Antenna changes | 97.6 % of about 4500 forced changes inside the sync tip (+2.7 µs after the sync edge); no torn rows on the capture card | box, HDMI capture |
+| Diversity outage, fading model at 14 dB C/N, 3 / 10 / 30 m/s | one antenna 14 - 15 %; standard path 2.1 / 2.0 / 2.7 %; DMA mode 59 2.3 / 2.6 / 3.5 % | simulation ([DIVERSITY](docs/DIVERSITY.md)) |
+| Latency, capture to HDMI out, TEAR-FREE with Refresh Sync | 23.9 ms median (LOW DELAY, experimental: 11.1 ms) | box, 1080p59.94 |
+| Host CPU at a strong signal | 324 - 328 % of 400 %, 333 - 340 % while recording (standard path about 306 %) | box ([ARCHITECTURE](docs/ARCHITECTURE.md#threads-and-cores)) |
+| DVR to the SD card, 60 pictures/s | 10.6 min: 38073 pictures, none skipped, 0 lost / 0 dropped frames, the file decodes whole | box |
+| Release check, started the product's way | LIVE_RESULT | box, HDMI capture |
+| Weak signal: tracking filter | +2.5 - 3 dB of threshold on recordings with added noise; live the box's CPU runs it on 5 - 12 % of the frames (load shedding keeps 0 drops) | offline / box |
 
 **Not measured yet:** range against a standard analog receiver in the field, and glass-to-glass latency (camera to
 screen). Both are on the [roadmap](docs/ROADMAP.md).
@@ -253,7 +264,7 @@ against another receiver except the colour look.
 |---|---|---|
 | How it receives | an FM video demodulator chip; composite out | the radio's raw samples, demodulated in software |
 | Output | composite video | HDMI at the screen's resolution and the camera's rate |
-| Receiver latency | practically none | 19 - 36 ms TEAR-FREE (about 21 ms with Refresh Sync), about 10 ms LOWEST DELAY, *measured* inside the box. **The standard VRX is better here.** |
+| Receiver latency | practically none | TEAR-FREE with Refresh Sync about 24 ms on the DMA path (21 ms on the standard path; 19 - 36 ms without Refresh Sync), about 11 ms LOW DELAY (experimental), *measured* inside the box. **The standard VRX is better here.** |
 | Time to a picture | seconds from power-on | about 14 s from HD (radio firmware reload). **The standard VRX is better here.** |
 | Channels | 40 - 48 on most | 88 in 11 bands, plus any frequency 4900 - 6000 MHz |
 | Band scan | RSSI per channel | 88 channels in 7.8 s, only channels with a real picture listed |
@@ -268,13 +279,21 @@ against another receiver except the colour look.
 
 **Safety.** The analog radio image is only ever loaded into the radio's RAM; nothing is written to the radio's
 flash or the box's internal memory, and HD mode is not changed. Analog mode only receives. If the radio does not come
-up, or the receiver stops three times, the box goes back to HD by itself. The fpvOS menu row refuses to switch modes
-while the aircraft is armed; do not switch modes in flight.
+up, or the receiver stops three times, the box goes back to HD by itself. If the DMA path does not start or keeps
+failing, the receiver falls back to the standard path by itself (MENU > INFO then shows "(DMA fallback)" after the
+radio image). On `main` the receiver also guards against a silent radio (NO SIGNAL within 150 ms instead of a frozen
+picture, the stream asked for again), a stuck engine thread (restart after 5 s without a field), the radio dropping
+off USB in flight (it waits 15 s for it instead of giving up), counters that overflowed after hours, and recordings
+that fill the card or pass 4 GiB. The fpvOS menu row refuses to switch modes while the aircraft is armed; do not
+switch modes in flight.
 
 **Limits.**
 
-- **No sound.** The audio subcarrier sits 6.0 / 6.5 MHz from the video carrier. On the standard path's sample
-  stream it folds into the picture and cannot be recovered; the DMA path has not been evaluated for sound.
+- **No sound in practice yet.** The audio subcarrier sits 6.0 / 6.5 MHz from the video carrier. On the standard
+  path's sample stream it folds into the picture and cannot be recovered. The DMA path carries it, and `main` has a
+  decoder (SIGNAL > Audio, off by default), but it has only been tried with a synthetic subcarrier.
+- **Heat.** The box's SoC throttles at 75 °C; a long session in a hot place can cost frames. There is no on-screen
+  heat warning yet.
 - **Latency** is higher than a plain analog receiver's, because the HDMI chain waits for the display.
 - **Switching modes takes about 15 s**, because the radio firmware is reloaded each way.
 - **One unit measured.** A few constants were measured on the development unit; other units are expected to behave
@@ -282,7 +301,9 @@ while the aircraft is armed; do not switch modes in flight.
 - **Known issues in 0.1.0-beta4**: DVR files are clamped to video levels (16 - 235) while tagged full range, so
   players crush blacks slightly; a few dots at the picture's left edge with Diversity PER LINE; the narrow filter can
   leave dark patches on bright OSD lettering with some transmitters; the DMA sample path in the release is an early,
-  narrow-only experiment (the current DMA work is on development branches).
+  narrow-only experiment (on `main` it is the full DMA path with diversity, and the default).
+- **Known issues on `main`**: a tuning correction (AFC move) in the endless receive step can cost about 0.1 s of line
+  lock (seen once in 3.2 h, and in 5 of 12 forced moves); the radio has no watchdog of its own yet.
 
 ## FAQ
 
@@ -299,18 +320,21 @@ range and latency have not been compared head to head yet. If you can compare, p
 **Why does switching take 15 seconds?** The radio's firmware is reloaded each way: the analog image on the way in,
 the normal HD firmware on the way out.
 
-**What happens if analog mode crashes?** The box goes back to HD by itself.
+**What happens if analog mode crashes?** The receiver is restarted; if the DMA path keeps failing it falls back to
+the standard path; if the receiver keeps failing the box goes back to HD by itself.
+
+**Which sample path am I on?** SIGNAL > Sample path shows the setting (DMA by default); MENU > INFO shows the radio
+image loaded (`analogascention-dmadiv.img` for DMA with diversity, `analogascention.img` for the standard path).
 
 ## Roadmap
 
 The short version; the full list with branches and exit criteria is [docs/ROADMAP.md](docs/ROADMAP.md).
 
-1. **DMA wide as the main path.** Finish the DMA path with every feature on it (diversity, narrow filter,
-   weak-signal handling, colour, DVR, menu), within the CPU budget, then make it the default after a side-by-side
-   comparison on the capture card. The standard path stays as a fall-back.
-2. **Diversity on the DMA path**: antenna switching inside the radio timed into the sync tip, merged and tested
-   in flight.
-3. **Field results**: range against standard receivers, glass-to-glass latency, reports from more units.
+1. **Release the DMA default** (on `main` since 2026-12-06: DMA with antenna diversity, the standard path as the
+   fallback) to testers, with field results: range against standard receivers, glass-to-glass latency, more units.
+2. **Weak signal on the DMA path**: a narrow mode that combines both antennas' samples (in development), and CPU
+   for the tracking filter.
+3. **Radio and box safety**: a watchdog inside the radio image, an on-screen heat warning.
 4. **fpvOS release**: AnalogAscention in an fpvOS release, and the integration inside fpvOS's receiver program.
 5. **DVR**: full-range recordings.
 

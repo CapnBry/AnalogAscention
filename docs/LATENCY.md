@@ -381,8 +381,8 @@ is not master.
 ## Refresh Sync on by default, and its margin (2026-12-05, DMA wide and the standard path, 1080p59.94)
 
 Box, 5740 MHz, transmitter on (~30 dB C/N), 1920x1080 at 59.940 Hz (2200 x 1125, plane 720x576 -> 1440x1080), flip
-mode, STEADY field display, `AA_LATDBG=1`; **measured** (time stamps and vblank times inside the box). Reports:
-`H:\AscentAnalog-scratch\boxtest\morning1` (before), `H:\AscentAnalog-scratch\lat\bt\s1` .. `s3` (after).
+mode, STEADY field display, `AA_LATDBG=1`; **measured** (time stamps and vblank times inside the box). Reports: the
+session logs `boxtest/morning1` (before) and `lat/bt/s1` .. `s3` (after).
 
 **The cause.** In the morning's run (build a3dcb6f) a field waited p50 15.6 ms (p1 13.5, max 16.8) from ready to the
 vblank that showed it: nearly a whole refresh. Refresh Sync (the lock, `app/vlock.c`) was off: hidden and off by
@@ -465,7 +465,7 @@ channel change takes about twice as long (+-2 lines instead of +-4: up to ~4.7 s
 ~2.3 s on average; `AA_VSYNC_PULLLINES=4`: nearly as quick as classic, 80.7 against 85.8 % of frames within 0.5 ms in the model, still a line a refresh).
 
 Box (2026-12-05 17:13-17:26, 1080p59.94 flip STEADY, DMA wide, `AA_LATDBG`, ~95 s each; the frame lengths from the
-lock's own records, the kernel's vblank times agreeing to 0.3 line sd; `H:\AscentAnalog-scratch\dma16\rsflicker`):
+lock's own records, the kernel's vblank times agreeing to 0.3 line sd; session logs `dma16/rsflicker`):
 
 | | classic | gentle | smooth |
 |---|---|---|---|

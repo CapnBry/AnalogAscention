@@ -51,13 +51,14 @@ Per-frame switching only follows slow shadowing; per-line switching also follows
 Known artefact: a few dots at the picture's left edge in PER LINE (the samples right after a pause), mostly
 removed in 0.1.0-beta4, a remainder open.
 
-## DMA path (*development branch*)
+## DMA path (the default on `main`)
 
 The DMA path reads the tap without pauses, so there is no natural place to switch, and reading chain B through its
 own tap needs 32-bit reads that cost the radio about seven times as much (mode 53, tried and set aside: under a
 hand-cover test the radio's rule held the weaker antenna and the picture went; a host-side guard was added).
 
-The current design (stream mode 59, radio image `analogascention-dmadiv.img`, branch `dmadiv`):
+The current design (stream mode 59, radio image `analogascention-dmadiv.img`, the default on `main` since
+2026-12-06):
 
 1. **One tap, both antennas.** The DMA reads only tap A. To change antenna, the radio sets or clears the swap bit
    (BB+0x208 bit 2): tap A then carries the other antenna. The change reaches the tap 1.8 µs after the write and is

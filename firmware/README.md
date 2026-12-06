@@ -241,7 +241,10 @@ cp analogascention-dmawide.img.sha256 /tmp/dmw/analogascention.img.sha256
 bash /tmp/dmw/build.sh            # -> /tmp/dmw/analogascention.img; install it as analogascention-dmawide.img
 ```
 
-## The DMA-stream variant with antenna diversity (Sample path DMA, Antenna AUTO)
+## The DMA-stream variant with antenna diversity (the default sample path)
+
+The image the receiver runs by default from the release after 0.1.0-beta4 on (`main` since 2026-12-06): the release
+workflow rebuilds it from this patch, checks the sha256 below and ships it, and the Buildroot package installs it.
 
 `open8030-analog-dmadiv.patch` replaces `open8030-analog.patch` in the same way. Its image, installed as
 `analogascention-dmadiv.img`; `analogascention-ctl` takes it before `analogascention-dmawide.img` when it is there,

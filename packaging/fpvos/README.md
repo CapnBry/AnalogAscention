@@ -44,9 +44,24 @@ playback (linked against `librockchip_mpp.so.1`); without MPP it is built static
 
 The package downloads three assets of its release (`ANALOGASCENTION_VERSION`, e.g. `v0.1.0-beta4`) of
 https://github.com/abdukir/AnalogAscention: the source (`analogascention-0.1.0-beta4.tar.gz`, made by `git archive`),
-the radio image (`analogascention.img`) and its 16 MHz DMA-stream variant (`analogascention-dmawide.img`, for the
-experimental SIGNAL > Sample path DMA; beta4 had the older `analogascention-dmastream.img`, which it replaces). The radio images are not in git because they are built
-with Open8030's own RISC-V toolchain, see `firmware/README.md`. All three are checked against `analogascention.hash`.
+the radio image (`analogascention.img`, the standard path's) and its DMA-stream variants:
+`analogascention-dmadiv.img` (stream mode 59 with antenna diversity, the default sample path from the release
+after 0.1.0-beta4 on; set `ANALOGASCENTION_NO_DMADIV=y` for an older release, which does not have it) and
+`analogascention-dmawide.img` (mode 43; beta4 had the older `analogascention-dmastream.img`, which it replaces). The
+radio images are not in git because they are built with Open8030's own RISC-V toolchain, see `firmware/README.md`.
+All of them are checked against `analogascention.hash`.
+
+### Which sample path runs
+
+`analogascention-ctl start` runs the DMA path unless something asks for the standard path: `AA_SAMPLE_PATH=cpu` in
+the environment or a test-settings file, or `sample_path: 0` in a settings file of version 8 or newer (older files
+held 0 for everybody, so it is read as DMA there). It loads the first DMA image it finds (dmadiv, dmawide,
+dmastream), else the standard image, and tells the receiver which path it loaded (`AA_PATH_LOADED`). The fallback:
+when the receiver ends with exit 5 (the DMA stream did not start) or two DMA runs in a row fail within 5 minutes
+each, the supervisor runs `analogascention-ctl fallback`, which reloads the radio with the standard image (no HD in
+between) and marks `/run/analogascention/fallback`; the standard path stays until `stop` or `restart` (the menu's
+Sample path row) and is shown in MENU > INFO as "(DMA fallback)". `desktest.sh` sections 27 and 28 check all of
+this against the fake fpvOS.
 A later release changes the version line and the hash file only.
 
 The hashes are in `analogascention.hash` (the tarball's since the release, `docs/RELEASING.md` part 3). To build

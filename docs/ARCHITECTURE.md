@@ -2,8 +2,9 @@
 
 This page describes the whole receiver: the radio image, the two ways samples get from the radio to the host, the
 engine's threads, the display, recording and the menu. The radio's internals (sample taps, filters, antenna swap,
-DMA) are in [HARDWARE.md](HARDWARE.md); two-antenna reception in [DIVERSITY.md](DIVERSITY.md). Sections marked
-*development branch* describe work that is not in a release yet ([ROADMAP.md](ROADMAP.md)).
+DMA) are in [HARDWARE.md](HARDWARE.md); two-antenna reception in [DIVERSITY.md](DIVERSITY.md). On `main` the DMA
+path with antenna diversity is the default and the standard path the fallback; the latest release (0.1.0-beta4)
+still runs the standard path by default ([ROADMAP.md](ROADMAP.md)).
 
 ## Overview
 
@@ -42,7 +43,7 @@ flowchart LR
 The RK3568 has four Cortex-A55 cores. Real-time work is pinned; everything else runs in the idle class so that it
 can never delay a picture line.
 
-| Thread | Standard path | DMA path (*development branch*) |
+| Thread | Standard path | DMA path (the default on `main`) |
 |---|---|---|
 | `aa-reader` | core 3, real-time: reads USB frames, places them on the time grid | core 3, real-time: reads USB frames; in the paced mode also builds the whole sample timeline |
 | `aa-plan` | - | core 1, real-time: maps each read to its native sample index (the "timeline") |
@@ -152,11 +153,11 @@ with the engines held restarts the step).
   sync-pulse test counts only folded bins with samples of their own, away from the capture's line pause (on snow the
   samples next to a pause are not noise-like; `make snowtest` checks real snow from the box).
 
-## The DMA path, "DMA wide" (*development branch*)
+## The DMA path, "DMA wide" (the default on `main`)
 
-What the release has: SIGNAL > Sample path DMA (EXPERIMENTAL) loads `analogascention-dmastream.img`, whose DMA reads
-one chain in the narrow filter only (stream mode 29, above). Since then the DMA path has been rebuilt as the
-intended main path, on the development branches `dmadata` and `dmadiv` (not merged yet):
+What release 0.1.0-beta4 has: SIGNAL > Sample path DMA (EXPERIMENTAL) loads `analogascention-dmastream.img`, whose
+DMA reads one chain in the narrow filter only (stream mode 29, above). Since then the DMA path has been rebuilt as
+the main path, and on `main` it is the default (2026-12-06):
 
 - **Stream mode 43, free-running.** Image `analogascention-dmawide.img`. The DMA controller reads chain A's tap as
   16-bit items straight into USB frame buffers ("zero copy"), about 16.4 M reads/s in frames of 4032 reads (about
@@ -168,7 +169,9 @@ intended main path, on the development branches `dmadata` and `dmadiv` (not merg
   a per-unit stamp; the host's timeline needs no search. Both antennas come through the same tap: the radio swaps
   its chains with one register bit, decided before every video line and written so that the switch lands in the
   sync tip ([DIVERSITY.md](DIVERSITY.md)). The engine asks for mode 59 when this image is present, otherwise mode 43,
-  otherwise mode 29.
+  otherwise mode 29. In mode 59 the radio's receive step is made endless once the gain has settled: no restart hole
+  once a field and no reload of gain and tuning; the host writes both chains' gain words itself and times a retune
+  into the vertical blanking.
 
 On the host the DMA frames go through a **timeline** stage before demodulation:
 
@@ -189,13 +192,25 @@ flowchart LR
   still parts of the picture the previous field's value is kept. Lost frames (a full queue) are bridged by coasting
   the line timing at its measured spacing; up to about 100 ms the picture continues in place.
 - **Same tracker.** The output is the standard path's 8.4 MS/s sample grid, so the tracker, colour decoder,
-  display and DVR are shared. `docs/DECODER_INTERFACE.md` on the development branch documents the timeline's
-  guarantees for anyone writing another decoder on it.
+  display and DVR are shared. [DECODER_INTERFACE.md](DECODER_INTERFACE.md) documents the timeline's guarantees
+  for anyone writing another decoder on it.
+- **Weak signal.** At a low C/N the Narrow filter setting drives a host-side tracking filter on the wide stream in
+  mode 59 (the radio's narrow filter would break the timeline there); when the workers fall behind, a frame's
+  weak-signal stage is shed (`AA_DMA_SHED`) rather than letting the queue grow.
 
-Status on the box (development branch): a 72-minute soak in mode 43 (build with recording support, started
-from the menu) had no dropped frames after start-up, no lock loss and no watchdog restart, with the SoC at 61 - 64 °C; mode 59 ran 10 minutes with antenna AUTO and no drops. Still open: CPU headroom (cores 1 and 3 are nearly
-full in mode 59), the narrow filter in mode 59, PAL colour on DMA, a side-by-side picture comparison with the
-standard path, and the decision to make it the default ([ROADMAP.md](ROADMAP.md)).
+### How the path is chosen, and the fallback
+
+| Step | What decides |
+|---|---|
+| settings | `sample_path` in `/etc/analogascention.conf` (SIGNAL > Sample path): DMA by default. A file older than settings version 8 holds STANDARD for everybody (the default then) and is read as DMA |
+| mode switch | `analogascention-ctl` picks the radio image: `analogascention-dmadiv.img`, else `analogascention-dmawide.img`, else `analogascention-dmastream.img`, else the standard `analogascention.img`; `AA_SAMPLE_PATH=cpu\|dma` overrides; it tells the receiver what it loaded (`AA_PATH_LOADED`) |
+| receiver | asks for mode 59, else 43, else 29; if none starts, the DMA stream "did not start": the receiver ends with exit 5 |
+| fallback | on exit 5, or two failed DMA runs in a row (each within 5 min), the supervisor runs `analogascention-ctl fallback`: the radio reloaded with the standard image, no HD in between, the standard path until analog mode is stopped or the menu asks for DMA again; MENU > INFO shows "(DMA fallback)" |
+
+Status on the box: mode 59 with antenna AUTO and the endless step ran 3.2 h unattended with 0 lost and 0 dropped
+frames; CPU 324 - 328 % of 400 % (333 - 340 % recording); recording at 60 pictures a second takes every field.
+Still open: CPU headroom (one core has a few percent idle), the tracking filter's CPU, PAL colour on DMA and a radio
+watchdog ([ROADMAP.md](ROADMAP.md)).
 
 ## Application (`app/`)
 

@@ -4,9 +4,10 @@ Every setting in the receiver's menu, what it does and what it starts at. The de
 receiver shows under each row (`ui/ui.c`); the defaults and ranges come from `ui/settings.c`. This page describes
 0.1.0-beta4. Rows that are new since 0.1.0-beta3 are marked *new*.
 
-Features in development (the DMA sample path with antenna diversity, Refresh Sync on by default) change a few rows
-on the development branch; they are listed in [ROADMAP.md](ROADMAP.md) and will be described here when they are
-released.
+On `main` (not in a release yet) a few rows differ: Sample path is DMA by default (the DMA path with antenna
+diversity; STANDARD is the fallback), Refresh Sync is on by default, Display has LOW DELAY (experimental), and
+SIGNAL has Audio and PICTURE has DMA detail (both shown with Sample path DMA). The rows below say so where they
+differ; [ROADMAP.md](ROADMAP.md) has the details.
 
 Settings are kept on the card in `/etc/analogascention.conf` (one `key: value` line each; the *Key* column). They
 are saved a moment after each change and survive a power cut. A key missing from the file takes its default.
@@ -131,7 +132,8 @@ assist and Fade hold becomes the new default once):
 | Weak signal assist *new* | OFF, AUTO | AUTO | `weak_assist` | AUTO smooths noise and sparkles on a weak signal (stronger noise filter over time, softer luma filter); a strong picture is unchanged. |
 | Narrow filter *new* | OFF, AUTO, ALWAYS | AUTO | `narrow_filter` | AUTO narrows the receive filter while the wide one fails and goes back for colour at once; ALWAYS keeps it narrow. |
 | Fade hold *new* | OFF, 0.25 s, 0.5 s, 1 s | 1 s | `fade_hold_ms` | Keeps the last picture through a short fade instead of noise or static. |
-| Sample path *new* | STANDARD, DMA (EXPERIMENTAL) | STANDARD | `sample_path` | Experimental. DMA reads the radio another way (another radio image). The receiver restarts, about 30 s. With DMA the receive filter is always narrow, whatever Narrow filter says. |
+| Sample path *new* | STANDARD, DMA (on `main`; 0.1.0-beta4: DMA (EXPERIMENTAL)) | DMA on `main` (settings version 8); STANDARD in 0.1.0-beta4 | `sample_path` | On `main`: DMA reads every sample of the radio's tap by DMA, with antenna diversity per line (radio image `analogascention-dmadiv.img`); STANDARD is the radio CPU's line reads, also the automatic fallback when DMA fails. A settings file older than version 8 holds STANDARD as the old default and is read as DMA. A change restarts the receiver, about 30 s. (0.1.0-beta4's DMA was narrow-only.) |
+| Audio (on `main`) | OFF, ON (6.5 MHz), ON (6.0 MHz) | OFF | `audio` | Shown with Sample path DMA. The transmitter's FM sound subcarrier over HDMI; tried only with a synthetic subcarrier so far. |
 
 The weak-signal decoder (robust levels, click repair, low-signal sync) and colour with the narrow filter are always
 on; they were menu rows under RECEPTION TESTS until settings version 6 (the keys `narrow_colour`, `robust_levels`,

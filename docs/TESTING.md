@@ -50,7 +50,9 @@ description.
     OFF? Did you see the switches (a short disturbance, then a softer, paler picture; colour back when the signal
     recovers)? Did it switch back and forth often in one place?
 13. [ ] Optional, on the bench: SIGNAL > Sample path DMA (EXPERIMENTAL) once. The receiver restarts (about 30 s);
-    compare the picture for a minute, then set STANDARD again (another restart). Fly with STANDARD.
+    compare the picture for a minute, then set STANDARD again (another restart). Fly with STANDARD. (On `main` and
+    the releases after 0.1.0-beta4 it is the other way round: DMA with antenna diversity is the default; compare
+    with STANDARD once, and report a picture or a fallback, MENU > INFO "(DMA fallback)", that looks wrong.)
 
 Do not switch between HD and analog in flight.
 

@@ -2,7 +2,7 @@
 
 Where the project stands and what still needs doing. Nothing here is promised by a date. The development branches
 named below live in the development repository and are published as they are merged; until then, the release
-(0.1.0-beta4) and `main` are what you can run.
+(0.1.0-beta4) and `main` are what you can run; `main` runs the DMA path with antenna diversity by default.
 
 ## Done (in 0.1.0-beta4 and `main`)
 
@@ -17,37 +17,60 @@ named below live in the development repository and are published as they are mer
 - Since the release, on `main`: faster lock and no false fades with transmitters that have no clamp (a tester's
   report).
 
-## In development
+## Done on `main` (2026-12-06), not in a release yet
 
-### 1. DMA wide as the main sample path (branches `dmadata`, `dmadiv`)
+### The DMA path with antenna diversity is the default
 
-The goal, decided on 2026-12-05: the DMA path becomes the receiver's main path with every feature working on it;
-the standard path stays as a fall-back and stays unchanged. Phases and their state:
+Decided on 2026-12-05 (the DMA path becomes the main path with every feature on it) and switched on 2026-12-06,
+after the DMA build had overtaken the standard path in side-by-side use on the box. The standard path is unchanged and
+stays as the fallback and as a menu choice.
 
 | Phase | Content | State |
 |---|---|---|
-| 1. A correct picture on one antenna | timeline, gap bridging, colour, no sideways jumps, start-up drops | done; 72-minute soak passed on the box |
-| 2. Headroom | NEON, fewer hand-offs, cache-sized work, workers sleeping on futexes | in progress: about 350 - 360 % of 400 % CPU at a strong signal; target at most 80 % of the chip with recording on |
-| 3. Every feature on DMA | menu start, antenna hold, narrow filter AUTO on one time axis, diagnostic capture, status lines, DVR | mostly done on mode 43; the narrow filter is not available in the paced mode 59 yet |
-| 4. Diversity on DMA | radio-side antenna swap timed into the sync tip (mode 59) | built and working on the box with forced switching; hand-cover test and analysis of the final image's live runs open ([DIVERSITY.md](DIVERSITY.md)) |
-| 5. Make it the product's path | capture-card comparison with the standard path and a reference receiver (strong, weak, moving, fades), latency, then the default switch, merge, tester beta | not started |
+| 1. A correct picture on one antenna | timeline, gap bridging, colour, no sideways jumps, start-up drops | done; 72-minute soak in mode 43 |
+| 2. Headroom | NEON timeline, the plan in the reader's thread, fewer hand-offs | done to 324 - 328 % of 400 % in mode 59 (340 % recording), 0 drops; the target of under 300 % with 25 % idle on every core is not reached |
+| 3. Every feature on DMA | menu start, antenna hold, status lines, diagnostic capture, DVR (60 pictures/s, none skipped), LOW DELAY display (experimental) | done; the narrow filter is replaced in mode 59 by a host-side tracking filter that the CPU can run on only part of the frames |
+| 4. Diversity on DMA | the radio decides before every line (image r7) and swaps its chains at the tap inside the sync tip; the endless receive step removes the once-a-field restart hole | done: 3.2 h AUTO with 0 lost / 0 dropped frames |
+| 5. The product's path | the default in settings, the mode switch and the packages; automatic fallback to the standard path; release check started the product's way | done on `main` (2026-12-06); testers' results open |
+
+How the path is chosen: the settings file's `sample_path` (SIGNAL > Sample path) is DMA by default; files written
+before settings version 8 held STANDARD for everybody and move to DMA once. `analogascention-ctl` loads
+`analogascention-dmadiv.img` (else `analogascention-dmawide.img`, else the standard image) and tells the receiver
+which path it loaded. If the DMA stream does not start, or two DMA runs in a row fail, the mode switch reloads the
+radio with the standard image and the receiver runs the standard path until analog mode is stopped or the path is
+changed in the menu ([packaging/fpvos/README.md](../packaging/fpvos/README.md)).
+
+### Also merged
+
+- Flight-safety fixes: a silent radio shows NO SIGNAL within 150 ms and the stream is asked for again; an engine
+  thread stuck for 5 s restarts the receiver; the radio lost on USB is waited for (15 s) instead of ending in HD;
+  counters that overflowed after 3 - 146 h; the standard path's colour phase after 20 minutes (NTSC); recordings
+  split at 3.5 GiB, never overwriting, stopped cleanly when the card is full.
+- The radio's receive step made endless in mode 59 (no restart hole once a field, no reloads), and the fix for the
+  receive step that sometimes stopped restarting.
+- The radio's temperature in MENU > INFO.
+- Refresh Sync on by default.
+- Weak signal in mode 59: load shedding (0 drops at weak-signal load) and the tracking filter driven by the Narrow
+  filter setting.
+- Sound on the DMA path: SIGNAL > Audio (off by default), proven with a synthetic subcarrier; the bench transmitter
+  sends none.
+
+## In development
+
+- **Narrow fusion**: a weak-signal narrow mode that reads both chains' samples at the same instants (two DMA
+  channels, about ±3.5 MHz) and combines them (maximal ratio combining).
+- **Radio watchdog**: a guard inside the radio image against a stuck receive loop (proposal, not built).
+- **Heat**: an on-screen warning and load shedding before the SoC's 75 °C trip.
+- **Boot and scheduler settings** on the SD card for more CPU margin and a lower LOW DELAY.
 
 Known open items on the DMA path:
 
-- CPU: in mode 59, cores 1 and 3 have only a few percent idle at a strong signal. Recording in mode 59 has not been
-  measured yet, and a real weak signal (a transmitter in pit mode) made mode 43 drop frames.
-- Weak signal in mode 59: no narrow filter there yet.
+- An AFC move in the endless receive step can cost about 0.1 s of line lock (once in 3.2 h; 5 of 12 forced moves).
+- CPU: one core has only a few percent idle in mode 59; the tracking filter runs on 5 - 12 % of the weak frames.
+- LOW DELAY is experimental and off: its margin is set by worker threads that wait for a scheduler tick.
+- The hand-cover test of mode 59 (one antenna covered in flight conditions) has not been run.
 - PAL colour on DMA failed 2 of 7 synthetic runs; not tried live.
-- A rare split of the top rows (about one frame in 2000) and lost-frame placement at weak signal.
 - A display mode change still costs 40 - 90 frames on DMA.
-- An unexplained one-second dip of the radio's read rate about once a minute in the newest images.
-
-### 2. Refresh Sync on by default (branch `dmadiv`)
-
-The screen's refresh follows the camera, so a field waits about 2.5 - 4.5 ms for its refresh instead of up to a
-whole refresh (latency about 21 - 23 ms instead of up to 34 ms, TEAR-FREE). A "gentle" style changes the HDMI frame
-length by at most one line at a time, about 110 times a minute, after an Adaptive-Sync monitor flickered with the
-first version. Open: confirmation on more screens.
 
 ## Still to do
 
@@ -58,14 +81,13 @@ first version. Open: confirmation on more screens.
 - **DVR.** Full-range recordings (today clamped to 16 - 235 while tagged full range).
 - **Picture.** The remaining dots at the left edge with PER LINE diversity; dark patches on bright OSD lettering in
   the narrow filter with some transmitters.
-- **Radio.** The receive step that sometimes stops restarting (the engine recovers; the cause is unknown); the
-  narrow filter's stop band; level calibration in dBm ([HARDWARE.md](HARDWARE.md), "What is still unknown").
-- **Ideas, not started.** A tracking filter for weak signals (estimated +2 - 3 dB at 5 - 7 dB C/N, about half a core);
-  the sound subcarrier on the DMA path (not evaluated); other AR8030 boxes ([PORTING.md](PORTING.md)).
+- **Radio.** The narrow filter's stop band; level calibration in dBm ([HARDWARE.md](HARDWARE.md), "What is still unknown").
+- **Ideas, not started.** Other AR8030 boxes ([PORTING.md](PORTING.md)).
 
 ## Not possible on this hardware
 
 - Receiving analog and HD at the same time: there is one radio.
-- Combining the two antennas (maximal ratio combining): the two chains cannot be sampled at the same instant and
-  the radio has no analog combiner; selection is the best available ([DIVERSITY.md](DIVERSITY.md)).
+- Combining the two antennas (maximal ratio combining) at full bandwidth: the two chains can be read at the same
+  instants only at the narrow rate (about ±3.5 MHz, black and white), which is what the narrow fusion work uses; at
+  the wide rate selection is the best available ([DIVERSITY.md](DIVERSITY.md)).
 - Sound on the standard path: the subcarrier folds into the picture at the loop's read rate.

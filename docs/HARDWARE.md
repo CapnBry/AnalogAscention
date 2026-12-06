@@ -109,8 +109,9 @@ Shipped in every release (`firmware/open8030-analog.patch`).
 
 ### DMA path: the radio's DMA controller reads
 
-In development (`firmware/open8030-analog-dmastream.patch` in this branch is the first, narrow-only version; the
-current images are on the development branches, see [ROADMAP.md](ROADMAP.md)).
+The default sample path on `main` (`firmware/open8030-analog-dmadiv.patch`, stream mode 59 with antenna
+diversity; `open8030-analog-dmawide.patch`, mode 43; `open8030-analog-dmastream.patch`, the first, narrow-only
+version in 0.1.0-beta4; see [ROADMAP.md](ROADMAP.md)).
 
 - The radio has a general-purpose AHB DMA controller. Run memory-to-memory from the fixed tap address into a ring
   in RAM, it reads **a tap every ~24.7 cycles: about 16.2 million reads a second** (16.4 with 16-bit items), about

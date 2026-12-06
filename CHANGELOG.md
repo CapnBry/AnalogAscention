@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+- **The DMA sample path with antenna diversity is the default; the standard path is the fallback** (2026-12-06).
+  What runs: the radio's DMA controller reads the sample tap without pauses (stream mode 59, radio image
+  `analogascention-dmadiv.img` = development image r7), the radio decides the antenna before every video line and
+  swaps its two chains at the tap inside the sync tip, and its receive step runs endless (no restart hole once a
+  field). Why: it reads about twice as many of the radio's samples, without pauses and at known times, and now
+  has every feature of the standard path (diversity per line, colour, recording) within the box's CPU. Measured on the box:
+  3.2 h antenna AUTO unattended with the picture locked 11650 of 11650 s and 0 lost / 0 dropped frames; 97.6 % of
+  forced antenna changes inside the sync tip; host CPU 324 - 328 % of 400 % (333 - 340 % recording; the standard
+  path about 306 %); capture to HDMI out 23.9 ms median TEAR-FREE with Refresh Sync (21 ms on the standard path);
+  recording to the SD card at 60 pictures a second for 10.6 min with every field taken; in a fading simulation at
+  14 dB C/N the picture is lost 2.3 / 2.6 / 3.5 % of the time at 3 / 10 / 30 m/s (standard path 2.1 / 2.0 / 2.7 %,
+  one antenna 14 - 15 %). Release check, started the product's way (analogascention-ctl start with an existing
+  settings file): LIVE_RESULT.
+  How it is chosen: SIGNAL > Sample path is DMA by default (settings version 8). A settings file of version 7 or
+  older holds STANDARD for everybody, because that was the default, and is read as DMA (once: the next save writes
+  version 8); STANDARD chosen from now on is kept. `analogascention-ctl` loads `analogascention-dmadiv.img`, else
+  `analogascention-dmawide.img`, else the older DMA image, else the standard image, and tells the receiver what it
+  loaded. The fallback: if the DMA stream does not start (the receiver ends with exit 5) or two DMA runs in a row
+  fail within 5 minutes each, the mode switch reloads the radio with the standard image without going through HD,
+  and the standard path runs until analog mode is stopped or the menu asks for DMA again; MENU > INFO shows
+  "(DMA fallback)". SIGNAL > Sample path STANDARD chooses the standard path (a restart, about 30 s). The Buildroot
+  package and the release workflow now build, check and ship `analogascention-dmadiv.img`. Every other new feature
+  keeps its default: LOW DELAY off, Audio off, per-antenna gain off.
+- **Flight safety** (sessions/2026-12-06/safety/NOTES.md). A silent radio shows NO SIGNAL after 150 ms instead of
+  a frozen picture with the lock flag up, and the stream is asked for again; an engine thread stuck for 5 s ends the
+  run and the supervisor restarts it (about 8 s back to a picture); no picture at C/N 15 dB or more retunes; the
+  radio lost on USB in flight is waited for 15 s, and the mode switch goes to HD only after three runs without a
+  radio; recordings split at 3.5 GiB (a FAT32 card stops at 4 GiB), never overwrite, stop cleanly below 16 MB free
+  and stop within 3 s; the standard path's NTSC colour phase past 20 minutes; the DMA narrow layer after 2^32
+  reads (262 s); counters that overflowed after 3 to 146 h; waits on the monotonic clock; line times checked before
+  they go to the radio. 20 rounds each of recording, tuning, antenna, menu and display probe showed no leak.
+- **Weak signal in mode 59** (sessions/2026-12-06/range/NOTES.md). The Narrow filter setting drives a host-side
+  tracking filter on the wide stream (OFF / AUTO at low C/N / ALWAYS): +2.5 - 3 dB of threshold on recordings with
+  added noise, the picture held at 4 dB C/N where it was lost; it costs about 0.4 core, so live it runs on 5 - 12 %
+  of the weak frames. Load shedding drops a frame's weak-signal stage instead of letting the queue grow (0 drops at
+  weak-signal load).
+- **CPU on the DMA path** (sessions/2026-12-06/cpu/NOTES.md, cpu2/NOTES.md): the timeline's loops in NEON, the
+  sync template's search once per template change, the plan in the reader's thread, the timeline's sums by place;
+  350 -> 325 % of 400 % in mode 59, recording no longer loses fields (it lost 16 - 20 %). All bit-exact
+  (dmaperf checksums identical on 13 recordings, x86 / A55 NEON / A55 scalar).
+- **Still open**: an on-screen heat warning (the SoC trips at 75 °C); a watchdog inside the radio image; an AFC move
+  in the endless step can cost about 0.1 s of line lock (1 in 3.2 h; 5 of 12 forced moves); a narrow mode that
+  combines both antennas' samples is in development; LOW DELAY stays experimental and off; the 60-minute soak with
+  every safety change and the hand-cover diversity test are still to be run.
+
 - **Display: LOW DELAY** (experimental; docs/LATENCY.md "Low delay: rows ahead of the beam"). Between TEAR-FREE and
   LOWEST DELAY: rows go to the screen as they come, with Refresh Sync holding them a measured margin ahead of the
   scan-out, so every refresh still shows one whole field; whole fields (as TEAR-FREE) whenever that cannot be
