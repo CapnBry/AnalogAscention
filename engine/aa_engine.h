@@ -153,6 +153,8 @@ typedef struct {
                                  32-bit ring, antenna B on a 43 run), 0 otherwise */
     int auto_is_a;            /* 1: antenna AUTO stays on A on this path (the 16 MHz DMA stream carries one antenna) */
     int b_narrow;             /* 1: antenna B (held) is read with the narrow filter on this path */
+    int stalled;              /* 1: no stream from the radio now, or no field for 0.5 s (then locked is 0) */
+    uint64_t stalls;          /* stream stalls so far (the reader's stall guard) */
 } aa_status_t;
 void aa_get_status(aa_status_t *st);
 

@@ -8,6 +8,9 @@
 //   1  the recording's first frames one by one (each demodulated and tracked before the next), then aa_stop twice
 //   2  the frames as fast as the threads take them, aa_stop in the middle (blocks in flight), a start while running
 //   3  as run 1 (with AA_WAKE=1): the same fields as run 1, bit for bit
+//   4  free-running, then the radio silent for 1.2 s (the stream stall guard): fields go on (the no-signal picture),
+//      the status says stalled and not locked, the stream is asked for again after 1 s; when the frames come again,
+//      not stalled
 // Checked: when a run sets the stream going, nothing of the run before is left (sequence counters, queue, threads,
 // socket, demodulator); every thread is joined exactly once; every connect has its disconnect and every sample
 // socket is closed. No recording given: frames made of noise (only the bookkeeping is checked then).
@@ -114,7 +117,7 @@ static void load(const char *path, int max) {
 }
 
 // the feeder: started by "stream on", stopped (and the socket's far end closed) by "stream off"
-static pthread_t feeder_th; static volatile int feed_on, feed_paced; static int feed_upto, have_feeder;
+static pthread_t feeder_th; static volatile int feed_on, feed_paced, feed_pause; static int feed_upto, have_feeder, n_rerequest;
 static void *feeder(void *arg) {
     (void)arg;
     const int fd = feed_fd;
@@ -130,6 +133,7 @@ static void *feeder(void *arg) {
             if (send(fd, f->b, f->n, 0) < 0) break;
             while (feed_on && !(reads_entered > r0 && __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) == __atomic_load_n(&head_seq, __ATOMIC_ACQUIRE))) usleep(20);
         } else {
+            while (feed_pause && feed_on) usleep(1000);                  // (run 4: the radio silent)
             memcpy(tmp, f->b, f->n);
             uint8_t *p = tmp + sizeof(struct arlink_sock_rec); const uint32_t add = span * (uint32_t)(k / n_fr);
             put32(p + 4, (uint32_t)k); put32(p + 12, le32(p + 12) + add); put32(p + 16, le32(p + 16) + add);
@@ -158,7 +162,7 @@ static void stream_off(void) {
 }
 int arlink_request(uint32_t req, const void *in, uint32_t n, void *out, uint32_t cap, uint32_t *got, int to) {
     (void)n; (void)out; (void)cap; (void)to; *got = 0;
-    if (req == 0x0c5a0045) { if (((const uint8_t *)in)[0]) stream_on(); else stream_off(); }
+    if (req == 0x0c5a0045) { if (((const uint8_t *)in)[0] && feed_on) n_rerequest++; else if (((const uint8_t *)in)[0]) stream_on(); else stream_off(); }   // (on again while on: the stall guard asking)
     return 0;
 }
 // (the engine closes its end; the far end is ours)
@@ -198,6 +202,7 @@ static void paced(int frames, uint64_t *h, int *nf) {
 int main(int argc, char **argv) {
     setenv("ANALOGRX_NOPIN", "1", 1); setenv("ANALOGRX_NORT", "1", 1);   // (the box's cores and priorities: not here)
     unsetenv("AA_WAKE");
+    setenv("AA_STALL_MS", "0", 1);                                   // (runs 0 - 3: the reader as before; run 4 the stall guard)
     const int frames = argc > 2 ? atoi(argv[2]) : 1200;
     load(argc > 1 ? argv[1] : NULL, frames > 0 ? frames : 1200);
     if (argc > 3 && !strcmp(argv[3], "--one")) {
@@ -236,7 +241,25 @@ int main(int argc, char **argv) {
     unsetenv("AA_WAKE");
     printf("run 3: %d frames, %d fields, hash %016llx\n", n_fr, nf3, (unsigned long long)h3);
     CHECK(h3 == h1 && nf3 == nf1, "run 3: other pictures than run 1 (%d fields %016llx, run 1 %d %016llx)", nf3, (unsigned long long)h3, nf1, (unsigned long long)h1);
+    // 4: the radio silent for 1.2 s in a free-running stream
+    unsetenv("AA_STALL_MS"); feed_paced = 0; feed_pause = 0; n_fields = 0;
+    CHECK(start() == 0, "run 4: aa_start failed");
+    usleep(500000);
+    aa_status_t st4; aa_get_status(&st4);
+    CHECK(!st4.stalled, "run 4: stalled while the frames come");
+    feed_pause = 1; usleep(300000);
+    const int nf_a = n_fields; usleep(900000); const int nf_b = n_fields;
+    aa_get_status(&st4);
+    printf("run 4: radio silent: %d fields in 0.9 s, stalled %d, locked %d, stalls %llu, stream asked again %d\n", nf_b - nf_a, st4.stalled, st4.locked, (unsigned long long)st4.stalls, n_rerequest);
+    CHECK(st4.stalled && !st4.locked && st4.stalls == 1, "run 4: the silent radio not seen (stalled %d locked %d stalls %llu)", st4.stalled, st4.locked, (unsigned long long)st4.stalls);
+    CHECK(n_rerequest >= 1, "run 4: the stream not asked for again in 1.2 s of silence");
+    CHECK(nf_b - nf_a >= 30, "run 4: only %d fields in 0.9 s without the radio: the picture stood still", nf_b - nf_a);
+    feed_pause = 0; usleep(500000);
+    aa_get_status(&st4); const int nf_c = n_fields; usleep(300000);
+    printf("run 4: the radio back: stalled %d, %d fields in 0.3 s\n", st4.stalled, n_fields - nf_c);
+    CHECK(!st4.stalled && n_fields > nf_c, "run 4: not back after the silence (stalled %d)", st4.stalled);
     aa_stop(); stopped(4);
+    aa_stop(); stopped(5);
     CHECK(n_created == n_joined, "%d threads made, %d joined", n_created, n_joined);
     printf("restart_test: %s (%d runs, %d threads made and joined once each, %d connects / disconnects)\n", fails ? "FAILED" : "ok", run_no, n_created, n_connect);
     return fails ? 1 : 0;

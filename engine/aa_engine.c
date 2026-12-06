@@ -875,7 +875,7 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
     // (a frame count that went back: the stream requested again (the engine's watchdog, dma_watch): the same)
     const int restarted = *have && (h.mode != last_mode || (int32_t)(h.seq - *last_seq) < 0), fresh = !*have || restarted;
     last_mode = h.mode;
-    if (restarted) memset(&dma_l4st, 0, sizeof dma_l4st);
+    if (fresh) memset(&dma_l4st, 0, sizeof dma_l4st);
     if (h.nu) ardsp_dma_l4(&dma_l4st, &h);                           // (modes 51 / 53: the read count, the stamps; every frame)
     if (dma_nz && h.k <= 8192) dma_noise_add((uint16_t *)smp, (int)h.k);
     r_frames++; r_bytes += len;
@@ -888,7 +888,7 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
         for (int u = 0; u < h.nu; u++) { d53_units++; d53_unitsb += h.ub[u]; const int nl_ = (u ? (int)h.k - h.u0n : h.u0n) <= 1008 ? 67 : 134; r_lines += (uint64_t)nl_; r_linesb += h.ub[u] ? (uint64_t)nl_ : 0; }
         d53_st += (uint64_t)h.nst;
         const int sw = p[76] | p[77] << 8;                           // (the radio's switches, 16-bit wrap)
-        if (restarted) d53_swlast = -1;                               // (a new stream counts from 0: no 65000 switches a second)
+        if (fresh) d53_swlast = -1;                                 // (a new stream counts from 0: no 65000 switches a second)
         unsigned dsw = d53_swlast >= 0 ? (unsigned)((sw - d53_swlast) & 0xffff) : 0; if (dsw > 32768) dsw = 0; d53_swlast = sw; d53_sw += dsw;
         if (h.a_level || h.b_level) { d53_lab[0] += 0.02 * ((double)h.a_level - d53_lab[0]); d53_lab[1] += 0.02 * ((double)h.b_level - d53_lab[1]); d53_lab_f = r_frames; }
         d53_lv[0] = h.a_level; d53_lv[1] = h.b_level; d53_lsum[0] += h.a_level; d53_lsum[1] += h.b_level; d53_ln++;
@@ -929,8 +929,61 @@ static void reader_dma(const uint8_t *p, size_t len, int64_t t_rd, uint32_t *las
     __atomic_add_fetch(&pq_word, 1, __ATOMIC_SEQ_CST);
     futex_op(&pq_word, FUTEX_WAKE_PRIVATE, 1, NULL);
 }
+// Stream stall guard (flight safety). Before it the reader slept in read() for as long as the radio sent nothing (a
+// wedged radio image, a stream that did not restart, a USB hiccup): no samples, so no fields, and the screen kept the
+// last picture with the lock flag still up, for good (the DMA watchdog only acts on a stream that is read on). Now the
+// reader waits at most 50 ms at a time; after AA_STALL_MS (150) without a frame it puts empty samples into the ring at
+// the grid's rate (FS_OUT), as for a hole in the stream: the picture loop loses the lock, the screen shows what the
+// menu's "Without signal" says (static: a flat grey, black, or the last picture) and NO SIGNAL, the recorder pauses
+// (if so set), and AUTO / the watchdogs see a lost picture as with any loss of signal. When frames come again the
+// time base starts afresh (as after a stream restart). Only where the reader fills the ring itself (the standard
+// path, DMA with the plan in the reader's thread: mode 59); with a plan thread the status alone says it.
+// AA_STALL_MS=0: off (the old blocking read). Test: AA_STALLTEST=S:D drops every frame from second S for D seconds.
+static int stall_ms = 150; static double stall_t0 = -1, stall_d; static int stall_fresh; static volatile int stall_rq; static int64_t stall_next_rq;
+static volatile uint64_t n_stalls; static volatile int64_t last_frame_ns, last_field_ns;
+static int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
+static void stall_push(int n) {                    // (reader, as the ring's only producer) n empty grid samples
+    uint64_t hs = head_seq;
+    while (n > 0 && running) {
+        if (hs - __atomic_load_n(&tail_seq, __ATOMIC_ACQUIRE) >= (uint64_t)qn - 1 || (sample_dma && !dma_room(hs, BLK))) { usleep(200); continue; }
+        block_t *g = &q[hs % QN];
+        g->n = n > BLK ? BLK : n; n -= g->n; g->dma = sample_dma; g->pl.fill = 0;
+        g->start = ardsp_ring_reserve(dsp, g->n);
+        if (sample_dma) { res_at[hs % QN] = g->start; res_end = g->start + g->n; }
+        memset(g->lt, 0, sizeof g->lt);
+        ardsp_ring_fill_empty(dsp, g->start, g->n);
+        __atomic_store_n(&g->state, 2, __ATOMIC_RELEASE);
+        __atomic_store_n(&head_seq, ++hs, __ATOMIC_RELEASE);
+        block_done(hs - 1);
+        r_filled++;
+    }
+}
+// (reader) called while no frame comes: the empty samples up to now; *t_fill: the time they reach
+static void stall_check(int64_t now, int64_t *t_fill) {
+    const int64_t since = now - last_frame_ns;
+    if (stall_ms <= 0 || since < (int64_t)stall_ms * 1000000) return;
+    if (!stall_fresh) {
+        stall_fresh = 1; n_stalls++; *t_fill = last_frame_ns;
+        fprintf(stderr, "aa: no stream from the radio for %d ms: no signal shown until it comes back (%llu)\n", (int)(since / 1000000), (unsigned long long)n_stalls);
+        stall_next_rq = last_frame_ns + 1000000000;
+    }
+    // (still silent 1 s after the last frame: the stream asked for again (by the agc thread: stall_service), then at 3 s,
+    // then every 10 s; a radio that stopped its stream (a missed STREAM, its own stall) starts it again)
+    if (now >= stall_next_rq) { __atomic_store_n(&stall_rq, 1, __ATOMIC_RELEASE); stall_next_rq = now + (now - last_frame_ns < 2500000000 ? 2000000000 : 10000000000); }
+    if (sample_dma && plan_thread) return;          // (the plan thread fills the ring there)
+    int64_t dt = now - *t_fill; if (dt > 200000000) dt = 200000000;   // (at most 0.2 s at a time; the rest is not owed)
+    const int n = (int)((double)dt * 1e-9 * FS_OUT);
+    if (n >= 4096) { stall_push(n); *t_fill = now; }
+}
+static int stall_test_drop(int64_t now) {          // AA_STALLTEST=S:D: this frame dropped (a silent radio)?
+    if (stall_t0 < 0) return 0;
+    static int64_t t_start; if (!t_start) t_start = now;
+    const double s = (double)(now - t_start) * 1e-9;
+    return s >= stall_t0 && s < stall_t0 + stall_d;
+}
 static void *reader(void *arg) {
     (void)arg; pin(3); rt_prio(10);
+    int64_t t_fill = 0; last_frame_ns = mono_ns();
     static uint8_t buf[16384];
     ardsp_tb3_t tb3; memset(&tb3, 0, sizeof tb3);
     if (getenv("ARDSP_V3HI")) tb3.hi = (uint64_t)strtoull(getenv("ARDSP_V3HI"), NULL, 0) << 32;   // (test: the radio clock as if N x 10.7 s had gone by)
@@ -938,10 +991,24 @@ static void *reader(void *arg) {
     uint32_t prev_end = 0; int have_end = 0;                           // (the gap statistics below)
     uint64_t lat_hi = 0; uint32_t lat_last_e = 0;                      // (AA_LATDBG: radio stamps made 64-bit)
     while (running) {
+        if (stall_ms > 0) {                                            // (the stall guard above: never asleep for long)
+            struct pollfd pf = {sfd, POLLIN, 0};
+            const int pr = poll(&pf, 1, 50);
+            if (pr == 0 || (pr < 0 && errno == EINTR)) { stall_check(mono_ns(), &t_fill); continue; }
+        }
         ssize_t r = read(sfd, buf, sizeof buf);
         const int64_t t_rd = aa_lat_on ? aa_lat_ns() : 0;              // (AA_LATDBG: when the frame came in)
-        if (r < 0) { if (errno == EINTR) continue; perror("read"); running = 0; break; }
+        if (r < 0) { if (errno == EINTR || errno == EAGAIN) continue; perror("read"); running = 0; break; }
         if (r < (ssize_t)(sizeof(struct arlink_sock_rec) + 46)) continue;
+        if (stall_ms > 0) {
+            const int64_t tn = mono_ns();
+            if (stall_test_drop(tn)) { stall_check(tn, &t_fill); continue; }
+            if (stall_fresh) {                                         // (frames again after a stall: the time base afresh)
+                fprintf(stderr, "aa: the stream is back after %.2f s\n", (double)(tn - last_frame_ns) * 1e-9);
+                stall_fresh = 0; have = 0; memset(&tb3, 0, sizeof tb3); have_end = 0;
+            }
+            last_frame_ns = tn;
+        }
         const uint8_t *p = buf + sizeof(struct arlink_sock_rec);
         size_t len = (size_t)r - sizeof(struct arlink_sock_rec);
         if (sample_dma) { reader_dma(p, len, t_rd, &last_seq, &have); continue; }
@@ -1153,6 +1220,11 @@ static void rx_fast(const ardsp_stats_t *st);
 static void rx_gain_set(int hint, double amp);
 static int scanning(void);                           // (a channel search is running: defined with it)
 static int fixed_gain = -1, agc_hint = AGC_HINT0;
+static void stall_service(void) {                 // (agc thread) the stream stall guard's request (reader: stall_check)
+    if (!__atomic_exchange_n(&stall_rq, 0, __ATOMIC_ACQ_REL) || !running) return;
+    const int r = stream(1);
+    fprintf(stderr, "aa: no stream for %.1f s: the stream asked for again -> %d\n", (double)(mono_ns() - last_frame_ns) * 1e-9, r);
+}
 static void *agc(void *arg) {
     (void)arg; pin(3);
     set_gain(fixed_gain >= 0 ? fixed_gain : agc_hint, 1);
@@ -1162,6 +1234,7 @@ static void *agc(void *arg) {
     // the filter decision too, 200 - 235 ms between ticks after every gain change, box log 2026-12-04)
     while (running) {
         usleep(10000);
+        stall_service();
         if (sweep_ok && !scanning()) { ardsp_stats_t sf; ardsp_stats(dsp, &sf); rx_fast(&sf); }
         if (++sub < 5) continue;
         sub = 0;
@@ -2120,6 +2193,9 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         fprintf(stderr, "aa: CPU latency request 0 us: %s\n", pmqos_fd >= 0 ? "held" : strerror(errno));
     }
     if (wake_on_work) fprintf(stderr, "aa: wake-on-work (workers and tracker sleep on futexes)\n");
+    stall_ms = getenv("AA_STALL_MS") ? atoi(getenv("AA_STALL_MS")) : 150; stall_fresh = 0; stall_rq = 0;   // (the stream stall guard: reader)
+    if (getenv("AA_STALLTEST") && sscanf(getenv("AA_STALLTEST"), "%lf:%lf", &stall_t0, &stall_d) != 2) stall_t0 = -1;
+    last_field_ns = 0;
     bb_dev_list_t *list = NULL; bb_dev_handle_t *dev = NULL;
     arlink_set_heartbeat(getenv("AA_HEARTBEAT") ? atoi(getenv("AA_HEARTBEAT")) : 0);   // its echoes cost stream time
     if (bb_host_connect(&g_host, "127.0.0.1", 50000) < 0) { g_host = NULL; return start_failed(); }
@@ -2385,6 +2461,7 @@ static void dsp_stats(ardsp_stats_t *st) { if (dsp) ardsp_stats(dsp, st); else m
 #endif
 static volatile uint64_t rxlog_disp_drop, rxlog_disp_rep;
 static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t no) {
+    last_field_ns = mono_ns();                                       // (aa_get_status: fields still coming)
     if (rxl_active()) {
         ardsp_stats_t st; ardsp_stats(dsp, &st);
         aa_rxlog_snap_t s_ = {.field = no, .frames = r_frames, .lost = r_lost, .dropped = r_dropped, .lines = r_lines, .linesb = r_linesb,
@@ -2420,7 +2497,12 @@ void aa_rxlog_display(uint64_t dropped, uint64_t repeated) { rxlog_disp_drop = d
 void aa_get_status(aa_status_t *o) {
     ardsp_stats_t st; dsp_stats(&st);
     memset(o, 0, sizeof *o);
-    o->locked = picture_flag(&st); o->pal = st.pal; o->antenna = last_ant; o->cn_db = st.cn_db;
+    // (no field for 0.5 s: whatever the decoder's last figures say, there is no picture: a stalled stream or a stuck
+    // thread must not leave the lock flag up over a frozen screen)
+    const int64_t lf = last_field_ns, now = mono_ns();
+    o->stalled = running && ((lf && now - lf > 500000000) || stall_fresh);
+    o->stalls = n_stalls;
+    o->locked = picture_flag(&st) && !o->stalled; o->pal = st.pal; o->antenna = last_ant; o->cn_db = st.cn_db;
     o->amplitude = st.amp; o->clip_pct = st.clip_pct; o->gain = cur_gain;
     o->frames = r_frames; o->frames_lost = r_lost; o->blocks_dropped = r_dropped; o->lock_losses = st.hlost; o->fields = st.fields;
     o->narrow = rx_narrow; o->afc_khz = afc_khz; o->sample_path = sample_dma;
