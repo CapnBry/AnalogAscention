@@ -188,8 +188,9 @@ The time to a picture at boot: HD's radio bring-up runs first (S60), `bb_only.sh
    `/run/analogascention/fw`.
 4. Runs `BB_FW=analogascention.img BB_CFG=analogascention.json /ar8030soc/bb_only.sh` and checks that the driver now
    holds that image; if not, back to HD.
-5. Saves and sets the CPU governors (`performance`) and the interrupt affinities: the radio's USB (`ehci_hcd:usb1`,
-   `dwc3`) to core 3; the memory card, 2D engine and video codec (`dw-mci`, `rga2`, `rkvenc`, `rkvdec`, `vepu`,
+5. Saves and sets the CPU governors (`performance`) and the interrupt affinities: the radio's USB (the host controller of the
+   bus the radio is on, found in sysfs at each start: the two EHCI buses are not numbered the same way at every
+   boot; and `dwc3`) to core 3, with the sample path DMA to core 2 (`AA_RADIO_IRQ_MASK`: another core mask); the memory card, 2D engine and video codec (`dw-mci`, `rga2`, `rkvenc`, `rkvdec`, `vepu`,
    `vdpu`) to core 1. Each value is saved once, before it is first changed, so a second `start` cannot record
    `performance` as the original.
 6. Starts the supervisor (in a session of its own, without the lock), which runs the receiver and restarts it.
@@ -240,6 +241,27 @@ State lives in `/run/analogascention` (`/run` is a tmpfs in Buildroot's init ske
 clears it; a stale pid file is never trusted: a pid counts only if its command line still is the receiver's or the
 supervisor's). Logs: `/var/log/analogascention.log` (the receiver; `.prev` the run before),
 `/var/log/ar8030-boot.log` (the radio bring-up), `/var/log/analogascention-boot.log` (the start at boot).
+
+### Kernel timer tick
+
+The VRX Pro's stock kernel config has 300 timer ticks a second (`CONFIG_HZ=300`). The receiver's three workers
+share cores 1 and 2, and a worker that becomes runnable behind another waits until a tick ends the other's slice:
+steps of 3.3 ms, about twice a second for each worker. Display LOW DELAY has to leave room for the longest of
+them. `fpvos-pr.sh` therefore adds a third commit that sets `CONFIG_HZ_1000=y` in the VRX Pro's `linux.fragment`
+(nothing else: no boot argument, no device tree change, no preemption model change, stock CPU clock and voltages).
+Measured on a VRX Pro, mode 59 (DMA, Antenna AUTO), Display LOW DELAY, 60 - 190 s runs, 0 dropped frames in all:
+
+| kernel | radio's USB interrupt | LOW DELAY margin | capture to HDMI, median | core 3 idle |
+|---|---|---|---|---|
+| 300 Hz (stock) | core 3 | 8.85 ms | 11.0 ms | 4 - 5 % |
+| 1000 Hz | core 3 | 6.15 ms | 8.8 ms | 4 % |
+| 1000 Hz | core 2 | 3.3 - 3.45 ms | 5.3 - 5.5 ms | 10 % |
+
+Total CPU is the same within 3 % (the two kernels account time by sampling at the tick, so their figures are not
+directly comparable). A card set up with `install-addon.sh` keeps the kernel it has: there the interrupt's
+placement helps the reader's core, and LOW DELAY keeps the larger margin (it measures the margin itself).
+The kernel and its modules (`rtl8xxxu`, `panfrost`, `gpu-sched`, `drm_shmem_helper` and the out-of-tree
+`arlink.ko`) are one set: Buildroot builds them together, never mix them by hand.
 
 ## 6. Tests
 

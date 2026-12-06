@@ -62,7 +62,7 @@ Two commits, so the second can be dropped:
 `taskset`, where they exist), whatever its caller had; then `start` checks its files and makes the radio config (refusing, with HD untouched, if it
 cannot); `S70kestrel stop` and `S12splash stop`; points `firmware_class.path` at `/run/analogascention/fw` (where
 the made config is) and runs `BB_FW=analogascention.img BB_CFG=analogascention.json /ar8030soc/bb_only.sh`; checks
-`arlink`'s `fw_name`; sets the CPU governors to `performance` and moves the radio's USB interrupts to core 3 and the
+`arlink`'s `fw_name`; sets the CPU governors to `performance` and moves the radio's USB interrupts to core 3 (core 2 with the sample path DMA) and the
 card / RGA / codec interrupts to core 1 (each value saved first); runs the receiver under a supervisor. `stop` puts
 every saved value back and restarts HD. Both run in a session of their own (`setsid`), so the program that calls
 them can be the one they stop. If the radio does not come up with the analog image, or the receiver dies three
