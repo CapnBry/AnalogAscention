@@ -47,7 +47,7 @@ static int use_plane, invert, cli_invert, lowlat;
 static volatile int plane_vis;                     // rows of the source rectangle on screen
 static volatile int plane_w = AA_COLS;            // width of the source rectangle on screen (a recording: 640)
 static volatile int playing;                       // a recording is on screen: the live fields are not drawn
-static volatile int menu_invert, menu_lowlat;
+static volatile int menu_invert, menu_lowlat, menu_low;   // (Display: 1 LOWEST DELAY, 2 LOW DELAY)
 static volatile int parity_flip, pic_mirror, pic_flip;                  // mirror: left-right, flip: upside down (menu)
 // Field display (PICTURE > SCREEN > Field display, app/fieldout.h): FO_STEADY (2, the default) = the newest field
 // woven with the one before, the newest alone where they disagree (a still scene and OSD stay still whatever the
@@ -148,6 +148,60 @@ static void buf_end(int b, int vis, int w) {      // b is complete: it is the ne
 // (Not while the display lock holds the phase: it keeps the fields well before the deadline.)
 static struct { int have, late; double x; int64_t last_t; unsigned long held; } fg;
 
+// ---- LOW DELAY (Display: LOW DELAY; docs/LATENCY.md "Low delay: racing the beam without tears") -------------------
+// A field's rows go into the buffer on screen as they come (as LOWEST DELAY writes them), but only while that cannot
+// tear: every row has to be written after the beam passed it in one refresh and before it comes to it in the next, so
+// each refresh shows one whole field. The time from a row's write to the beam's next arrival there is measured for
+// every row (the vblank's time from the display thread, the mode's timing, the picture's place on screen); a field is
+// raced when the median of the last five fields' first rows lies in the safe window: at least the margin below less
+// 1 ms before the beam (less 2.5 ms to stay; never under 1.5 / 0.5 ms), and not so far before it that the rows, which come faster than the display scans them (240 rows in
+// 15.25 ms against 16.0 ms at 1080p), catch up with the beam of the refresh before (2.5 ms short of that; 1.5 ms to
+// stay). Outside the window the field is shown whole at its end, as TEAR-FREE does (flip), and the change between the
+// two is made at a field's first row, into the buffer the last whole field went to. Refresh Sync holds the display in
+// step with the camera (the lock's lowest-delay reference: the top row's write), with a margin that follows how far a
+// field's latest row falls behind its first rows' usual place (the most of the last minute's fields + 0.5 ms, 2 .. 10
+// ms: the top row's lateness alone is 2 ms short, box 2026-12-06; LOWEST DELAY: the top row's 99th percentile + 0.25
+// ms, 0.6 .. 3 ms), so the rows sit a few ms before the beam and stay there; without Refresh Sync the phase drifts through the window and the flip
+// regime by itself. A row later than the margin is not a tear line but a strip of the field before for one refresh
+// (counted: "rows late"). Not raced: a screen not at the camera's rate, the picture upside down or zoomed, fewer than
+// three buffers. Tests: AA_LOW=1 (as the menu's LOW DELAY for a run), the debug hook "low"; AA_LOW_Q / AA_LOW_GUARD_US
+// / AA_LOW_MAX_US (the margin's percentile, guard and limit), AA_LOW_MARGIN_US (a fixed margin).
+static volatile int low_on;                        // LOW DELAY asked and possible (app_poll)
+static volatile int racing, race_buf = -1;         // (tracking thread) this field's rows go to the screen; into this buffer
+static volatile int64_t beam_v0; static volatile double beam_P;   // the last vblank and the refresh (display thread)
+static struct {
+    int started, refs0, n, have_min; double s0r[5], med, s0, fmin; int flate;
+    unsigned long raced, flipped, starts, stops, fields_late, rows_late, hist[40]; double min_ms;   // (since the start; hist: the field's least time to the beam, 0.25 ms bins)
+    // the margin: how far a field's latest row fell behind its first rows' usual place, the last LW_N fields (50 us bins)
+#define LW_N 3600
+#define LW_B 241
+    uint8_t nring[LW_N]; unsigned nhist[LW_B], nnum; double need_q;
+} lw;
+static volatile double low_margin_ns = 8500e3;     // what the lock's lowest-delay margin is to be (tracking thread -> display thread)
+static double low_q = -1, low_guard_ns, low_max_ns, low_fix_ns;
+static void low_env(void) {
+    if (low_q >= 0) return;
+    const char *q = getenv("AA_LOW_Q"), *g = getenv("AA_LOW_GUARD_US"), *mx = getenv("AA_LOW_MAX_US"), *fx = getenv("AA_LOW_MARGIN_US");
+    low_guard_ns = (g ? atof(g) : 500.0) * 1e3; low_max_ns = (mx ? atof(mx) : 10000.0) * 1e3; low_fix_ns = fx ? atof(fx) * 1e3 : 0;
+    low_q = q ? atof(q) : 1.0; if (low_q < 0.5) low_q = 0.5; if (low_q > 1) low_q = 1;
+    if (low_fix_ns > 0) low_margin_ns = low_fix_ns;
+}
+// one more field: need = its first rows' usual time before the beam less its latest row's (ns)
+static void low_need(double need) {
+    int b = need <= 0 ? 0 : (int)(need / 50e3) + 1; if (b >= LW_B) b = LW_B - 1;
+    const unsigned k = lw.nnum % LW_N;
+    if (lw.nnum >= LW_N) lw.nhist[lw.nring[k]]--;
+    lw.nring[k] = (uint8_t)b; lw.nhist[b]++; lw.nnum++;
+    const unsigned n = lw.nnum < LW_N ? lw.nnum : LW_N;
+    if (n < 300 || low_fix_ns > 0) return;
+    const unsigned want = (unsigned)ceil(low_q * n); unsigned c = 0; int q = 0;
+    for (; q < LW_B - 1; q++) { c += lw.nhist[q]; if (c >= want) break; }
+    lw.need_q = q * 50e3;
+    double m = lw.need_q + low_guard_ns; if (m < 2000e3) m = 2000e3; if (m > low_max_ns) m = low_max_ns;
+    low_margin_ns = m;
+}
+static int cmp_dbl(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+
 // ---- display lock (Refresh Sync; AA_VSYNC_LOCK) -------------------------------------------------------------------
 // app/vlock.c: the display's refresh held in step with the camera through the board's frame_length hook (RK3568: VOP2
 // DSP_VTOTAL_VS_END, as fpvOS's kestrel-gnd Refresh Sync writes it). Each field gives a reference time: in the
@@ -228,6 +282,19 @@ static void vl_tick(uint32_t seq, int64_t v0) {
         else if (vl_mode) fprintf(stderr, "app: display lock style classic (AA_VSYNC_STYLE=0)\n");
         mode_was = vl_mode;
     }
+    {   // LOW DELAY: the lowest-delay margin is the one the fields' latest rows ask for (low_need), not the top row's
+        static int low_was = -1; const int lo = low_on;
+        if (lo) {
+            low_env();
+            if (lo != low_was && (vk.adapt || low_fix_ns > 0)) vk.margin_ns = low_margin_ns;
+            vk.adapt_min_ns[0] = vk.adapt_max_ns[0] = low_margin_ns;      // (the lock moves its margin there by 20 us a refresh)
+            if (low_fix_ns > 0 || !vk.adapt) vk.margin_ns = low_fix_ns > 0 ? low_fix_ns : vk.margin_ns;
+        } else if (low_was > 0) {
+            vk.adapt_min_ns[0] = 600e3; vk.adapt_max_ns[0] = 3000e3;
+            if (vk.adapt) vk.margin_ns = 1300e3;
+        }
+        low_was = lo;
+    }
     aa_status_t st; aa_get_status(&st);
     const unsigned w = __atomic_load_n(&vl_ref_w, __ATOMIC_ACQUIRE);
     if (w - vl_kind_from < w - vl_ref_r) vl_ref_r = vl_kind_from;   // (the kind changed: from its first reference)
@@ -277,7 +344,7 @@ static mp_ctx_t mode_ctx(void) {
     int cam = cam_mhz();
     static int keep = -1; if (keep < 0) keep = getenv("AA_CAM_KEEP_MHZ") ? atoi(getenv("AA_CAM_KEEP_MHZ")) : 45;
     if (have_out && cur_mhz > 0 && mp_in_class(cur_mhz, field_pal ? 50000 : 59940, 1) && abs(cur_mhz - cam) <= keep) cam = cur_mhz;
-    const mp_ctx_t c = {cam, lowlat, mode_by_std, max_clock_khz, auto_max_w, auto_max_h}; return c;
+    const mp_ctx_t c = {cam, lowlat || menu_low, mode_by_std, max_clock_khz, auto_max_w, auto_max_h}; return c;
 }
 static int pick_mode(const mp_sel_t *sel, struct drm_mode_modeinfo *m) {
     const mp_ctx_t c = mode_ctx();
@@ -454,6 +521,7 @@ static void *display_thread(void *arg) {
         if (have_vbl < 0) { have_vbl = drmout_vblank(&out, 0, &seq, &v0) == 0; if (!have_vbl) fprintf(stderr, "app: no vblank events: pictures go up as they come\n"); }
         if (show_req && use_plane) { show_req = 0; show_buffer(scr, show_req_vis, 0); continue; }
         if (!have_vbl) {                                          // (no vblank events: commit each picture as it comes)
+            beam_P = 0;
             pthread_mutex_lock(&disp_m);
             if (ready < 0 && aa_running()) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 100000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } pthread_cond_timedwait(&disp_c, &disp_m, &ts); }
             const int b = ready >= 0 && (!lowlat || playing) ? ready : -1; if (b >= 0) { queued = b; ready = -1; if (older >= 0) { fields_dropped++; older = -1; } }
@@ -464,9 +532,11 @@ static void *display_thread(void *arg) {
         if (drmout_vblank(&out, 0, &seq, &v0)) { usleep(20000); continue; }
         vl_tick(seq, v0);                                          // (just after a vblank: the first half of the frame)
         const double Pn = out.mode.vtotal * line_ns(), P = (out.mode.vtotal + vk.d) * line_ns();
+        beam_P = Pn; beam_v0 = v0;                                 // (LOW DELAY: where the beam is, for the tracking thread)
         const int nd = vk.Fh > 0 && lround(vk.Fh / Pn) > 1 ? (int)lround(vk.Fh / Pn) : 1;   // refreshes a field (2 at 120 Hz)
         const int64_t dl = v0 + (int64_t)P - lead;
-        if ((lowlat && !playing) || !use_plane || now_ns() > dl) { drmout_vblank(&out, 1, &seq, &v0); continue; }
+        // (rows straight to the screen: nothing to commit; LOW DELAY racing: only the whole field it started from)
+        if ((lowlat && !playing) || (racing && !playing && ready < 0 && older < 0) || !use_plane || now_ns() > dl) { drmout_vblank(&out, 1, &seq, &v0); continue; }
         sleep_until_ns(dl);
         const int64_t tw = now_ns();
         pthread_mutex_lock(&disp_m);
@@ -489,7 +559,7 @@ static void *display_thread(void *arg) {
         pthread_mutex_unlock(&disp_m);
         if (b < 0) {                                               // nothing new: the refresh shows the picture before
             since_new++;                                           // (a repeat only past the refreshes a field has anyway)
-            if (!playing && tw - last_field_t < 100000000 && since_new >= nd) refr_repeat++;
+            if (!playing && !racing && tw - last_field_t < 100000000 && since_new >= nd) refr_repeat++;
             drmout_vblank(&out, 1, &seq, &v0);
             continue;
         }
@@ -608,20 +678,96 @@ static void flip_rows_drop(void) {                 // (tracking thread) rows wri
     pthread_mutex_lock(&disp_m); if (writing == finc_b) writing = -1; pthread_mutex_unlock(&disp_m);
     finc_b = -1; finc.on = 0;
 }
+// LOW DELAY, a row of the picture about to be written (tracking thread): the time until the beam is next at it; at a
+// field's first row, whether this field is raced (the block's comment above). lo: LOW DELAY (else LOWEST DELAY: the
+// same figures, nothing decided).
+static void low_stop(void) { if (racing) { racing = 0; lw.stops++; } race_buf = -1; lw.n = 0; lw.started = 0; }
+static void low_row(int lo, int row, int r, int vis, int pal, int mode) {
+    const double P = beam_P, Lt = line_ns(); const int64_t v0 = beam_v0;
+    const int first = !lw.started;
+    if (P <= 0 || !v0 || out.dst_h <= 0) { if (first) { lw.started = 1; lw.refs0 = 0; if (racing) low_stop(); lw.started = 1; } return; }
+    const int rows = fo_rows(mode, vis), odd = !last_field_odd;
+    // the first frame row this row's write changes (STEADY: the woven row above it), and the row the scaler reads with it
+    int fr = (mode == FO_STEADY ? 2 * r + odd - 1 : r) - 1; if (fr < 0) fr = 0;
+    const int64_t t = now_ns();
+    const double A = (out.mode.vtotal - out.mode.vsync_start + out.dst_y + (double)fr * out.dst_h / rows) * Lt;
+    double s = fmod((double)(v0 - t) + A, P); if (s < 0) s += P;      // until the beam is next at this row
+    if (first) {
+        lw.started = 1; lw.refs0 = lo;
+        lw.s0r[lw.n % 5] = s; lw.n++;
+        double m[5]; const int k = lw.n < 5 ? lw.n : 5; memcpy(m, lw.s0r, sizeof m); qsort(m, (size_t)k, sizeof m[0], cmp_dbl);
+        lw.med = m[k / 2]; lw.s0 = s; lw.fmin = 1e18; lw.flate = 0;
+        if (lo) {
+            // the window (the block's comment): D = the display's scan of the picture less the camera's sending of it
+            const double D = out.dst_h * Lt - vis * (pal ? 64000.0 : 63555.6);
+            // (the early side: no closer to the beam than the margin the late rows ask for, less 1 ms to start and
+            // 2.5 ms to stay: the lock holds the first rows within +-0.7 ms of that margin; without it the phase
+            // drifts, and rows 1 ms before the beam would be late at every hiccup)
+            double wlo = (racing ? 0.5e6 : 1.5e6) + (D < 0 ? -D : 0); const double wm = low_margin_ns - (racing ? 2.5e6 : 1.0e6);
+            if (wlo < wm) wlo = wm;
+            const double whi = P - (D > 0 ? D : 0) - (racing ? 1.5e6 : 2.5e6);
+            const int rb = race_buf;
+            const int want = lw.n >= 5 && lw.med >= wlo && lw.med <= whi && (!racing || (rb >= 0 && bvis[rb] == rows));
+            if (want && !racing) {                 // from a whole field: into its buffer (on screen, or about to be)
+                pthread_mutex_lock(&disp_m);
+                const int b = ready >= 0 ? ready : queued >= 0 ? queued : scr;
+                if (b >= 0 && b < out.nbuf && bvis[b] == rows && bw[b] == 0) { race_buf = b; racing = 1; lw.starts++; }
+                pthread_mutex_unlock(&disp_m);
+            } else if (!want && racing) { racing = 0; race_buf = -1; lw.stops++; }
+        } else if (racing) { racing = 0; race_buf = -1; lw.stops++; }
+    }
+    // (this row against the fields' usual place: late = written after the beam passed it)
+    double d = s - lw.med; if (d > P / 2) d -= P; if (d < -P / 2) d += P;
+    const double sr = lw.med + d;
+    if (sr < lw.fmin) lw.fmin = sr;
+    if (sr < 0) lw.flate++;
+    if (aa_lat_on && (first || row % 60 == 0 || row == 20 || row == 259)) {
+        aa_lat_rec_t *lr = aa_lat_new(AA_LAT_ROW);
+        if (lr) { lr->i = row; lr->v[0] = t; lr->v[1] = (int64_t)s; lr->v[2] = racing ? 2 : lowlat ? 1 : 0; lr->v[3] = v0; lr->v[4] = r; lr->v[5] = (int64_t)lw.med; lr->v[6] = first; }
+    }
+}
+// ... and the field's end: was it raced (then it is on screen already)
+static int low_field_end(uint64_t no) {
+    const int was = racing, counted = lw.started && (was || lowlat);
+    if (counted && lw.fmin < 1e17) {
+        if (was) lw.raced++;
+        if (lw.flate) { lw.fields_late++; lw.rows_late += (unsigned long)lw.flate; }
+        const double ms = lw.fmin / 1e6; int b = ms <= 0 ? 0 : (int)(ms * 4) + 1; if (b > 39) b = 39;
+        lw.hist[b]++; if (!lw.have_min || ms < lw.min_ms) { lw.min_ms = ms; lw.have_min = 1; }
+    } else if (lw.started && lw.refs0) lw.flipped++;
+    if (lw.started && lw.refs0 && lw.n >= 5 && lw.fmin < 1e17 && lw.med - lw.fmin < 12e6) { low_env(); low_need(lw.med - lw.fmin); }
+    if (aa_lat_on && lw.started && (lw.refs0 || lowlat)) {
+        aa_lat_rec_t *lr = aa_lat_new(AA_LAT_RACE);
+        if (lr) { lr->v[0] = aa_lat_ns(); lr->v[1] = (int64_t)no; lr->v[2] = was; lr->v[3] = (int64_t)lw.s0; lr->v[4] = lw.fmin < 1e17 ? (int64_t)lw.fmin : 0; lr->v[5] = lw.flate; lr->v[6] = (int64_t)lw.med; lr->v[7] = race_buf; }
+    }
+    lw.started = 0;
+    return was;
+}
+// AA_FIELD_MARK=1 (a test for the capture card: tears, fields shown twice or never): a bar 16 pixels wide near the
+// picture's left edge, its level the field's count modulo 4 (40 / 110 / 180 / 250), drawn into every row as it comes (so
+// into the recorder's rows too). A refresh that shows one whole field has one level from top to bottom, and the level
+// steps by one from refresh to refresh.
+static int fmark = -1; static unsigned fmark_k;
 static void on_line(void *u, int row, const uint8_t *px, int pal) {
     (void)u;
     if (!have_out || playing) return;
     int fa = pal ? first_active_pal : first_active_ntsc, vis = pal ? 286 : 240;
     int r = row - fa;
     if (r < 0 || r >= vis) return;
+    if (fmark < 0) fmark = getenv("AA_FIELD_MARK") ? atoi(getenv("AA_FIELD_MARK")) : 0;
+    if (fmark) memset((uint8_t *)(uintptr_t)px + 8, 40 + 70 * (int)(fmark_k & 3), 16);
     if (use_plane) {
-        if (!lowlat && out.nbuf > 1) {                       // flip mode: whole fields at their end, or STEADY's rows as they come
-            if (flip_rows && finc_ok && fo_ok && out.pfmt == 0 && field_mode == FO_STEADY) flip_row(row, r, px, pal, vis);
+        const int lo = low_on && fo_ok && out.pfmt == 0 && out.nbuf > 2 && !lowlat;
+        if (lo || racing || (lowlat && fo_ok && out.pfmt == 0)) low_row(lo, row, r, vis, pal, fo_ok ? field_mode : FO_SAME_ROWS);
+        if (!lowlat && !racing && out.nbuf > 1) {            // flip mode: whole fields at their end, or STEADY's rows as they come
+            if (flip_rows && finc_ok && fo_ok && out.pfmt == 0 && field_mode == FO_STEADY && !lo) flip_row(row, r, px, pal, vis);
+            if (lo && (pic_flip ? vis - 1 - r : r) == 0) vl_ref_push(0, now_ns());   // (LOW DELAY: the lock follows the top row, whole fields or raced)
             return;
         }
         const int mode = fo_ok ? field_mode : FO_SAME_ROWS, pv = fo_rows(mode, vis);
-        if (plane_vis != pv && !show_req) { show_req_vis = pv; show_req = 1; }    // (the display thread puts it up)
-        uint8_t *const base = out.ppxn[scr];
+        if (plane_vis != pv && !show_req && !racing) { show_req_vis = pv; show_req = 1; }    // (the display thread puts it up)
+        const int rb = race_buf;
+        uint8_t *const base = out.ppxn[racing && rb >= 0 ? rb : scr];
         if (out.pfmt == 0) {                       // NV12, written as on_field writes a whole field
             const fo_view_t v = {pic_mirror, pic_flip, invert};
             fo_line(&fo, mode, &v, base, base + (size_t)out.ppitch * (size_t)out.ph, out.ppitch, px, r > 0 ? px - AA_COLS : NULL,
@@ -647,7 +793,7 @@ static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_
         memcpy(diag_pic, l, (size_t)lines * AA_COLS); diag_pic_lines = lines; __atomic_store_n(&diag_pic_want, 0, __ATOMIC_RELEASE);
     }
     const int odd = (lines & 1) ^ parity_flip;
-    last_field_odd = odd;
+    last_field_odd = odd; fmark_k++;
     const int mode = fo_ok ? field_mode : FO_SAME_ROWS;
     if (mode != fo_mode_was) { fo.have = 0; fo_mode_was = mode; }      // (STEADY after another mode: afresh)
     // The recorder gets every field whatever the display does (also in the lowest-delay mode, and with no display),
@@ -658,10 +804,12 @@ static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_
     if (dvr_rec_active() && lines >= fa + vis && (sig_locked || !dvr_pause_on_loss))
         dvr_rec_field(l + (size_t)(fa - dsh) * AA_COLS, AA_COLS, aa_field_chroma() + (size_t)fa * AA_COLS, AA_COLS, vis);
     if (aa_lat_on && lowlat) { aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FIELD); if (lr) { lr->v[0] = tf0; lr->v[3] = (int64_t)no; lr->v[4] = lines; lr->v[5] = 1; lr->v[7] = scr; } }
-    if (!have_out || !use_plane || out.pfmt != 0 || playing) { flip_rows_drop(); return; }
-    if (lowlat || out.nbuf < 2) {                    // (lowest delay: the rows are up already; STEADY keeps the field)
+    if (!have_out || !use_plane || out.pfmt != 0 || playing) { flip_rows_drop(); low_stop(); return; }
+    const int low_refs = lw.started && lw.refs0, raced = low_field_end(no);   // (LOW DELAY: this field's rows went to the screen)
+    if (lowlat || raced || out.nbuf < 2) {           // (lowest delay: the rows are up already; STEADY keeps the field)
         flip_rows_drop();
         if (mode == FO_STEADY) fo_keep(&fo, l, lines, fa, vis, odd, pal, no);
+        if (raced) { last_field_t = now_ns(); fields_in++; }
         return;
     }
     last_field_t = now_ns(); fields_in++;
@@ -682,7 +830,7 @@ static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_
     const int64_t tf1 = aa_lat_on ? aa_lat_ns() : 0;
     const unsigned long dr0 = fields_dropped;
     buf_end(back, rows, 0);
-    vl_ref_push(1, now_ns());
+    if (!low_refs) vl_ref_push(1, now_ns());         // (LOW DELAY's lock follows the top row: on_line)
     if (aa_lat_on) {
         aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FIELD);
         if (lr) { lr->v[0] = tf0; lr->v[1] = tf1; lr->v[2] = aa_lat_ns(); lr->v[3] = (int64_t)no; lr->v[4] = lines; lr->v[5] = 0; lr->v[6] = (int64_t)(fields_dropped - dr0); lr->v[7] = back; }
@@ -1041,7 +1189,7 @@ static void ops_setting(void *u, int id, int v) {
             aa_set_dma_detail(v); fprintf(stderr, "app: DMA detail %d (menu)\n", v); break;
         case UI_SET_NOISE_REDUCTION: aa_set_noise_reduction(v); break;
         case UI_SET_COLOUR:     aa_set_colour(v); break;
-        case UI_SET_ASPECT:     drmout_aspect(&out, v); if (lowlat && have_out && use_plane && !playing) { show_req_vis = plane_vis; show_req = 1; } break;   // (lowest delay: no flips put it up)
+        case UI_SET_ASPECT:     drmout_aspect(&out, v); if ((lowlat || racing) && have_out && use_plane && !playing) { show_req_vis = plane_vis; show_req = 1; } break;   // (lowest delay: no flips put it up)
         case UI_SET_MIRROR:     pic_mirror = v; dvr_rec_view(pic_mirror, pic_flip); break;
         case UI_SET_FLIP:       pic_flip = v; dvr_rec_view(pic_mirror, pic_flip); break;
         case UI_SET_FIELD_DISPLAY: menu_fields = v >= FO_SAME_ROWS && v <= FO_STEADY ? v : FO_STEADY; if (cmd_fields < 0) field_mode = menu_fields; break;   // (the live picture; recordings: on_field)
@@ -1049,7 +1197,7 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_NEGATIVE:   menu_invert = v != 0; break;
         case UI_SET_GAIN:       aa_set_gain(v == UI_AUTO ? -1 : 16 + 4 * v); break;      // levels 1..10 = gain 20..56
         case UI_SET_NO_SIGNAL:  aa_set_no_signal(v); break;
-        case UI_SET_DISPLAY:    menu_lowlat = v != 0; if (have_out && !user_sel.mhz) repick_request(); break;   // (AUTO's rate suits the Display setting)
+        case UI_SET_DISPLAY:    menu_lowlat = v == 1; menu_low = v == 2; if (have_out && !user_sel.mhz) repick_request(); break;   // (AUTO's rate suits the Display setting)
         case UI_SET_VSYNC_LOCK: if (vl_env < 0 && can_lock && lock_menu()) vl_mode = v ? 1 : 0; break;   // (AA_VSYNC_LOCK wins for the run)
         case UI_SET_FINE_TUNE:  aa_set_lo_offset(-3000 + (v == UI_AUTO ? 0 : v * 1000)); break;
         case UI_SET_STANDARD:   aa_set_standard(v); break;                     // 0 auto, 1 NTSC, 2 PAL
@@ -1207,6 +1355,7 @@ static const char *display_hint(void) {
     const int cam = field_pal ? 50000 : 59940, disp = cur_mhz;
     char rs[16], rc[16]; mp_rate_str(rs, sizeof rs, disp); mp_rate_str(rc, sizeof rc, cam);
     if (vl_mode && vk.note[0]) return vk.note;
+    if (menu_low && !lowlat && !low_on) return pic_flip || out.dst_zoom ? "LOW DELAY shows whole frames: Flip / Zoom" : "LOW DELAY shows whole frames at this rate";
     if (lowlat && !mp_in_class(disp, cam, 1)) { snprintf(b, sizeof b, "Tears: screen %s Hz, camera %s Hz", rs, rc); return b; }
     if (!lowlat && !mp_in_class(disp, cam, 1) && !mp_in_class(disp, cam, 2) && !mp_in_class(disp, cam, 3) && !mp_in_class(disp, cam, 4)) {
         snprintf(b, sizeof b, "Judder: screen %s Hz, camera %s Hz", rs, rc); return b;
@@ -1428,11 +1577,19 @@ static void display_report(const char *what) {
     if (!have_out || !use_plane) return;
     const unsigned long fi = fields_in, fd = fields_dropped;
     fprintf(stderr, "%s: %dx%d at %.3f Hz, %s; fields %lu, shown %lu, dropped %lu (%.2f %%), refreshes without a new field %lu, commits late %lu, guard %s (phase %+.2f ms, %lu held)",
-            what, cur_w, cur_h, cur_mhz / 1000.0, lowlat ? "lowest delay" : "flip", fi, flips, fd, fi ? 100.0 * (double)fd / (double)fi : 0.0, refr_repeat, deadline_missed,
+            what, cur_w, cur_h, cur_mhz / 1000.0, lowlat ? "lowest delay" : low_on ? (racing ? "low delay (racing)" : "low delay (whole fields)") : "flip", fi, flips, fd, fi ? 100.0 * (double)fd / (double)fi : 0.0, refr_repeat, deadline_missed,
             fg.late ? "on" : "off", fg.x / 1e6, fg.held);
     if (copy_n) {                                     // the field's copy into the plane (on the tracking thread), since the last report
         fprintf(stderr, "; field copy (%s) %.3f ms mean, %.3f max", field_name(field_mode), copy_ms_sum / (double)copy_n, copy_ms_max);
         copy_ms_sum = 0; copy_ms_max = 0; copy_n = 0;
+    }
+    if (low_on || lowlat || lw.raced) {
+        unsigned long c = 0, tot = 0; double p1 = 0, p50 = 0; int g1 = 0, g50 = 0;
+        for (int k = 0; k < 40; k++) tot += lw.hist[k];
+        for (int k = 0; k < 40 && tot; k++) { c += lw.hist[k]; if (!g1 && c * 1000 >= tot) { p1 = k * 0.25; g1 = 1; } if (!g50 && c * 2 >= tot) { p50 = k * 0.25; g50 = 1; } }
+        fprintf(stderr, "; rows to the screen: fields raced %lu, whole %lu, starts %lu, stops %lu; first row %.2f ms before the beam (median of 5), a field's least p0.1 %.2f / p50 %.2f / min %.2f ms; fields with rows late %lu (%.3f %%), rows late %lu",
+                lw.raced, lw.flipped, lw.starts, lw.stops, lw.med / 1e6, p1, p50, lw.min_ms, lw.fields_late, tot ? 100.0 * (double)lw.fields_late / (double)tot : 0.0, lw.rows_late);
+        if (low_on) fprintf(stderr, "; low delay margin %.2f ms (%s: a field's latest row p%g %.2f ms behind + %.2f)", low_margin_ns / 1e6, low_fix_ns > 0 ? "fixed" : lw.nnum < 300 ? "to start" : "following", low_q * 100, lw.need_q / 1e6, low_guard_ns / 1e6);
     }
     if (finc.fields) fprintf(stderr, "; rows as they come: %lu fields, %lu done whole at the end, %lu rows again", finc.fields, finc.full, finc.rows_redone);
     if (vl_mode) fprintf(stderr, "; lock %s (%s), error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes, %lu frame length changes"
@@ -1469,6 +1626,13 @@ static void app_poll(void *u) {
     field_mode = hooks && access(AA_HOOK "bob", F_OK) == 0 ? FO_BOB : cmd_fields >= 0 ? cmd_fields : menu_fields;   // (Field display; the hook, the command for a run)
     const int ll = (hooks && access(AA_HOOK "lowlat", F_OK) == 0) || menu_lowlat;
     if (ll != lowlat) lowlat = ll;                   // (the lowest-delay mode writes into the buffer on screen, whichever)
+    {   // LOW DELAY (the menu's, AA_LOW=1 for a run, the debug hook "low"): only where racing cannot tear by itself
+        static int env = -1; if (env < 0) env = getenv("AA_LOW") ? atoi(getenv("AA_LOW")) > 0 : 0;
+        const int want = menu_low || env || (hooks && access(AA_HOOK "low", F_OK) == 0);
+        const int can = have_out && use_plane && out.nbuf > 2 && !pic_flip && !out.dst_zoom && mp_in_class(cur_mhz, field_pal ? 50000 : 59940, 1);
+        const int on = want && can && !lowlat;
+        if (on != low_on) { low_on = on; fprintf(stderr, "app: display: low delay %s\n", on ? "on (rows raced while the beam is clear of them, whole fields otherwise)" : want ? "asked, not possible here (whole fields)" : "off"); }
+    }
     if (app_verbose && ++n10 >= 10) { n10 = 0; display_report("app: display"); }
 }
 

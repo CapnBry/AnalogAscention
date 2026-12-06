@@ -13,7 +13,7 @@ typedef struct { int32_t kind, i; int64_t v[10]; } aa_lat_rec_t;
 enum {
     AA_LAT_FRAME = 1,    // a block consumed by the tracking thread. i = grid samples; v: read, plan done, worker start,
                          // worker done, consume start, consume end (host ns), radio end stamp, radio start stamp (64-bit
-                         // cycles of 400 MHz), ring start, seq | stream lines << 32. (A fill block: host times 0.)
+                         // cycles of 400 MHz), ring start, seq | stream lines << 32 | worker << 48. (A fill block: host times 0.)
     AA_LAT_LINE = 2,     // a picture line handed to the line callback (rows 0, 60, 120, 180, 240, 259 only).
                          // i = field row; v: before the callback, after it, line start, line end (ring), samples in
                          // the ring when emitted, 1 locked / 0 snow, field number
@@ -31,6 +31,13 @@ enum {
     AA_LAT_USB = 8,      // only with AA_LATDBG=2: every frame as read (also those dropped later). i = stream lines;
                          // v: the driver's time of the USB transfer that completed it (struct arlink_sock_rec), read()
                          // returned, sequence number, radio end stamp, radio start stamp (32-bit cycles), bytes read
+    AA_LAT_ROW = 9,      // the application's row callback with rows going straight to the screen (LOWEST DELAY, LOW DELAY;
+                         // rows 0, 20, 60, 120, 180, 240, 259 and each field's first). i = decoder row; v: now, time until the
+                         // beam is next at the row (ns, 0 .. a refresh), 0 flip / 1 lowest delay / 2 low delay racing, the
+                         // vblank used, picture row, the median of the last fields' first rows (ns), first row of its field
+    AA_LAT_RACE = 10,    // LOW DELAY, per field (the field callback). v: now, field number, raced, its first row's time to the
+                         // beam (ns), the least over its rows (ns; negative: written after the beam passed), rows late, the
+                         // median used, buffer
 };
 extern int aa_lat_on;                   // AA_LATDBG's level: 0 off, 1 the records above, 2 also AA_LAT_USB
 void aa_lat_init(void);                 // reads AA_LATDBG (idempotent); called by ardsp_new()

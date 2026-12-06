@@ -40,7 +40,7 @@ typedef struct {
     int n; uint32_t seq; ardsp_v3plan_t pl; uint16_t ln[253 * 16];
     int64_t start;                                 // where the block's samples go in the tracker's ring
     int64_t lt[6];                                 // AA_LATDBG: read, planned, worker start / done (host ns), radio end / start stamps
-    int lt_nl;
+    int lt_nl, lt_w;                               // (... stream lines, the worker that took it)
     int dma;                                       // the DMA stream's frame (sample path DMA): dpl, dbuf, dtt instead of pl, ln
     ardsp_dplan_t dpl; uint16_t dbuf[4096 + 72]; float dtt[4096 + 72];
 } block_t;
@@ -1033,10 +1033,16 @@ static void *worker(void *arg) {
       // (with the plan in the reader's thread, plan_inline: core 3 is the reader's, the third worker on core 1 or 2)
       if (!wc && sample_dma && (dma_grid == 57 || dma_grid == 59) && c >= 3) wc = plan_inline ? "12" : "03";
       if (!wc || pin_list(wc)) pin(sample_dma && c == 3 && !w3c3 ? 0 : c); }
+    const int wid = 1 + (int)(intptr_t)arg;
     // ahead of everything ordinary on the box (shells, loggers, network): a worker that loses its core for a few
     // milliseconds means dropped blocks. Not real-time: a worker may use its whole core, and the kernel stops
     // real-time threads that do for 50 ms in every second.
     if (!getenv("ANALOGRX_NORT")) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -20);
+    // AA_DMA_W3RT=PRIO (a test, off by default; docs/LATENCY.md "Low delay"): the third worker (and a fourth) real-time at
+    // PRIO. It shares its cores with the reader and the tracker (both real-time), and as an ordinary thread it gets a
+    // core only when the scheduler's balancing gives it one: a 0.4 ms frame took 2.2 ms there (and 7 - 10 ms once or
+    // twice a second, box 2026-12-06), and every frame behind it waits, since the tracker takes them in order.
+    if (sample_dma && wid >= 3 && getenv("AA_DMA_W3RT") && atoi(getenv("AA_DMA_W3RT")) > 0) rt_prio(atoi(getenv("AA_DMA_W3RT")));
     ardsp_v3scratch_t *sc = ardsp_v3_scratch_new();
     ardsp_dscratch_t *dsc = sample_dma ? ardsp_dma_scratch_new() : NULL;   // (sample path DMA: its stage 1's scratch)
     while (running && sc && (dsc || !sample_dma)) {
@@ -1044,7 +1050,7 @@ static void *worker(void *arg) {
         if (j >= __atomic_load_n(&head_seq, __ATOMIC_ACQUIRE)) { if (wake_on_work) wait_for_job(); else usleep(100); continue; }
         if (!__atomic_compare_exchange_n(&job_seq, &j, j + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
         block_t *b = &q[j % QN];
-        if (aa_lat_on) b->lt[2] = aa_lat_ns();
+        if (aa_lat_on) { b->lt[2] = aa_lat_ns(); b->lt_w = wid; }
         if (b->n > 0) {
             if (b->dma) ardsp_dma_work(dsc, &b->dpl, b->dbuf, b->dtt, ardsp_ring_ptr(dsp, b->start));
             else ardsp_v3_work(sc, &b->pl, b->ln, ardsp_ring_ptr(dsp, b->start));
@@ -1927,7 +1933,7 @@ static void *tracker(void *arg) {
                 aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FRAME);
                 if (lr) {
                     lr->i = bk->n; lr->v[0] = bk->lt[0]; lr->v[1] = bk->lt[1]; lr->v[2] = bk->lt[2]; lr->v[3] = bk->lt[3]; lr->v[4] = tc0; lr->v[5] = aa_lat_ns();
-                    lr->v[6] = bk->lt[4]; lr->v[7] = bk->lt[5]; lr->v[8] = bk->start; lr->v[9] = (int64_t)bk->seq | (int64_t)bk->lt_nl << 32;
+                    lr->v[6] = bk->lt[4]; lr->v[7] = bk->lt[5]; lr->v[8] = bk->start; lr->v[9] = (int64_t)bk->seq | (int64_t)(bk->lt_nl & 0xffff) << 32 | (int64_t)(bk->lt_w & 15) << 48;
                 }
             }
             __atomic_store_n(&bk->state, 0, __ATOMIC_RELEASE);

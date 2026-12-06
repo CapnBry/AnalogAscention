@@ -22,6 +22,7 @@ typedef struct {
     struct drm_mode_modeinfo orig_mode; int orig_valid;    // the mode the CRTC had before we came (put back on close)
     struct drm_mode_modeinfo modes[DRMOUT_MAXMODES]; int nmodes;   // what the sink offers (as the kernel validated them)
     int dst_y;                                             // the video plane's top line on screen (as last shown)
+    int dst_h, dst_zoom;                                   // ... its height on screen; rows of the source are cut (ZOOM)
     // the connector and the screen on it
     int connected, master, card_index; uint32_t conn_type, conn_type_id;
     char conn_name[32];                                    // sysfs name, e.g. "card0-HDMI-A-1"

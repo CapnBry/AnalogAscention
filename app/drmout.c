@@ -315,19 +315,20 @@ static uint32_t zoom_crop(const drmout_t *o, int sh) {
 static int scan_match = -1;
 static void dst_rect(drmout_t *o, int32_t *x, int32_t *y, uint32_t *w, uint32_t *h) {
     *x = 0; *y = 0; *w = o->w; *h = o->h;
-    if (stretched() || zoom_crop(o, 576)) { o->dst_y = 0; return; }
+    o->dst_h = (int)o->h; o->dst_zoom = zoom_crop(o, 576) != 0;
+    if (stretched() || o->dst_zoom) { o->dst_y = 0; return; }
     if (scan_match < 0) scan_match = getenv("AA_SCAN_MATCH") && atoi(getenv("AA_SCAN_MATCH")) > 0;
     if (scan_match && o->mode.clock && o->mode.htotal) {
         const double line_us = o->mode.htotal * 1000.0 / o->mode.clock, vis_us = drmout_mode_mhz(&o->mode) > 55000 ? 240 * 63.5556 : 286 * 64.0;
         uint32_t dh = (uint32_t)(vis_us / line_us + 0.5) & ~1u; if (dh > o->h) dh = o->h;
         uint32_t dw = (dh * 4 / 3) & ~1u; if (dw > o->w) dw = o->w & ~1u;
-        *w = dw; *h = dh; *x = (int32_t)((o->w - dw) / 2); *y = (int32_t)((o->h - dh) / 2); o->dst_y = *y;
+        *w = dw; *h = dh; *x = (int32_t)((o->w - dw) / 2); *y = (int32_t)((o->h - dh) / 2); o->dst_y = *y; o->dst_h = (int)dh;
         return;
     }
     const uint32_t dw = (o->h * 4 / 3) & ~1u;
     if (dw <= o->w) { *w = dw; *x = (int32_t)((o->w - dw) / 2); }
     else { const uint32_t dh = (o->w * 3 / 4) & ~1u; *h = dh; *y = (int32_t)((o->h - dh) / 2); }
-    o->dst_y = *y;
+    o->dst_y = *y; o->dst_h = (int)*h;
 }
 int drmout_conn_prop(drmout_t *o, const char *name, uint64_t value) { return set_prop(o, o->conn, DRM_MODE_OBJECT_CONNECTOR, name, value); }
 

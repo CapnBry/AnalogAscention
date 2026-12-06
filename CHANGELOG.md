@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Display: LOW DELAY** (experimental; docs/LATENCY.md "Low delay: rows ahead of the beam"). Between TEAR-FREE and
+  LOWEST DELAY: rows go to the screen as they come, with Refresh Sync holding them a measured margin ahead of the
+  scan-out, so every refresh still shows one whole field; whole fields (as TEAR-FREE) whenever that cannot be
+  guaranteed. Capture to HDMI output on Sample path DMA with diversity: 12 ms against 26 ms (TEAR-FREE). TEAR-FREE
+  stays the default. `AA_FIELD_MARK=1` (a test): a bar whose level counts the fields, for capture-card checks.
 - **Sample path DMA with antenna diversity** (experimental; sessions/2026-12-06/divfinal/NOTES.md). With the radio
   image `analogascention-dmadiv.img` installed (firmware/README.md; `analogascention-ctl` takes it before
   `analogascention-dmawide.img`), SIGNAL > Sample path DMA runs STREAM mode 59: one 16-bit tap read on an exact

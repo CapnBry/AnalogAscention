@@ -14,6 +14,49 @@ the box's CPU), **model** (a calculation from measured inputs, checked against a
 the moment the display controller sends that line out of the HDMI port. The camera before it and the screen after
 it come on top (see "To confirm with a camera").
 
+## Low delay: rows ahead of the beam
+
+Display: LOW DELAY (experimental, 2026-12-06; `app/main.c` "LOW DELAY"; TEAR-FREE stays the default). Measured on
+the box with a camera on the air (Sample path DMA with diversity, STREAM mode 59, C/N 31 dB, 1080p at 59.94 Hz,
+`AA_LATDBG=1`, capture to HDMI output, medians):
+
+| Display | top row | bottom row | p99 | tears |
+|---|---|---|---|---|
+| TEAR-FREE (whole fields, Refresh Sync) | 25.8 ms | 26.5 ms | 26.9 ms | none (600 of 600 captured frames show one field) |
+| LOW DELAY | 11.6 ms | 12.3 ms | 12.9 ms | none (960 of 960 captured frames show one field; 0 rows late in 8480 fields) |
+| LOWEST DELAY | 6.1 ms | 6.8 ms | 22.7 ms | rows late in 3.5 % of fields; 8 of 480 captured frames show two fields |
+
+Where TEAR-FREE's 26 ms go in this mode: capture to the row's callback 3.4 ms, the rest of the field 15.4 ms, the
+field's end to the vblank 6.3 ms (the flip margin follows the fields' lateness: 5.4 ms here), vblank to the top row
+0.6 ms. LOW DELAY removes the 15.4 ms and the flip margin, and pays a margin of its own.
+
+**How.** A field's rows are written into the buffer on screen as they come, as LOWEST DELAY does, but placed so that
+each refresh still shows one whole field: every row is written after the beam passed it in one refresh and before it
+arrives there in the next. Refresh Sync holds the display in step with the camera (same gentle steps: at most one
+line of frame length a refresh), with the top row a margin ahead of the beam. The time from each row's write to the
+beam's next arrival is measured (vblank time, the mode's timing, the picture's place on screen). A field is raced
+only while the last five fields' first rows sit in the safe window; otherwise it is shown whole at its end, as
+TEAR-FREE does, and the change between the two is made at a field's first row into the buffer of the last whole
+field. So before the lock is in step, without Refresh Sync, on a screen at another rate, with the picture zoomed or
+upside down, LOW DELAY is TEAR-FREE.
+
+**The margin.** A row that comes later than the margin shows the field before in its place for one refresh (a strip,
+counted as "rows late" in `app: display: ...`). The margin therefore follows how far a field's latest row falls
+behind the usual place of its first rows: the largest of the last minute's fields plus 0.5 ms, 2 .. 10 ms
+(`AA_LOW_Q`, `AA_LOW_GUARD_US`, `AA_LOW_MAX_US`; `AA_LOW_MARGIN_US` fixes it). On mode 59 today that is 7.5 .. 8.9 ms,
+because of the pipeline's tail, not its median: the third worker shares cores 0 and 3 with the real-time reader and
+tracker, 10 % of the frames go through it at 2.2 ms instead of 0.4, about once a second one takes 7 .. 10 ms, and
+the tracker takes frames in order (capture to row: median 3.0 ms, 99.9 % within 9 ms). Every millisecond taken off
+that tail comes off LOW DELAY's latency by itself. Making that worker real-time (`AA_DMA_W3RT`, a test) starves
+the reader instead: drops, not kept.
+
+**Checked** (capture card, a bar whose level is the field's count, `AA_FIELD_MARK=1`: one level from top to bottom
+= one field): 141 s locked with 0 rows late, 0 drops and every captured frame whole; the same through the menu
+opened and closed, a recording started and stopped (1196 pictures, 0 fields not taken), Refresh Sync switched off
+(whole fields while the phase drifts) and on again; the frame length never moved by more than one line a refresh
+(about 2 changes a second). A channel change disturbs the picture for the 2 - 3 s it takes in any display mode. Not
+yet judged by eye on the monitor, and the capture card samples one refresh in six.
+
 ## After the changes (2026-11-26, later that night; measured on the snow, no signal)
 
 The study below led to four changes in `app/` (nothing in the engine; a replay of `ls12.bin` (`ls8`, `ls9`, `ls12`: raw stream recordings of a real picture, made with the receiver's

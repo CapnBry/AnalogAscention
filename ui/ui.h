@@ -61,7 +61,7 @@ enum ui_setting_id {
     UI_SET_BANNER,          /* 0 off, 1 brief (4 s after a change), 2 always                 1 */
     UI_SET_READOUT,         /* signal readout: 0 bars, 1 dB, 2 bars + dB                     2 */
     UI_SET_NO_SIGNAL,       /* picture without signal: 0 static, 1 black, 2 last picture     0 */
-    UI_SET_DISPLAY,         /* 0 tear-free, 1 lowest delay                                   0 */
+    UI_SET_DISPLAY,         /* 0 tear-free, 1 lowest delay, 2 low delay (tear-free racing)   0 */
     UI_SET_DVR_QUALITY,     /* 4, 6 or 8 (Mbit/s)                                            6 */
     UI_SET_DVR_ON_LOSS,     /* when signal is lost: 0 keep recording, 1 pause                0 */
     UI_SET_STARTUP,         /* 0 always HD, 1 remember the last mode                         0 */
