@@ -96,9 +96,10 @@ static int reconfig(int live) {
 static void live_sched(int live) {
     cpu_set_t set; CPU_ZERO(&set); if (live) CPU_SET(0, &set); CPU_SET(1, &set); CPU_SET(2, &set); CPU_SET(3, &set); pthread_setaffinity_np(pthread_self(), sizeof set, &set);
     struct sched_param sp; memset(&sp, 0, sizeof sp);
-    // (live: an ordinary thread - it sleeps most of the time, so it is run soon after it wakes, and the 15 ms in the
-    // buffer cover the wait; AA_AUDIO_RT=1: real-time priority 1, ahead of the demodulator's threads)
-    if (live && getenv("AA_AUDIO_RT") && atoi(getenv("AA_AUDIO_RT")) > 0) { sp.sched_priority = 1; if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp)) { sp.sched_priority = 0; pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp); } }
+    // (live: real-time priority 1, ahead of the demodulator's threads: 5-8 % of a core in rounds of ~0.3 ms. As an
+    // ordinary thread (AA_AUDIO_RT=0) it waited over 10 ms for a core again and again on the box with DMA running -
+    // the buffer ran dry 20 times a second, a third of the sound was passed over; measured 2026-12-06)
+    if (live && !(getenv("AA_AUDIO_RT") && !atoi(getenv("AA_AUDIO_RT")))) { sp.sched_priority = 1; if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp)) { sp.sched_priority = 0; pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp); } }
     else if (live) pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
     else pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp);
 }
