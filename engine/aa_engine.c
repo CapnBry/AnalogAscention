@@ -2003,7 +2003,8 @@ static double lw_t0 = -1, lw_wait = -1, lw_s = 3, lw_cn = 15; static uint64_t n_
 static void lock_watch(const ardsp_stats_t *st, int pic, double now) {
     if (lw_wait < 0) { lw_s = getenv("AA_LOCKWD") ? atof(getenv("AA_LOCKWD")) : 3; lw_cn = getenv("AA_LOCKWD_CN") ? atof(getenv("AA_LOCKWD_CN")) : 15; lw_wait = lw_s; }
     if (lw_s <= 0) return;
-    if (pic || st->cn_db < lw_cn || scanning()) { lw_t0 = -1; if (pic) lw_wait = lw_s; return; }
+    // (not while the radio is silent: the stall guard has that, and the C/N figure is the last one from before)
+    if (pic || st->cn_db < lw_cn || scanning() || *(volatile int *)&stall_fresh) { lw_t0 = -1; if (pic) lw_wait = lw_s; return; }
     if (lw_t0 < 0) { lw_t0 = now; return; }
     if (now - lw_t0 < lw_wait) return;
     ardsp_retune(dsp); n_lockwd++;
@@ -2560,6 +2561,7 @@ void aa_get_status(aa_status_t *o) {
     o->stalled = running && ((lf && now - lf > 500000000) || stall_fresh);
     o->stalls = n_stalls;
     o->locked = picture_flag(&st) && !o->stalled; o->pal = st.pal; o->antenna = last_ant; o->cn_db = st.cn_db;
+    if (o->stalled) o->cn_db = 0;                     // (no samples: no signal figure; the last one would show "SIGNAL 27 dB" under NO SIGNAL)
     o->amplitude = st.amp; o->clip_pct = st.clip_pct; o->gain = cur_gain;
     o->frames = r_frames; o->frames_lost = r_lost; o->blocks_dropped = r_dropped; o->lock_losses = st.hlost; o->fields = st.fields;
     o->narrow = rx_narrow; o->afc_khz = afc_khz; o->sample_path = sample_dma;
