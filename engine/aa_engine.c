@@ -2179,10 +2179,13 @@ static void afc_tick(const ardsp_stats_t *st, int pic) {
     const int trap = afc_zone > 0 && st->lev_ok && fabs(st->sync_mhz) < afc_zone;
     if (!afc_on || !st->lev_ok || (!pic && !trap)) { afc_n = afc_tn = 0; afc_err = 0; if (afc_hold > 0) afc_hold--; return; }
     const double e = st->sync_mhz - tgt;
-    if (trap) {                                                       // (the tip on the notch: out at once)
-        afc_n = 0; afc_err = 0;
-        if (afc_hold > 0) { afc_hold--; return; }
-        if (++afc_tn < afc_trap_ticks) return;
+    afc_err += 0.1 * (e - afc_err);
+    if (afc_hold > 0) { afc_hold--; afc_tn = 0; return; }
+    // (the tip on the notch: out at once. The count leaks rather than restarts, and the error filter runs on: bench
+    // 2026-12-07, Fine tune -1, tip -0.34 MHz: in the zone 65 % of the fields but never afc_trap_ticks in a row, and each
+    // tick in it had zeroed the step's filter, so neither rule moved the LO in 90 s)
+    afc_tn = trap ? afc_tn + 1 : afc_tn > 0 ? afc_tn - 1 : 0;
+    if (afc_tn >= afc_trap_ticks) {
         afc_tn = 0;
         int na = afc_khz + (int)lrint(-e * 1000.0); na = na > afc_max ? afc_max : na < -afc_max ? -afc_max : na;
         if (na != afc_khz) {
@@ -2190,12 +2193,10 @@ static void afc_tick(const ardsp_stats_t *st, int pic) {
             fprintf(stderr, "aa: AFC: sync tip %.2f MHz on the LO's notch%s: LO %+d kHz at once (now %+d)\n", st->sync_mhz, pic ? "" : " (no picture flag)", na - afc_khz, na);
             rx_move(rx_narrow, na);
         }
-        afc_hold = 10;
+        afc_n = 0; afc_err = 0; afc_hold = 10;
         return;
     }
-    afc_tn = 0;
-    afc_err += 0.1 * (e - afc_err);
-    if (afc_hold > 0) { afc_hold--; return; }
+    if (!pic) return;                                                 // (the steps below: only with the picture flag)
     // (the endless step: a move is a restart, one hole of 45 us: only for 150 kHz over 2 s; the wide filter does not
     // mind that much)
     afc_n = fabs(afc_err) > (es_on ? 0.15 : 0.05) ? afc_n + 1 : 0;

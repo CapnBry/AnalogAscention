@@ -37,7 +37,7 @@ int arlink_post(uint32_t req, const void *in, uint32_t n) { (void)req; (void)in;
 typedef struct { double notch_s, worst_run_s, end_tip; int moves, jumps; } res_t;
 // v: the tip at AFC 0 (MHz from the LO); wander: amplitude of a picture-dependent tip wander (MHz, 8 s period);
 // lev: levels found; secs: run length
-static res_t run(double v, double wander, int lev, double secs) {
+static res_t run_j(double v, double wander, int lev, double secs, double jit) {
     res_t r = {0};
     ardsp_stats_t st; memset(&st, 0, sizeof st);
     for (int i = 0; i < 40; i++) { st.lev_ok = 0; afc_tick(&st, 0); }   // (the function's own counters back to rest)
@@ -46,7 +46,8 @@ static res_t run(double v, double wander, int lev, double secs) {
     for (int i = 0; i < (int)(secs / 0.05); i++) {
         const double tip = v + afc_khz / 1000.0 + wander * sin(2 * M_PI * i * 0.05 / 8.0);
         const int on_notch = fabs(tip) < 0.3;
-        st.lev_ok = lev; st.sync_mhz = tip; st.locked = lev;
+        const double nz = jit * (((i * 7919 + 13) % 101) / 50.0 - 1.0);    // (the tip's measurement: +-jit, spread evenly)
+        st.lev_ok = lev; st.sync_mhz = tip + nz; st.locked = lev;
         const int pic = lev && (!on_notch || i % 4 == 0);
         if (on_notch && lev) { r.notch_s += 0.05; run_s += 0.05; if (run_s > r.worst_run_s) r.worst_run_s = run_s; } else run_s = 0;
         afc_tick(&st, pic);
@@ -54,6 +55,7 @@ static res_t run(double v, double wander, int lev, double secs) {
     r.end_tip = v + afc_khz / 1000.0; r.moves = afc_moves; r.jumps = afc_jumps;
     return r;
 }
+static res_t run(double v, double wander, int lev, double secs) { return run_j(v, wander, lev, secs, 0); }
 static void show(const char *what, res_t r) {
     printf("  %-46s on the notch %5.2f s (longest %5.2f s), tip at the end %+.2f MHz, moves %d (%d at once)\n", what, r.notch_s, r.worst_run_s, r.end_tip, r.moves, r.jumps);
 }
@@ -88,6 +90,10 @@ int main(void) {
     CHECK(r.notch_s == 0, "owner's VTX with wander: %.2f s on the notch (want 0)", r.notch_s);
     r = run(-0.90, 0.4, 1, 60); show("tester's VTX, picture wander +-0.4 MHz, 60 s", r);
     CHECK(r.worst_run_s <= 0.3 && r.notch_s <= 1.5, "tester's VTX with wander: %.2f s on the notch, longest %.2f s (limits 1.5, 0.3)", r.notch_s, r.worst_run_s);
+    r = run_j(-0.34, 0, 1, 60, 0.03); show("tip at the zone's edge (-0.34 +-0.03), 60 s", r);
+    CHECK(r.moves >= 1 && fabs(r.end_tip - afc_wide) < 0.2, "zone edge (bench 2026-12-07): %d moves, end tip %+.2f", r.moves, r.end_tip);
+    r = run_j(afc_wide, 0.25, 1, 60, 0.03); show("owner's VTX, wander +-0.25, tip read +-0.03, 60 s", r);
+    CHECK(r.notch_s == 0, "owner's VTX with wander and jitter: %.2f s on the notch (want 0)", r.notch_s);
     r = run(0.10, 0, 0, 60); show("no levels (noise), tip reading +0.10, 60 s", r);
     CHECK(r.moves == 0, "noise: %d moves (want 0)", r.moves);
     printf("afc_test: %s (%d failed)\n", fails ? "FAIL" : "ok", fails);
