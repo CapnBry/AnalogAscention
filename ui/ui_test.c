@@ -1612,6 +1612,20 @@ static void test_followups(void)
             int v2[UI_SET_COUNT], b2_[UI_SET_COUNT]; set_defaults(v2); v2[UI_SET_AUDIO] = 2; set_defaults(b2_);
             CHECK(set_save("build/ui_test_audio.conf", v2, NULL) == 0 && set_load("build/ui_test_audio.conf", b2_, NULL) == 0 && b2_[UI_SET_AUDIO] == 2, "audio saved and read back");
         }
+        {   /* USB video (SYSTEM, below Debug log): OFF by default and with a file from before it, shown always, kept in the file */
+            int uv_at = -1; char a0[32], a1[32];
+            for (int i = 0; i < ui_tabs[4].nrows; i++) if (ui_tabs[4].rows[i].kind == ROW_SET && ui_tabs[4].rows[i].id == UI_SET_USB_VIDEO) uv_at = i;
+            set_label(UI_SET_USB_VIDEO, 0, a0, sizeof a0); set_label(UI_SET_USB_VIDEO, 1, a1, sizeof a1);
+            CHECK(uv_at > 0 && ui_tabs[4].rows[uv_at - 1].id == UI_SET_DEBUG_LOG && !strcmp(ui_setting_key(UI_SET_USB_VIDEO), "usb_video") && !strcmp(a0, "OFF") &&
+                  !strcmp(a1, "ON") && !set_valid(UI_SET_USB_VIDEO, 2) && !ui_setdesc[UI_SET_USB_VIDEO].picture, "usb_video key, OFF / ON, the row below Debug log");
+            CHECK(uv_at > 0 && ui_get(ui, UI_SET_USB_VIDEO) == 0 && ui_row_visible(ui, &ui_tabs[4].rows[uv_at]), "USB video OFF by default, shown");
+            int v3[UI_SET_COUNT], b3[UI_SET_COUNT]; set_defaults(v3); v3[UI_SET_USB_VIDEO] = 1; set_defaults(b3);
+            CHECK(set_save("build/ui_test_usbvideo.conf", v3, NULL) == 0 && set_load("build/ui_test_usbvideo.conf", b3, NULL) == 0 && b3[UI_SET_USB_VIDEO] == 1, "usb_video saved and read back");
+            FILE *f = fopen("build/ui_test_usbvideo_old.conf", "w");
+            if (f) { fputs("# AnalogAscention settings\nsettings_version: 8\nsample_path: 1\n", f); fclose(f); }
+            set_defaults(b3);
+            CHECK(set_load("build/ui_test_usbvideo_old.conf", b3, NULL) == 0 && b3[UI_SET_USB_VIDEO] == 0, "a file from before USB video: OFF");
+        }
         menu_goto(ui, 1, ROW_SET, UI_SET_SHARPNESS); key(ui, UI_KEY_DOWN);
         CHECK(ui_tabs[1].rows[ui->sel[1]].id == UI_SET_DMA_DETAIL, "DOWN from Sharpness lands on DMA detail");
         clear_calls();

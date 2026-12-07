@@ -99,6 +99,7 @@ enum ui_setting_id {
                                taken out; 1 while the signal is weak). The standard path and DMA narrow ignore it  0 */
     UI_SET_AUDIO,           /* the transmitter's sound over HDMI (SIGNAL row, shown with Sample path DMA): 0 off, 1 the 6.5 MHz
                                sound subcarrier, 2 the 6.0 MHz one. Decoded on DMA with the wide filter only  0 */
+    UI_SET_USB_VIDEO,       /* the picture as a USB webcam on the USB-C port, next to its USB network (app/usbvideo.h): 0 off, 1 on  0 */
     UI_SET_COUNT
 };
 

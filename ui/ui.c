@@ -90,6 +90,7 @@ static const ui_row_t rows_system[] = {
     { ROW_SET,    UI_SET_LOOK,      "Look",         "The colour theme; this version has the fpvOS look only." },
     { ROW_SET,    UI_SET_MENU_SIDE, "Menu side",    "Puts the menu and the channel panel on the left or the right edge." },
     { ROW_SET,    UI_SET_DEBUG_LOG, "Debug log",    "Writes a log file for reporting problems." },
+    { ROW_SET,    UI_SET_USB_VIDEO, "USB video",    "ON sends the picture as a webcam over the USB-C port, for a phone or PC. The USB link drops for a second." },
     { ROW_ACTION, ACT_DIAG,         "Diagnostic capture", "Saves 1 s of the raw radio signal and the receiver's state to the card as one .zip, for a bug report." },
     { ROW_HEADER, 0,                "INFO",         NULL },
     { ROW_INFO,   INFO_ABOUT,       "About",        "AnalogAscention, an analog 5.8 GHz receiver. Free software, GPL-3.0." },
