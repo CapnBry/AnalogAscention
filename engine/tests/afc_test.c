@@ -82,8 +82,15 @@ int main(void) {
     CHECK(r.notch_s <= 1.0 && fabs(r.end_tip - afc_wide) < 0.2, "start on the notch: %.2f s on it (limit 1.0), end tip %+.2f", r.notch_s, r.end_tip);
     r = run(-0.10, 0, 1, 60); show("tip on the notch at the start (-0.10), 60 s", r);
     CHECK(r.notch_s <= 1.0 && fabs(r.end_tip - afc_wide) < 0.2, "start on the notch (-0.10): %.2f s on it (limit 1.0), end tip %+.2f", r.notch_s, r.end_tip);
-    r = run(-1.75, 0, 1, 60); show("needs +2.4 MHz (tip -1.75), 60 s", r);
+    r = run(afc_wide - 2.4, 0, 1, 60); show("needs +2.4 MHz (tip 2.4 MHz below the target), 60 s", r);
     CHECK(r.worst_run_s <= 0.3 && fabs(r.end_tip - afc_wide) < 0.2, "needs +2.4 MHz: longest %.2f s on the notch, end tip %+.2f", r.worst_run_s, r.end_tip);
+    // (a VTX on the other side of the LO from the target: the owner's, tip +0.65 at AFC 0, with the target below the LO
+    // (bench 2026-12-07 afctgt: one move of -1.4 MHz at 2 s); or one 0.8 MHz below the LO with the target above it)
+    const double other = afc_wide > 0 ? -0.80 : 0.65;
+    r = run(other, 0, 1, 60); show("the other side of the LO at AFC 0, 60 s", r);
+    CHECK(r.worst_run_s <= 0.3 && r.moves <= 2 && fabs(r.end_tip - afc_wide) < 0.2, "other side: longest %.2f s on the notch, %d moves, end tip %+.2f", r.worst_run_s, r.moves, r.end_tip);
+    r = run(other, 0.25, 1, 60); show("the other side, picture wander +-0.25 MHz, 60 s", r);
+    CHECK(r.worst_run_s <= 0.3 && fabs(r.end_tip - afc_wide) < 0.45, "other side with wander: longest %.2f s on the notch, end tip %+.2f", r.worst_run_s, r.end_tip);
     r = run(afc_wide, 0, 1, 60); show("owner's VTX (tip at the target), 60 s", r);
     CHECK(r.moves == 0, "owner's VTX: %d moves (want 0)", r.moves);
     r = run(afc_wide, 0.25, 1, 60); show("owner's VTX, picture wander +-0.25 MHz, 60 s", r);
@@ -96,6 +103,12 @@ int main(void) {
     CHECK(r.notch_s == 0, "owner's VTX with wander and jitter: %.2f s on the notch (want 0)", r.notch_s);
     r = run(0.10, 0, 0, 60); show("no levels (noise), tip reading +0.10, 60 s", r);
     CHECK(r.moves == 0, "noise: %d moves (want 0)", r.moves);
+    // the targets: below the LO too (aa_set_afc_target; 0 keeps)
+    const double w0 = afc_wide, n0 = afc_narrow;
+    aa_set_afc_target(-0.8, 0); CHECK(afc_wide == -0.8 && afc_narrow == n0, "aa_set_afc_target(-0.8, 0): wide %+.2f narrow %+.2f", afc_wide, afc_narrow);
+    aa_set_afc_target(0, 0); CHECK(afc_wide == -0.8 && afc_narrow == n0, "aa_set_afc_target(0, 0) changed something: wide %+.2f", afc_wide);
+    aa_set_afc_target(0.65, 2.65); CHECK(afc_wide == 0.65 && afc_narrow == 2.65, "aa_set_afc_target(0.65, 2.65): wide %+.2f narrow %+.2f", afc_wide, afc_narrow);
+    afc_wide = w0; afc_narrow = n0;
     printf("afc_test: %s (%d failed)\n", fails ? "FAIL" : "ok", fails);
     return fails ? 1 : 0;
 }

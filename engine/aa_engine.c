@@ -2998,7 +2998,7 @@ void aa_set_weak_decoder(int rlev, int cr, int lowsync) {
     if (dsp) ardsp_set_weak_decoder(dsp, ws_rlev, ws_cr, ws_lowsync);
     rxl_options_changed();
 }
-void aa_set_afc_target(double wide_mhz, double narrow_mhz) { if (wide_mhz > 0) afc_wide = wide_mhz; if (narrow_mhz > 0) afc_narrow = narrow_mhz; }
+void aa_set_afc_target(double wide_mhz, double narrow_mhz) { if (wide_mhz != 0) afc_wide = wide_mhz; if (narrow_mhz != 0) afc_narrow = narrow_mhz; }   // (below the LO too: 0 keeps)
 void aa_set_narrow_colour(int on) { ncol_want = on != 0; if (dsp) ardsp_set_narrow_colour(dsp, ncol_want); rxl_options_changed(); }
 // (sample path DMA: the dmadiv thread holds the chain asked for, on the 32-bit stream (mode 29) by itself)
 int  aa_can_force_antenna(void) { return (fw_level >= 1 && have_lsync_th) || (sample_dma && have_dmadiv && !dma_b_fail); }
