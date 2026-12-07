@@ -2,7 +2,7 @@
 // Part of AnalogAscention.
 // The reception log (engine/aa_rxlog.c) on the PC: 10 s of synthetic frames and fields at the real rates (2600 frames
 // and 60 fields a second, run as fast as possible), antenna A fading every 0.5 s; checks the file: header, one line per
-// field after the first, 25 columns, the fades and the late decisions seen, the options line, the size per minute.
+// field after the first, 27 columns, the fades and the late decisions seen, the options line, the size per minute.
 //   make rxlogtest   (writes build/rxlog_test.csv; tools/rxlog_stats.py reads it)
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
             if (ch ? 4 * sa > 5 * sb : 4 * sb > 5 * sa) ch ^= 1;   // (the radio's rule, decided a frame late)
             s.frames++; s.lines += 210; s.linesb += ch ? 210 : 0;
         }
-        s.field = (uint64_t)fi; s.locked = 1; s.cn_db = 25; s.amp = 50; s.gain = 30; s.hs_lines += 262; s.hs_sync += 260;
+        s.field = (uint64_t)fi; s.locked = 1; s.cn_db = 25; s.amp = 50; s.gain = 30; s.hs_lines += 262; s.hs_sync += 260; s.sync_mhz = 0.65f; s.afc_khz = 300;
         rxl_field(&s);
         if (fi == 300) rxl_options_changed();
         if (fi % 60 == 0) usleep(20000);                     // (let the writer run now and then, as on the box)
@@ -43,9 +43,9 @@ int main(int argc, char **argv) {
         if (ln[0] == '#') { nh++; if (!strncmp(ln, "# options:", 10)) nopt++; continue; }
         if (!strncmp(ln, "t_s,", 4)) continue;
         int c = 1; for (char *q = ln; *q; q++) c += *q == ',';
-        if (c != 25) bad++;
-        double v[25] = {0}; char *q = ln;
-        for (int i = 0; i < 25 && q; i++) { v[i] = atof(q); q = strchr(q, ','); if (q) q++; }
+        if (c != 27) bad++;
+        double v[27] = {0}; char *q = ln;
+        for (int i = 0; i < 27 && q; i++) { v[i] = atof(q); q = strchr(q, ','); if (q) q++; }
         fade += v[17]; if (v[20] >= 0) late += v[20]; nd++;
     }
     fclose(f);

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased (branch tester-b5, not merged)
+
+- **The LO AFC no longer walks a transmitter onto the receiver's notch and leaves it there** (tester report on
+  0.1.0-beta5, 2026-12-07: "noise when close, it suddenly stopped and the room was clean"). The receiver has a notch
+  at its LO (about -23 dB at 0, -3 dB at +-0.15 MHz); the AFC puts the sync tip 0.65 MHz above it. A whoop VTX whose
+  tip sat 0.9 MHz below the LO at AFC 0 was moved up 300 kHz a step, onto the notch (sync tips 12 dB down, broad
+  pulses 23 dB down, no vertical interval, 10-20 lock losses a second at C/N 30 dB), and stayed there for 34 s: the
+  AFC only acted after 2 s of unbroken picture flag, which the notch did not allow. Now a tip within 0.35 MHz of the
+  LO (levels found, picture flag or not) is moved to the target in one step after 0.25 s; a 300 kHz step that would
+  end on the notch or cross the LO goes the whole way at once; the range is +-2.5 MHz (that VTX needed +1.45 MHz).
+  Model of the loop (engine/tests/afc_test.c, make apptest): 53 s of 60 on the notch before, 0 s now; a tip that
+  starts on it is off in 0.25 s. AA_AFC_ZONE=0 AA_AFC_MAX=1500: the rule before. Not yet tried on the box.
+- Reception log: two more columns, `sync_tip_mhz` (the tracked sync tip from the LO) and `afc_khz`;
+  tools/rxlog_stats.py reports the share of fields with the tip on the notch. The diagnostic capture's AFC line
+  counts the moves made at once.
+
 ## 0.1.0-beta5 (2026-12-07)
 
 The DMA release: the radio's DMA controller reads its sample tap without pauses, the radio picks the better antenna

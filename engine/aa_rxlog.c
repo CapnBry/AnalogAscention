@@ -96,7 +96,7 @@ static void *writer(void *arg) {
             if (!have) { pv = r; have = 1; continue; }
             const aa_rxlog_snap_t *a = &r.s, *b = &pv.s;
             const double dl = (double)(a->hs_lines - b->hs_lines), dpn = (double)(r.pn - pv.pn), dlines = (double)(a->lines - b->lines);
-            fprintf(f, "%.3f,%llu,%d,%c,%.1f,%.0f,%d,%.1f,%llu,%llu,%llu,%llu,%llu,%.1f,%llu,%.0f,%.0f,%.1f,%.1f,%.1f,%.1f,%d,%llu,%llu,%llu\n",
+            fprintf(f, "%.3f,%llu,%d,%c,%.1f,%.0f,%d,%.1f,%llu,%llu,%llu,%llu,%llu,%.1f,%llu,%.0f,%.0f,%.1f,%.1f,%.1f,%.1f,%d,%llu,%llu,%llu,%.2f,%d\n",
                     r.t - t0, (unsigned long long)a->field, a->locked, a->pal ? 'P' : 'N', a->cn_db, a->amp, a->gain,
                     dl > 0 ? 100.0 * (double)(a->hs_sync - b->hs_sync) / dl : 0.0, (unsigned long long)(a->coasted - b->coasted), (unsigned long long)a->hlost,
                     (unsigned long long)(a->frames - b->frames), (unsigned long long)(a->lost - b->lost), (unsigned long long)(a->dropped - b->dropped),
@@ -105,7 +105,7 @@ static void *writer(void *arg) {
                     dpn > 0 ? 100.0 * (double)(r.fa - pv.fa) / dpn : 0.0, dpn > 0 ? 100.0 * (double)(r.fb - pv.fb) / dpn : 0.0,
                     dpn > 0 ? 100.0 * (double)(r.f2 - pv.f2) / dpn : 0.0,
                     r.late_n > pv.late_n ? 100.0 * (double)(r.late - pv.late) / (double)(r.late_n - pv.late_n) : -1.0,
-                    a->weak, (unsigned long long)(a->held - b->held), (unsigned long long)(a->disp_drop - b->disp_drop), (unsigned long long)(a->disp_rep - b->disp_rep));
+                    a->weak, (unsigned long long)(a->held - b->held), (unsigned long long)(a->disp_drop - b->disp_drop), (unsigned long long)(a->disp_rep - b->disp_rep), a->sync_mhz, a->afc_khz);
             pv = r;
         }
         if (lostrec != lr) { lr = lostrec; fprintf(f, "# records dropped (the writer was behind): %llu so far\n", (unsigned long long)lr); }
@@ -124,9 +124,10 @@ int rxl_start(const char *path, const char *note, const char *version, aa_rxlog_
     fprintf(f, "# AnalogAscention reception log 1, version %s, started %s%s%s\n", version ? version : "?", ts, note && *note ? ", " : "", note ? note : "");
     fprintf(f, "# one line per field. probe_a/b: |I|+|Q| sums of the radio's antenna probe (4 reads); fade_*: %% of the probes 10 dB\n"
                "# below the running level; late: %% of frames whose antenna was over 3 dB worse than the other one frame later (-1: per-line\n"
-               "# switching, or no probes); held_frames: stream frames (0.38 ms each) held by the fade hold; t_s: seconds from the start\n");
+               "# switching, or no probes); held_frames: stream frames (0.38 ms each) held by the fade hold; t_s: seconds from the start;\n"
+               "# sync_tip_mhz: the tracked sync tip from the LO (the receiver's notch is at 0); afc_khz: the LO's AFC offset\n");
     fprintf(f, "t_s,field,locked,std,cn_db,amp,gain,hsync_pct,coasted,hlost_total,frames,frames_lost,blocks_dropped,chain_b_pct,switches,"
-               "probe_a,probe_b,fade_a_pct,fade_b_pct,fade_both_pct,late_pct,weak_assist,held_frames,display_dropped,display_repeated\n");
+               "probe_a,probe_b,fade_a_pct,fade_b_pct,fade_both_pct,late_pct,weak_assist,held_frames,display_dropped,display_repeated,sync_tip_mhz,afc_khz\n");
     lf = f; opts_fn = fn; t0 = now_s(); tail = head; optv++;
     __atomic_store_n(&on, 1, __ATOMIC_RELEASE);
     if (pthread_create(&th, NULL, writer, NULL)) { on = 0; fclose(f); lf = NULL; return -1; }

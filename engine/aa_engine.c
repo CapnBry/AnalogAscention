@@ -1946,8 +1946,18 @@ static int narrow_switches, afc_moves, g1_kicks;
 // LO. The sync tip belongs afc_tip MHz above it (wide 0.65, where the 3 MHz offset puts the owner's VTX; narrow 2.65,
 // the narrow filter's centre); a dark picture moves the VTX's carrier by ~0.8 MHz and the tips onto the notch. The
 // tracked sync tip (ardsp_stats_t.sync_mhz) steers the LO, slowly (0.5 s), with a +-50 kHz dead band, at most 300 kHz a
-// move, +-1.5 MHz in all; each move is a level shift for the demodulator too (no visible step). AA_AFC=0: off.
-static int afc_on = 1, afc_khz; static double afc_err, afc_wide = 0.65, afc_narrow = 2.65;
+// move, +-afc_max kHz in all; each move is a level shift for the demodulator too (no visible step). AA_AFC=0: off.
+// The notch trap (tester report on 0.1.0-beta5, 2026-12-07): a whoop VTX whose tip sat 0.9 MHz BELOW the LO at AFC 0
+// was walked up 300 kHz a move into the notch (tip -0.2 .. +0.26 MHz: sync tips 12 dB down, broad pulses 23 dB down,
+// 10-20 lock losses a second) and held there for 34 s: the AFC only acted with the picture flag on for 2 s in a row,
+// which the notch did not allow. So now:
+//  - a tip within afc_zone MHz of the LO with the levels found is moved out at once (after afc_trap_ticks ticks, the
+//    whole way to the target in one move), picture flag or not;
+//  - a 300 kHz step that would leave the tip in the zone or take it across the LO goes the whole way at once;
+//  - the range is +-2.5 MHz (was 1.5: that VTX needed +1.45 MHz at a bright scene).
+// AA_AFC_ZONE=0 AA_AFC_MAX=1500: the rule before.
+static int afc_on = 1, afc_khz, afc_max = 2500, afc_trap_ticks = 5, afc_jumps; static double afc_err, afc_wide = 0.65, afc_narrow = 2.65, afc_zone = 0.35;
+static void afc_tick(const ardsp_stats_t *st, int pic);
 static int rx_lo_off(void) { return lo_off_khz + (rx_narrow ? narrow_lo_khz + 3000 : 0) + afc_khz; }
 static int rx_tune_code(int khz) {
     if (khz < 4900000 || khz > 6100000 || !dsp) return -1;            // (!dsp: not running, no radio to tell)
@@ -2116,7 +2126,7 @@ static void es_flt_tick(double now, double clip_pct) {
     }
 }
 static void rx_tick(const ardsp_stats_t *st) {
-    static double t_pic, t_nopic; static int dn_n, up_n, hold_n, afc_n, afc_hold;
+    static double t_pic, t_nopic; static int dn_n, up_n, hold_n;
     const double now = now_s();
     const int pic = picture_flag(st);
     if (pic) t_pic = now; else if (t_pic >= t_nopic && !pic) t_nopic = now;
@@ -2160,20 +2170,46 @@ static void rx_tick(const ardsp_stats_t *st) {
             if (up_n >= 20) { rx_set_narrow(0); hold_n = 40; return; }     // 1 s above: wide again
         }
     } else hold_n = 0;
-    // AFC on the tracked sync tip
-    if (!afc_on || !pic || !st->lev_ok) { afc_n = 0; afc_err = 0; return; }
-    const double e = st->sync_mhz - (rx_narrow ? afc_narrow : afc_wide);
+    afc_tick(st, pic);
+}
+// AFC on the tracked sync tip (rx_tick, every 50 ms; see "LO AFC" above)
+static void afc_tick(const ardsp_stats_t *st, int pic) {
+    static int afc_n, afc_hold, afc_tn;
+    const double tgt = rx_narrow ? afc_narrow : afc_wide;
+    const int trap = afc_zone > 0 && st->lev_ok && fabs(st->sync_mhz) < afc_zone;
+    if (!afc_on || !st->lev_ok || (!pic && !trap)) { afc_n = afc_tn = 0; afc_err = 0; if (afc_hold > 0) afc_hold--; return; }
+    const double e = st->sync_mhz - tgt;
+    if (trap) {                                                       // (the tip on the notch: out at once)
+        afc_n = 0; afc_err = 0;
+        if (afc_hold > 0) { afc_hold--; return; }
+        if (++afc_tn < afc_trap_ticks) return;
+        afc_tn = 0;
+        int na = afc_khz + (int)lrint(-e * 1000.0); na = na > afc_max ? afc_max : na < -afc_max ? -afc_max : na;
+        if (na != afc_khz) {
+            afc_jumps++;
+            fprintf(stderr, "aa: AFC: sync tip %.2f MHz on the LO's notch%s: LO %+d kHz at once (now %+d)\n", st->sync_mhz, pic ? "" : " (no picture flag)", na - afc_khz, na);
+            rx_move(rx_narrow, na);
+        }
+        afc_hold = 10;
+        return;
+    }
+    afc_tn = 0;
     afc_err += 0.1 * (e - afc_err);
     if (afc_hold > 0) { afc_hold--; return; }
     // (the endless step: a move is a restart, one hole of 45 us: only for 150 kHz over 2 s; the wide filter does not
     // mind that much)
     afc_n = fabs(afc_err) > (es_on ? 0.15 : 0.05) ? afc_n + 1 : 0;
     if (afc_n >= (es_on ? 40 : 10)) {                                                // 0.5 s outside the dead band
-        int k = (int)lrint(-afc_err * 1000.0);                        // (vt = LO - f: the LO moves by -error)
-        k = k > 300 ? 300 : k < -300 ? -300 : k;
-        int na = afc_khz + k; na = na > 1500 ? 1500 : na < -1500 ? -1500 : na;
+        const int kf = (int)lrint(-afc_err * 1000.0);                 // (vt = LO - f: the LO moves by -error)
+        int k = kf > 300 ? 300 : kf < -300 ? -300 : kf;
+        // (a 300 kHz step that would leave the tip in the notch or carry it across the LO: the whole way at once)
+        const double tip = tgt + afc_err, tip_k = tip + k / 1000.0;
+        const int jump = afc_zone > 0 && k != kf && (fabs(tip_k) < afc_zone || (tip < 0) != (tip_k < 0));
+        if (jump) k = kf;
+        int na = afc_khz + k; na = na > afc_max ? afc_max : na < -afc_max ? -afc_max : na;
         if (na != afc_khz) {
-            if (cfg.verbose) fprintf(stderr, "aa: AFC: sync tip %.2f MHz from the LO, LO %+d kHz (now %+d)\n", st->sync_mhz, na - afc_khz, na);
+            if (jump) afc_jumps++;
+            if (cfg.verbose || jump) fprintf(stderr, "aa: AFC: sync tip %.2f MHz from the LO, LO %+d kHz (now %+d)%s\n", st->sync_mhz, na - afc_khz, na, jump ? ": across the notch at once" : "");
             rx_move(rx_narrow, na);
         }
         afc_n = 0; afc_err = 0; afc_hold = 10;
@@ -2737,7 +2773,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         fprintf(stderr, "aa: sweep-step frame program (0x%x ticks) -> %d%s\n", sweep_dur, r, r ? " (old firmware? using the broadcast receive)" : "");
     }
     if (sweep_ok && !getenv("ARDSP_SWEEP")) { setenv("ARDSP_SWEEP", "1", 0); set_env_sweep = 1; }   // colour table of that receive path
-    rx_narrow = 0; told_narrow = 0; narrow_cn = 99; narrow_switches = afc_moves = g1_kicks = 0; afc_khz = 0;
+    rx_narrow = 0; told_narrow = 0; narrow_cn = 99; narrow_switches = afc_moves = afc_jumps = g1_kicks = 0; afc_khz = 0;
     hole_seen_n = 0; hole_seen_t = 0; g1_hint = -1; g1_ticks = 0; g1_last = g1_quiet = 0;
     wide_code = cfg.bwcode >= 0 && cfg.bwcode <= 5 ? cfg.bwcode : 4;
     if (sweep_ok && wide_code != 4) {   // -b / AA_BWCODE: SETBW (above) writes user 8's word; the step's filter is user 11's, BB+0x9f8[10:8]
@@ -2769,6 +2805,9 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     afc_on = !getenv("AA_AFC") || atoi(getenv("AA_AFC")) != 0;
     if (getenv("AA_AFC_WIDE")) afc_wide = atof(getenv("AA_AFC_WIDE"));
     if (getenv("AA_AFC_NARROW")) afc_narrow = atof(getenv("AA_AFC_NARROW"));
+    if (getenv("AA_AFC_ZONE")) afc_zone = atof(getenv("AA_AFC_ZONE"));
+    if (getenv("AA_AFC_MAX")) afc_max = atoi(getenv("AA_AFC_MAX"));
+    if (getenv("AA_AFC_TRAP")) afc_trap_ticks = atoi(getenv("AA_AFC_TRAP")) > 0 ? atoi(getenv("AA_AFC_TRAP")) : 1;
     g1_on = !getenv("AA_G1GUARD") || atoi(getenv("AA_G1GUARD")) != 0;
     if (narrow_env >= 0 || narrow_want) fprintf(stderr, "aa: narrow filter %s (code %d, LO %d kHz from the channel, AUTO%s: narrow below %.1f dB%s, wide above %.1f dB)\n",
         narrow_env >= 0 ? (narrow_env == 1 ? "ALWAYS (AA_NARROW)" : narrow_env == 2 ? "AUTO (AA_NARROW)" : "off (AA_NARROW)") : narrow_want == 2 ? "ALWAYS" : "AUTO",
@@ -3002,7 +3041,8 @@ static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, doubl
         aa_rxlog_snap_t s_ = {.field = no, .frames = r_frames, .lost = r_lost, .dropped = r_dropped, .lines = r_lines, .linesb = r_linesb,
                               .held = st.held_frames, .hs_lines = st.lines, .hs_sync = st.hsyncs, .coasted = st.coasted, .hlost = st.hlost,
                               .disp_drop = rxlog_disp_drop, .disp_rep = rxlog_disp_rep, .locked = picture_flag(&st), .pal = pal,
-                              .gain = cur_gain, .weak = st.weak_active, .cn_db = (float)st.cn_db, .amp = (float)st.amp};
+                              .gain = cur_gain, .weak = st.weak_active, .cn_db = (float)st.cn_db, .amp = (float)st.amp,
+                              .sync_mhz = (float)st.sync_mhz, .afc_khz = afc_khz};
         rxl_field(&s_);
     }
     if (sink.field) sink.field(u, luma, lines, pal, line_us, parity, no);
@@ -3108,8 +3148,8 @@ int aa_diag_info(char *b, size_t n) {
     { ardsp_stats_t st2; ardsp_stats(dsp, &st2);
       DI("reception tests: diversity %d (radio can: %d), weak signal assist %d (acting %d), fade hold %d ms (%llu frames held), reception log %d, stream lines from B %.1f %%\n",
          div_want, fw_level >= 2, weak_want, st2.weak_active, hold_want, (unsigned long long)st2.held_frames, rxl_active(), r_lines ? 100.0 * (double)r_linesb / (double)r_lines : 0.0);
-      DI("narrow filter: want %d (AA_NARROW %d), now %s (code %d / %d), level C/N %.1f dB, switches %d; AFC %+d kHz (%d moves, %s); noise ref A %.1f (%d) B %.1f (%d); chain amp A %.1f B %.1f; stalled-step restarts %d; demodulator level moves %llu%s\n",
-         narrow_want, narrow_env, rx_narrow ? "NARROW" : "wide", narrow_code, wide_code, narrow_cn, narrow_switches, afc_khz, afc_moves, afc_on ? "on" : "off",
+      DI("narrow filter: want %d (AA_NARROW %d), now %s (code %d / %d), level C/N %.1f dB, switches %d; AFC %+d kHz (%d moves, %d at once, %s); noise ref A %.1f (%d) B %.1f (%d); chain amp A %.1f B %.1f; stalled-step restarts %d; demodulator level moves %llu%s\n",
+         narrow_want, narrow_env, rx_narrow ? "NARROW" : "wide", narrow_code, wide_code, narrow_cn, narrow_switches, afc_khz, afc_moves, afc_jumps, afc_on ? "on" : "off",
          nref[0], nref_n[0], nref[1], nref_n[1], st2.amp_ch[0], st2.amp_ch[1], g1_kicks, (unsigned long long)st2.rf_moves, st2.rf_pending ? " (one pending)" : ""); }
     DI("stream: frames %llu, lost %llu, dropped %llu, filled %llu, gaps %llu (%llu us), bytes %llu\n", (unsigned long long)r_frames,
        (unsigned long long)r_lost, (unsigned long long)r_dropped, (unsigned long long)r_filled, (unsigned long long)r_gaps,
