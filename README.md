@@ -2,7 +2,7 @@
 
 **An analog 5.8 GHz FPV video receiver, implemented in software on a digital HD ground station.**
 
-`release 0.1.0-beta5 (public beta)` · `DMA sample path with diversity by default` · `hardware: Caddx Ascent VRX Pro (Artosyn AR8030 + Rockchip RK3568)` ·
+`release 0.1.0-beta6 (public beta)` · `DMA sample path with diversity by default` · `hardware: Caddx Ascent VRX Pro (Artosyn AR8030 + Rockchip RK3568)` ·
 `runs on: fpvOS` · `licence: GPL-3.0-or-later`
 
 <p align="center">
@@ -67,6 +67,7 @@ reports; **on `main`** means it is merged, works on the box and is measured ther
 | | Antenna diversity on the DMA path: the radio decides before every line and swaps its chains at the tap inside the sync tip | beta (0.1.0-beta5), the default (stream mode 59, radio image `analogascention-dmadiv.img`) |
 | | **Standard path**: radio CPU reads the sample tap, line-locked pauses | stable; the default in 0.1.0-beta4; from 0.1.0-beta5 the automatic fallback and a menu choice |
 | | Flight-safety watchdogs: silent radio, stuck engine thread, radio lost on USB, long recordings | beta (0.1.0-beta5) |
+| | USB video: the picture as a USB webcam on the box's USB-C port (SYSTEM > USB video) | experimental in 0.1.0-beta6, off by default |
 | System | fpvOS integration: menu row, mode switch, automatic fall-back to HD | merged into fpvOS `next`; test images published here |
 | Audio | the analog audio subcarrier | not recoverable on the standard path; on the DMA path a decoder is in 0.1.0-beta5 (SIGNAL > Audio, off by default), proven only with a synthetic subcarrier so far ([why](#safety-and-limits)) |
 
@@ -210,8 +211,8 @@ a TBS Unify Pro32 Nano VTX; BetaFPV Air / C03 cameras (a tester).
 
 **Quick start** (details and the other ways to install in [docs/INSTALL.md](docs/INSTALL.md)):
 
-1. Download the test image from [Releases](https://github.com/abdukir/AnalogAscention/releases) (for 0.1.0-beta5:
-   [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta5.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta5/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta5.img.xz)).
+1. Download the test image from [Releases](https://github.com/abdukir/AnalogAscention/releases) (for 0.1.0-beta6:
+   [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta6.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta6/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta6.img.xz)).
 2. Flash it to a microSD card as you would an fpvOS release
    ([fpvOS install guide](https://github.com/gehee/fpvOS/blob/main/docs/INSTALL.md)) and boot. The box comes up in HD.
 3. fpvOS's menu > RADIO > Analog Receiver. After about 15 s the analog picture appears; OK opens the channel panel.
@@ -299,12 +300,13 @@ switch modes in flight.
 - **Switching modes takes about 15 s**, because the radio firmware is reloaded each way.
 - **One unit measured.** A few constants were measured on the development unit; other units are expected to behave
   the same.
-- **Known issues in 0.1.0-beta5**: some small specks remain at a medium to weak signal on the DMA path (from the FM
+- **Known issues in 0.1.0-beta6**: some small specks remain at a medium to weak signal on the DMA path (from the FM
   signal's own noise; far fewer than in the earlier candidates since radio image tb1 and the hole fix);
   frames are lost at a deep CPU clock cap (1104 MHz, see Heat); PAL on the DMA path has been checked live on the
   bench with a PAL camera, not yet in flight; Display LOW DELAY is experimental and off; DVR files are clamped to video levels
   (16 - 235) while tagged full range, so players crush blacks slightly; the radio has no watchdog of its own yet (a
-  line-time guard was built and tested, but the fault it guards against has not been reproduced).
+  line-time guard was built and tested, but the fault it guards against has not been reproduced); USB video (SYSTEM > USB video) is experimental and off by
+  default: its effect on the HDMI picture while it streams has not been measured yet.
 
 ## FAQ
 

@@ -185,14 +185,14 @@ test images and the fpvOS add-on have.
 | Look | FPVOS | FPVOS | `look` | The colour theme; this version has the fpvOS look only. |
 | Menu side | LEFT, RIGHT | LEFT | `menu_side` | Puts the menu and the channel panel on the left or the right edge. |
 | Debug log | OFF, ON | OFF | `debug_log` | Meant to write a log file for reporting problems. In this version the receiver writes `/var/log/analogascention.log` whatever this row says. |
-| USB video (branch `uvc`) | OFF, ON | OFF | `usb_video` | Sends the picture as a USB webcam over the box's USB-C port, next to its USB network, for a phone or a PC. See below. |
+| USB video (experimental) | OFF, ON | OFF | `usb_video` | Sends the picture as a USB webcam over the box's USB-C port, next to its USB network, for a phone or a PC. See below. |
 | Diagnostic capture | action | | | Saves 1 s of the raw radio signal and the receiver's state to the card as one .zip, for a bug report. |
 | *INFO* | | | | |
 | About | info | | | AnalogAscention and its version. Free software, GPL-3.0. |
 | Radio image | info | | | The radio firmware in use; it is loaded into memory only, nothing is flashed. |
 | Temperature | info | | | Temperature inside the box. |
 
-### USB video (branch `uvc`, experimental)
+### USB video (experimental, from 0.1.0-beta6)
 
 SYSTEM > USB video ON adds a webcam (USB Video Class) to the box's USB-C port, so a phone (a USB camera app on
 Android) or a PC (any camera app) shows the analog picture next to the HDMI screen. Nothing is installed on the
@@ -207,7 +207,9 @@ other side: the webcam is the standard class every system has a driver for.
   plugged in again). If the receiver stops in any way, a small guard process takes the webcam out again and puts
   the USB port back as fpvOS had it; nothing is written to the card for this, and a reboot always gives fpvOS's own
   USB setup.
-- **Cost:** the receiver goes first: the webcam's work runs only on CPU time nothing else wants.
+- **Cost:** the receiver goes first: the webcam's work runs only on CPU time nothing else wants. Tested on the
+  bench with the Windows Camera app: smooth, 0 fields skipped, about 2.8 ms of CPU a picture. Whether the HDMI
+  picture drops frames while the webcam streams has not been measured yet: turn USB video OFF if HDMI stutters.
 
 ## What is always on (no menu row)
 

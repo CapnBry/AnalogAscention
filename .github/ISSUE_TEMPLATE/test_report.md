@@ -4,7 +4,7 @@ about: Results of a test build's sessions (docs/TESTERS.txt), with the recording
 labels: test report
 ---
 
-**Build:** (SYSTEM > About, e.g. 0.1.0-beta5; test image or add-on; SYSTEM > Radio image, "DMA fallback" seen?)
+**Build:** (SYSTEM > About, e.g. 0.1.0-beta6; test image or add-on; SYSTEM > Radio image, "DMA fallback" seen?)
 
 **Hardware**
 - Camera:

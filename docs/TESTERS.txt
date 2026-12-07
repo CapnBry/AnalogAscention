@@ -1,9 +1,28 @@
-AnalogAscention 0.1.0-beta5 - test guide for pilots
+AnalogAscention 0.1.0-beta6 - test guide for pilots
 ===================================================
 
 WHAT THIS IS
-A pre-release of the analog receiver for the Caddx Ascent VRX Pro (fpvOS). The big change since 0.1.0-beta4 is how
-the box reads the radio: the new DMA path (SIGNAL > RECEPTION > Sample path DMA) is now the default.
+A pre-release of the analog receiver for the Caddx Ascent VRX Pro (fpvOS). 0.1.0-beta6 is 0.1.0-beta5 with fixes for
+what you reported:
+- The tuning correction (AFC) no longer pushes the picture into the receiver's blind spot. Several of you saw it on
+  beta5 with a strong signal: the picture shifted down, black streaks and torn lines in the lower part, bands of
+  wrong colour across the picture, the OSD partly broken; "a rescan fixes it, flying away brings it back". The
+  cause: the receiver has a narrow blind spot exactly at the frequency it tunes to. Your VTXs sit a little below
+  that frequency; the tuning correction moved them up across the blind spot, so a part of the video signal (the
+  dark level between the lines) fell into it, and a short fade could make the correction jump there too. Now the
+  receiver measures after every start and channel change on which side of the blind spot your VTX sits and keeps
+  it on that side; it never steps across, and a short fade no longer makes it jump.
+- Without signal = LAST PICTURE no longer restarts the receiver every few seconds while there is no signal (fixed by
+  CapnBry, thank you).
+- USB video (EXPERIMENTAL, OFF by default): SYSTEM > USB video ON sends the analog picture as a USB webcam over the
+  box's USB-C port to a phone or a PC plugged in there (see S6). Leave it OFF for flying.
+- The reception log (.csv next to each recording) has two more columns, sync_tip_mhz and afc_khz: where the
+  receiver sees your VTX and how far the tuning correction moved it. Please keep it on (it is, by default).
+If you used the workaround we sent (a file analogascention.env on the card's "dvr" drive with a line AA_AFC_WIDE=...),
+delete that file (or that line) before testing beta6: the fix replaces it.
+
+From 0.1.0-beta5 (new if you skipped it): how the box reads the radio: the DMA path (SIGNAL > RECEPTION > Sample
+path DMA) is the default.
 - It reads every sample the radio gives for the picture, without the pauses of the old path: about twice as much
   of the signal, at exactly known times.
 - The radio itself picks the better of the box's two antennas before every video line, and switches inside the
@@ -20,22 +39,24 @@ the box reads the radio: the new DMA path (SIGNAL > RECEPTION > Sample path DMA)
 - A HOT warning in the top left corner when the box gets hot (see KNOWN ISSUES), and many safety fixes for long
   flights and long recordings.
 - The test image's kernel runs at 1000 timer ticks a second (the only change to fpvOS's own system).
-Checked on our own box with an HDMI capture card, one NTSC camera and one VTX: 60 minutes with recording and 3.2 hours
-unattended, without a lost or dropped frame. It has NOT been flown yet: your flights are the first. Fly where you
-already know your range, and keep the first flights short.
+beta5 was checked on our own box with an HDMI capture card, one NTSC camera and one VTX: 60 minutes with recording and
+3.2 hours unattended, without a lost or dropped frame. The beta6 tuning fix was checked on the bench (our VTX, and
+our VTX tuned off so that it sits below the receiver like yours: it stayed on its side, no jumps) and against the
+reception log of one of your flights played back through it; it has NOT been flown yet. Your flights are the first:
+fly where you already know your range, and keep the first flights short.
 
 INSTALL
-Test image (recommended): flash fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta5.img.xz (from the release
-page: https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta5) to a microSD card the same way as an
+Test image (recommended): flash fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta6.img.xz (from the release
+page: https://github.com/abdukir/AnalogAscention/releases/tag/v0.1.0-beta6) to a microSD card the same way as an
 fpvOS release (fpvOS install guide: https://github.com/gehee/fpvOS/blob/main/docs/INSTALL.md, "1. Flash the card"),
 boot (it comes up in HD), then fpvOS's menu > RADIO > Analog Receiver. The switch takes about 15 to 20 seconds.
 Check the download first if you like: SHA256SUMS-image on the release page lists its checksum.
-Add-on (to keep your own fpvOS card): analogascention-0.1.0-beta5-fpvos-addon.tar.gz from the same page, installed
+Add-on (to keep your own fpvOS card): analogascention-0.1.0-beta6-fpvos-addon.tar.gz from the same page, installed
 with install-addon.sh as the install guide says (docs/INSTALL.md, part B; on the box unpack it with
 "gunzip -c FILE | tar xf -": the box's tar cannot unpack .tar.gz by itself). It carries the DMA radio images, so it
 runs the DMA path too; your card keeps its own kernel.
-A card that had beta4 or a test build on it keeps its settings, except that Sample path becomes DMA and Refresh Sync
-ON, once.
+A card that had beta5 on it keeps its settings as they are (USB video starts OFF). A card that had beta4 or a test
+build on it keeps its settings, except that Sample path becomes DMA and Refresh Sync ON, once.
 
 BACK TO HD
 The receiver's menu: SYSTEM > Back to HD, OK twice. Or switch the box off and on. To leave the test image
@@ -68,7 +89,7 @@ Leave them as they are unless a session below says otherwise.
 - SIGNAL > OUTPUT > Display TEAR-FREE, Refresh Sync ON (turn it OFF only if your screen flickers).
 - PICTURE > DMA detail STANDARD, Field display STEADY.
 - DVR > Quality 6 Mbit/s, Reception log WITH DVR (a small .csv next to every recording).
-- SYSTEM > Start-up ALWAYS HD.
+- SYSTEM > Start-up ALWAYS HD, USB video OFF.
 
 BACK TO THE DEFAULTS
 SIGNAL > RECEPTION: Sample path DMA, Narrow filter AUTO, Weak signal assist AUTO, Fade hold 1 s, Audio OFF;
@@ -76,12 +97,14 @@ SIGNAL > Antenna AUTO, Gain AUTO; SIGNAL > OUTPUT: Display TEAR-FREE, Refresh Sy
 
 
 WHAT MATTERS MOST TO US, IN THIS ORDER
-1. Range and drop-outs on the DMA path with the defaults, compared with beta4 or your usual receiver (S1).
-2. Both antennas really used: with one covered or turned away the picture stays (S2).
-3. Anything that looks wrong: specks, jumping, colour flashes, bands, tearing, OSD problems, a picture slow to come
+1. The places where beta5 showed the shifted picture, black streaks or colour bands: are they gone (S0)?
+2. Range and drop-outs on the DMA path with the defaults, compared with beta4 or your usual receiver (S1).
+3. Both antennas really used: with one covered or turned away the picture stays (S2).
+4. Anything that looks wrong: specks, jumping, colour flashes, bands, tearing, OSD problems, a picture slow to come
    back, a "(DMA fallback)" you did not ask for (all sessions).
-4. Long recordings and heat (S4, S5).
-5. PAL, if you have a PAL camera (S3).
+5. Long recordings and heat (S4, S5).
+6. PAL, if you have a PAL camera (S3).
+7. USB video, if you want to try it (S6, optional, not in flight).
 
 WHAT TO SEND BACK
 - For every session: the recording (.mp4) and the log with the same name ending in .csv, both from the card's
@@ -103,6 +126,13 @@ One battery each (3 to 5 minutes) unless the session says otherwise. Change only
 recording (REC) before take-off and stop it after landing: one recording per session. If you can, fly the same route
 every time: out in a straight line until the picture starts to break up, back, then once behind an obstacle (trees,
 a building) and back. Same quad, same VTX power, same antennas.
+
+S0  The beta5 problem spots (the tuning fix)
+    Set: nothing; DVR > Reception log WITH DVR (the default); no analogascention.env on the card (see above).
+    Fly: the same spots, quad, VTX and channel where beta5 showed the shifted picture, black streaks or colour bands,
+    the same way (close in, then away and back). Record every flight.
+    Note: did it happen again (time in the recording)? Did a rescan or a channel change make a difference? Send the
+    .mp4 and the .csv of each flight, also when everything was fine: the .csv shows where the receiver kept your VTX.
 
 S1  Range and fades, the defaults
     Set: nothing (see "Back to the defaults" above).
@@ -140,6 +170,15 @@ S5  Heat
     whether "HOT" or "HOT ... CPU 1104 MHz" appeared in the top left corner, and when. If "CPU 1104 MHz" shows, does
     the picture stutter or tear? (Do not try to make it hot on purpose.)
 
+S6  USB video (EXPERIMENTAL, optional, on the bench only)
+    A phone (Android, a USB camera app such as "USB Camera", USB-C cable or OTG adapter) or a PC (any camera app;
+    on Windows the Camera app) plugged into the box's USB-C port, analog mode running. SYSTEM > USB video ON: the
+    USB link drops for about a second, then a camera "AnalogAscention" appears; open it in the app.
+    Note: does the picture come up, and is it smooth? Does the HDMI picture stutter while it streams (if it does,
+    turn USB video OFF and tell us)? SYSTEM > USB video OFF afterwards: the camera goes away. Leave it OFF for flying.
+    What you get: the analog picture, 640 x 480, MJPEG at the camera's field rate; the flight controller's OSD is
+    in it, the receiver's own menu and banner are not.
+
 Words you may see: "C/N" or the "dB" number in the banner is the signal strength against the noise. Above about 20 dB
 the picture is clean, below about 10 dB it breaks up.
 
@@ -159,11 +198,15 @@ KNOWN ISSUES
 - Sound (Audio ON) has not been heard from a real VTX microphone yet.
 - DVR recordings are clamped to 16..235 while tagged full range (players may show crushed blacks / clipped whites).
 - Range against a standard analog receiver has not been measured yet.
+- The tuning fix was tested on the bench and against one tester's recorded flight, not yet in the air.
+- USB video is EXPERIMENTAL: tested on the bench with the Windows Camera app (smooth, no fields skipped, about 2.8 ms
+  of CPU a picture); what it does to the HDMI picture while it streams has not been measured yet. Turn it OFF if
+  HDMI stutters. It needs a phone or PC plugged into the box's USB-C port.
 
 
 REPLY TEMPLATE (copy, fill in, send with the files)
 ---------------------------------------------------
-Build: 0.1.0-beta5 (SYSTEM > About)   Test image or add-on:
+Build: 0.1.0-beta6 (SYSTEM > About)   Test image or add-on:
 Radio image (SYSTEM > Radio image; did it ever say "DMA fallback"?):
 Hardware
   Camera (and NTSC or PAL):
@@ -174,6 +217,8 @@ Hardware
   Screen or goggles, and its resolution / refresh rate:
   Where you flew (open field, trees, buildings), air temperature:
 Per session
+  S0: the beta5 problem (shifted picture, streaks, colour bands) seen again: yes / no, when: | rescan / channel
+      change made a difference: | analogascention.env removed:
   S1: range: | compared to beta4 / your usual receiver: | how fast back after a drop-out: | STANDARD against DMA
       (if flown): | worst moment (time in the recording): | anything odd:
   S2: left covered, picture stayed: | right covered, picture stayed: | both covered, back quickly: | VTX off, no
@@ -181,4 +226,5 @@ Per session
   S3: channel change back at once: | AUTO SEARCH found it: | lens covered held: | picture and OSD still, specks: | PAL:
   S4: length: | plays to the end: | colour at the end: | anything odd:
   S5: how long: | temperature start / end: | HOT seen (when): | CPU 1104 MHz seen, picture stuttered:
+  S6 (if tried): phone or PC, app: | picture came up, smooth: | HDMI stuttered while streaming: | camera gone after OFF:
 Files attached (recording + .csv per session, Diagnostic capture .zip files):

@@ -1,26 +1,64 @@
 # Changelog
 
-## Unreleased (branch tester-b5, not merged)
+## 0.1.0-beta6 (2026-12-08)
 
-- **The LO AFC no longer walks a transmitter onto the receiver's notch and leaves it there** (tester report on
-  0.1.0-beta5, 2026-12-07: "noise when close, it suddenly stopped and the room was clean"). The receiver has a notch
-  at its LO (about -23 dB at 0, -3 dB at +-0.15 MHz); the AFC puts the sync tip 0.65 MHz above it. A whoop VTX whose
-  tip sat 0.9 MHz below the LO at AFC 0 was moved up 300 kHz a step, onto the notch (sync tips 12 dB down, broad
-  pulses 23 dB down, no vertical interval, 10-20 lock losses a second at C/N 30 dB), and stayed there for 34 s: the
-  AFC only acted after 2 s of unbroken picture flag, which the notch did not allow. Now a tip within 0.35 MHz of the
-  LO (levels found, picture flag or not) is moved to the target in one step after 0.25 s; a 300 kHz step that would
-  end on the notch or cross the LO goes the whole way at once; the range is +-2.5 MHz (that VTX needed +1.45 MHz).
-  Model of the loop (engine/tests/afc_test.c, make apptest): 53 s of 60 on the notch before, 0 s now; a tip that
-  starts on it is off in 0.25 s. AA_AFC_ZONE=0 AA_AFC_MAX=1500: the rule before. Box bench (2026-12-07, PAL, owner's
-  VTX at 5740, tip moved with Fine tune / an LO kick): Fine tune -1 (tip -0.35 MHz), 0.1.0-beta5: one step onto the
-  notch and 90 s there, 1222 lock losses, 7 pictures lost; now: one move across at 2 s, then 0 lock losses. Fine tune
-  -2 (tip -1.4): beta5 13 s on the notch, 154 lock losses, a picture lost, then parked at its +1.5 MHz limit; now 4
-  moves, across at 10 s, 1 lock loss. LO kicked onto the notch: beta5 ~4 s and 38 lock losses to walk off; now
-  < 0.5 s, 2-4. Normal start: no moves. The trap count now leaks rather than restarts (a tip at the zone's edge,
-  -0.34 MHz, in it 65 % of the fields, was never moved by the first version).
-- Reception log: two more columns, `sync_tip_mhz` (the tracked sync tip from the LO) and `afc_khz`;
-  tools/rxlog_stats.py reports the share of fields with the tip on the notch. The diagnostic capture's AFC line
-  counts the moves made at once.
+The testers' release: beta5 with the fixes for what pilots reported on it. The tuning correction (AFC) keeps a VTX
+on its own side of the receiver's blind spot (the shifted picture, black streaks and colour bands that "a rescan
+fixes and distance brings back"); Without signal = LAST PICTURE no longer restarts the receiver (an outside
+contributor's fix); USB video comes as an EXPERIMENTAL setting, OFF by default; the reception log shows where the
+receiver keeps the VTX. Settings version 8 as in beta5 (the new USB video setting starts OFF in every file).
+Tested on the PC (the full test suite) and on one Caddx Ascent VRX Pro on the bench (the owner's VTX, also tuned off
+so that it sits below the receiver like the testers' VTXs; pit-mode fades; a tester's recorded flight replayed
+through the new rules); not yet in flight. The open item is field confirmation from the testers who reported the
+problem.
+
+- **The AFC keeps the VTX on its side of the receiver's notch** (tester reports on 0.1.0-beta5, 2026-12-07/08:
+  "image distortion, a rescan fixes it, flying away brings it back for good"; DVR: the picture pushed down, black
+  streaks and torn lines in the lower part, bands of wrong colour across the picture, the OSD partly mangled, at a
+  strong signal). The receiver has a notch at its LO (about -23 dB at 0, -3 dB at +-0.15 MHz). The AFC put the
+  sync tip 0.65 MHz above it for every VTX. The three testers' VTXs sit 0.76 - 0.9 MHz BELOW the LO at AFC 0; the
+  AFC moved them up across the notch (a whoop VTX was walked onto it and left there for 34 s), and once above, the
+  blanking level, 1.31 MHz below the tip, swung onto the notch with the picture (back porch, colour burst and the
+  clamp reference notched: colour bands, torn lines, a vertical shift); a fade's dip of the tip reading could also
+  fire a correction into that place. Now:
+  - **Side of the LO.** After a start, a tune and the return from narrow, the median of 10 tip readings at AFC 0
+    picks the target: +0.65 MHz when the VTX is above the LO, -0.8 MHz when it is below. Normal steps never cross
+    the LO; a tip that stays on the other side for 3 s makes that side the target (no move).
+  - **Notch trap, fade-proof.** A tip within 0.35 MHz of the LO is moved to the target in one step after 1 s in
+    that zone at a normal C/N (within 3 dB of the level outside it) or 3 s at any C/N, from the median of those
+    readings (one bad reading no longer moves it); the counts leak rather than restart.
+  - **Blanking zone.** With the target above the LO, a tip at +0.96 .. +1.66 MHz (blanking on the notch) steps back
+    to the target, picture flag or not.
+  - A 300 kHz step that would end on the notch goes the whole way at once; the range is +-2.5 MHz (was 1.5).
+  Bench (2026-12-08, the exact build): owner's VTX "sync tip at AFC 0 +0.59: target +0.65, above the LO", 0 moves,
+  0 lock losses; tuned off to -0.39 / -1.37 MHz: kept below the LO (one or two steps to about -0.7 / -0.8), never
+  across; pit-mode fades: no trap jumps (the first version of the trap: 3). A tester's tip track (165 s, his C/N)
+  replayed through the rules: tip or blanking on the notch 0.1 s (beta5's rule and the first trap: 23.6 s).
+  engine/tests/afc_test.c (make apptest) models the loop: the field VTXs, fades, starts on the notch, VTXs far
+  above or below, a carrier moving into the blanking zone or across. `AA_AFC_SIDE=0` gives the single +0.65 MHz
+  target again; `AA_AFC_ZONE=0 AA_AFC_MAX=1500` beta5's steps. Testers who used `AA_AFC_WIDE=-0.8` in
+  `analogascention.env` as a workaround should remove it.
+- **Without signal = LAST PICTURE no longer restarts the receiver** (pull request #1 by @CapnBry). LAST PICTURE
+  stopped the free-running raster, so without a lock no field came out at all; since beta5's engine watchdog (no
+  field for 5 s ends the run) the receiver restarted every few seconds without signal and went back to HD after
+  three. LAST PICTURE is now the fade hold without its end: fields keep going out with the last picture's rows.
+  engine/tests/nosignal_test.c (make apptest): fields without signal in every Without signal mode, and LAST
+  PICTURE's picture kept through a restart of the acquisition.
+- **USB video, EXPERIMENTAL, OFF by default** (SYSTEM > USB video, settings key `usb_video`). ON adds a USB webcam
+  (UVC) to the box's USB-C port, next to fpvOS's USB network and serial port: a phone or PC plugged in there gets
+  the analog picture (the flight controller's OSD is in it; the receiver's menu, banner and recording mark are not
+  yet), MJPEG 640 x 480 from the box's hardware JPEG encoder at the field rate (59.94 / 50 a second), and YUY2 at
+  29.97 / 25. Bench: the Windows Camera app, smooth, 0 fields skipped, about 2.8 ms of CPU a picture. Not measured
+  yet: frames dropped on HDMI while it streams; turn it OFF if HDMI stutters. Switching it takes the USB link down
+  for about a second; a guard process takes the webcam out and puts fpvOS's USB setup back however the receiver
+  ends (`analogascention-ctl` cleans up a left-over one); OFF changes nothing on the USB port. A bulk endpoint
+  (`AA_UVC_BULK=1`) is a lab switch that must not be used (on the box it left the USB port off the bus).
+  app/tests/usbvideo_test.c (make apptest): levels, geometry, mirror / flip of the conversion.
+- The app's test command `afc W N` (debug hooks) accepts targets below the LO (negative values, e.g. -80 for
+  -0.8 MHz), as `AA_AFC_WIDE` did; 0 keeps a target.
+- Reception log: two more columns, `sync_tip_mhz` (the tracked sync tip from the LO) and `afc_khz` (the AFC's
+  correction); tools/rxlog_stats.py reports the share of fields with the tip on the notch. The diagnostic
+  capture's AFC line counts the moves made at once.
 
 ## 0.1.0-beta5 (2026-12-07)
 

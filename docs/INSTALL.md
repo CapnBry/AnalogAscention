@@ -32,8 +32,8 @@ default) and a kernel at 1000 timer ticks a second (`CONFIG_HZ_1000`, the only k
 it makes Display LOW DELAY's delay smaller). The add-on (part B) keeps the card's own kernel.
 
 1. **Download** from the [Releases page](https://github.com/abdukir/AnalogAscention/releases). The image is the
-   file named `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz`. For 0.1.0-beta5:
-   [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta5.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta5/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta5.img.xz)
+   file named `fpvOS-vrxpro-snapshot-<fpvOS commit>-analogascention-<version>.img.xz`. For 0.1.0-beta6:
+   [`fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta6.img.xz`](https://github.com/abdukir/AnalogAscention/releases/download/v0.1.0-beta6/fpvOS-vrxpro-snapshot-fe52988-analogascention-0.1.0-beta6.img.xz)
    (about 63 MB). The release's `INSTALL-image.txt` says the same as this page for that image.
 2. **Check it** (optional): `SHA256SUMS-image` on the same page lists its checksum.
    ```sh
@@ -58,15 +58,15 @@ To return to your previous setup, put your old card back, or flash an official f
 For fpvOS 2026.10.beta4 and later on the VRX Pro. It adds four files to the card and changes nothing else.
 
 1. From the [Releases page](https://github.com/abdukir/AnalogAscention/releases), download
-   `analogascention-<version>-fpvos-addon.tar.gz` (for 0.1.0-beta5:
-   `analogascention-0.1.0-beta5-fpvos-addon.tar.gz`) and, if you like, `SHA256SUMS` to check it.
+   `analogascention-<version>-fpvos-addon.tar.gz` (for 0.1.0-beta6:
+   `analogascention-0.1.0-beta6-fpvos-addon.tar.gz`) and, if you like, `SHA256SUMS` to check it.
 2. Copy it to the box and unpack it there. `<box address>` is how you reach the box over ssh (see fpvOS's
    documentation); the box has no sftp, so `scp` needs `-O`, and its BusyBox `tar` has no `-z`, so the bundle is
    unpacked through `gunzip`.
    ```sh
-   scp -O analogascention-0.1.0-beta5-fpvos-addon.tar.gz root@<box address>:/tmp/
+   scp -O analogascention-0.1.0-beta6-fpvos-addon.tar.gz root@<box address>:/tmp/
    ssh root@<box address>
-   cd /tmp && gunzip -c analogascention-0.1.0-beta5-fpvos-addon.tar.gz | tar xf - && cd analogascention-0.1.0-beta5-fpvos-addon
+   cd /tmp && gunzip -c analogascention-0.1.0-beta6-fpvos-addon.tar.gz | tar xf - && cd analogascention-0.1.0-beta6-fpvos-addon
    sh install-addon.sh
    ```
    `install-addon.sh` copies `analogascention` to `/usr/bin`, `analogascention-ctl` to `/usr/sbin`,

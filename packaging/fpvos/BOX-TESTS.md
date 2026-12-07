@@ -128,7 +128,7 @@ They hold `analogascention.log` (+ `.prev`), `analogascention-boot.log`, `ar8030
 
 Afterwards: power off, TEST card out, the owner's card back in, power on: the owner's fpvOS as it was.
 
-## USB video (branch `uvc`; about 15 minutes, the box in analog mode, no reboot)
+## USB video (experimental, from 0.1.0-beta6; about 15 minutes, the box in analog mode, no reboot)
 
 The webcam on the USB-C port (SYSTEM > USB video). Nothing is written to the card but the setting; a reboot gives
 fpvOS's own USB setup in any case.
