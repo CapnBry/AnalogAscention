@@ -269,6 +269,13 @@ restore() {
         for p in $pids; do gone "$p" 30 || { kill -9 "$p" 2> /dev/null; gone "$p" 20; }; done
     fi
     rm -f "$STATE/pid"
+    # USB video (SYSTEM > USB video): the receiver's guard process takes its webcam out of the USB gadget when the
+    # receiver ends; should both have been killed (kill -9 of both), the gadget would stay off the bus: done here.
+    # (Only our receiver makes the function uvc.aa, so an older receiver is never started by this.)
+    if ls -d "$SYS"/kernel/config/usb_gadget/*/functions/uvc.aa > /dev/null 2>&1; then
+        n=0; while ls -d "$SYS"/kernel/config/usb_gadget/*/functions/uvc.aa > /dev/null 2>&1 && [ $n -lt 30 ]; do usleep 100000; n=$((n + 1)); done
+        ls -d "$SYS"/kernel/config/usb_gadget/*/functions/uvc.aa > /dev/null 2>&1 && "$BIN" --usbvideo-off >> "$LOG" 2>&1 8>&-
+    fi
     [ -f "$STATE/governors" ] && while read -r g v; do echo "$v" > "$g" 2> /dev/null; done < "$STATE/governors"
     [ -f "$STATE/irqs" ] && while read -r i v m; do echo "$v" > "$PROC/irq/$i/smp_affinity" 2> /dev/null; done < "$STATE/irqs"
     # The firmware path, if start changed it. An empty one is written back as a newline: writing nothing to a
