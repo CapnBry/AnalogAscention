@@ -4939,11 +4939,11 @@ void ardsp_colour_info(const ardsp_t *d, ardsp_colour_t *ci) {
 // Without a lock there are no line starts, so no picture lines come out and the screen would keep its last picture.
 // What an analog receiver shows then is the demodulator's output on a free-running raster: black-and-white snow.
 // Same here: lines of the nominal length cut from the sample stream wherever they fall, brightness straight from
-// the demodulated frequency around the window's centre, no colour. (nosig_mode 1: black instead; 2: nothing, the
-// last picture stays.)
+// the demodulated frequency around the window's centre, no colour. (nosig_mode 1: black instead; 2: the last picture
+// stays, as the fade hold below without its end. The raster runs on in every mode, so fields keep going out: the
+// application's engine watchdog takes no field for 5 s as a stuck engine.)
 static void freerun(ardsp_t *d, int64_t i) {
     const double L = 63.5556e-6 * d->fs;
-    if (d->nosig_mode == 2) return;
     if (d->fr_next <= 0 || (double)i - d->fr_next > 4 * L || (double)i < d->fr_next - L) { d->fr_next = (double)i; d->fr_row = 0; }
     if ((double)i < d->fr_next + L) return;
     const int64_t tp0 = d->prof ? prof_ns() : 0;
@@ -4951,7 +4951,7 @@ static void freerun(ardsp_t *d, int64_t i) {
     uint8_t *px = d->field[row];
     // fade hold after a lost lock: the last picture stays for up to the hold time (the snow's raster runs on and its
     // fields go out, so the display keeps its rate), then the snow as usual
-    const int hold = d->hold_ms > 0 && d->lost_n >= 0 && (double)(i - d->lost_n) < d->hold_ms * 1e-3 * d->fs;
+    const int hold = d->nosig_mode == 2 || (d->hold_ms > 0 && d->lost_n >= 0 && (double)(i - d->lost_n) < d->hold_ms * 1e-3 * d->fs);
     if (hold) { }
     else if (d->nosig_mode == 1) memset(px, 0, ARDSP_COLS);
     else {
@@ -5040,7 +5040,7 @@ static void idle_run(ardsp_t *d, const int64_t end) {
         int64_t ev = end;                                           // the next sample where something happens
         if (first || d->fr_next <= 0) ev = i0;
         else {
-            if (d->nosig_mode != 2) { const int64_t t = (int64_t)ceil(d->fr_next + L); ev = t < i0 ? i0 : t < ev ? t : ev; }
+            { const int64_t t = (int64_t)ceil(d->fr_next + L); ev = t < i0 ? i0 : t < ev ? t : ev; }
             if (d->state == ST_SETTLE) { const int64_t t = d->settle_until < i0 ? i0 : d->settle_until; if (t < ev) ev = t; }
             else if (d->state == ST_ACQ) { const int64_t t = d->acq_from + K < i0 ? i0 : d->acq_from + K; if (t < ev) ev = t; }
             else if (d->state == ST_BOOT) {
