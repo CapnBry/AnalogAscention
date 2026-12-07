@@ -13,7 +13,8 @@
 //      take by default). ~40 - 120 kB a picture: a few MB/s.
 //   2. uncompressed YUY2, 29.97 / 25 pictures a second (one field of two): 18.4 MB/s.
 // Isochronous, 3 x 1024 bytes a microframe (24.5 MB/s; AA_UVC_MAXPACKET=1024 / 2048 for a host or hub that cannot
-// take that; AA_UVC_BULK=1: a bulk endpoint instead, where the kernel has it (Rockchip's)). AA_UVC_MJPEG=0: YUY2 only.
+// take that; AA_UVC_BULK=1: a bulk endpoint instead, Rockchip's kernel only. DO NOT USE: on the box (2026-12-07) the
+// host's probe requests then timed out and the whole gadget, network included, stayed off the bus afterwards). AA_UVC_MJPEG=0: YUY2 only.
 //
 // The host's requests: the kernel's function passes the class requests (the stream's probe and commit, the camera's
 // controls) on to the program that has the camera open (UVC_EVENT_SETUP / UVC_EVENT_DATA), and asks it to start and
@@ -498,18 +499,21 @@ static void fill_ctrl(const cam_t *k, struct uvc_streaming_control *c, int fi, u
     c->bmFramingInfo = 3; c->bPreferedVersion = 1; c->bMinVersion = 1; c->bMaxVersion = 1;
 }
 
-static void stream_stop(cam_t *k) {
+// host: the host asked (STREAMOFF event, a new STREAMON): the kernel waits for VIDIOC_STREAMOFF to finish its
+// request. Otherwise (the setting going OFF) the buffers are only unmapped: closing the device stops the stream
+// (a STREAMOFF nobody asked for makes the kernel warn, composite.c usb_composite_setup_continue).
+static void stream_stop_(cam_t *k, int host) {
     if (!uv.streaming && !k->nbuf) return;
     uv.streaming = 0;
-    int t = V4L2_BUF_TYPE_VIDEO_OUTPUT; ioctl(k->fd, VIDIOC_STREAMOFF, &t);
+    int t = V4L2_BUF_TYPE_VIDEO_OUTPUT; if (host) ioctl(k->fd, VIDIOC_STREAMOFF, &t);
     for (int i = 0; i < k->nbuf; i++) if (k->buf[i]) munmap(k->buf[i], k->blen[i]);
     struct v4l2_requestbuffers rb; memset(&rb, 0, sizeof rb); rb.type = V4L2_BUF_TYPE_VIDEO_OUTPUT; rb.memory = V4L2_MEMORY_MMAP; rb.count = 0;
-    ioctl(k->fd, VIDIOC_REQBUFS, &rb);
+    if (host) ioctl(k->fd, VIDIOC_REQBUFS, &rb);
     k->nbuf = 0;
     fprintf(stderr, "usbvideo: stream stopped (%llu pictures sent)\n", uv.frames);
 }
 static int stream_start(cam_t *k) {
-    if (uv.streaming) stream_stop(k);
+    if (uv.streaming) stream_stop_(k, 1);
     k->jpeg = is_jpeg(k, k->commit.bFormatIndex) && k->je.ok;
     if (is_jpeg(k, k->commit.bFormatIndex) && !k->je.ok) fprintf(stderr, "usbvideo: MJPEG asked but no encoder: YUY2 pictures (the host will not show them)\n");
     struct v4l2_format fm; memset(&fm, 0, sizeof fm);
@@ -518,7 +522,8 @@ static int stream_start(cam_t *k) {
     fm.fmt.pix.field = V4L2_FIELD_NONE; fm.fmt.pix.bytesperline = k->jpeg ? 0 : UV_W * 2; fm.fmt.pix.sizeimage = k->jpeg ? JPEG_MAX : YUYV_BYTES;
     if (ioctl(k->fd, VIDIOC_S_FMT, &fm)) fprintf(stderr, "usbvideo: S_FMT: %s\n", strerror(errno));
     struct v4l2_requestbuffers rb; memset(&rb, 0, sizeof rb); rb.type = V4L2_BUF_TYPE_VIDEO_OUTPUT; rb.memory = V4L2_MEMORY_MMAP; rb.count = NBUF;
-    if (ioctl(k->fd, VIDIOC_REQBUFS, &rb) || rb.count < 1) { fprintf(stderr, "usbvideo: REQBUFS: %s\n", strerror(errno)); return -1; }
+    // (REQBUFS: this kernel returns the buffer count, > 0, on success)
+    if (ioctl(k->fd, VIDIOC_REQBUFS, &rb) < 0 || rb.count < 1) { fprintf(stderr, "usbvideo: REQBUFS: %s\n", strerror(errno)); return -1; }
     k->nbuf = (int)(rb.count > NBUF ? NBUF : rb.count);
     for (int i = 0; i < k->nbuf; i++) {
         struct v4l2_buffer b; memset(&b, 0, sizeof b); b.type = V4L2_BUF_TYPE_VIDEO_OUTPUT; b.memory = V4L2_MEMORY_MMAP; b.index = (unsigned)i;
@@ -606,11 +611,11 @@ static void handle_events(cam_t *k) {
         struct uvc_event *ue = (void *)&ev.u.data;
         switch (ev.type) {
         case UVC_EVENT_CONNECT: fprintf(stderr, "usbvideo: host connected (speed %d)\n", (int)ue->speed); break;
-        case UVC_EVENT_DISCONNECT: fprintf(stderr, "usbvideo: host gone\n"); stream_stop(k); break;
+        case UVC_EVENT_DISCONNECT: fprintf(stderr, "usbvideo: host gone\n"); stream_stop_(k, 1); break;
         case UVC_EVENT_SETUP: on_setup(k, &ue->req); break;
         case UVC_EVENT_DATA: on_data(k, &ue->data); break;
-        case UVC_EVENT_STREAMON: if (stream_start(k)) { stream_stop(k); } break;
-        case UVC_EVENT_STREAMOFF: stream_stop(k); break;
+        case UVC_EVENT_STREAMON: if (stream_start(k)) { stream_stop_(k, 1); } break;
+        case UVC_EVENT_STREAMOFF: stream_stop_(k, 1); break;
         default: break;
         }
     }
@@ -761,11 +766,11 @@ static int session(void) {
         struct sched_param sp; memset(&sp, 0, sizeof sp); pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
     }
     if (!guard_alive) {
-        stream_stop(&k); close(k.fd); k.fd = -1;
+        stream_stop_(&k, 0); close(k.fd); k.fd = -1;
         const int lk = lock_open(); char gg[512]; if (find_gadget(gg, sizeof gg) == 0) uvc_remove(gg); lock_close(lk);
     }
 out:
-    stream_stop(&k);
+    stream_stop_(&k, 0);
     if (k.fd >= 0) close(k.fd);                                        // (the gadget goes off the bus here: the guard puts it back)
     free(k.tmp); free(k.nv12);
     jenc_close(&k.je);
