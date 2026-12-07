@@ -280,7 +280,10 @@ static void lock_close(int fd) { if (fd >= 0) { flock(fd, LOCK_UN); close(fd); }
 int usbvideo_guard_main(void) {
     signal(SIGINT, SIG_IGN); signal(SIGTERM, SIG_IGN); signal(SIGHUP, SIG_IGN); signal(SIGPIPE, SIG_IGN);
     { struct sched_param sp; memset(&sp, 0, sizeof sp); sched_setscheduler(0, SCHED_OTHER, &sp); }
-    if (syscall(SYS_close_range, 4U, ~0U, 0) != 0) for (int i = 4; i < 1024; i++) close(i);
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 4U, ~0U, 0) != 0)
+#endif
+        for (int i = 4; i < 1024; i++) close(i);                      // (the receiver's files: the radio's included)
     const int s = 3;
     char g[512];
     int lk = lock_open();
@@ -603,7 +606,7 @@ static int session(void) {
         int mx = k.fd > uv.efd ? k.fd : uv.efd; if (sock > mx) mx = sock;
         struct timeval tv = {0, 200000};
         const int r = select(mx + 1, &rs, &ws, &xs, &tv);
-        if (r < 0) { if (errno == EINTR) continue; fprintf(stderr, "usbvideo: select: %s\n", strerror(errno)); break; }
+        if (r < 0) { if (errno == EINTR) continue; fprintf(stderr, "usbvideo: select: %s\n", strerror(errno)); ret = -1; break; }
         if (FD_ISSET(k.fd, &xs)) handle_events(&k);
         if (FD_ISSET(k.fd, &ws)) reclaim(&k);
         if (guard_alive && FD_ISSET(sock, &rs)) { char ch; if (recv(sock, &ch, 1, MSG_DONTWAIT) == 0) { guard_alive = 0; fprintf(stderr, "usbvideo: the guard ended early: the camera is taken out here at the end\n"); } }
