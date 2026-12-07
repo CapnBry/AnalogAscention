@@ -103,6 +103,8 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_DMA_DETAIL]      = { "dma_detail",      "DMA detail",      0, 0, 0, CH(c_dmadet),   1, 0, NULL, 0, 1 },
     /* (Audio: new after 0.1.0-beta4; a file without it starts at OFF, as before) */
     [UI_SET_AUDIO]           = { "audio",           "Audio",           0, 0, 0, CH(c_audio),    1, 0, NULL, 0, 0 },
+    /* (USB video: new after 0.1.0-beta5; a file without it starts at OFF) */
+    [UI_SET_USB_VIDEO]       = { "usb_video",       "USB video",       0, 0, 0, CH(c_offon),    1, 0, NULL, 0, 0 },
 };
 
 const char *ui_setting_key(int id)

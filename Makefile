@@ -22,7 +22,7 @@ DEFS    := -DAA_VERSION=\"$(VERSION)\"
 ENGINE  := engine/aa_engine.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c
 ENGINE_INC := engine/frame_dma.inc engine/dma_wide.inc engine/dma_audio.inc engine/dma_tl.h engine/dma_tl4.h
 UI      := ui/ui.c ui/ui_draw.c ui/osd.c ui/settings.c ui/chan.c ui/stbtt_impl.c
-APP     := app/main.c app/drmout.c app/modepick.c app/vlock.c app/dvr.c app/audio.c app/fieldout.c app/boards/$(BOARD).c
+APP     := app/main.c app/drmout.c app/modepick.c app/vlock.c app/dvr.c app/audio.c app/fieldout.c app/usbvideo.c app/boards/$(BOARD).c
 
 # Recording and playback use the box's hardware codec (Rockchip MPP). Give its headers and library to build them
 # in (the application is then linked dynamically); without, the application is static and has no DVR. The 2D engine
@@ -38,7 +38,7 @@ endif
 
 all: build/analogascention
 
-build/analogascention: $(APP) $(ENGINE) $(ENGINE_INC) $(UI) app/dvr.h app/audio.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/vlock.h app/fieldout.h VERSION
+build/analogascention: $(APP) $(ENGINE) $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/vlock.h app/fieldout.h VERSION
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(DEFS) -pthread -o $@ $(APP) $(ENGINE) $(UI) $(LINK) -lm
 
@@ -61,13 +61,15 @@ test:
 # engine started and stopped again and again (engine/tests/restart_test.c; REC=raw recording for real pictures), and the
 # narrow filter's words to the radio, OFF after ALWAYS / AUTO included (engine/tests/narrow_test.c), fields without
 # signal in every Without signal mode (engine/tests/nosignal_test.c: the engine watchdog ends a run with none for 5 s),
-# and the LO AFC against the receiver's notch in a model of the loop (engine/tests/afc_test.c)
+# the LO AFC against the receiver's notch in a model of the loop (engine/tests/afc_test.c), and USB video's picture
+# conversion (app/tests/usbvideo_test.c: levels, geometry, mirror / flip)
 apptest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -o build/modepick_test app/tests/modepick_test.c app/modepick.c -lm && build/modepick_test
 	$(HOSTCC) -O2 -Wall -Wextra -o build/vlock_sim app/tests/vlock_sim.c -lm && build/vlock_sim
 	$(HOSTCC) -O2 -Wall -Wextra -o build/fieldout_test app/tests/fieldout_test.c app/fieldout.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/fieldout_test
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/restart_test engine/tests/restart_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/restart_test $(REC) 2>build/restart_test.log
+	$(HOSTCC) -O2 -Wall -Wextra -pthread -o build/usbvideo_test app/tests/usbvideo_test.c app/usbvideo.c && build/usbvideo_test
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/narrow_test engine/tests/narrow_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/narrow_test 2>build/narrow_test.log
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/nosignal_test engine/tests/nosignal_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/nosignal_test 2>build/nosignal_test.log
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/afc_test engine/tests/afc_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/afc_test

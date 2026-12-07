@@ -185,11 +185,29 @@ test images and the fpvOS add-on have.
 | Look | FPVOS | FPVOS | `look` | The colour theme; this version has the fpvOS look only. |
 | Menu side | LEFT, RIGHT | LEFT | `menu_side` | Puts the menu and the channel panel on the left or the right edge. |
 | Debug log | OFF, ON | OFF | `debug_log` | Meant to write a log file for reporting problems. In this version the receiver writes `/var/log/analogascention.log` whatever this row says. |
+| USB video (branch `uvc`) | OFF, ON | OFF | `usb_video` | Sends the picture as a USB webcam over the box's USB-C port, next to its USB network, for a phone or a PC. See below. |
 | Diagnostic capture | action | | | Saves 1 s of the raw radio signal and the receiver's state to the card as one .zip, for a bug report. |
 | *INFO* | | | | |
 | About | info | | | AnalogAscention and its version. Free software, GPL-3.0. |
 | Radio image | info | | | The radio firmware in use; it is loaded into memory only, nothing is flashed. |
 | Temperature | info | | | Temperature inside the box. |
+
+### USB video (branch `uvc`, experimental)
+
+SYSTEM > USB video ON adds a webcam (USB Video Class) to the box's USB-C port, so a phone (a USB camera app on
+Android) or a PC (any camera app) shows the analog picture next to the HDMI screen. Nothing is installed on the
+other side: the webcam is the standard class every system has a driver for.
+
+- **What the other side gets:** 640 x 480 (4:3), the receiver's picture as it is decoded (the menu, the banner and
+  the recording mark are not in it; Mirror and Flip are). Two formats: **MJPEG** at the camera's field rate (59.94
+  or 50 pictures a second), made by the box's hardware JPEG encoder, which camera apps take by default; and
+  uncompressed **YUY2** at 29.97 / 25 pictures a second for programs that want raw video.
+- **The USB network stays.** fpvOS's own USB function (network and serial port) is kept; the webcam is added next
+  to it. Switching USB video on or off takes the USB link down for about a second (the other side sees the device
+  plugged in again). If the receiver stops in any way, a small guard process takes the webcam out again and puts
+  the USB port back as fpvOS had it; nothing is written to the card for this, and a reboot always gives fpvOS's own
+  USB setup.
+- **Cost:** the receiver goes first: the webcam's work runs only on CPU time nothing else wants.
 
 ## What is always on (no menu row)
 

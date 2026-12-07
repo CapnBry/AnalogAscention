@@ -36,6 +36,7 @@
 #include "board.h"
 #include "drmout.h"
 #include "dvr.h"
+#include "usbvideo.h"
 #include "fieldout.h"
 #include "modepick.h"
 #include "vlock.h"
@@ -809,6 +810,8 @@ static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_
     const int dsh = fo_same_rows_shift(pal, odd);
     if (dvr_rec_active() && lines >= fa + vis && (sig_locked || !dvr_pause_on_loss))
         dvr_rec_field(l + (size_t)(fa - dsh) * AA_COLS, AA_COLS, aa_field_chroma() + (size_t)fa * AA_COLS, AA_COLS, vis);
+    // USB video (SYSTEM > USB video): the same rows as the recorder's, while a host streams (usbvideo.h)
+    if (lines >= fa + vis) usbvideo_field(l + (size_t)(fa - dsh) * AA_COLS, AA_COLS, aa_field_chroma() + (size_t)fa * AA_COLS, AA_COLS, vis, odd);
     if (aa_lat_on && lowlat) { aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FIELD); if (lr) { lr->v[0] = tf0; lr->v[3] = (int64_t)no; lr->v[4] = lines; lr->v[5] = 1; lr->v[7] = scr; } }
     if (!have_out || !use_plane || out.pfmt != 0 || playing) { flip_rows_drop(); low_stop(); return; }
     const int low_refs = lw.started && lw.refs0, raced = low_field_end(no);   // (LOW DELAY: this field's rows went to the screen)
@@ -1221,8 +1224,9 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_NOISE_REDUCTION: aa_set_noise_reduction(v); break;
         case UI_SET_COLOUR:     aa_set_colour(v); break;
         case UI_SET_ASPECT:     drmout_aspect(&out, v); if ((lowlat || racing) && have_out && use_plane && !playing) { show_req_vis = plane_vis; show_req = 1; } break;   // (lowest delay: no flips put it up)
-        case UI_SET_MIRROR:     pic_mirror = v; dvr_rec_view(pic_mirror, pic_flip); break;
-        case UI_SET_FLIP:       pic_flip = v; dvr_rec_view(pic_mirror, pic_flip); break;
+        case UI_SET_MIRROR:     pic_mirror = v; dvr_rec_view(pic_mirror, pic_flip); usbvideo_view(pic_mirror, pic_flip); break;
+        case UI_SET_FLIP:       pic_flip = v; dvr_rec_view(pic_mirror, pic_flip); usbvideo_view(pic_mirror, pic_flip); break;
+        case UI_SET_USB_VIDEO:  if (!getenv("AA_USB_VIDEO")) usbvideo_set(v); break;   // (AA_USB_VIDEO=0 / 1 holds for the run: tests)
         case UI_SET_FIELD_DISPLAY: menu_fields = v >= FO_SAME_ROWS && v <= FO_STEADY ? v : FO_STEADY; if (cmd_fields < 0) field_mode = menu_fields; break;   // (the live picture; recordings: on_field)
         case UI_SET_DVR_ON_LOSS: dvr_pause_on_loss = v != 0; if (!v) sig_locked = 1; break;
         case UI_SET_NEGATIVE:   menu_invert = v != 0; break;
@@ -1457,6 +1461,8 @@ static void cmd_if_asked(void) {
     else if (sscanf(ln, "rlev %d", &a) == 1) { aa_set_weak_decoder(a, -1, -1); fprintf(stderr, "app: robust levels %d\n", a); }
     else if (sscanf(ln, "cr %d", &a) == 1) { aa_set_weak_decoder(-1, a, -1); fprintf(stderr, "app: click repair %d\n", a); }
     else if (sscanf(ln, "lowsync %d", &a) == 1) { aa_set_weak_decoder(-1, -1, a); fprintf(stderr, "app: low-signal sync %d\n", a); }
+    else if (sscanf(ln, "usbvideo %d", &a) == 1) { usbvideo_set(a); }      // (USB video on / off, the menu not told)
+    else if (!strncmp(ln, "usbstat", 7)) { unsigned long long fr, sk; double cm; usbvideo_stats(&fr, &sk, &cm); fprintf(stderr, "app: usbvideo state %d, %llu pictures, %llu fields not sent, %.2f ms CPU a picture\n", usbvideo_state(), fr, sk, cm); }
     else if (sscanf(ln, "rxlog %d", &a) == 1) { rxlog_mode = a; fprintf(stderr, "app: reception log mode %d\n", a); }
     // (picture test: "fields N" the Field display for the run, 0 STEADY OSD, 1 STEADY PICTURE, 2 STEADY, -1 the menu's
     // again; the menu not told. The hook file "bob" still wins: STEADY PICTURE while it is there)
@@ -1727,6 +1733,10 @@ static void sched_clean(void) {
 }
 
 int main(int argc, char **argv) {
+    // (USB video's guard process and its clean-up: this program again, see usbvideo.h)
+    if (argc > 1 && !strcmp(argv[1], "--usbvideo-guard")) return usbvideo_guard_main(argc > 2 && !strcmp(argv[2], "mjpeg"));
+    if (argc > 1 && !strcmp(argv[1], "--usbvideo-off")) return usbvideo_off_main();
+    if (argc > 2 && !strcmp(argv[1], "--usbvideo-test")) return usbvideo_test_main(atoi(argv[2]), argc > 3 && !strcmp(argv[3], "pal"));
     int W = 0, H = 0, quiet = 0, headless = 0; double HZ = 0, secs = 0;     // 0: automatic
     aa_config_t cfg; aa_config_default(&cfg);
     conf_path = getenv("AA_CONF") ? getenv("AA_CONF") : aa_board.settings_path;
@@ -1838,6 +1848,8 @@ int main(int argc, char **argv) {
     }
     // (sound without the menu's word, for tests: AA_AUDIO_KHZ=6500; the menu's Audio setting is sent when the menu starts)
     if (getenv("AA_AUDIO_KHZ") && atoi(getenv("AA_AUDIO_KHZ")) > 0 && sp_run) { aa_set_audio(atoi(getenv("AA_AUDIO_KHZ"))); audio_live(aa_audio_read, aa_audio_trim); fprintf(stderr, "app: audio on, AA_AUDIO_KHZ=%s\n", getenv("AA_AUDIO_KHZ")); }
+    // (USB video without the menu's word, for tests: AA_USB_VIDEO=1; then the menu's setting is not followed for the run)
+    if (getenv("AA_USB_VIDEO") && atoi(getenv("AA_USB_VIDEO")) > 0) usbvideo_set(1);
     engine_up = 1;
     pthread_t ft, ut, kt, vt, wt;
     vl_init();
@@ -1869,6 +1881,7 @@ int main(int argc, char **argv) {
     }
     pthread_join(ut, NULL); pthread_join(kt, NULL);   // (the menu thread starts and stops recordings: first that one)
     dvr_rec_finish(); play_stop();
+    usbvideo_finish();                                // (the camera out of the USB gadget again, the network as it was)
     pthread_mutex_lock(&rq_m); pthread_cond_broadcast(&rq_c); pthread_mutex_unlock(&rq_m);
     pthread_cond_signal(&disp_c); pthread_join(ft, NULL);
     if (out_open) pthread_join(wt, NULL);
