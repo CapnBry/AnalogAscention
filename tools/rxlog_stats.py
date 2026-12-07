@@ -43,6 +43,12 @@ def summary(rows, label):
         if late:
             print('    the per-frame choice was over 3 dB worse than the other antenna one frame later in %.1f %% of the frames'
                   ' (what per-line switching would fix)' % (sum(late) / len(late)))
+    if 'sync_tip_mhz' in rows[0]:
+        tips = [r['sync_tip_mhz'] for r in rows if r['locked']]
+        notch = [r for r in rows if abs(r['sync_tip_mhz']) < 0.35 and r['cn_db'] > 0]
+        print('    sync tip from the LO (locked): median %+.2f MHz, 10 %% below %+.2f, 90 %% below %+.2f; on the notch (within 0.35 MHz)'
+              ' %.1f %% of fields; AFC %+d .. %+d kHz'
+              % (pct(tips, 0.5), pct(tips, 0.1), pct(tips, 0.9), 100.0 * len(notch) / n, min(f('afc_khz')), max(f('afc_khz'))))
     w = sum(f('weak_assist'))
     print('    weak-signal assist acting %.1f %% of the time; fade hold held %d stream frames (%.0f ms)' % (100.0 * w / n, sum(f('held_frames')), sum(f('held_frames')) * 0.38))
 
