@@ -128,6 +128,22 @@ They hold `analogascention.log` (+ `.prev`), `analogascention-boot.log`, `ar8030
 
 Afterwards: power off, TEST card out, the owner's card back in, power on: the owner's fpvOS as it was.
 
+## USB video (branch `uvc`; about 15 minutes, the box in analog mode, no reboot)
+
+The webcam on the USB-C port (SYSTEM > USB video). Nothing is written to the card but the setting; a reboot gives
+fpvOS's own USB setup in any case.
+
+1. A PC on the USB-C port (Windows natively, not through usbipd), analog mode running. SYSTEM > USB video ON. The
+   PC sounds "device plugged in" once; in Device Manager a camera "AnalogAscention" appears next to the network and
+   serial port (PowerShell: `Get-PnpDevice -Class Camera`). Open the Camera app (or VLC: Media > Open Capture
+   Device): the analog picture, moving smoothly (MJPEG 59.94 / 50 a second). Wave a hand in front of the camera:
+   the PC picture follows the HDMI one within a few frames.
+2. While it shows, the HDMI picture as before (no drops on the capture card), the menu works, REC works.
+3. A phone (Android, USB-C cable or OTG adapter, an app such as "USB Camera"): the picture there too.
+4. SYSTEM > USB video OFF: the camera goes away, the USB network / serial port come back within ~2 s.
+5. USB video ON, then analog mode stopped from the menu (Back to HD): the camera goes, the USB network is back as
+   in HD mode (`ls /sys/kernel/config/usb_gadget/*/functions` has no `uvc.aa`).
+
 ## What the tests answer, for the pull requests
 
 | Question | Test |
