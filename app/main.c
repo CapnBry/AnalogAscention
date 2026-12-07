@@ -1734,7 +1734,7 @@ static void sched_clean(void) {
 
 int main(int argc, char **argv) {
     // (USB video's guard process and its clean-up: this program again, see usbvideo.h)
-    if (argc > 1 && !strcmp(argv[1], "--usbvideo-guard")) return usbvideo_guard_main();
+    if (argc > 1 && !strcmp(argv[1], "--usbvideo-guard")) return usbvideo_guard_main(argc > 2 && !strcmp(argv[2], "mjpeg"));
     if (argc > 1 && !strcmp(argv[1], "--usbvideo-off")) return usbvideo_off_main();
     if (argc > 2 && !strcmp(argv[1], "--usbvideo-test")) return usbvideo_test_main(atoi(argv[2]), argc > 3 && !strcmp(argv[3], "pal"));
     int W = 0, H = 0, quiet = 0, headless = 0; double HZ = 0, secs = 0;     // 0: automatic

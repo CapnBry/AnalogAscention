@@ -62,6 +62,24 @@ int main(void) {
         CHECK(mono, "%s ramp: rows in order", pal ? "PAL" : "NTSC");
     }
     (void)oc;
+    // NV12 (the JPEG encoder's input): full range kept, chroma rows at half height, the box in place, flip
+    {
+        static uint8_t ny[UV_W * UV_H], nuv[UV_W * UV_H / 2];
+        memset(Y, 200, sizeof Y); for (int k = 0; k < 720 * 144; k += 2) { C[k] = 90; C[k + 1] = 170; }
+        usbvideo_convert_nv12(ny, nuv, UV_W, Y, 720, C, 720, 240, 0, 0, tmp);
+        int bad = 0; for (int i = 0; i < UV_W * UV_H; i++) bad += ny[i] != 200;
+        for (int i = 0; i < UV_W * UV_H / 2; i++) bad += nuv[i] != (i & 1 ? 170 : 90);
+        CHECK(!bad, "NV12 flat: %d samples off (full range kept)", bad);
+        memset(Y, 0, sizeof Y); memset(C, 128, sizeof C);
+        for (int r = 60; r < 120; r++) memset(Y + r * 720 + 360, 255, 90);
+        for (int r = 30; r < 60; r++) for (int x = 360; x < 450; x += 2) C[r * 720 + x] = 250;    // its chroma rows (field rows 60..119)
+        for (int flp = 0; flp < 2; flp++) {
+            usbvideo_convert_nv12(ny, nuv, UV_W, Y, 720, C, 720, 240, 0, flp, tmp);
+            const int yy = flp ? UV_H - 1 - 180 : 180, cy = yy / 2;
+            CHECK(ny[yy * UV_W + 360] == 255 && ny[(flp ? UV_H - 1 - 60 : 60) * UV_W + 100] == 0, "NV12 box, flip %d: inside %d, outside %d", flp, ny[yy * UV_W + 360], ny[(flp ? UV_H - 1 - 60 : 60) * UV_W + 100]);
+            CHECK(nuv[cy * UV_W + 360] == 250 && nuv[(flp ? UV_H / 2 - 1 - 30 : 30) * UV_W + 360] == 128, "NV12 box chroma, flip %d: inside %d, outside %d", flp, nuv[cy * UV_W + 360], nuv[(flp ? UV_H / 2 - 1 - 30 : 30) * UV_W + 360]);
+        }
+    }
     // time per picture (this machine; the box: usbvideo's log line)
     for (int i = 0; i < 720 * 288; i++) Y[i] = (uint8_t)(i * 7);
     const int n = 200; struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);

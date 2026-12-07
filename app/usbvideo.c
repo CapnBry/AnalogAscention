@@ -7,19 +7,23 @@
 // functions in one configuration and binds it to the USB-C port's controller (DWC3, peripheral, high speed). A
 // function can only join a gadget that is not bound, so adding the camera takes the gadget off the bus for a moment
 // (the USB network drops and comes back: the host sees the device again, now with a camera too), and so does
-// taking it out. The camera is function "uvc.aa": one uncompressed YUY2 format, one frame size (UV_W x UV_H), 29.97
-// and 25 pictures a second; isochronous, 3 x 1024 bytes a microframe (AA_UVC_MAXPACKET: 1024 / 2048 for a host or
-// hub that cannot take it; AA_UVC_BULK=1: a bulk endpoint instead, where the kernel has it (Rockchip's)).
+// taking it out. The camera is function "uvc.aa", one frame size (UV_W x UV_H), two formats:
+//   1. MJPEG, 59.94 / 50 (every field) or 29.97 / 25 pictures a second, from the box's hardware JPEG encoder (MPP;
+//      only in a build with the codec, and only when the encoder opens: then it is the first format, the one hosts
+//      take by default). ~40 - 120 kB a picture: a few MB/s.
+//   2. uncompressed YUY2, 29.97 / 25 pictures a second (one field of two): 18.4 MB/s.
+// Isochronous, 3 x 1024 bytes a microframe (24.5 MB/s; AA_UVC_MAXPACKET=1024 / 2048 for a host or hub that cannot
+// take that; AA_UVC_BULK=1: a bulk endpoint instead, where the kernel has it (Rockchip's)). AA_UVC_MJPEG=0: YUY2 only.
 //
 // The host's requests: the kernel's function passes the class requests (the stream's probe and commit, the camera's
 // controls) on to the program that has the camera open (UVC_EVENT_SETUP / UVC_EVENT_DATA), and asks it to start and
 // stop the stream (UVC_EVENT_STREAMON / STREAMOFF, when the host picks the stream's bandwidth setting).
 //
-// The pictures: the picture thread offers every field (usbvideo_field); while a host streams, one field of every two
-// (the same parity, so the picture does not bob) is copied into one of three slots (0.15 ms, as for the recorder);
-// this thread scales the newest to UV_W x UV_H into a free buffer of the camera device and queues it. The kernel
-// sends it from there (its own copy into the USB requests, or none with scatter-gather). This thread runs in the
-// idle scheduling class (only when a core has nothing else to do), like the recorder: the receiver always goes first.
+// The pictures: the picture thread offers every field (usbvideo_field); while a host streams, every field (MJPEG at
+// the field rate) or one of every two (the same parity, so the picture does not bob) is copied into one of three
+// slots (0.15 ms, as for the recorder); this thread scales the newest to UV_W x UV_H (and has it encoded) into a free
+// buffer of the camera device and queues it; the kernel sends it from there. This thread runs in the idle scheduling
+// class (only when a core has nothing else to do), like the recorder: the receiver always goes first.
 #define _GNU_SOURCE
 #include "usbvideo.h"
 // (configfs paths are short; one cut off by snprintf would only fail to open. GCC cannot see that)
@@ -51,14 +55,21 @@
 #include <linux/usb/g_uvc.h>
 #include <linux/usb/video.h>
 #include <linux/videodev2.h>
+#ifdef AA_DVR
+#include <rk_mpi.h>
+#endif
 
 extern char **environ;
 
 #define CFS "/sys/kernel/config/usb_gadget"
 #define FN "uvc.aa"
-#define FRAME_BYTES (UV_W * UV_H * 2)
-#define IV_NTSC 333667                 // 100 ns units: 29.97 pictures a second
-#define IV_PAL 400000                  // 25
+#define YUYV_BYTES (UV_W * UV_H * 2)
+#define NV12_BYTES (UV_W * UV_H * 3 / 2)
+#define JPEG_MAX NV12_BYTES            // the largest JPEG picture taken (snow at quality 80 stays well below)
+#define IV_60 166833                   // 100 ns units: 59.94 pictures a second
+#define IV_50 200000
+#define IV_30 333667
+#define IV_25 400000
 #define NBUF 3
 #define SLOT_ROWS 288
 #define GUARD_WAIT_S 15                // the guard puts the gadget back if the camera is not opened within this
@@ -66,9 +77,10 @@ extern char **environ;
 static double mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }
 static double cpu_s(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }
 
-// ---- the picture: a field to UV_W x UV_H YUY2 -----------------------------------------------------------------
+// ---- the picture: a field to UV_W x UV_H ---------------------------------------------------------------------
 // 720 -> 640 across (9 -> 8, linear; as the recorder's CPU fallback), then each output row interpolated between the
-// two nearest field rows (its centre mapped onto the field's), full range to limited (Y 16..235, Cb Cr 16..240).
+// two nearest field rows (its centre mapped onto the field's). YUY2: full range to limited (Y 16..235, Cb Cr
+// 16..240), what hosts take uncompressed video for; NV12 (for the JPEG encoder): full range, as JPEG is.
 static void squeeze_y(uint8_t *d, const uint8_t *s) {
     for (int x = 0; x < UV_W; x += 8, s += 9, d += 8) {
         d[0] = s[0]; d[1] = (uint8_t)((7 * s[1] + s[2] + 4) >> 3); d[2] = (uint8_t)((6 * s[2] + 2 * s[3] + 4) >> 3); d[3] = (uint8_t)((5 * s[3] + 3 * s[4] + 4) >> 3);
@@ -83,25 +95,37 @@ static void mirror_row(uint8_t *d, int n, int pair) {
     if (!pair) { for (int i = 0, j = n - 1; i < j; i++, j--) { const uint8_t t = d[i]; d[i] = d[j]; d[j] = t; } return; }
     for (int i = 0, j = n - 2; i < j; i += 2, j -= 2) { uint8_t t = d[i]; d[i] = d[j]; d[j] = t; t = d[i + 1]; d[i + 1] = d[j + 1]; d[j + 1] = t; }
 }
-void usbvideo_convert(uint8_t *dst, int dp, const uint8_t *y, int yp, const uint8_t *c, int cp, int rows, int mir, int flp, uint8_t *tmp) {
-    if (rows < 2) rows = 2;
-    const int crows = rows / 2;
+// the field squeezed into tmp: rows of UV_W luma, then rows / 2 rows of UV_W / 2 Cb,Cr pairs
+static void prep(uint8_t *tmp, const uint8_t *y, int yp, const uint8_t *c, int cp, int rows, int mir) {
     uint8_t *ty = tmp, *tc = tmp + (size_t)UV_W * (size_t)rows;
     for (int r = 0; r < rows; r++) { squeeze_y(ty + (size_t)r * UV_W, y + (size_t)r * (size_t)yp); if (mir) mirror_row(ty + (size_t)r * UV_W, UV_W, 0); }
-    for (int k = 0; k < crows; k++) { squeeze_c(tc + (size_t)k * UV_W, c + (size_t)k * (size_t)cp); if (mir) mirror_row(tc + (size_t)k * UV_W, UV_W, 1); }
+    for (int k = 0; k < rows / 2; k++) { squeeze_c(tc + (size_t)k * UV_W, c + (size_t)k * (size_t)cp); if (mir) mirror_row(tc + (size_t)k * UV_W, UV_W, 1); }
+}
+// an output position (in 1/512 of an output row from the top: 2 R + 1 is row R's centre) -> the two field luma rows
+// and the two chroma rows around it, and the weights (/256)
+typedef struct { int r0, f, k0, g; } pos_t;
+static pos_t place(int c512, int rows) {
+    pos_t o; const int crows = rows / 2;
+    int p = c512 * rows * 128 / UV_H - 128;                             // in field rows, 1/256
+    if (p < 0) p = 0;
+    o.r0 = p >> 8; o.f = p & 255;
+    if (o.r0 >= rows - 1) { o.r0 = rows - 1; o.f = 0; }
+    int q = (p - 128) / 2;                                              // chroma row k sits at field row 2k + 0.5
+    if (q < 0) q = 0;
+    o.k0 = q >> 8; o.g = q & 255;
+    if (o.k0 >= crows - 1) { o.k0 = crows - 1; o.g = 0; }
+    return o;
+}
+void usbvideo_convert(uint8_t *dst, int dp, const uint8_t *y, int yp, const uint8_t *c, int cp, int rows, int mir, int flp, uint8_t *tmp) {
+    if (rows < 2) rows = 2;
+    prep(tmp, y, yp, c, cp, rows, mir);
+    const uint8_t *ty = tmp, *tc = tmp + (size_t)UV_W * (size_t)rows;
     for (int R = 0; R < UV_H; R++) {
         const int Rs = flp ? UV_H - 1 - R : R;
-        int p = (2 * Rs + 1) * rows * 128 / UV_H - 128;                // the row's centre in field rows, 1/256
-        if (p < 0) p = 0;
-        int r0 = p >> 8, f = p & 255;
-        if (r0 >= rows - 1) { r0 = rows - 1; f = 0; }
-        int q = (p - 128) / 2;                                          // chroma row k sits at field row 2k + 0.5
-        if (q < 0) q = 0;
-        int k0 = q >> 8, g = q & 255;
-        if (k0 >= crows - 1) { k0 = crows - 1; g = 0; }
-        const uint8_t *a = ty + (size_t)r0 * UV_W, *b = f ? a + UV_W : a;
-        const uint8_t *ca = tc + (size_t)k0 * UV_W, *cb = g ? ca + UV_W : ca;
-        const int f0 = 256 - f, g0 = 256 - g;
+        const pos_t o = place(2 * Rs + 1, rows);
+        const uint8_t *a = ty + (size_t)o.r0 * UV_W, *b = o.f ? a + UV_W : a;
+        const uint8_t *ca = tc + (size_t)o.k0 * UV_W, *cb = o.g ? ca + UV_W : ca;
+        const int f = o.f, f0 = 256 - f, g = o.g, g0 = 256 - g;
         uint8_t *d = dst + (size_t)R * (size_t)dp;
         for (int x = 0; x < UV_W; x++) {                               // Y0 Cb Y1 Cr: the squeezed chroma row is Cb,Cr pairs already
             const int lv = (a[x] * f0 + b[x] * f) >> 8, cv = (ca[x] * g0 + cb[x] * g) >> 8;
@@ -110,6 +134,81 @@ void usbvideo_convert(uint8_t *dst, int dp, const uint8_t *y, int yp, const uint
         }
     }
 }
+void usbvideo_convert_nv12(uint8_t *dy, uint8_t *duv, int dp, const uint8_t *y, int yp, const uint8_t *c, int cp, int rows, int mir, int flp, uint8_t *tmp) {
+    if (rows < 2) rows = 2;
+    prep(tmp, y, yp, c, cp, rows, mir);
+    const uint8_t *ty = tmp, *tc = tmp + (size_t)UV_W * (size_t)rows;
+    for (int R = 0; R < UV_H; R++) {
+        const pos_t o = place(2 * (flp ? UV_H - 1 - R : R) + 1, rows);
+        const uint8_t *a = ty + (size_t)o.r0 * UV_W, *b = o.f ? a + UV_W : a;
+        const int f = o.f, f0 = 256 - f;
+        uint8_t *d = dy + (size_t)R * (size_t)dp;
+        for (int x = 0; x < UV_W; x++) d[x] = (uint8_t)((a[x] * f0 + b[x] * f) >> 8);
+    }
+    for (int j = 0; j < UV_H / 2; j++) {                               // chroma row j: output rows 2j and 2j + 1, centre 2j + 1
+        const int js = flp ? UV_H / 2 - 1 - j : j;
+        const pos_t o = place(4 * js + 2, rows);
+        const uint8_t *ca = tc + (size_t)o.k0 * UV_W, *cb = o.g ? ca + UV_W : ca;
+        const int g = o.g, g0 = 256 - g;
+        uint8_t *d = duv + (size_t)j * (size_t)dp;
+        for (int x = 0; x < UV_W; x++) d[x] = (uint8_t)((ca[x] * g0 + cb[x] * g) >> 8);
+    }
+}
+
+// ---- the hardware JPEG encoder (MPP) -----------------------------------------------------------------------------
+typedef struct {
+#ifdef AA_DVR
+    MppCtx ctx; MppApi *mpi; MppBufferGroup grp; MppBuffer fb;
+#endif
+    int ok, quality;
+} jenc_t;
+#ifdef AA_DVR
+static void jenc_close(jenc_t *j) {
+    if (j->fb) mpp_buffer_put(j->fb);
+    if (j->grp) mpp_buffer_group_put(j->grp);
+    if (j->ctx) mpp_destroy(j->ctx);
+    memset(j, 0, sizeof *j);
+}
+static int jenc_open(jenc_t *j) {
+    memset(j, 0, sizeof *j);
+    const char *e = getenv("AA_UVC_JPEG_Q"); j->quality = e && atoi(e) >= 10 && atoi(e) <= 99 ? atoi(e) : 85;
+    if (mpp_create(&j->ctx, &j->mpi) || mpp_init(j->ctx, MPP_CTX_ENC, MPP_VIDEO_CodingMJPEG)) { jenc_close(j); return -1; }
+    MppEncCfg cfg = NULL; mpp_enc_cfg_init(&cfg); j->mpi->control(j->ctx, MPP_ENC_GET_CFG, cfg);
+    mpp_enc_cfg_set_s32(cfg, "prep:width", UV_W); mpp_enc_cfg_set_s32(cfg, "prep:height", UV_H);
+    mpp_enc_cfg_set_s32(cfg, "prep:hor_stride", UV_W); mpp_enc_cfg_set_s32(cfg, "prep:ver_stride", UV_H);
+    mpp_enc_cfg_set_s32(cfg, "prep:format", MPP_FMT_YUV420SP);
+    mpp_enc_cfg_set_s32(cfg, "prep:range", MPP_FRAME_RANGE_JPEG);
+    mpp_enc_cfg_set_s32(cfg, "rc:mode", MPP_ENC_RC_MODE_FIXQP);
+    mpp_enc_cfg_set_s32(cfg, "codec:type", MPP_VIDEO_CodingMJPEG);
+    mpp_enc_cfg_set_s32(cfg, "jpeg:q_factor", j->quality); mpp_enc_cfg_set_s32(cfg, "jpeg:qf_max", 99); mpp_enc_cfg_set_s32(cfg, "jpeg:qf_min", 1);
+    const int r = j->mpi->control(j->ctx, MPP_ENC_SET_CFG, cfg);
+    mpp_enc_cfg_deinit(cfg);
+    if (r) { jenc_close(j); return -1; }
+    if (mpp_buffer_group_get_internal(&j->grp, MPP_BUFFER_TYPE_DRM) || mpp_buffer_get(j->grp, &j->fb, NV12_BYTES)) { jenc_close(j); return -1; }
+    j->ok = 1;
+    return 0;
+}
+// a picture (NV12, UV_W x UV_H, in ordinary memory) to JPEG in out; its length, or -1. (The encoder's buffer is
+// uncached: the picture is copied over in one go rather than made there.)
+static int jenc_run(jenc_t *j, const uint8_t *nv12, uint8_t *out, size_t cap) {
+    memcpy(mpp_buffer_get_ptr(j->fb), nv12, NV12_BYTES);
+    MppFrame frame = NULL; mpp_frame_init(&frame);
+    mpp_frame_set_width(frame, UV_W); mpp_frame_set_height(frame, UV_H); mpp_frame_set_hor_stride(frame, UV_W); mpp_frame_set_ver_stride(frame, UV_H);
+    mpp_frame_set_fmt(frame, MPP_FMT_YUV420SP); mpp_frame_set_buffer(frame, j->fb); mpp_frame_set_eos(frame, 0);
+    MppPacket pkt = NULL; int n = -1;
+    if (j->mpi->encode_put_frame(j->ctx, frame) == MPP_OK && j->mpi->encode_get_packet(j->ctx, &pkt) == MPP_OK && pkt) {
+        const size_t len = mpp_packet_get_length(pkt);
+        if (len <= cap) { memcpy(out, mpp_packet_get_pos(pkt), len); n = (int)len; }
+        mpp_packet_deinit(&pkt);
+    }
+    mpp_frame_deinit(&frame);
+    return n;
+}
+#else
+static void jenc_close(jenc_t *j) { memset(j, 0, sizeof *j); }
+static int jenc_open(jenc_t *j) { memset(j, 0, sizeof *j); return -1; }
+static int jenc_run(jenc_t *j, const uint8_t *nv12, uint8_t *out, size_t cap) { (void)j; (void)nv12; (void)out; (void)cap; return -1; }
+#endif
 
 // ---- configfs ----------------------------------------------------------------------------------------------------
 static int wr(const char *path, const char *v) {
@@ -178,7 +277,7 @@ static int bind_udc(const char *g, const char *udc) {
     return -1;
 }
 
-// The camera out of the gadget (whatever part of it is there), the gadget bound again. 0 = done.
+// The camera out of the gadget (whatever part of it is there), the gadget bound again. 0 = done, 1 = none there.
 static int uvc_remove(const char *g) {
     char p[1024], f[1024], udc[256], cfgs[1024];
     pj(p, sizeof p, g, "UDC"); rd(p, udc, sizeof udc);
@@ -189,9 +288,10 @@ static int uvc_remove(const char *g) {
     DIR *d = opendir(cfgs); struct dirent *e;
     if (d) { while ((e = readdir(d)) != NULL) if (e->d_name[0] != '.') { snprintf(p, sizeof p, "%s/%s/" FN, cfgs, e->d_name); unlink(p); } closedir(d); }
     static const char *const links[] = {"control/class/fs/h", "control/class/ss/h", "streaming/class/fs/h", "streaming/class/hs/h",
-                                        "streaming/class/ss/h", "streaming/header/h/u"};
+                                        "streaming/class/ss/h", "streaming/header/h/m", "streaming/header/h/u"};
     for (size_t i = 0; i < sizeof links / sizeof links[0]; i++) { snprintf(p, sizeof p, "%s/%s", f, links[i]); unlink(p); }
-    static const char *const dirs[] = {"streaming/uncompressed/u/" "480p", "streaming/uncompressed/u", "streaming/header/h", "control/header/h", ""};
+    static const char *const dirs[] = {"streaming/mjpeg/m/480p", "streaming/mjpeg/m", "streaming/uncompressed/u/480p", "streaming/uncompressed/u",
+                                       "streaming/header/h", "control/header/h", ""};
     int bad = 0;
     for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
         if (dirs[i][0]) snprintf(p, sizeof p, "%s/%s", f, dirs[i]); else snprintf(p, sizeof p, "%s", f);
@@ -209,7 +309,7 @@ static int maxpacket(void) {
 }
 static int want_bulk(void) { const char *e = getenv("AA_UVC_BULK"); return e && atoi(e) > 0; }
 
-static int uvc_add(const char *g) {
+static int uvc_add(const char *g, int mjpeg) {
     char p[1024], f[1024], udc[256], cfg[256], c[1536];
     pj(p, sizeof p, g, "UDC"); rd(p, udc, sizeof udc);
     { char cd[1024]; pj(cd, sizeof cd, g, "configs"); if (first_entry(cd, cfg, sizeof cfg)) { fprintf(stderr, "usbvideo: %s has no configuration\n", g); return -1; } }
@@ -232,19 +332,29 @@ static int uvc_add(const char *g) {
     MK("control/header/h");
     LN("control/header/h", "control/class/fs/h");
     LN("control/header/h", "control/class/ss/h");
+    char v[64];
+    if (mjpeg) {
+        MK("streaming/mjpeg/m");
+        MK("streaming/mjpeg/m/480p");
+        snprintf(v, sizeof v, "%d", UV_W); W("streaming/mjpeg/m/480p/wWidth", v);
+        snprintf(v, sizeof v, "%d", UV_H); W("streaming/mjpeg/m/480p/wHeight", v);
+        snprintf(v, sizeof v, "%d", JPEG_MAX); W("streaming/mjpeg/m/480p/dwMaxVideoFrameBufferSize", v);
+        snprintf(v, sizeof v, "%d", 40000 * 8 * 25); W("streaming/mjpeg/m/480p/dwMinBitRate", v);
+        snprintf(v, sizeof v, "%d", JPEG_MAX * 8 * 60); W("streaming/mjpeg/m/480p/dwMaxBitRate", v);
+        snprintf(v, sizeof v, "%d", IV_60); W("streaming/mjpeg/m/480p/dwDefaultFrameInterval", v);
+        snprintf(v, sizeof v, "%d\n%d\n%d\n%d\n", IV_60, IV_50, IV_30, IV_25); W("streaming/mjpeg/m/480p/dwFrameInterval", v);
+    }
     MK("streaming/uncompressed/u");
     MK("streaming/uncompressed/u/480p");
-    {
-        char v[64];
-        snprintf(v, sizeof v, "%d", UV_W); W("streaming/uncompressed/u/480p/wWidth", v);
-        snprintf(v, sizeof v, "%d", UV_H); W("streaming/uncompressed/u/480p/wHeight", v);
-        snprintf(v, sizeof v, "%d", FRAME_BYTES); W("streaming/uncompressed/u/480p/dwMaxVideoFrameBufferSize", v);
-        snprintf(v, sizeof v, "%d", FRAME_BYTES * 8 * 25); W("streaming/uncompressed/u/480p/dwMinBitRate", v);
-        snprintf(v, sizeof v, "%d", FRAME_BYTES * 8 * 30); W("streaming/uncompressed/u/480p/dwMaxBitRate", v);
-        snprintf(v, sizeof v, "%d", IV_NTSC); W("streaming/uncompressed/u/480p/dwDefaultFrameInterval", v);
-        snprintf(v, sizeof v, "%d\n%d\n", IV_NTSC, IV_PAL); W("streaming/uncompressed/u/480p/dwFrameInterval", v);
-    }
+    snprintf(v, sizeof v, "%d", UV_W); W("streaming/uncompressed/u/480p/wWidth", v);
+    snprintf(v, sizeof v, "%d", UV_H); W("streaming/uncompressed/u/480p/wHeight", v);
+    snprintf(v, sizeof v, "%d", YUYV_BYTES); W("streaming/uncompressed/u/480p/dwMaxVideoFrameBufferSize", v);
+    snprintf(v, sizeof v, "%d", YUYV_BYTES * 8 * 25); W("streaming/uncompressed/u/480p/dwMinBitRate", v);
+    snprintf(v, sizeof v, "%d", YUYV_BYTES * 8 * 30); W("streaming/uncompressed/u/480p/dwMaxBitRate", v);
+    snprintf(v, sizeof v, "%d", IV_30); W("streaming/uncompressed/u/480p/dwDefaultFrameInterval", v);
+    snprintf(v, sizeof v, "%d\n%d\n", IV_30, IV_25); W("streaming/uncompressed/u/480p/dwFrameInterval", v);
     MK("streaming/header/h");
+    if (mjpeg) LN("streaming/mjpeg/m", "streaming/header/h/m");        // (the formats in this order: MJPEG is format 1)
     LN("streaming/uncompressed/u", "streaming/header/h/u");
     LN("streaming/header/h", "streaming/class/fs/h");
     LN("streaming/header/h", "streaming/class/hs/h");
@@ -253,7 +363,7 @@ static int uvc_add(const char *g) {
     if (symlink(f, p) && errno != EEXIST) { fprintf(stderr, "usbvideo: link %s: %s\n", p, strerror(errno)); goto fail; }
     if (bind_udc(g, udc)) { fprintf(stderr, "usbvideo: binding the gadget with the camera failed: %s\n", strerror(errno)); goto fail; }
     net_up(g);
-    fprintf(stderr, "usbvideo: camera added to %s (config %s, %s %d)\n", g, cfg, want_bulk() ? "bulk" : "isochronous", want_bulk() ? 512 : maxpacket());
+    fprintf(stderr, "usbvideo: camera added to %s (config %s, %s, %s %d)\n", g, cfg, mjpeg ? "MJPEG + YUY2" : "YUY2", want_bulk() ? "bulk" : "isochronous", want_bulk() ? 512 : maxpacket());
     return 0;
 fail:
     uvc_remove(g);
@@ -277,7 +387,7 @@ static void lock_close(int fd) { if (fd >= 0) { flock(fd, LOCK_UN); close(fd); }
 // fd 3: a socket to the receiver. Sends 'A' (camera added) or 'E' (could not), then waits: 'C' from the receiver
 // (it has the camera open); the end of the socket (the receiver closed it or is gone) or no 'C' within GUARD_WAIT_S:
 // the camera out again, the gadget as it was, 'R', exit.
-int usbvideo_guard_main(void) {
+int usbvideo_guard_main(int mjpeg) {
     signal(SIGINT, SIG_IGN); signal(SIGTERM, SIG_IGN); signal(SIGHUP, SIG_IGN); signal(SIGPIPE, SIG_IGN);
     { struct sched_param sp; memset(&sp, 0, sizeof sp); sched_setscheduler(0, SCHED_OTHER, &sp); }
 #ifdef SYS_close_range
@@ -287,7 +397,7 @@ int usbvideo_guard_main(void) {
     const int s = 3;
     char g[512];
     int lk = lock_open();
-    const int ok = find_gadget(g, sizeof g) == 0 && uvc_add(g) == 0;
+    const int ok = find_gadget(g, sizeof g) == 0 && uvc_add(g, mjpeg) == 0;
     lock_close(lk);
     if (!ok) { fprintf(stderr, "usbvideo: no camera: %s\n", isdir(CFS) ? "the gadget could not take it" : "no USB gadget (configfs)"); send(s, "E", 1, MSG_NOSIGNAL); return 1; }
     send(s, "A", 1, MSG_NOSIGNAL);
@@ -325,11 +435,11 @@ int usbvideo_off_main(void) {
 static struct {
     pthread_mutex_t m;
     int th_on;                         // the thread exists (detached)
-    volatile int want, state, mirror, flip, streaming;
+    volatile int want, state, mirror, flip, streaming, every;
     uint8_t *slot[3]; int rows[3]; int ready, busy; unsigned skip;
     int efd;
-    unsigned long long frames, staged; double conv_s;
-} uv = {.m = PTHREAD_MUTEX_INITIALIZER, .ready = -1, .busy = -1, .efd = -1};
+    unsigned long long frames, staged, bytes; double conv_s;
+} uv = {.m = PTHREAD_MUTEX_INITIALIZER, .ready = -1, .busy = -1, .efd = -1, .every = 2};
 
 void usbvideo_view(int mirror, int flip) { uv.mirror = mirror != 0; uv.flip = flip != 0; }
 int  usbvideo_state(void) { return uv.state; }
@@ -342,7 +452,7 @@ void usbvideo_stats(unsigned long long *frames, unsigned long long *skipped, dou
 void usbvideo_field(const uint8_t *luma, int lp, const uint8_t *chroma, int cp, int rows, int odd) {
     if (!uv.streaming) return;
     uv.skip++;
-    if (!(uv.skip >= 3 || (odd && uv.skip >= 2))) return;            // one field of two, the odd ones (any, if parity is stuck)
+    if (uv.every > 1 && !(uv.skip >= 3 || (odd && uv.skip >= 2))) return;   // one field of two, the odd ones (any, if parity is stuck)
     uv.skip = 0;
     if (rows > SLOT_ROWS) rows = SLOT_ROWS;
     rows &= ~1;
@@ -360,23 +470,32 @@ void usbvideo_field(const uint8_t *luma, int lp, const uint8_t *chroma, int cp, 
 
 typedef struct {
     int fd, ctl_if, str_if, bcd;
+    int fi_m, fi_u;                    // the formats' indexes (0: not offered)
     struct uvc_streaming_control probe, commit;
     int pending;                       // the control whose SET_CUR data comes next: 1 probe, 2 commit, 3 another
     void *buf[NBUF]; size_t blen[NBUF]; int queued[NBUF], nbuf;
+    int jpeg;                          // the stream is MJPEG
     unsigned brightness;
-    uint8_t *tmp;
-    double t_log; unsigned long long f_log;
+    uint8_t *tmp, *nv12;
+    jenc_t je;
+    double t_log; unsigned long long f_log, b_log;
 } cam_t;
 
 static int ctrl_len(const cam_t *k) { return k->bcd >= 0x0110 ? 34 : 26; }
-static void fill_ctrl(const cam_t *k, struct uvc_streaming_control *c, uint32_t iv) {
+static int is_jpeg(const cam_t *k, int fi) { return k->fi_m && fi == k->fi_m; }
+// a stream control for format fi (an unknown one: the first) and the offered interval nearest iv
+static void fill_ctrl(const cam_t *k, struct uvc_streaming_control *c, int fi, uint32_t iv) {
+    if (fi != k->fi_m && fi != k->fi_u) fi = k->fi_m ? k->fi_m : k->fi_u;
+    const int j = is_jpeg(k, fi);
+    static const uint32_t ivs[4] = {IV_60, IV_50, IV_30, IV_25};
+    uint32_t best = j ? IV_60 : IV_30;
+    if (iv) { uint32_t bd = ~0u; for (int i = j ? 0 : 2; i < 4; i++) { const uint32_t d = iv > ivs[i] ? iv - ivs[i] : ivs[i] - iv; if (d < bd) { bd = d; best = ivs[i]; } } }
     memset(c, 0, sizeof *c);
-    c->bmHint = 1; c->bFormatIndex = 1; c->bFrameIndex = 1;
-    c->dwFrameInterval = iv == IV_PAL ? IV_PAL : IV_NTSC;
-    c->dwMaxVideoFrameSize = FRAME_BYTES;
-    c->dwMaxPayloadTransferSize = want_bulk() ? FRAME_BYTES : (uint32_t)maxpacket();
+    c->bmHint = 1; c->bFormatIndex = (uint8_t)fi; c->bFrameIndex = 1;
+    c->dwFrameInterval = best;
+    c->dwMaxVideoFrameSize = j ? JPEG_MAX : YUYV_BYTES;
+    c->dwMaxPayloadTransferSize = want_bulk() ? c->dwMaxVideoFrameSize : (uint32_t)maxpacket();
     c->bmFramingInfo = 3; c->bPreferedVersion = 1; c->bMinVersion = 1; c->bMaxVersion = 1;
-    (void)k;
 }
 
 static void stream_stop(cam_t *k) {
@@ -391,9 +510,12 @@ static void stream_stop(cam_t *k) {
 }
 static int stream_start(cam_t *k) {
     if (uv.streaming) stream_stop(k);
+    k->jpeg = is_jpeg(k, k->commit.bFormatIndex) && k->je.ok;
+    if (is_jpeg(k, k->commit.bFormatIndex) && !k->je.ok) fprintf(stderr, "usbvideo: MJPEG asked but no encoder: YUY2 pictures (the host will not show them)\n");
     struct v4l2_format fm; memset(&fm, 0, sizeof fm);
-    fm.type = V4L2_BUF_TYPE_VIDEO_OUTPUT; fm.fmt.pix.width = UV_W; fm.fmt.pix.height = UV_H; fm.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
-    fm.fmt.pix.field = V4L2_FIELD_NONE; fm.fmt.pix.bytesperline = UV_W * 2; fm.fmt.pix.sizeimage = FRAME_BYTES;
+    fm.type = V4L2_BUF_TYPE_VIDEO_OUTPUT; fm.fmt.pix.width = UV_W; fm.fmt.pix.height = UV_H;
+    fm.fmt.pix.pixelformat = k->jpeg ? V4L2_PIX_FMT_MJPEG : V4L2_PIX_FMT_YUYV;
+    fm.fmt.pix.field = V4L2_FIELD_NONE; fm.fmt.pix.bytesperline = k->jpeg ? 0 : UV_W * 2; fm.fmt.pix.sizeimage = k->jpeg ? JPEG_MAX : YUYV_BYTES;
     if (ioctl(k->fd, VIDIOC_S_FMT, &fm)) fprintf(stderr, "usbvideo: S_FMT: %s\n", strerror(errno));
     struct v4l2_requestbuffers rb; memset(&rb, 0, sizeof rb); rb.type = V4L2_BUF_TYPE_VIDEO_OUTPUT; rb.memory = V4L2_MEMORY_MMAP; rb.count = NBUF;
     if (ioctl(k->fd, VIDIOC_REQBUFS, &rb) || rb.count < 1) { fprintf(stderr, "usbvideo: REQBUFS: %s\n", strerror(errno)); return -1; }
@@ -408,9 +530,12 @@ static int stream_start(cam_t *k) {
     }
     int t = V4L2_BUF_TYPE_VIDEO_OUTPUT;
     if (ioctl(k->fd, VIDIOC_STREAMON, &t)) { fprintf(stderr, "usbvideo: STREAMON: %s\n", strerror(errno)); return -1; }
+    const uint32_t iv = k->commit.dwFrameInterval ? k->commit.dwFrameInterval : IV_30;
+    uv.every = iv < (IV_50 + IV_30) / 2 ? 1 : 2;
     pthread_mutex_lock(&uv.m); uv.ready = -1; pthread_mutex_unlock(&uv.m);
-    uv.streaming = 1; k->t_log = mono(); k->f_log = uv.frames;
-    fprintf(stderr, "usbvideo: streaming %dx%d YUY2 (host asked %.2f pictures a second)\n", UV_W, UV_H, 1e7 / (double)(k->commit.dwFrameInterval ? k->commit.dwFrameInterval : IV_NTSC));
+    uv.streaming = 1; k->t_log = mono(); k->f_log = uv.frames; k->b_log = uv.bytes;
+    fprintf(stderr, "usbvideo: streaming %dx%d %s, %s (host asked %.2f pictures a second)\n", UV_W, UV_H, k->jpeg ? "MJPEG" : "YUY2",
+            uv.every == 1 ? "every field" : "one field of two", 1e7 / (double)iv);
     return 0;
 }
 
@@ -425,11 +550,12 @@ static void on_setup(cam_t *k, const struct usb_ctrlrequest *rq) {
     if ((rq->bRequestType & USB_TYPE_MASK) != USB_TYPE_CLASS) { send_resp(k, &r); return; }
     if (intf == k->str_if && (cs == UVC_VS_PROBE_CONTROL || cs == UVC_VS_COMMIT_CONTROL)) {
         struct uvc_streaming_control c; const int len = ctrl_len(k) < wl ? ctrl_len(k) : wl;
+        const int fi = k->probe.bFormatIndex;
         switch (req) {
         case UVC_SET_CUR: k->pending = cs == UVC_VS_PROBE_CONTROL ? 1 : 2; r.length = len; break;
         case UVC_GET_CUR: memcpy(r.data, cs == UVC_VS_PROBE_CONTROL ? &k->probe : &k->commit, (size_t)len); r.length = len; break;
-        case UVC_GET_MIN: case UVC_GET_DEF: fill_ctrl(k, &c, IV_NTSC); memcpy(r.data, &c, (size_t)len); r.length = len; break;
-        case UVC_GET_MAX: fill_ctrl(k, &c, IV_PAL); memcpy(r.data, &c, (size_t)len); r.length = len; break;
+        case UVC_GET_MIN: case UVC_GET_DEF: fill_ctrl(k, &c, fi, 0); memcpy(r.data, &c, (size_t)len); r.length = len; break;
+        case UVC_GET_MAX: fill_ctrl(k, &c, fi, IV_25); memcpy(r.data, &c, (size_t)len); r.length = len; break;
         case UVC_GET_RES: memset(r.data, 0, (size_t)len); r.length = len; break;
         case UVC_GET_LEN: put_le(r.data, (unsigned)ctrl_len(k), 2); r.length = 2; break;
         case UVC_GET_INFO: r.data[0] = 3; r.length = 1; break;
@@ -464,11 +590,10 @@ static void on_data(cam_t *k, const struct uvc_request_data *d) {
     if (k->pending == 1 || k->pending == 2) {
         struct uvc_streaming_control c; memset(&c, 0, sizeof c);
         memcpy(&c, d->data, d->length > 0 && (size_t)d->length < sizeof c ? (size_t)d->length : sizeof c);
-        const uint32_t iv = c.dwFrameInterval >= (IV_NTSC + IV_PAL) / 2 ? IV_PAL : IV_NTSC;
         struct uvc_streaming_control *t = k->pending == 1 ? &k->probe : &k->commit;
-        fill_ctrl(k, t, iv);
+        fill_ctrl(k, t, c.bFormatIndex, c.dwFrameInterval);
         if (k->pending == 2) {
-            fprintf(stderr, "usbvideo: host committed format %d frame %d interval %u\n", c.bFormatIndex, c.bFrameIndex, (unsigned)c.dwFrameInterval);
+            fprintf(stderr, "usbvideo: host committed format %d (%s) interval %u\n", t->bFormatIndex, is_jpeg(k, t->bFormatIndex) ? "MJPEG" : "YUY2", (unsigned)t->dwFrameInterval);
             if (want_bulk() && !uv.streaming) stream_start(k);         // (bulk: no bandwidth setting to wait for)
         }
     } else if (k->pending == 3 && d->length >= 1) k->brightness = d->data[0] | (d->length > 1 ? d->data[1] << 8 : 0);
@@ -499,17 +624,27 @@ static void send_picture(cam_t *k) {
     pthread_mutex_unlock(&uv.m);
     if (s < 0) return;
     const double c0 = cpu_s();
-    usbvideo_convert(k->buf[i], UV_W * 2, uv.slot[s], 720, uv.slot[s] + 720 * SLOT_ROWS, 720, uv.rows[s], uv.mirror, uv.flip, k->tmp);
-    pthread_mutex_lock(&uv.m); uv.busy = -1; pthread_mutex_unlock(&uv.m);
+    const uint8_t *fy = uv.slot[s], *fc = uv.slot[s] + 720 * SLOT_ROWS;
+    int n = YUYV_BYTES;
+    if (k->jpeg) {
+        usbvideo_convert_nv12(k->nv12, k->nv12 + UV_W * UV_H, UV_W, fy, 720, fc, 720, uv.rows[s], uv.mirror, uv.flip, k->tmp);
+        pthread_mutex_lock(&uv.m); uv.busy = -1; pthread_mutex_unlock(&uv.m);
+        n = jenc_run(&k->je, k->nv12, k->buf[i], k->blen[i]);
+        if (n <= 0) { static int said; if (!said++) fprintf(stderr, "usbvideo: the JPEG encoder gave nothing\n"); return; }
+    } else {
+        usbvideo_convert(k->buf[i], UV_W * 2, fy, 720, fc, 720, uv.rows[s], uv.mirror, uv.flip, k->tmp);
+        pthread_mutex_lock(&uv.m); uv.busy = -1; pthread_mutex_unlock(&uv.m);
+    }
     struct v4l2_buffer b; memset(&b, 0, sizeof b);
-    b.type = V4L2_BUF_TYPE_VIDEO_OUTPUT; b.memory = V4L2_MEMORY_MMAP; b.index = (unsigned)i; b.bytesused = FRAME_BYTES; b.field = V4L2_FIELD_NONE;
+    b.type = V4L2_BUF_TYPE_VIDEO_OUTPUT; b.memory = V4L2_MEMORY_MMAP; b.index = (unsigned)i; b.bytesused = (unsigned)n; b.field = V4L2_FIELD_NONE;
     if (ioctl(k->fd, VIDIOC_QBUF, &b)) { fprintf(stderr, "usbvideo: QBUF: %s\n", strerror(errno)); return; }
-    k->queued[i] = 1; uv.frames++; uv.conv_s += cpu_s() - c0;
+    k->queued[i] = 1; uv.frames++; uv.bytes += (unsigned)n; uv.conv_s += cpu_s() - c0;
     const double t = mono();
     if (t - k->t_log >= 10) {
-        fprintf(stderr, "usbvideo: %.1f pictures a second, conversion %.2f ms CPU each, %llu fields not sent\n", (double)(uv.frames - k->f_log) / (t - k->t_log),
-                uv.frames ? uv.conv_s * 1000.0 / (double)uv.frames : 0.0, uv.staged > uv.frames ? uv.staged - uv.frames : 0ULL);
-        k->t_log = t; k->f_log = uv.frames;
+        const double fr = (double)(uv.frames - k->f_log);
+        fprintf(stderr, "usbvideo: %.1f pictures a second (%s, %.0f kB each), %.2f ms CPU a picture, %llu fields not sent\n", fr / (t - k->t_log), k->jpeg ? "MJPEG" : "YUY2",
+                fr > 0 ? (double)(uv.bytes - k->b_log) / fr / 1000.0 : 0.0, uv.frames ? uv.conv_s * 1000.0 / (double)uv.frames : 0.0, uv.staged > uv.frames ? uv.staged - uv.frames : 0ULL);
+        k->t_log = t; k->f_log = uv.frames; k->b_log = uv.bytes;
     }
 }
 static void reclaim(cam_t *k) {
@@ -533,7 +668,7 @@ static int open_camera(void) {
     return -1;
 }
 
-static int spawn_guard(int *sock, pid_t *pid) {
+static int spawn_guard(int *sock, pid_t *pid, int mjpeg) {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv)) return -1;
     const int hi = fcntl(sv[1], F_DUPFD_CLOEXEC, 10); close(sv[1]);
@@ -543,8 +678,8 @@ static int spawn_guard(int *sock, pid_t *pid) {
     posix_spawnattr_t at; posix_spawnattr_init(&at);
     sigset_t none; sigemptyset(&none); posix_spawnattr_setsigmask(&at, &none);
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK);
-    char a0[] = "analogascention-usbvideo", a1[] = "--usbvideo-guard";   // (not the receiver's name: the mode switch's stop leaves it alone)
-    char *argv[] = {a0, a1, NULL};
+    char a0[] = "analogascention-usbvideo", a1[] = "--usbvideo-guard", a2[] = "mjpeg";   // (not the receiver's name: the mode switch's stop leaves it alone)
+    char *argv[] = {a0, a1, mjpeg ? a2 : NULL, NULL};
     const int r = posix_spawn(pid, "/proc/self/exe", &fa, &at, argv, environ);
     posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&at);
     close(hi);
@@ -571,7 +706,15 @@ static int session(void) {
     int sock = -1; pid_t pid = -1; int ret = -1;
     cam_t k; memset(&k, 0, sizeof k); k.fd = -1; k.brightness = 128; k.bcd = 0x0100;
     uv.state = 1;
-    if (spawn_guard(&sock, &pid)) { fprintf(stderr, "usbvideo: could not start the guard: %s\n", strerror(errno)); return -1; }
+    {   // MJPEG only with an encoder that opens (else the host would get a format nobody fills)
+        const char *e = getenv("AA_UVC_MJPEG");
+        if (!(e && atoi(e) == 0)) {
+            if (jenc_open(&k.je) == 0) fprintf(stderr, "usbvideo: JPEG encoder ready (quality %d)\n", k.je.quality);
+            else fprintf(stderr, "usbvideo: no JPEG encoder: YUY2 only\n");
+        }
+    }
+    k.fi_m = k.je.ok ? 1 : 0; k.fi_u = k.je.ok ? 2 : 1;
+    if (spawn_guard(&sock, &pid, k.je.ok)) { fprintf(stderr, "usbvideo: could not start the guard: %s\n", strerror(errno)); jenc_close(&k.je); return -1; }
     const int a = wait_byte(sock, 20);
     if (a != 'A') { fprintf(stderr, "usbvideo: the camera could not be added (%c)\n", a > 0 ? a : '-'); goto out; }
     char g[512], p[1024], v[32];
@@ -588,9 +731,9 @@ static int session(void) {
         if (ioctl(k.fd, VIDIOC_SUBSCRIBE_EVENT, &sub)) { fprintf(stderr, "usbvideo: events: %s\n", strerror(errno)); goto out; }
     }
     send(sock, "C", 1, MSG_NOSIGNAL);
-    fill_ctrl(&k, &k.probe, IV_NTSC); k.commit = k.probe;
-    k.tmp = malloc((size_t)UV_W * 2 * (SLOT_ROWS + 2));
-    if (!k.tmp) goto out;
+    fill_ctrl(&k, &k.probe, 0, 0); k.commit = k.probe;
+    k.tmp = malloc((size_t)UV_W * 2 * (SLOT_ROWS + 2)); k.nv12 = malloc(NV12_BYTES);
+    if (!k.tmp || !k.nv12) goto out;
     fprintf(stderr, "usbvideo: camera ready (interfaces %d, %d; UVC %x.%02x)\n", k.ctl_if, k.str_if, k.bcd >> 8, k.bcd & 0xff);
     uv.state = 2; ret = 0;
     {   // the idle class from here on (the guard was started at normal priority: it must be able to put the gadget back)
@@ -624,7 +767,8 @@ static int session(void) {
 out:
     stream_stop(&k);
     if (k.fd >= 0) close(k.fd);                                        // (the gadget goes off the bus here: the guard puts it back)
-    free(k.tmp);
+    free(k.tmp); free(k.nv12);
+    jenc_close(&k.je);
     if (sock >= 0) {
         shutdown(sock, SHUT_WR);
         const int b = wait_byte(sock, 6);
@@ -686,7 +830,7 @@ int usbvideo_test_main(int secs, int pal) {
     const int rows = pal ? 286 : 240; const double per = pal ? 0.02 : 1.001 / 60;
     uint8_t *y = malloc((size_t)720 * 288), *c = malloc((size_t)720 * 288);
     if (!y || !c) return 1;
-    static const uint8_t bars[8][3] = {{235, 128, 128}, {210, 16, 146}, {170, 166, 16}, {145, 54, 34}, {106, 202, 222}, {81, 90, 240}, {41, 240, 110}, {16, 128, 128}};
+    static const uint8_t bars[8][3] = {{255, 128, 128}, {226, 0, 149}, {179, 170, 0}, {150, 44, 21}, {105, 212, 235}, {76, 85, 255}, {29, 255, 107}, {0, 128, 128}};
     usbvideo_set(1);
     const double t0 = mono(); double next = t0; unsigned long long n = 0;
     while (mono() - t0 < secs && uv.state != -1) {
