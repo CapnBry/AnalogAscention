@@ -46,8 +46,8 @@ int  set_save(const char *path, const int *val, const ui_slots_t *sl);   /* 0 = 
 
 enum { ROW_HEADER, ROW_SET, ROW_BAND, ROW_CHAN, ROW_FREQ, ROW_ACTION, ROW_INFO, ROW_RES, ROW_RATE };
 enum { HDR_PLAIN, HDR_OUTPUT };      /* id of a ROW_HEADER: HDR_OUTPUT is shown only with the display-mode ops */
-enum { ACT_SEARCH, ACT_RESET, ACT_RECORD, ACT_BACK_HD, ACT_DETAILS, ACT_RECORDINGS, ACT_DIAG, ACT_SLOT_SAVE, ACT_SLOT_LOAD, ACT_GOGGLE };
-enum { INFO_FORMAT, INFO_SPACE, INFO_ABOUT, INFO_IMAGE, INFO_TEMP };
+enum { ACT_SEARCH, ACT_RESET, ACT_RECORD, ACT_BACK_HD, ACT_DETAILS, ACT_RECORDINGS, ACT_DIAG, ACT_SLOT_SAVE, ACT_SLOT_LOAD, ACT_GOGGLE, ACT_HDMI_TEST };
+enum { INFO_FORMAT, INFO_SPACE, INFO_ABOUT, INFO_IMAGE, INFO_TEMP, INFO_SCREEN };
 
 typedef struct { int kind, id; const char *label; const char *help; } ui_row_t;
 typedef struct { const char *name; const ui_row_t *rows; int nrows; } ui_tab_t;
@@ -77,6 +77,7 @@ enum { SP_RUNNING, SP_LIST, SP_NOTHING };
 #define OUT_MAX_RES     8       /* resolutions listed */
 #define OUT_MAX_RATES   16      /* rates listed for one resolution */
 #define OUT_CONFIRM_MS  10000   /* a new display mode is undone unless OK comes within this */
+#define HT_MAX          8       /* SIGNAL > HDMI test: at most this many modes, each shown OUT_CONFIRM_MS */
 #define KEY_FAST_AFTER  5       /* a held arrow (UI_KEY_REPEAT) takes the row's big step after this many repeats */
 
 /* Everything the drawing reads that comes from the receiver or from timers. ui_tick compares it with
@@ -102,6 +103,8 @@ typedef struct {
     int rl_msg, rec_mark;
     int heat, heat_c, heat_mhz;        /* the heat mark (live view): shown; SoC temperature; the CPU clock's cap (0 = not capped) */
     int out_w, out_h, out_mhz, oc_active, oc_secs, out_msg;
+    int ht_active, ht_i, ht_n, ht_secs, ht_w, ht_h, ht_mhz, ht_msg;   /* HDMI test: the mode tried, its place, seconds left; the outcome */
+    char screen_name[24], screen_why[128];
     char display_hint[96];
     char antenna_hint[96];
     int diag; char diag_msg[64];
@@ -182,6 +185,12 @@ struct ui {
     int oc_new[3], oc_old[3];
     int out_msg;                       /* "this mode could not be set" in the help line */
     unsigned out_msg_until;
+    /* SIGNAL > HDMI test: the receiver's modes, best first (ops->out_candidates), one at a time for OUT_CONFIRM_MS */
+    ui_out_mode_t ht_list[HT_MAX];
+    int ht_active, ht_n, ht_i, ht_old[3];
+    int ht_msg;                        /* in the help line for MSG_MS: 1 kept, 2 none kept (the one before is back), 3 none to try */
+    unsigned ht_until, ht_msg_until;
+    char screen_name[24], screen_why[128];   /* copies of st.screen_name / screen_why */
     char display_hint[96];
     char antenna_hint[96];
     char diag_msg[64];                 /* copy of st.diag_msg */

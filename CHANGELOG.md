@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased (0.1.0-beta7)
+
+HDMI screens that only take certain modes (AR glasses) get a picture without costing anyone delay: the receiver
+reads the screen's EDID and picks the mode with the least delay among the modes the screen lists, with Refresh Sync
+only where the screen says it follows a changing frame length. Settings version 9. Tested on the PC (the full test
+suite with 17 real EDIDs: 13 of AR glasses, 2 ASUS monitors, a Sony HMD, the bench capture card) and on the bench
+box with the HDMI capture card and a PAL camera; strict screens only simulated there (their EDIDs, below). Not yet
+tried with real glasses.
+
+- **The output mode from the screen's EDID** (tester reports: Thinkrar Aria and XREAL Air 2 dark with Refresh Sync;
+  an XREAL that shows only exactly 60, 90 or 120 Hz, dark at the 59.94 / 50 Hz the receiver sent for the camera).
+  New `app/edid.c` reads the EDID (base block, CTA-861 with detailed timings, VICs, HDMI / HDMI Forum blocks,
+  FreeSync, DisplayID) from the connector, again after every hot-plug, and sorts the screen into VRR (a FreeSync /
+  HDMI 2.1 VRR range), multisync (a 50-to-60 Hz range with both families listed: TVs, monitors, capture cards) or
+  fixed rates. AUTO (Resolution / Refresh rate) then takes:
+  - VRR and multisync screens: the camera's rate with Refresh Sync as before, or twice it where the screen lists
+    that (119.88 / 100 Hz with Refresh Sync on every second refresh: 20.1 ms instead of 25.5 ms mean, PAL,
+    measured), so these screens lose nothing and some gain;
+  - screens with fixed rates: only rates they list, the fastest first: 120 Hz (about 19.5 ms NTSC / 21 ms PAL),
+    then 90, then exactly 60; never 59.94 Hz unless listed. Exactly 60 Hz only on screens that list nothing else.
+  The latency model behind the order was measured on the box (docs/LATENCY.md "HDMI screens"). `AA_HDMI_AUTO=0`:
+  the choice as in 0.1.0-beta6.
+- **Refresh Sync: AUTO** (new default; ON / OFF as before). On where the EDID says the screen follows a changing
+  frame length (a VRR range, a multisync range, or a detailed timing at the camera's own rate), off on screens with
+  fixed rates. A stored ON (the default until now) becomes AUTO once (settings version 9); a stored OFF stays.
+- **SIGNAL > HDMI test** (new): tries the modes the receiver would choose for this screen, best first, 10 s each
+  ("HDMI test 2 of 5: keep this one?"); OK keeps the one on the screen (stored as Resolution / Refresh rate),
+  RIGHT skips ahead, ESC stops; after the last the mode before comes back by itself. For a screen that stays dark.
+- **SYSTEM > Screen** (new): the screen's name from its EDID; the help line says the mode in use and why, and
+  whether Refresh Sync runs ("AUTO 1920x1080 120 Hz (listed; fixed rates). Refresh Sync off (AUTO).").
+- **Diagnostic capture**: the .zip has edid.bin (the screen's EDID, its serial numbers removed) and edid.txt (what
+  it lists, the kernel's modes with how the EDID lists them and the modelled delay, the mode in use and why); info.txt
+  has the display mode line.
+- The Resolution / Refresh rate lists show the modes the screen lists (plus the 59.94 / 119.88 Hz twins of its
+  60 / 120 Hz modes); Refresh rate's help says what AUTO does now.
+- Bench: `AA_EDID_FILE=PATH` runs the receiver as if the screen had that EDID (the fpvOS kernel's HDMI driver
+  ignores the debugfs edid_override). Not for flying.
+- Real VRR signalling (FreeSync infoframe, HDMI 2.1 VRR) is not available on the RK3568's HDMI output with this
+  kernel; not done.
+
+For the beta7 test guide: pilots with AR glasses or a screen that stayed dark, please (1) try the default AUTO and
+say whether the picture shows, (2) if not, run SIGNAL > HDMI test and say which mode they kept, (3) send a SYSTEM >
+Diagnostic capture taken with the glasses plugged in (its edid.bin tells us what the glasses list) and what SYSTEM >
+Screen says.
+
 ## 0.1.0-beta6 (2026-12-08)
 
 The testers' release: beta5 with the fixes for what pilots reported on it. The tuning correction (AFC) keeps a VTX

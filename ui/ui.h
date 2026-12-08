@@ -72,7 +72,8 @@ enum ui_setting_id {
     UI_SET_OUT_W,           /* display mode: width, 0 = auto (applied through ops->out_apply, never ops->setting)  0 */
     UI_SET_OUT_H,           /* display mode: height, 0 = auto                                0 */
     UI_SET_OUT_MILLIHZ,     /* display mode: refresh rate in mHz (59940 = 59.94 Hz), 0 = auto 0 */
-    UI_SET_VSYNC_LOCK,      /* Refresh Sync: 0 off, 1 on (hold the screen's refresh in step with the camera)  0 */
+    UI_SET_VSYNC_LOCK,      /* Refresh Sync: 0 off, 1 on (hold the screen's refresh in step with the camera), 2 auto (on where the
+                               screen's EDID says it takes a changing frame length: the receiver decides)  2 */
     UI_SET_BLACK_LEVEL,     /* the camera's black (setup): UI_AUTO (NTSC 7.5 IRE, PAL 0), or tenths of IRE
                                -50..+200, steps of 5 (25)                                    AUTO */
     UI_SET_GAMMA,           /* 30..300: the gamma in hundredths, out = in^(100/g) (> 100 lighter mid-tones),
@@ -151,6 +152,9 @@ typedef struct {                       /* what the UI asks the receiver to do (c
                                                                     automatic rate; return 0 when the mode was set. Called after every
                                                                     mode-list read with the stored mode (skip it if already in use),
                                                                     on OK in the menu, and to revert an unconfirmed mode */
+    int  (*out_candidates)(void *user, ui_out_mode_t *list, int max);   /* the modes SIGNAL > HDMI test steps through, best first
+                                                                    (the automatic choice first); NULL hides the row. Called when the
+                                                                    test starts; each is set with out_apply */
 } ui_ops_t;
 
 typedef struct {                       /* live state from the receiver, passed to ui_tick (the library copies what it shows) */
@@ -179,6 +183,8 @@ typedef struct {                       /* live state from the receiver, passed t
     int can_diversity;                 /* 1 shows SIGNAL > Diversity (a radio image that can switch per line) */
     int diag;                          /* its progress: 0 not asked, 1 capturing, 2 writing to the card, 3 saved, -1 failed */
     const char *diag_msg;              /* with 3: the file's name; with -1: why, a few words; NULL = none */
+    const char *screen_name;           /* SYSTEM > Screen: the screen's name from its EDID ("no EDID", "none"); NULL hides the row */
+    const char *screen_why;            /* ... its help line: the mode in use and why, Refresh Sync and why; NULL / "" = the row's own */
 } ui_state_t;
 
 /* Loads settings (missing/unreadable file = defaults), calls ops->setting once for every saved

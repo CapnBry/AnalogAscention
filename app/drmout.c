@@ -3,8 +3,10 @@
 // drmout: minimal KMS output (raw ioctls, no libdrm). A black XRGB8888 primary buffer of the screen's size, an NV12
 // plane for the picture scaled by the display hardware, an ARGB8888 plane above it for the menu.
 #include "drmout.h"
+#include "edid.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,7 +38,7 @@ static const char *conn_type_name(uint32_t t) {
 // GETCONNECTOR with count_modes 0 makes the kernel probe (detect, and read the EDID over DDC when connected): only for
 // the DRM master on kernels since 5.x (others get what the kernel has). With a mode array of one entry it only reports.
 // The screen's EDID comes with the connector's "EDID" property (a blob).
-static int read_edid(drmout_t *o, const uint32_t *pids, const uint64_t *pvals, uint32_t np, unsigned char id[10], char name[16]) {
+static int read_edid(drmout_t *o, const uint32_t *pids, const uint64_t *pvals, uint32_t np, unsigned char id[10], char name[16], unsigned char *raw, int *nraw) {
     for (uint32_t i = 0; i < np; i++) {
         struct drm_mode_get_property pr = {.prop_id = pids[i]};
         if (xioctl(o->fd, DRM_IOCTL_MODE_GETPROPERTY, &pr) || strcmp(pr.name, "EDID") || !pvals[i]) continue;
@@ -47,6 +49,7 @@ static int read_edid(drmout_t *o, const uint32_t *pids, const uint64_t *pvals, u
         gb.data = (uintptr_t)b;
         if (xioctl(o->fd, DRM_IOCTL_MODE_GETPROPBLOB, &gb)) { free(b); return 0; }
         memcpy(id, b + 8, 10);
+        *nraw = gb.length < DRMOUT_EDID_MAX ? (int)gb.length : DRMOUT_EDID_MAX; memcpy(raw, b, (size_t)*nraw);
         name[0] = 0;
         for (int d = 54; d <= 108; d += 18)                      // the monitor name descriptor (0xFC)
             if (!b[d] && !b[d + 1] && !b[d + 2] && b[d + 3] == 0xfc) {
@@ -59,6 +62,51 @@ static int read_edid(drmout_t *o, const uint32_t *pids, const uint64_t *pvals, u
     }
     return 0;
 }
+// Bench: AA_EDID_FILE=PATH puts that EDID in place of the screen's (what the mode choice and the menu see), and adds the
+// progressive modes it lists that the kernel's list lacks, each made from a kernel mode of the same size: the same
+// totals where the EDID gives them (a detailed timing), else the one whose rate divides the wanted rate (1080p120 from
+// 1080p60 at twice the clock, 1080p100 from 1080p50), with the 1000/1001 twin of a multiple of 6 Hz when the EDID has
+// a CTA block (as the kernel adds). For trying a strict screen's EDID on the bench screen: the VRX Pro's vendor kernel
+// accepts the debugfs edid_override but its HDMI driver does not use it (2026-12-08). Not for flying.
+static int sim_edid(unsigned char *raw, int *nraw, unsigned char id[10], char name[16], struct drm_mode_modeinfo *modes, int n, int max) {
+    const char *path = getenv("AA_EDID_FILE");
+    FILE *f = path && *path ? fopen(path, "rb") : NULL;
+    if (!f) return n;
+    unsigned char b[DRMOUT_EDID_MAX]; const int nb = (int)fread(b, 1, sizeof b, f); fclose(f);
+    edid_info_t e;
+    if (nb < 128 || edid_parse(b, (size_t)nb, &e) < 0 || !e.valid) { fprintf(stderr, "drm: AA_EDID_FILE %s: not an EDID\n", path); return n; }
+    memcpy(raw, b, (size_t)nb); *nraw = nb; memcpy(id, b + 8, 10);
+    snprintf(name, 16, "%s", e.name);
+    const int n0 = n;
+    for (int k = 0; k < e.nmodes && n < max; k++) {
+        const edid_mode_t *em = &e.mode[k];
+        if (em->interlaced || em->y420only || em->mhz <= 0 || em->src == ED_SRC_EST || em->src == ED_SRC_STD) continue;   // (the kernel has those as DMT modes)
+        for (int tw = 0; tw < 2 && n < max; tw++) {
+            if (tw && !(e.cta && (em->src == ED_SRC_VIC || em->src == ED_SRC_HDMI_VIC) && em->mhz % 6000 == 0)) break;   // (twins: of CTA VICs, as the kernel)
+            const long want = tw ? (long)em->mhz * 1000 / 1001 : em->mhz;
+            int have = 0, src = -1; double best = 1e9;
+            for (int i = 0; i < n; i++) {
+                const struct drm_mode_modeinfo *m = &modes[i];
+                if (m->hdisplay != em->w || m->vdisplay != em->h || (m->flags & DRM_MODE_FLAG_INTERLACE)) continue;
+                const long r = drmout_mode_mhz(m);
+                if (labs(r - want) * 2000 <= want) { have = 1; break; }       // (within 0.05 %)
+                if (i >= n0 || r <= 0) continue;
+                const double q = (double)want / r, kq = q > 0.5 ? round(q) : 0;
+                const double score = em->htotal && em->htotal == m->htotal && em->vtotal == m->vtotal ? 0 : fabs(q - kq) < 1e-3 * q ? kq : 100 + fabs(q - 1);
+                if (score < best) { best = score; src = i; }
+            }
+            if (have || src < 0) continue;
+            struct drm_mode_modeinfo m = modes[src];
+            const long r = drmout_mode_mhz(&m);
+            m.clock = (uint32_t)llround((double)m.clock * want / r); m.vrefresh = (uint32_t)lround(want / 1000.0);
+            m.type &= ~(uint32_t)DRM_MODE_TYPE_PREFERRED;
+            snprintf(m.name, sizeof m.name, "%ux%u", m.hdisplay, m.vdisplay);
+            modes[n++] = m;
+            fprintf(stderr, "drm: AA_EDID_FILE: %ux%u at %.3f Hz added (%u kHz, %u x %u total)\n", m.hdisplay, m.vdisplay, drmout_mode_mhz(&m) / 1000.0, m.clock, m.htotal, m.vtotal);
+        }
+    }
+    return n;
+}
 int drmout_probe(drmout_t *o, int force) {
     for (int attempt = 0; attempt < 3; attempt++) {
         struct drm_mode_modeinfo one;
@@ -66,7 +114,7 @@ int drmout_probe(drmout_t *o, int force) {
         if (!force) { gc.count_modes = 1; gc.modes_ptr = (uintptr_t)&one; }
         if (xioctl(o->fd, DRM_IOCTL_MODE_GETCONNECTOR, &gc)) return -1;
         const uint32_t nm = gc.count_modes, np = gc.count_props, ne = gc.count_encoders;
-        struct drm_mode_modeinfo *modes = calloc(nm ? nm : 1, sizeof *modes);
+        struct drm_mode_modeinfo *modes = calloc((nm ? nm : 1) + 64, sizeof *modes);   // (+64: AA_EDID_FILE's)
         uint32_t *pids = calloc(np ? np : 1, 4), *eids = calloc(ne ? ne : 1, 4); uint64_t *pvals = calloc(np ? np : 1, 8);
         if (!modes || !pids || !eids || !pvals) { free(modes); free(pids); free(eids); free(pvals); return -1; }
         struct drm_mode_get_connector g2 = {.connector_id = o->conn, .modes_ptr = (uintptr_t)modes, .count_modes = nm ? nm : 1,
@@ -74,10 +122,13 @@ int drmout_probe(drmout_t *o, int force) {
                                             .encoders_ptr = (uintptr_t)eids, .count_encoders = ne};
         if (xioctl(o->fd, DRM_IOCTL_MODE_GETCONNECTOR, &g2)) { free(modes); free(pids); free(eids); free(pvals); return -1; }
         if (g2.count_modes > (nm ? nm : 1) || g2.count_props > np || g2.count_encoders > ne) { free(modes); free(pids); free(eids); free(pvals); force = 0; continue; }   // (changed meanwhile)
-        const int connected = g2.connection == 1, n = connected ? (int)(nm < DRMOUT_MAXMODES ? nm : DRMOUT_MAXMODES) : 0;
-        unsigned char id[10] = {0}; char name[16] = "";
-        const int have = connected && read_edid(o, pids, pvals, g2.count_props, id, name);
-        int changed = connected != o->connected || n != o->nmodes || have != o->have_edid || (have && memcmp(id, o->edid_id, 10));
+        const int connected = g2.connection == 1; int n = connected ? (int)(nm < DRMOUT_MAXMODES ? nm : DRMOUT_MAXMODES) : 0;
+        unsigned char id[10] = {0}; char name[16] = ""; static unsigned char raw[DRMOUT_EDID_MAX]; int nraw = 0;
+        int have = connected && read_edid(o, pids, pvals, g2.count_props, id, name, raw, &nraw);
+        if (connected && getenv("AA_EDID_FILE")) { const int n1 = sim_edid(raw, &nraw, id, name, modes, n, nm + 64 < DRMOUT_MAXMODES ? (int)nm + 64 : DRMOUT_MAXMODES); if (nraw) have = 1; n = n1; }
+        int changed = connected != o->connected || n != o->nmodes || have != o->have_edid || (have && memcmp(id, o->edid_id, 10)) ||
+                      (have ? nraw : 0) != o->edid_len || (have && memcmp(raw, o->edid, (size_t)nraw));   // (an override of the same screen's EDID too)
+        o->edid_len = have ? nraw : 0; if (have) memcpy(o->edid, raw, (size_t)nraw);
         for (int i = 0; i < n && !changed; i++) if (!drmout_same_timing(&modes[i], &o->modes[i])) changed = 1;
         o->connected = connected; o->nmodes = n; memcpy(o->modes, modes, sizeof *modes * (size_t)n);
         o->have_edid = have; memcpy(o->edid_id, id, 10); snprintf(o->sink_name, sizeof o->sink_name, "%s", name);

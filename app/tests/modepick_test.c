@@ -59,7 +59,7 @@ static void list(const char *what, const struct drm_mode_modeinfo *m, int n, mp_
     printf("\n");
 }
 int main(void) {
-    const mp_ctx_t ntsc = {59940, 0, 1, 0, 0, 0}, ntsc_ll = {59940, 1, 1, 0, 0, 0}, pal = {50000, 0, 1, 0, 0, 0}, raw = {59940, 0, 0, 0, 0, 0}, cam = {59944, 0, 1, 0, 0, 0};
+    const mp_ctx_t ntsc = {59940, 0, 1, 0, 0, 0, NULL, 0, 0}, ntsc_ll = {59940, 1, 1, 0, 0, 0, NULL, 0, 0}, pal = {50000, 0, 1, 0, 0, 0, NULL, 0, 0}, raw = {59940, 0, 0, 0, 0, 0, NULL, 0, 0}, cam = {59944, 0, 1, 0, 0, 0, NULL, 0, 0};
     const mp_sel_t a = {0, 0, 0};
     printf("mode choice (app/modepick.c):\n");
     expect("ASUS, NTSC, automatic", asus, N(asus), a, ntsc, 2560, 1440, 59951);
@@ -76,24 +76,24 @@ int main(void) {
     expect("ASUS, 3840x2160 (not offered)", asus, N(asus), (mp_sel_t){3840, 2160, 0}, ntsc, 0, 0, 0);
     expect("ASUS, AA_MODE_BY_STD=0", asus, N(asus), a, raw, 2560, 1440, 59951);
     expect("ASUS, AA_MODE_BY_STD=0, 1920x1080", asus, N(asus), (mp_sel_t){1920, 1080, 0}, raw, 1920, 1080, 120000);
-    expect("ASUS, pixel clock at most 200 MHz", asus, N(asus), a, (mp_ctx_t){59940, 0, 1, 200000, 0, 0}, 1920, 1080, 59940);
+    expect("ASUS, pixel clock at most 200 MHz", asus, N(asus), a, (mp_ctx_t){59940, 0, 1, 200000, 0, 0, NULL, 0, 0}, 1920, 1080, 59940);
     expect("stick, NTSC", stick, N(stick), a, ntsc, 1920, 1080, 59940);
     expect("stick, PAL", stick, N(stick), a, pal, 1920, 1080, 50000);
-    expect("stick, pixel clock at most 74.25 MHz", stick, N(stick), a, (mp_ctx_t){59940, 0, 1, 74250, 0, 0}, 1280, 720, 59940);
+    expect("stick, pixel clock at most 74.25 MHz", stick, N(stick), a, (mp_ctx_t){59940, 0, 1, 74250, 0, 0, NULL, 0, 0}, 1280, 720, 59940);
     expect("4K TV, NTSC", tv4k, N(tv4k), a, ntsc, 3840, 2160, 59940);
     expect("4K TV, PAL", tv4k, N(tv4k), a, pal, 3840, 2160, 50000);
-    expect("4K TV, NTSC, automatic at most 2560x1600 (the box)", tv4k, N(tv4k), a, (mp_ctx_t){59940, 0, 1, 0, 2560, 1600}, 1920, 1080, 59940);
-    expect("4K TV, PAL, automatic at most 2560x1600", tv4k, N(tv4k), a, (mp_ctx_t){50000, 0, 1, 0, 2560, 1600}, 1920, 1080, 50000);
-    expect("4K TV, 3840x2160 asked, automatic at most 2560x1600", tv4k, N(tv4k), (mp_sel_t){3840, 2160, 0}, (mp_ctx_t){59940, 0, 1, 0, 2560, 1600}, 3840, 2160, 59940);
-    expect("ASUS, automatic at most 2560x1600", asus, N(asus), a, (mp_ctx_t){59940, 0, 1, 0, 2560, 1600}, 2560, 1440, 59951);
+    expect("4K TV, NTSC, automatic at most 2560x1600 (the box)", tv4k, N(tv4k), a, (mp_ctx_t){59940, 0, 1, 0, 2560, 1600, NULL, 0, 0}, 1920, 1080, 59940);
+    expect("4K TV, PAL, automatic at most 2560x1600", tv4k, N(tv4k), a, (mp_ctx_t){50000, 0, 1, 0, 2560, 1600, NULL, 0, 0}, 1920, 1080, 50000);
+    expect("4K TV, 3840x2160 asked, automatic at most 2560x1600", tv4k, N(tv4k), (mp_sel_t){3840, 2160, 0}, (mp_ctx_t){59940, 0, 1, 0, 2560, 1600, NULL, 0, 0}, 3840, 2160, 59940);
+    expect("ASUS, automatic at most 2560x1600", asus, N(asus), a, (mp_ctx_t){59940, 0, 1, 0, 2560, 1600, NULL, 0, 0}, 2560, 1440, 59951);
     // the VRX Pro's board cap (app/boards/ascent_vrx_pro.c: AUTO at most 1920x1080, TV timings; 2560x1440 at 241.5 MHz
     // was unreliable on the tested monitor, 2026-11-30): 1080p59.94 on the ASUS, its 1440p still there when asked
-    expect("ASUS, automatic at most 1920x1080 (VRX Pro)", asus, N(asus), a, (mp_ctx_t){59940, 0, 1, 0, 1920, 1080}, 1920, 1080, 59940);
-    expect("ASUS, PAL, automatic at most 1920x1080", asus, N(asus), a, (mp_ctx_t){50000, 0, 1, 0, 1920, 1080}, 1920, 1080, 50000);
-    expect("ASUS, 2560x1440 asked, automatic at most 1920x1080", asus, N(asus), (mp_sel_t){2560, 1440, 0}, (mp_ctx_t){59940, 0, 1, 0, 1920, 1080}, 2560, 1440, 59951);
-    expect("4K TV, automatic at most 1920x1080", tv4k, N(tv4k), a, (mp_ctx_t){59940, 0, 1, 0, 1920, 1080}, 1920, 1080, 59940);
-    expect("stick, automatic at most 1920x1080", stick, N(stick), a, (mp_ctx_t){59940, 0, 1, 0, 1920, 1080}, 1920, 1080, 59940);
-    expect("4K TV, pixel clock at most 300 MHz", tv4k, N(tv4k), a, (mp_ctx_t){59940, 0, 1, 300000, 0, 0}, 1920, 1080, 59940);
+    expect("ASUS, automatic at most 1920x1080 (VRX Pro)", asus, N(asus), a, (mp_ctx_t){59940, 0, 1, 0, 1920, 1080, NULL, 0, 0}, 1920, 1080, 59940);
+    expect("ASUS, PAL, automatic at most 1920x1080", asus, N(asus), a, (mp_ctx_t){50000, 0, 1, 0, 1920, 1080, NULL, 0, 0}, 1920, 1080, 50000);
+    expect("ASUS, 2560x1440 asked, automatic at most 1920x1080", asus, N(asus), (mp_sel_t){2560, 1440, 0}, (mp_ctx_t){59940, 0, 1, 0, 1920, 1080, NULL, 0, 0}, 2560, 1440, 59951);
+    expect("4K TV, automatic at most 1920x1080", tv4k, N(tv4k), a, (mp_ctx_t){59940, 0, 1, 0, 1920, 1080, NULL, 0, 0}, 1920, 1080, 59940);
+    expect("stick, automatic at most 1920x1080", stick, N(stick), a, (mp_ctx_t){59940, 0, 1, 0, 1920, 1080, NULL, 0, 0}, 1920, 1080, 59940);
+    expect("4K TV, pixel clock at most 300 MHz", tv4k, N(tv4k), a, (mp_ctx_t){59940, 0, 1, 300000, 0, 0, NULL, 0, 0}, 1920, 1080, 59940);
     expect("1366x768 TV (59.79 Hz native), NTSC", tv768, N(tv768), a, ntsc, 1920, 1080, 59940);
     expect("1366x768 TV, PAL (no 50 Hz at 1080: 720p50)", tv768, N(tv768), a, pal, 1280, 720, 50000);
     expect("two 1440p rates 11 mHz apart: 59.94 wins", twins, N(twins), a, ntsc, 2560, 1440, 59940);

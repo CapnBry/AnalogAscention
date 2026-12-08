@@ -5,7 +5,8 @@ receiver shows under each row (`ui/ui.c`); the defaults and ranges come from `ui
 0.1.0-beta4. Rows that are new since 0.1.0-beta3 are marked *new*.
 
 On `main` (not in a release yet) a few rows differ: Sample path is DMA by default (the DMA path with antenna
-diversity; STANDARD is the fallback), Refresh Sync is on by default, Display has LOW DELAY (experimental), and
+diversity; STANDARD is the fallback), Refresh Sync is AUTO by default (on where the screen's EDID allows it; the
+output mode is chosen from the screen's EDID, 0.1.0-beta7), Display has LOW DELAY (experimental), and
 SIGNAL has Audio and PICTURE has DMA detail (both shown with Sample path DMA). The rows below say so where they
 differ; [ROADMAP.md](ROADMAP.md) has the details.
 
@@ -116,9 +117,10 @@ Chain A is the box's right antenna port, chain B the left one (the side of the p
 | Row | Choices | Default | Key | What it does |
 |---|---|---|---|---|
 | Display | TEAR-FREE, LOW DELAY, LOWEST DELAY | TEAR-FREE | `display` | TEAR-FREE waits for whole frames; LOW DELAY (experimental) puts rows on the screen as they come, a few ms ahead of the scan-out, and needs Refresh Sync ([LATENCY.md](LATENCY.md#low-delay-rows-ahead-of-the-beam)); LOWEST DELAY shows them sooner still and may tear ([latency](../README.md#latency)). |
-| Resolution | AUTO, the screen's modes | AUTO | `out_w`, `out_h` | AUTO uses the screen's own size at the camera's rate, else 1080p, else 720p (at most 1080p on the VRX Pro). A new mode is undone after 10 s unless you press OK. |
-| Refresh rate | AUTO, the screen's rates | AUTO | `out_millihz` | Frames per second sent to the screen; AUTO follows the camera (59.94 Hz NTSC, 50 Hz PAL). Undone after 10 s unless you press OK. |
-| Refresh Sync | OFF, ON | ON | `vsync_lock` | Keeps the screen in step with the camera for a steady, lower delay (TEAR-FREE: the field goes up ~2.5 ms after it is complete instead of 0 .. 16.7 ms). On by default since settings version 7 (a stored OFF from version 6, written while the row was hidden, becomes ON). Turn it off if the screen flickers (one monitor did, 2026-11-28). Since 2026-12-05 evening the lock moves the frame gently (one line at a time, rarely; `AA_VSYNC_STYLE=0`: as before, docs/LATENCY.md). `AA_VSYNC_LOCK_MENU=0`: hidden and off, as before. |
+| Resolution | AUTO, the screen's modes | AUTO | `out_w`, `out_h` | AUTO picks from the modes the screen's EDID lists (since 0.1.0-beta7; below), at most 1080p on the VRX Pro. The list shows the modes the screen lists (plus 59.94 / 119.88 Hz where it lists 60 / 120). A new mode is undone after 10 s unless you press OK. |
+| Refresh rate | AUTO, the screen's rates | AUTO | `out_millihz` | Frames per second sent to the screen. AUTO: the lowest-delay rate the screen's EDID says it takes (the camera's own 59.94 / 50 Hz with Refresh Sync, twice that where listed, else an exact listed 120 / 90 / 60 Hz; [LATENCY.md](LATENCY.md#hdmi-screens-the-mode-from-the-edid-2026-12-08)). Undone after 10 s unless you press OK. |
+| Refresh Sync | AUTO, ON, OFF | AUTO | `vsync_lock` | Keeps the screen in step with the camera for a steady, lower delay (TEAR-FREE: the field goes up ~2.5 ms after it is complete instead of 0 .. 16.7 ms). AUTO (since settings version 9, 0.1.0-beta7): on where the screen's EDID says it follows a changing frame length (a VRR / FreeSync range, a 50-and-60 Hz range, or a detailed timing at the camera's own rate), off on screens with fixed rates (AR glasses went blank with it); a stored ON from version 8 and older (the default then) becomes AUTO, OFF stays. ON / OFF: as set. Since 2026-12-05 evening the lock moves the frame gently (one line at a time, rarely; `AA_VSYNC_STYLE=0`: as before, docs/LATENCY.md). `AA_VSYNC_LOCK_MENU=0`: hidden and off, as before. |
+| HDMI test | action | | | Tries the modes the receiver would choose for this screen, best first, 10 s each ("HDMI test 2 of 5: keep this one?"); OK keeps the one on the screen (stored as Resolution / Refresh rate), RIGHT the next at once, ESC stops; after the last the mode before comes back by itself. For a screen that stays dark in the automatic mode. |
 | Signal details | action | | | Shows the signal level, the lock, how much each antenna is used, and the drops. |
 
 ### Reception
@@ -191,6 +193,7 @@ test images and the fpvOS add-on have.
 | About | info | | | AnalogAscention and its version. Free software, GPL-3.0. |
 | Radio image | info | | | The radio firmware in use; it is loaded into memory only, nothing is flashed. |
 | Temperature | info | | | Temperature inside the box. |
+| Screen | info | | | The screen's name from its EDID; the help line says the mode in use and why, and whether Refresh Sync is on and why ("AUTO 1920x1080 120 Hz (listed; fixed rates). Refresh Sync off (AUTO)."). |
 
 ### USB video (experimental, from 0.1.0-beta6)
 

@@ -564,6 +564,12 @@ static void row_value(dc_t *c, const ui_row_t *r, char *buf, int n, uint32_t *co
         case ACT_GOGGLE: if (v->slot_msg == 4) { snprintf(buf, (size_t)n, "SET"); *col = C_DATA; } else snprintf(buf, (size_t)n, "OK: SET"); break;
         case ACT_RECORD: snprintf(buf, (size_t)n, v->rec ? "OK: STOP" : "OK: START"); break;
         case ACT_DETAILS: snprintf(buf, (size_t)n, ui->details ? "OK: HIDE" : "OK: SHOW"); break;
+        case ACT_HDMI_TEST:
+            if (v->ht_msg == 1) { snprintf(buf, (size_t)n, "KEPT"); *col = C_DATA; }
+            else if (v->ht_msg == 2) { snprintf(buf, (size_t)n, "NONE KEPT"); *col = C_WARN; }
+            else if (v->ht_msg == 3) { snprintf(buf, (size_t)n, "NO MODES"); *col = C_WARN; }
+            else snprintf(buf, (size_t)n, "OK: START");
+            break;
         case ACT_RECORDINGS:
             if (ui->rec_n < 0) snprintf(buf, (size_t)n, "OK: OPEN");
             else snprintf(buf, (size_t)n, "%d FILE%s \xC2\xB7 OK: OPEN", ui->rec_n, ui->rec_n == 1 ? "" : "S");
@@ -613,6 +619,7 @@ static void row_value(dc_t *c, const ui_row_t *r, char *buf, int n, uint32_t *co
             break;
         case INFO_ABOUT: snprintf(buf, (size_t)n, "%s", v->version[0] ? v->version : "-"); break;
         case INFO_IMAGE: snprintf(buf, (size_t)n, "%s", v->radio_image[0] ? v->radio_image : "-"); break;
+        case INFO_SCREEN: snprintf(buf, (size_t)n, "%s", v->screen_name[0] ? v->screen_name : "-"); break;
         case INFO_TEMP:
             if (v->radio_temp_c) snprintf(buf, (size_t)n, "%d \xC2\xB0" "C, radio %d \xC2\xB0" "C", v->temp_c, v->radio_temp_c);
             else snprintf(buf, (size_t)n, "%d \xC2\xB0" "C", v->temp_c);
@@ -689,6 +696,16 @@ const char *ui_help_text(const ui_t *ui, const ui_row_t *r, char *buf, int n)
     const ui_view_t *v = &ui->v;
     const char *help = r->help;
     if (r->kind == ROW_SET && r->id == UI_SET_ASPECT) help = aspect_help(ui->val[UI_SET_ASPECT]);
+    if (r->kind == ROW_INFO && r->id == INFO_SCREEN && v->screen_why[0]) help = v->screen_why;
+    if (r->kind == ROW_ACTION && r->id == ACT_HDMI_TEST && v->ht_msg) {
+        if (v->ht_msg == 1) {
+            char a[24], b[24];
+            out_res_label(ui->val[UI_SET_OUT_W], ui->val[UI_SET_OUT_H], a, sizeof a); out_rate_label(ui->val[UI_SET_OUT_MILLIHZ], b, sizeof b);
+            snprintf(buf, (size_t)n, "Kept %s at %s. Resolution and Refresh rate AUTO give the automatic choice back.", a, b);
+            help = buf;
+        } else if (v->ht_msg == 2) help = "No mode kept: the one before is back.";
+        else help = "This screen offers no modes to try.";
+    }
     if (v->out_msg) help = "That display mode could not be set; the screen stays as it was.";
     else if (r->kind == ROW_ACTION && r->id == ACT_BACK_HD && v->hd_armed)
         help = "Press OK again within 5 seconds to switch to HD; ESC or an arrow cancels.";
@@ -962,6 +979,33 @@ static void draw_out_confirm(dc_t *c)
     float hm = y0 + h - 18 - 10;
     float hx = hint(c, x, hm, 15, 7, 1, 7, "OK", "KEEP", 0) + 18;
     hint(c, hx, hm, 15, 7, 1, 7, "ESC", "GO BACK", 0);
+}
+
+/* SIGNAL > HDMI test: the mode on trial, "Keep this one?", the next in N s */
+static void draw_hdmi_test(dc_t *c)
+{
+    const ui_view_t *v = c->v;
+    char buf[96], a[24], b[24];
+    float w = 600, h = 196, x0 = c->W / 2 - w / 2, y0 = 360 - h / 2;
+    fill(c, x0, y0, w, h, C_GROUND);
+    fill(c, x0, y0, w, BAR, C_ACCENT);
+    frame(c, x0, y0, w, h, BORDER, C_QUIET);
+    float x = x0 + 28, y = y0 + 3 + 22;
+    snprintf(buf, sizeof buf, "HDMI test %d of %d: keep this one?", v->ht_i + 1, v->ht_n);
+    text_fit(c, BD, 26, 1, x, y + OSD_ASC * 26, w - 56, 0, C_TEXT, buf);
+    y += 34 + 10;
+    out_res_label(v->ht_w, v->ht_h, a, sizeof a);
+    out_rate_label(v->ht_mhz, b, sizeof b);
+    snprintf(buf, sizeof buf, "%s \xC2\xB7 %s", a, b);
+    text_fit(c, SB, 22, 0, x, y + OSD_ASC * 22, w - 56, 0, C_DATA, buf);
+    y += 29 + 8;
+    if (v->ht_i + 1 < v->ht_n) snprintf(buf, sizeof buf, "The next mode in %d s", v->ht_secs);
+    else snprintf(buf, sizeof buf, "Back to the mode before in %d s", v->ht_secs);
+    text(c, SB, 17, 0, x, y + OSD_ASC * 17, C_WARN, buf);
+    float hm = y0 + h - 18 - 10;
+    float hx = hint(c, x, hm, 15, 7, 1, 7, "OK", "KEEP", 0) + 18;
+    hx = hint(c, hx, hm, 15, 7, 1, 7, "RIGHT", "NEXT", 0) + 18;
+    hint(c, hx, hm, 15, 7, 1, 7, "ESC", "STOP", 0);
 }
 
 /* ------------------------------------------------------------------ auto search */
@@ -1388,6 +1432,7 @@ void ui_render(ui_t *ui, ui_surface_t *dst)
             draw_nosig(&c, f0, f1);
         }
         if (ui->v.state == ST_MENU && ui->v.oc_active) draw_out_confirm(&c);
+        if (ui->v.state == ST_MENU && ui->v.ht_active) draw_hdmi_test(&c);
         break;
     }
     case ST_RECORDINGS: {

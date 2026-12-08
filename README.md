@@ -61,6 +61,7 @@ reports; **on `main`** means it is merged, works on the box and is measured ther
 | | Picture controls in the decoder (brightness to white balance), presets, 4:3 / 16:9 / zoom | stable |
 | Output | HDMI at the screen's native mode, 59.94 / 50 Hz by the camera, hot-plug | stable |
 | | Refresh Sync: the screen's refresh locked to the camera for a steady, lower delay | beta (0.1.0-beta5), on by default (hidden in 0.1.0-beta4) |
+| | HDMI mode from the screen's EDID: the least-delay mode the screen lists (AR glasses: their own 120 / 90 / 60 Hz), Refresh Sync only where the screen takes it, SIGNAL > HDMI test | on `main` (0.1.0-beta7) |
 | | Display LOW DELAY: rows put on the screen as they come, a margin ahead of the scan-out, whole fields per refresh | in 0.1.0-beta5, experimental, off by default |
 | DVR | H.264 MP4 recording with the hardware encoder, playback on the box, reception log | stable (known issue: levels, see [limits](#safety-and-limits)) |
 | Sample path | **DMA path, "DMA wide"**: the radio's DMA engine reads the tap twice as fast, no pauses, wide filter with colour | beta (0.1.0-beta5), **the default** |

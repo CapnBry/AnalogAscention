@@ -6,6 +6,7 @@
 #define MODEPICK_H
 #include <stddef.h>
 #include <drm/drm_mode.h>
+#include "edid.h"
 
 typedef struct { int w, h, mhz; } mp_sel_t;     // a wish: 0 = automatic, each of size and rate on its own
 
@@ -17,7 +18,40 @@ typedef struct {
     int max_clock_khz;    // pixel clocks above this are not used (0: 594000, HDMI 2.0, the most this box's port does)
     int auto_max_w, auto_max_h;   // the automatic choice takes no size above this (0 = no limit; the menu and -W/-H may):
                                   // on the VRX Pro every commit at 3840x2160 lands a refresh late (measured 2026-11-28)
+    // From the screen's EDID (app/edid.c; main.c mp_flags): per mode of the list, MP_* below. NULL = no EDID: every
+    // mode as listed by the kernel, the automatic choice as before 0.1.0-beta7.
+    const unsigned char *flags;
+    int fast;             // with flags: the automatic rate and size by the latency model (mp_model_us) instead of the
+                          // camera's rate first (TEAR-FREE; LOW DELAY where its racing cannot run: no Refresh Sync)
+    int lowest;           // LOWEST DELAY: the camera's own rate first in any case (rows go straight to the screen)
 } mp_ctx_t;
+
+// per mode, from the EDID
+enum {
+    MP_EXACT = 1,         // the EDID lists it
+    MP_TWIN = 2,          // the 1000/1001 twin of one it lists (the kernel adds them: 59.94 for 60)
+    MP_AUTO = 4,          // the automatic choice may take it (listed, or a twin on a screen that takes twins)
+    MP_SYNC = 8           // Refresh Sync will run in it (the screen follows a changing frame length, or it is asked for)
+};
+// The flags for each of the n modes from the screen's EDID (e NULL or not valid: all 0, meaning "no EDID": pass NULL
+// as mp_ctx_t.flags then). sync: the Refresh Sync setting, 0 off, 1 on, 2 automatic. Returns the screen's kind
+// (MP_SINK_*) for the menu's reason line. The rules (docs/LATENCY.md "HDMI screens"):
+//   - a mode the EDID lists exactly: the automatic choice may take it;
+//   - its 1000/1001 twin (59.94 for 60): only on a screen that follows a changing frame length (FreeSync / HDMI VRR) or
+//     syncs to a range of rates that spans 50 to 60 Hz and lists both a 50 and a 60 Hz format at that size (a monitor,
+//     TV or capture device); AR glasses list 60 (90, 120) Hz only and some show nothing at 59.94;
+//   - Refresh Sync (automatic) on the same screens, and where the EDID gives the camera's rate as a timing of its own
+//     (a detailed timing at 59.94 or 50 Hz); elsewhere the frame length stays fixed.
+enum { MP_SINK_NONE, MP_SINK_VRR, MP_SINK_MULTI, MP_SINK_STRICT };
+int mp_flags(const struct drm_mode_modeinfo *m, int n, const edid_info_t *e, int sync, unsigned char *flags);
+// The latency model: capture of a picture row half way down to its HDMI output, in microseconds, whole fields (flip),
+// for a display at disp_mhz and a camera at cam_mhz, with the display lock (sync) or without (the field waits for the
+// next refresh: half a refresh on average). Measured parts (docs/LATENCY.md, box 2026-12-05 / 12-06): receiver 4.0 ms,
+// lock margin 4.4 ms, commit lead 0.7 ms; the rest is the field's and the refresh's time.
+double mp_model_us(int disp_mhz, int cam_mhz, int sync);
+// a rate that shows the camera's fields unevenly (not its rate or a whole multiple): judder
+int mp_judder(int disp_mhz, int cam_mhz);
+#define MP_JUDDER_US 6000.0   // the automatic choice takes judder only for more than this much less delay
 
 int mp_mhz(const struct drm_mode_modeinfo *m);                         // refresh in millihertz
 // usable here: progressive, not doubled, within the pixel clock and the display controller's 4096 x 2304, >= 47 Hz
@@ -35,7 +69,11 @@ int mp_in_class(int mhz, int cam_mhz, int k);
 int mp_pick(const struct drm_mode_modeinfo *m, int n, const mp_sel_t *sel, const mp_ctx_t *c);
 // The menu's list: every usable mode at 1280x720, 1920x1080, 2560x1440, 3840x2160 or the preferred size, one per
 // size and rate (rates within 20 mHz are one: the one nearest a camera rate kept), largest first, rates ascending.
+// With EDID flags only the modes the EDID lists (or their twins).
 int mp_list(const struct drm_mode_modeinfo *m, int n, const mp_ctx_t *c, mp_sel_t *out, int max);
+// The automatic choice's candidates, best first (the HDMI test steps through them): one per size and rate, at most max.
+// With EDID flags: the listed modes and their twins (the twins a strict screen may not take: for the user to try).
+int mp_rank(const struct drm_mode_modeinfo *m, int n, const mp_ctx_t *c, int *idx, int max);
 // "59.94", "60", "119.88"
 const char *mp_rate_str(char *b, size_t n, int mhz);
 #endif

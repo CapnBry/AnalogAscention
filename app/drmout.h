@@ -7,6 +7,7 @@
 #include <drm/drm_mode.h>
 #define DRMOUT_NBUF 3                 /* picture buffers: on screen, committed for the next vblank, being filled */
 #define DRMOUT_MAXMODES 64
+#define DRMOUT_EDID_MAX 2048
 typedef struct {
     int fd; uint32_t conn, crtc, fb, handle, pitch, w, h; size_t size;   // primary: XRGB8888 w x h (black), re-made on a size change
     struct drm_mode_modeinfo mode; int mode_set;           // the mode in use (mode_set: one has been set)
@@ -27,6 +28,7 @@ typedef struct {
     int connected, master, card_index; uint32_t conn_type, conn_type_id;
     char conn_name[32];                                    // sysfs name, e.g. "card0-HDMI-A-1"
     unsigned char edid_id[10]; int have_edid; char sink_name[16];   // EDID bytes 8..17 and the monitor name
+    unsigned char edid[DRMOUT_EDID_MAX]; int edid_len;     // the EDID itself (the connector's EDID property), 0 = none
     int primary_off; uint32_t pplane;                      // take the (black) primary plane off after each modeset; its id
     uint32_t fbw, fbh; int obw, obh;                       // the primary and menu buffers' allocated sizes (kept for smaller modes)
 } drmout_t;

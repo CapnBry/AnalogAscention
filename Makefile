@@ -22,7 +22,7 @@ DEFS    := -DAA_VERSION=\"$(VERSION)\"
 ENGINE  := engine/aa_engine.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c
 ENGINE_INC := engine/frame_dma.inc engine/dma_wide.inc engine/dma_audio.inc engine/dma_tl.h engine/dma_tl4.h
 UI      := ui/ui.c ui/ui_draw.c ui/osd.c ui/settings.c ui/chan.c ui/stbtt_impl.c
-APP     := app/main.c app/drmout.c app/modepick.c app/vlock.c app/dvr.c app/audio.c app/fieldout.c app/usbvideo.c app/boards/$(BOARD).c
+APP     := app/main.c app/drmout.c app/modepick.c app/edid.c app/vlock.c app/dvr.c app/audio.c app/fieldout.c app/usbvideo.c app/boards/$(BOARD).c
 
 # Recording and playback use the box's hardware codec (Rockchip MPP). Give its headers and library to build them
 # in (the application is then linked dynamically); without, the application is static and has no DVR. The 2D engine
@@ -38,7 +38,7 @@ endif
 
 all: build/analogascention
 
-build/analogascention: $(APP) $(ENGINE) $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/vlock.h app/fieldout.h VERSION
+build/analogascention: $(APP) $(ENGINE) $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/edid.h app/vlock.h app/fieldout.h VERSION
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(DEFS) -pthread -o $@ $(APP) $(ENGINE) $(UI) $(LINK) -lm
 
@@ -55,6 +55,8 @@ test:
 	bash ui/build.sh build/ui-out
 
 # the application's own tests on this machine: the mode choice (app/modepick.c) against screens' mode lists, the
+# screens' EDIDs (app/edid.c; app/tests/edid_test.c: the parser on real EDIDs in app/tests/edid/, see SOURCES.txt there,
+# and the choice of mode and Refresh Sync on each, for an NTSC and a PAL camera), the
 # display lock (app/vlock.c) against a model of the display in each mode (pull-in, steady-state error, faults), the
 # Field display modes (app/fieldout.c) on synthetic fields (how far a still edge, an OSD and a moving bar's comb move
 # between pictures; build/fieldout_test REC.bin OUTDIR: a recording's planes for tools/field_jitter.py), and the
@@ -65,7 +67,8 @@ test:
 # conversion (app/tests/usbvideo_test.c: levels, geometry, mirror / flip)
 apptest:
 	@mkdir -p build
-	$(HOSTCC) -O2 -Wall -Wextra -o build/modepick_test app/tests/modepick_test.c app/modepick.c -lm && build/modepick_test
+	$(HOSTCC) -O2 -Wall -Wextra -o build/modepick_test app/tests/modepick_test.c app/modepick.c app/edid.c -lm && build/modepick_test
+	$(HOSTCC) -O2 -Wall -Wextra -o build/edid_test app/tests/edid_test.c app/edid.c app/modepick.c -lm && build/edid_test app/tests/edid
 	$(HOSTCC) -O2 -Wall -Wextra -o build/vlock_sim app/tests/vlock_sim.c -lm && build/vlock_sim
 	$(HOSTCC) -O2 -Wall -Wextra -o build/fieldout_test app/tests/fieldout_test.c app/fieldout.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/fieldout_test
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/restart_test engine/tests/restart_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/restart_test $(REC) 2>build/restart_test.log

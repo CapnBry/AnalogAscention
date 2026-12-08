@@ -414,8 +414,21 @@ static int op_oapply(void *u, int w, int h, int m)
     if (ncalls < LOGN) { calls[ncalls].kind = 'O'; calls[ncalls].a = w; calls[ncalls].b = h; calls[ncalls].c = m; ncalls++; }
     return fake_apply_fail;
 }
+/* SIGNAL > HDMI test: the receiver's modes for the screen, best first */
+static ui_out_mode_t fake_cand[4] = { { 1920, 1080, 120000 }, { 1920, 1080, 59940 }, { 1280, 720, 60000 } };
+static int fake_ncand = 3, n_cand_calls;
+static int op_ocand(void *u, ui_out_mode_t *l, int max)
+{
+    (void)u;
+    n_cand_calls++;
+    int n = fake_ncand < max ? fake_ncand : max;
+    memcpy(l, fake_cand, (size_t)n * sizeof *l);
+    return n;
+}
 static const ui_ops_t ops_out = { .tune = op_tune, .setting = op_set, .action = op_act,
-                                  .out_modes = op_omodes, .out_apply = op_oapply };
+                                  .out_modes = op_omodes, .out_apply = op_oapply, .out_candidates = op_ocand };
+static const ui_ops_t ops_out_nocand = { .tune = op_tune, .setting = op_set, .action = op_act,
+                                         .out_modes = op_omodes, .out_apply = op_oapply };
 
 static int last_apply(int *w, int *h, int *m)
 {
@@ -447,6 +460,16 @@ static void out_setup(ui_t *ui)
 static void sc_menu_output(ui_t *ui) { out_setup(ui); open_menu(ui); menu_goto(ui, 2, ROW_RES, UI_SET_OUT_W); tick(ui); }
 static void sc_menu_res_edit(ui_t *ui) { sc_menu_output(ui); key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_DOWN); tick(ui); }
 static void sc_menu_vsync(ui_t *ui) { out_setup(ui); open_menu(ui); menu_goto(ui, 2, ROW_SET, UI_SET_VSYNC_LOCK); tick(ui); }
+static void sc_menu_hdmi_test(ui_t *ui)          /* SIGNAL > HDMI test: the second mode on trial, 7 s left */
+{
+    out_setup(ui); open_menu(ui); menu_goto(ui, 2, ROW_ACTION, ACT_HDMI_TEST); key(ui, UI_KEY_OK); adv(ui, 10000); adv(ui, 3000);
+}
+static void sc_menu_system_screen(ui_t *ui)      /* SYSTEM > Screen: the name from the EDID, why this mode in the help line */
+{
+    st.screen_name = "XREAL Air";
+    st.screen_why = "AUTO 1920x1080 120 Hz: listed by the screen, fixed rates only. Refresh Sync off (AUTO: fixed rates).";
+    open_menu(ui); menu_goto(ui, 4, ROW_INFO, INFO_SCREEN); tick(ui);
+}
 static void sc_menu_diag_saved(ui_t *ui)
 {
     st.can_diag = 1; open_menu(ui); menu_goto(ui, 4, ROW_ACTION, ACT_DIAG);
@@ -521,6 +544,8 @@ static const struct { const char *name; scene_fn fn; } scenes[] = {
     { "42_menu_signal_dma_antenna", sc_menu_dma_antenna },
     { "43_menu_picture_dma_detail", sc_menu_dma_detail },
     { "44_live_heat_throttled", sc_live_heat },
+    { "45_menu_hdmi_test", sc_menu_hdmi_test },
+    { "46_menu_system_screen", sc_menu_system_screen },
 };
 #define NSCENES (int)(sizeof scenes / sizeof scenes[0])
 
@@ -895,7 +920,7 @@ static void test_behaviour(const char *dir)
         char buf[4096] = { 0 };
         size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
         if (f) fclose(f);
-        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 8\n") && strstr(buf, "sample_path: 0\n") && strstr(buf, "field_display: 2\n") && strstr(buf, "slot2_used: 1\n") &&
+        CHECK(n > 0 && strstr(buf, "brightness_levels: 10\n") && strstr(buf, "settings_version: 9\n") && strstr(buf, "sample_path: 0\n") && strstr(buf, "field_display: 2\n") && strstr(buf, "slot2_used: 1\n") &&
               strstr(buf, "slot2_brightness_levels: 5\n") && !strstr(buf, "slot3_used") && !strstr(buf, "slot1_used") &&
               strstr(buf, "frequency_mhz: 5658\n"), "file content");
     }
@@ -1141,13 +1166,16 @@ static void test_display(const char *dir)
     st.can_vsync_lock = 1; tick(ui);
     menu_goto(ui, 2, ROW_SET, UI_SET_VSYNC_LOCK);
     CHECK(ui_tabs[2].rows[ui->sel[2]].id == UI_SET_VSYNC_LOCK, "Refresh Sync shown with can_vsync_lock");
-    CHECK(ui_get(ui, UI_SET_VSYNC_LOCK) == 1, "Refresh Sync ON by default");
+    CHECK(ui_get(ui, UI_SET_VSYNC_LOCK) == 2, "Refresh Sync AUTO by default");
+    clear_calls();
+    key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
+    CHECK(ui_get(ui, UI_SET_VSYNC_LOCK) == 1 && last_set(UI_SET_VSYNC_LOCK) == 1, "Refresh Sync ON through ops->setting");
     clear_calls();
     key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
     CHECK(ui_get(ui, UI_SET_VSYNC_LOCK) == 0 && last_set(UI_SET_VSYNC_LOCK) == 0, "Refresh Sync OFF through ops->setting");
     clear_calls();
     key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN); key(ui, UI_KEY_OK);
-    CHECK(ui_get(ui, UI_SET_VSYNC_LOCK) == 1 && last_set(UI_SET_VSYNC_LOCK) == 1, "Refresh Sync ON through ops->setting");
+    CHECK(ui_get(ui, UI_SET_VSYNC_LOCK) == 2 && last_set(UI_SET_VSYNC_LOCK) == 2, "Refresh Sync back to AUTO (the list wraps)");
 
     /* keep on OK */
     menu_goto(ui, 2, ROW_RES, UI_SET_OUT_W);
@@ -1246,7 +1274,7 @@ static void test_display(const char *dir)
         size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
         if (f) fclose(f);
         CHECK(n > 0 && strstr(buf, "out_w: 2560\n") && strstr(buf, "out_h: 1440\n") && strstr(buf, "out_millihz: 120000\n") &&
-              strstr(buf, "vsync_lock: 1\n"), "file keeps out_w/out_h/out_millihz");
+              strstr(buf, "vsync_lock: 2\n"), "file keeps out_w/out_h/out_millihz");
     }
     fake_display(0);
     st.out_modes_gen++;
@@ -1265,12 +1293,118 @@ static void test_display(const char *dir)
     /* reload: stored values come back */
     clear_calls(); n_omodes_calls = 0;
     ui = ui_new(&ops_out, NULL, path);
-    CHECK(count_set(UI_SET_OUT_W) == 0 && count_set(UI_SET_OUT_MILLIHZ) == 0 && last_set(UI_SET_VSYNC_LOCK) == 1,
+    CHECK(count_set(UI_SET_OUT_W) == 0 && count_set(UI_SET_OUT_MILLIHZ) == 0 && last_set(UI_SET_VSYNC_LOCK) == 2,
           "display mode not sent through ops->setting; Refresh Sync is");
     tick(ui);
     CHECK(last_apply(&w, &h, &m) && w == 2560 && h == 1440 && m == 120000, "stored mode applied on the first tick");
     ui_invalidate(ui);
     CHECK(tick(ui) == 1, "ui_invalidate makes the next tick ask for a redraw");
+    ui_free(ui);
+    unlink(path);
+}
+
+/* SIGNAL > HDMI test: steps through ops->out_candidates, 10 s each; OK keeps, RIGHT / DOWN skips, ESC or the end
+   puts the mode before back; SYSTEM > Screen shows st.screen_name / screen_why */
+static void test_hdmi_test(void)
+{
+    int w, h, m;
+    char buf[256];
+    const char *path = "build/ui_test_hdmi.conf";
+    unlink(path);
+    st_default(); T = 1000; clear_calls();
+    fake_display(0); fake_apply_fail = 0; fake_ncand = 3;
+    ui_t *ui = ui_new(&ops_out_nocand, NULL, path);
+    tick(ui);
+    const ui_row_t *hr = NULL, *sr = NULL;
+    for (int i = 0; i < ui_tabs[2].nrows; i++) if (ui_tabs[2].rows[i].kind == ROW_ACTION && ui_tabs[2].rows[i].id == ACT_HDMI_TEST) hr = &ui_tabs[2].rows[i];
+    for (int i = 0; i < ui_tabs[4].nrows; i++) if (ui_tabs[4].rows[i].kind == ROW_INFO && ui_tabs[4].rows[i].id == INFO_SCREEN) sr = &ui_tabs[4].rows[i];
+    CHECK(hr && !ui_row_visible(ui, hr), "HDMI test hidden without out_candidates");
+    CHECK(sr && !ui_row_visible(ui, sr), "Screen hidden without st.screen_name");
+    ui_free(ui);
+
+    ui = ui_new(&ops_out, NULL, path);
+    st.out_w = 1920; st.out_h = 1080; st.out_millihz = 50000;
+    st.screen_name = "XREAL Air"; st.screen_why = "AUTO 1920x1080 120 Hz: fixed rates only.";
+    tick(ui);
+    CHECK(hr && ui_row_visible(ui, hr) && sr && ui_row_visible(ui, sr), "HDMI test and Screen shown");
+    ui->val[UI_SET_OUT_W] = 0;
+    open_menu(ui);
+    menu_goto(ui, 4, ROW_INFO, INFO_SCREEN);
+    ui_build_view(ui);
+    CHECK(!strcmp(ui->v.screen_name, "XREAL Air") && !strcmp(ui_help_text(ui, sr, buf, sizeof buf), "AUTO 1920x1080 120 Hz: fixed rates only."),
+          "Screen: the name, and why in the help line (%s)", ui_help_text(ui, sr, buf, sizeof buf));
+    st.screen_why = NULL; tick(ui); ui_build_view(ui);
+    CHECK(!strcmp(ui_help_text(ui, sr, buf, sizeof buf), sr->help), "Screen without a reason: the row's own help");
+
+    menu_goto(ui, 2, ROW_ACTION, ACT_HDMI_TEST);
+    CHECK(ui->tab == 2 && ui_tabs[2].rows[ui->sel[2]].id == ACT_HDMI_TEST && ui_tabs[2].rows[ui->sel[2]].kind == ROW_ACTION, "on HDMI test");
+    clear_calls(); n_cand_calls = 0;
+    key(ui, UI_KEY_OK);
+    CHECK(n_cand_calls == 1 && ui->ht_active && last_apply(&w, &h, &m) && w == 1920 && h == 1080 && m == 120000 && count('O') == 1,
+          "OK: the candidates read, the first set (%dx%d %d)", w, h, m);
+    ui_build_view(ui);
+    CHECK(ui->v.ht_active && ui->v.ht_i == 0 && ui->v.ht_n == 3 && ui->v.ht_secs == 10 && ui->v.ht_mhz == 120000, "the box: 1 of 3, 10 s");
+    adv(ui, 9900);
+    CHECK(count('O') == 1 && ui->ht_i == 0, "still the first at 9.9 s");
+    adv(ui, 200);
+    CHECK(count('O') == 2 && last_apply(&w, &h, &m) && m == 59940 && ui->ht_i == 1, "no OK in 10 s: the second (%d)", m);
+    key(ui, UI_KEY_UP); key(ui, UI_KEY_LEFT); key(ui, UI_KEY_REC);
+    CHECK(count('O') == 2 && ui->ht_active && ui_screen(ui) == UI_SCREEN_MENU, "UP, LEFT, REC do nothing during the test");
+    key(ui, UI_KEY_RIGHT);
+    CHECK(count('O') == 3 && last_apply(&w, &h, &m) && w == 1280 && m == 60000 && ui->ht_i == 2, "RIGHT: the next at once");
+    ui_build_view(ui);
+    CHECK(ui->v.ht_i == 2 && ui->v.ht_secs == 10, "3 of 3");
+    adv(ui, 10100);
+    CHECK(!ui->ht_active && count('O') == 4 && last_apply(&w, &h, &m) && w == 0 && h == 0 && m == 0 && ui_get(ui, UI_SET_OUT_W) == 0,
+          "after the last without OK: the mode before (AUTO) is back, nothing stored");
+    ui_build_view(ui);
+    CHECK(ui->v.ht_msg == 2 && strstr(ui_help_text(ui, hr, buf, sizeof buf), "No mode kept") != NULL, "help: none kept");
+    adv(ui, 5000);
+    CHECK(!ui->v.ht_msg, "message gone");
+
+    /* OK keeps the one on trial: stored as Resolution / Refresh rate, saved */
+    clear_calls();
+    key(ui, UI_KEY_OK); key(ui, UI_KEY_DOWN);
+    CHECK(ui->ht_i == 1 && last_apply(&w, &h, &m) && m == 59940, "DOWN skips too");
+    key(ui, UI_KEY_OK);
+    CHECK(!ui->ht_active && ui_get(ui, UI_SET_OUT_W) == 1920 && ui_get(ui, UI_SET_OUT_H) == 1080 && ui_get(ui, UI_SET_OUT_MILLIHZ) == 59940 &&
+          count('O') == 2, "OK keeps 1920x1080 59.94 Hz without another mode change");
+    ui_build_view(ui);
+    const char *hl = ui_help_text(ui, hr, buf, sizeof buf);
+    CHECK(strstr(hl, "Kept 1920x1080 at 59.94 Hz") != NULL, "help: kept (%s)", hl);
+    CHECK(ui_help_lines(ui, 720, hl) <= 2 && ui_help_lines(ui, 600, hl) <= 2 && ui_help_lines(ui, 1080, hl) <= 2, "the kept message fits two lines");
+    ui_save_now(ui);
+    {
+        int back[UI_SET_COUNT]; set_defaults(back);
+        CHECK(set_load(path, back, NULL) == 0 && back[UI_SET_OUT_W] == 1920 && back[UI_SET_OUT_MILLIHZ] == 59940, "kept mode saved");
+    }
+
+    /* ESC stops: the mode before (now the stored 1920x1080 59.94) is back */
+    clear_calls();
+    key(ui, UI_KEY_OK);
+    CHECK(ui->ht_active && last_apply(&w, &h, &m) && m == 120000, "test again: the first");
+    key(ui, UI_KEY_ESC);
+    CHECK(!ui->ht_active && last_apply(&w, &h, &m) && w == 1920 && m == 59940 && ui_get(ui, UI_SET_OUT_MILLIHZ) == 59940 &&
+          ui_screen(ui) == UI_SCREEN_MENU, "ESC: the stored mode back, the menu stays");
+
+    /* a mode that cannot be set is skipped; the display re-plugging keeps the mode on trial */
+    clear_calls();
+    fake_apply_fail = 1;
+    key(ui, UI_KEY_OK);
+    CHECK(!ui->ht_active && count('O') == 4 && ui->ht_msg == 2, "none can be set: three tries, then the mode before");
+    fake_apply_fail = 0;
+    clear_calls();
+    key(ui, UI_KEY_OK);
+    st.out_modes_gen++; tick(ui);
+    CHECK(ui->ht_active && last_apply(&w, &h, &m) && m == 120000, "the list re-read during the test: the mode on trial set again");
+    key(ui, UI_KEY_ESC);
+
+    /* no candidates */
+    fake_ncand = 0; clear_calls();
+    key(ui, UI_KEY_OK);
+    CHECK(!ui->ht_active && count('O') == 0 && ui->ht_msg == 3, "no candidates: nothing set, a message");
+    fake_ncand = 3;
+    st.screen_name = NULL; st.screen_why = NULL;
     ui_free(ui);
     unlink(path);
 }
@@ -1539,11 +1673,24 @@ static void test_followups(void)
                 FILE *f6 = fopen(tp, "w");
                 if (f6) { fputs("# AnalogAscention settings\nsettings_version: 6\nvsync_lock: 0\naspect: 1\n", f6); fclose(f6); }
                 set_defaults(back);
-                CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_VSYNC_LOCK] == 1 && back[UI_SET_ASPECT] == 1, "version 6 file: Refresh Sync OFF moves to ON");
+                CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_VSYNC_LOCK] == 2 && back[UI_SET_ASPECT] == 1, "version 6 file: Refresh Sync OFF moves to AUTO (ON, then AUTO)");
                 f6 = fopen(tp, "w");
                 if (f6) { fputs("# AnalogAscention settings\nsettings_version: 6\nvsync_lock: 1\n", f6); fclose(f6); }
                 set_defaults(back);
-                CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_VSYNC_LOCK] == 1, "version 6 file: Refresh Sync ON kept");
+                CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_VSYNC_LOCK] == 2, "version 6 file: Refresh Sync ON (the default) moves to AUTO");
+                /* version 8 wrote ON (its default) into every file: AUTO now; OFF stays; version 9 keeps ON */
+                f6 = fopen(tp, "w");
+                if (f6) { fputs("# AnalogAscention settings\nsettings_version: 8\nvsync_lock: 1\n", f6); fclose(f6); }
+                set_defaults(back);
+                CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_VSYNC_LOCK] == 2, "version 8 file: Refresh Sync ON moves to AUTO");
+                f6 = fopen(tp, "w");
+                if (f6) { fputs("# AnalogAscention settings\nsettings_version: 8\nvsync_lock: 0\n", f6); fclose(f6); }
+                set_defaults(back);
+                CHECK(set_load(tp, back, NULL) == 0 && back[UI_SET_VSYNC_LOCK] == 0, "version 8 file: Refresh Sync OFF kept");
+                {
+                    int v9[UI_SET_COUNT]; set_defaults(v9); v9[UI_SET_VSYNC_LOCK] = 1; set_defaults(back);
+                    CHECK(set_save(tp, v9, NULL) == 0 && set_load(tp, back, NULL) == 0 && back[UI_SET_VSYNC_LOCK] == 1, "version 9: Refresh Sync ON kept");
+                }
                 /* Sample path: version 7 wrote STANDARD (its default) into every file: DMA now; version 8 keeps STANDARD */
                 f6 = fopen(tp, "w");
                 if (f6) { fputs("# AnalogAscention settings\nsettings_version: 7\nsample_path: 0\n", f6); fclose(f6); }
@@ -2011,6 +2158,8 @@ int main(int argc, char **argv)
     test_help_fits();
     printf("display mode checks\n");
     test_display(dir);
+    printf("HDMI test checks\n");
+    test_hdmi_test();
 
     printf("renders and timing\n");
     static const int sizes[][2] = { { 1280, 720 }, { 1920, 1080 } };

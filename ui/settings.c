@@ -36,6 +36,7 @@ static const ui_choice_t c_rxlog[]     = { { 0, "OFF" }, { 1, "WITH DVR" }, { 2,
 static const ui_choice_t c_narrow[]    = { { 0, "OFF" }, { 1, "AUTO" }, { 2, "ALWAYS" } };
 static const ui_choice_t c_spath[]     = { { 0, "STANDARD" }, { 1, "DMA" } };
 static const ui_choice_t c_dmadet[]    = { { 0, "STANDARD" }, { 1, "FINE" }, { 2, "CRISP" } };
+static const ui_choice_t c_rsync[]     = { { 2, "AUTO" }, { 1, "ON" }, { 0, "OFF" } };
 static const ui_choice_t c_audio[]     = { { 0, "OFF" }, { 1, "ON (6.5 MHz)" }, { 2, "ON (6.0 MHz)" } };
 
 #define CH(arr) arr, (int)(sizeof arr / sizeof arr[0])
@@ -80,8 +81,10 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_OUT_W]           = { "out_w",           "Resolution",      0,    NUM(0, 16384),        0, 0, NULL, 0, 0 },
     [UI_SET_OUT_H]           = { "out_h",           "Resolution",      0,    NUM(0, 16384),        0, 0, NULL, 0, 0 },
     [UI_SET_OUT_MILLIHZ]     = { "out_millihz",     "Refresh rate",    0,    NUM(0, 1000000),      0, 0, NULL, 0, 0 },
-    /* (Refresh Sync: ON since settings version 7; the row was hidden before, so a stored OFF was nobody's choice) */
-    [UI_SET_VSYNC_LOCK]      = { "vsync_lock",      "Refresh Sync",    1, 0, 0, CH(c_offon),    1, 0, NULL, 0, 0 },
+    /* (Refresh Sync: ON since settings version 7; the row was hidden before, so a stored OFF was nobody's choice.
+        AUTO since version 9 (0.1.0-beta7): on where the screen's EDID says it follows a changing frame length; a stored
+        ON, the default before, becomes AUTO, a stored OFF stays) */
+    [UI_SET_VSYNC_LOCK]      = { "vsync_lock",      "Refresh Sync",    2, 0, 0, CH(c_rsync),    1, 0, NULL, 0, 0 },
     [UI_SET_BLACK_LEVEL]     = { "black_level",     "Black level",     UI_AUTO, NUM(-50, 200),     0, 1, " IRE", 0, 1, STEP(5), BIG(25), DEC(1) },
     [UI_SET_GAMMA]           = { "gamma",           "Gamma",           100,  NUM(30, 300),         0, 0, NULL, 0, 1, STEP(5), BIG(25), DEC(2) },
     [UI_SET_HIGHLIGHTS]      = { "highlights",      "Highlights",      1, 0, 0, CH(c_hilite),   1, 0, NULL, 0, 1 },
@@ -217,6 +220,9 @@ static const int gamma_v3[11] = { 70, 75, 80, 85, 95, 100, 105, 115, 125, 130, 1
  *   default then, written to every file) moves to the new default of version 8 (DMA: the DMA sample path with antenna
  *   diversity; the standard path stays the fallback and a choice); DMA is kept. analogascention-ctl and the
  *   application's start (app/main.c conf_sample_path) read the file by the same rule.
+ * - version 8 (0.1.0-beta5, beta6): "vsync_lock" 1 (Refresh Sync ON, the default then, written to every file) moves to
+ *   the new default of version 9 (AUTO: on where the screen's EDID says it takes a changing frame length; AR glasses
+ *   went blank with it); OFF is kept.
  * Preset slots: "slotN_<key>" (N = 1..3) for each picture setting a slot holds, "slotN_used: 1". */
 static int conv_v3(int id, long v)
 {
@@ -262,6 +268,7 @@ int set_load(const char *path, int *val, ui_slots_t *sl)
                 if (ver < 6 && v == 0 && (i == UI_SET_NARROW || i == UI_SET_WEAK_ASSIST || i == UI_SET_FADE_HOLD)) break;
                 if (ver < 7 && v == 0 && i == UI_SET_VSYNC_LOCK) break;
                 if (ver < 8 && v == 0 && i == UI_SET_SAMPLE_PATH) break;
+                if (ver < 9 && v == 1 && i == UI_SET_VSYNC_LOCK) v = 2;
                 if (ver < 4) v = conv_v3(i, v);
                 if (set_valid(i, (int)v)) dst[i] = (int)v;
                 if (slot < 0) for (int m = 0; m < 4; m++) if (i == id4[m]) have_new[m] = 1;
@@ -297,7 +304,7 @@ int set_save(const char *path, const int *val, const ui_slots_t *sl)
         free(tmp);
         return -1;
     }
-    fprintf(f, "# AnalogAscention settings\nsettings_version: 8\n");
+    fprintf(f, "# AnalogAscention settings\nsettings_version: 9\n");
     for (int i = 0; i < UI_SET_COUNT; i++)
         if (ui_setdesc[i].key) fprintf(f, "%s: %d\n", ui_setdesc[i].key, val[i]);
     for (int n = 0; sl && n < UI_SLOTS; n++) {

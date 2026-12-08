@@ -60,9 +60,10 @@ static const ui_row_t rows_signal[] = {
     { ROW_SET,    UI_SET_NO_SIGNAL, "Without signal", "What the screen shows when the picture is lost; NO SIGNAL always shows." },
     { ROW_HEADER, HDR_OUTPUT,       "OUTPUT",         NULL },
     { ROW_SET,    UI_SET_DISPLAY,   "Display",        "TEAR-FREE shows whole frames; LOW DELAY shows rows as they come; LOWEST DELAY may tear." },
-    { ROW_RES,    UI_SET_OUT_W,     "Resolution",     "The screen's resolution; AUTO uses the screen's own. A new mode is undone after 10 s unless you press OK." },
-    { ROW_RATE,   UI_SET_OUT_MILLIHZ, "Refresh rate", "Frames per second sent to the screen; AUTO follows the camera. Undone after 10 s unless you press OK." },
-    { ROW_SET,    UI_SET_VSYNC_LOCK, "Refresh Sync",  "Keeps the screen in step with the camera for a steady, lower delay. Turn it off if the screen flickers." },
+    { ROW_RES,    UI_SET_OUT_W,     "Resolution",     "The screen's resolution; AUTO: the screen's best. A new mode is undone after 10 s unless you press OK." },
+    { ROW_RATE,   UI_SET_OUT_MILLIHZ, "Refresh rate", "Frames per second sent to the screen; AUTO: the least delay the screen takes. Undone after 10 s without OK." },
+    { ROW_ACTION, ACT_HDMI_TEST,    "HDMI test",      "Tries the modes that suit this screen, best first, 10 s each. Press OK on one you can see to keep it." },
+    { ROW_SET,    UI_SET_VSYNC_LOCK, "Refresh Sync",  "Screen in step with the camera: less delay. AUTO: where the screen takes it. OFF if it flickers or goes dark." },
     { ROW_ACTION, ACT_DETAILS,      "Signal details", "Shows the signal level, the lock, how much each antenna is used, and the drops." },
     { ROW_HEADER, 0,                "RECEPTION",      NULL },
     { ROW_SET,    UI_SET_DIVERSITY, "Diversity",      "How AUTO picks the antenna. FRAME as before, LAST-LINE PROBE decides later, PER LINE every line." },
@@ -96,6 +97,7 @@ static const ui_row_t rows_system[] = {
     { ROW_INFO,   INFO_ABOUT,       "About",        "AnalogAscention, an analog 5.8 GHz receiver. Free software, GPL-3.0." },
     { ROW_INFO,   INFO_IMAGE,       "Radio image",  "The radio firmware in use; it is loaded into memory only, nothing is flashed." },
     { ROW_INFO,   INFO_TEMP,        "Temperature",  "Temperature inside the box; with a radio that reports it, the radio's own too." },
+    { ROW_INFO,   INFO_SCREEN,      "Screen",       "The screen's name as it reports it (EDID), the display mode in use and why." },
 };
 
 #define TAB(name, r) { name, r, (int)(sizeof r / sizeof r[0]) }
@@ -115,6 +117,8 @@ int ui_row_visible(const ui_t *ui, const ui_row_t *r)
     if (r->kind == ROW_SET && (r->id == UI_SET_HUE || r->id == UI_SET_LEVEL_FIX))
         return !(ui->st.pal && ui->st.locked);          /* PAL: no hue (phase errors cancel), no level table (NTSC's) */
     if (r->kind == ROW_ACTION && r->id == ACT_DIAG) return ui->st.can_diag;
+    if (r->kind == ROW_ACTION && r->id == ACT_HDMI_TEST) return ui->ops.out_modes && ui->ops.out_apply && ui->ops.out_candidates;
+    if (r->kind == ROW_INFO && r->id == INFO_SCREEN) return ui->st.screen_name != NULL;
     if (r->kind == ROW_SET && (r->id == UI_SET_DMA_DETAIL || r->id == UI_SET_AUDIO)) return ui->val[UI_SET_SAMPLE_PATH] == 1;   /* DMA wide only */
     if (r->kind == ROW_RES || r->kind == ROW_RATE || (r->kind == ROW_HEADER && r->id == HDR_OUTPUT))
         return ui->ops.out_modes && ui->ops.out_apply;
@@ -130,7 +134,7 @@ static void menu_safe_rows(ui_t *ui)
     for (int t = 0; t < UI_NTABS; t++) {
         const ui_row_t *r = &ui_tabs[t].rows[ui->sel[t]];
         if (r->kind == ROW_ACTION && (r->id == ACT_SEARCH || r->id == ACT_RESET || r->id == ACT_SLOT_SAVE || r->id == ACT_SLOT_LOAD ||
-                                      r->id == ACT_GOGGLE)) ui->sel[t] = 0;
+                                      r->id == ACT_GOGGLE || r->id == ACT_HDMI_TEST)) ui->sel[t] = 0;
     }
 }
 
@@ -722,7 +726,10 @@ static void out_read_modes(ui_t *ui)
         if (ui->oe_mhz && !rate_offered(ui, ui->oe_w, ui->oe_h, ui->oe_mhz)) ui->oe_mhz = 0;
     }
     ui->dirty = 1;
-    if (ui->nmodes > 0) {
+    if (ui->ht_active) {               /* (a screen that re-plugs on a mode change: the mode on trial stays) */
+        const ui_out_mode_t *t = &ui->ht_list[ui->ht_i];
+        out_apply(ui, t->w, t->h, t->millihz);
+    } else if (ui->nmodes > 0) {
         int w, h, m;
         out_effective(ui, &w, &h, &m);
         out_apply(ui, w, h, m);
@@ -794,6 +801,55 @@ static void out_revert(ui_t *ui)
     out_apply(ui, ui->oc_old[0], ui->oc_old[1], ui->oc_old[2]);
 }
 
+/* SIGNAL > HDMI test: the receiver's modes for this screen, best first, each set and shown for OUT_CONFIRM_MS with
+   "Keep this one?"; OK keeps it (stored as the Resolution / Refresh rate), RIGHT / DOWN the next at once, ESC stops;
+   after the last, or ESC, the mode before is set again (a screen that shows nothing at some mode needs no key) */
+static void ht_msg(ui_t *ui, int m)
+{
+    ui->ht_msg = m;
+    ui->ht_msg_until = ui->now + MSG_MS;
+    ui->dirty = 1;
+}
+static void ht_end(ui_t *ui, int kept)
+{
+    ui->ht_active = 0;
+    if (kept) {
+        const ui_out_mode_t *t = &ui->ht_list[ui->ht_i];
+        ui->val[UI_SET_OUT_W] = t->w;
+        ui->val[UI_SET_OUT_H] = t->h;
+        ui->val[UI_SET_OUT_MILLIHZ] = t->millihz;
+        mark_change(ui);
+        ht_msg(ui, 1);
+    } else {
+        out_apply(ui, ui->ht_old[0], ui->ht_old[1], ui->ht_old[2]);
+        ht_msg(ui, 2);
+    }
+}
+static void ht_try(ui_t *ui, int i)    /* mode i or the next that can be set; none left: back to the one before */
+{
+    for (; i < ui->ht_n; i++) {
+        const ui_out_mode_t *t = &ui->ht_list[i];
+        if (out_apply(ui, t->w, t->h, t->millihz) == 0) {
+            ui->ht_i = i;
+            ui->ht_until = ui->now + OUT_CONFIRM_MS;
+            ui->dirty = 1;
+            return;
+        }
+    }
+    ht_end(ui, 0);
+}
+static void ht_start(ui_t *ui)
+{
+    if (!ui->ops.out_candidates) return;
+    int n = ui->ops.out_candidates(ui->user, ui->ht_list, HT_MAX);
+    ui->ht_n = n < 0 ? 0 : n > HT_MAX ? HT_MAX : n;
+    if (!ui->ht_n) { ht_msg(ui, 3); return; }
+    out_effective(ui, &ui->ht_old[0], &ui->ht_old[1], &ui->ht_old[2]);
+    ui->ht_active = 1;
+    ui->ht_msg = 0;
+    ht_try(ui, 0);
+}
+
 static void rec_open(ui_t *ui);
 
 static void key_menu(ui_t *ui, ui_key_t key)
@@ -802,6 +858,12 @@ static void key_menu(ui_t *ui, ui_key_t key)
     if (ui->oc_active) {               /* "Keep this display mode?": only OK and ESC count */
         if (key == UI_KEY_OK) out_keep(ui);
         else if (key == UI_KEY_ESC) out_revert(ui);
+        return;
+    }
+    if (ui->ht_active) {               /* HDMI test: OK keeps, RIGHT / DOWN the next one, ESC stops */
+        if (key == UI_KEY_OK) ht_end(ui, 1);
+        else if (key == UI_KEY_ESC) ht_end(ui, 0);
+        else if (key == UI_KEY_RIGHT || key == UI_KEY_DOWN) ht_try(ui, ui->ht_i + 1);
         return;
     }
     if (key == UI_KEY_REC) {
@@ -861,6 +923,7 @@ static void key_menu(ui_t *ui, ui_key_t key)
             case ACT_GOGGLE: goggle_set(ui); break;
             case ACT_RECORD: rec_toggle(ui); break;
             case ACT_DETAILS: ui->details = !ui->details; break;
+            case ACT_HDMI_TEST: ht_start(ui); break;
             case ACT_RECORDINGS: rec_open(ui); break;
             case ACT_DIAG:                              /* (one at a time: OK does nothing while one runs) */
                 if (ui->st.diag != 1 && ui->st.diag != 2) { ui->st.diag = 1; ui->st.diag_msg = NULL; ui->diag_msg[0] = 0; action(ui, UI_ACT_DIAG_CAPTURE); }
@@ -1103,6 +1166,10 @@ static void copy_state(ui_t *ui, const ui_state_t *st)
     ui->st.antenna_hint = ui->antenna_hint;
     snprintf(ui->diag_msg, sizeof ui->diag_msg, "%s", st->diag_msg ? st->diag_msg : "");
     ui->st.diag_msg = ui->diag_msg;
+    snprintf(ui->screen_name, sizeof ui->screen_name, "%s", st->screen_name ? st->screen_name : "");
+    ui->st.screen_name = st->screen_name ? ui->screen_name : NULL;
+    snprintf(ui->screen_why, sizeof ui->screen_why, "%s", st->screen_why ? st->screen_why : "");
+    ui->st.screen_why = ui->screen_why;
     if (ui->st.n_found < 0) ui->st.n_found = 0;
     if (ui->st.n_found > 8) ui->st.n_found = 8;
     ui->have_st = 1;
@@ -1129,6 +1196,11 @@ int ui_tick(ui_t *ui, const ui_state_t *st, unsigned now_ms)
     }
     if (ui->out_msg && (int)(now_ms - ui->out_msg_until) >= 0) {
         ui->out_msg = 0;
+        ui->dirty = 1;
+    }
+    if (ui->ht_active && (int)(now_ms - ui->ht_until) >= 0) ht_try(ui, ui->ht_i + 1);   /* no OK within 10 s: the next */
+    if (ui->ht_msg && !ui->ht_active && (int)(now_ms - ui->ht_msg_until) >= 0) {
+        ui->ht_msg = 0;
         ui->dirty = 1;
     }
 
@@ -1310,6 +1382,18 @@ void ui_build_view(ui_t *ui)
             v->oc_secs = left <= 0 ? 0 : (left + 999) / 1000;
         }
         v->out_msg = ui->out_msg;
+        v->ht_active = ui->ht_active;
+        v->ht_msg = ui->ht_msg;
+        if (ui->ht_active) {
+            int left = (int)(ui->ht_until - now);
+            v->ht_secs = left <= 0 ? 0 : (left + 999) / 1000;
+            v->ht_i = ui->ht_i; v->ht_n = ui->ht_n;
+            v->ht_w = ui->ht_list[ui->ht_i].w; v->ht_h = ui->ht_list[ui->ht_i].h; v->ht_mhz = ui->ht_list[ui->ht_i].millihz;
+        }
+        if (ui->st.screen_name) {
+            memcpy(v->screen_name, ui->screen_name, sizeof v->screen_name);
+            memcpy(v->screen_why, ui->screen_why, sizeof v->screen_why);
+        }
         memcpy(v->display_hint, ui->display_hint, sizeof v->display_hint);
         memcpy(v->antenna_hint, ui->antenna_hint, sizeof v->antenna_hint);
         v->dvr_free_mb = s->dvr_free_mb;

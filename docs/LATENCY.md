@@ -15,6 +15,9 @@ made yet.
 | LOWEST DELAY, Refresh Sync off | about 10 ms mean; a tear line wanders through the picture | box, 2026-11-26 |
 | TEAR-FREE, Refresh Sync on | 21.0 - 21.8 ms (top to bottom row) on the standard path; 22.4 - 23.2 ms on DMA wide | box, 1080p59.94, 2026-12-05 |
 | LOWEST DELAY, Refresh Sync on | 4.4 ms mean, tears in about 0.3 % of refreshes | box, 2026-11-27 |
+| TEAR-FREE, Refresh Sync on, PAL camera at 50 Hz / at 100 Hz | 25.5 ms / 20.1 ms mean (DMA wide) | box, 1080p, 2026-12-08 ([HDMI screens](#hdmi-screens-the-mode-from-the-edid-2026-12-08)) |
+| TEAR-FREE, glasses at a fixed 120 Hz, PAL camera | 21.0 ms mean (judder) | box, 1080p, 2026-12-08 |
+| LOW DELAY, Refresh Sync on, PAL camera at 50 Hz | 5.9 ms median | box, 1080p, 2026-12-08 |
 
 - The receiver's own processing (radio to USB, demodulation, tracking) is about 2 ms; the rest is waiting for the
   display. That is why Refresh Sync, which moves the screen's refresh to just after each field is ready, matters
@@ -40,6 +43,75 @@ the box's CPU), **model** (a calculation from measured inputs, checked against a
 "Latency" here is **capture to HDMI output**: from the moment the radio sampled the last part of a picture line to
 the moment the display controller sends that line out of the HDMI port. The camera before it and the screen after
 it come on top (see "To confirm with a camera").
+
+## HDMI screens: the mode from the EDID (2026-12-08)
+
+AR glasses went dark with Refresh Sync (Thinkrar Aria, XREAL Air 2), and one XREAL shows only exactly 60, 90 or
+120 Hz (black at the 59.94 Hz of an NTSC camera and the 50 Hz of a PAL one). Since 0.1.0-beta7 the receiver reads
+the screen's EDID (`app/edid.c`: the base block, the CTA-861 extension with its detailed timings, VICs, HDMI and
+HDMI Forum blocks, FreeSync, and DisplayID) and picks the mode with the least delay **among the modes the screen
+lists**, with Refresh Sync only where the screen says it follows a changing frame length.
+
+The screen is put in one of three classes:
+
+- **VRR**: a FreeSync range or an HDMI 2.1 VRR range (HF-VSDB). Refresh Sync on the modes inside the range.
+- **Multisync**: a range-limits descriptor over 50 and 60 Hz, and modes of both families at that size (a TV, a
+  monitor, the capture card). Refresh Sync on.
+- **Fixed rates**: everything else (the glasses in `app/tests/edid/`). Refresh Sync only on a detailed timing at
+  the camera's own rate (59.94 or 50 Hz, within 0.05 %); 59.94 / 119.88 Hz, which the kernel adds next to every
+  CTA 60 / 120 Hz mode, are not chosen automatically there, since only the listed rates are known to work.
+
+Among the modes it may use, AUTO (TEAR-FREE) takes the one with the least modelled delay (`mp_model_us`, fitted to
+the measurements below) at the screen's preferred size (1080p, then 720p, at most 1080p on the VRX Pro); a mode
+that is not a multiple of the camera's rate (judder: some fields shown longer) counts 6 ms worse. LOW DELAY keeps
+the camera's own rate with Refresh Sync where it can (it needs the lock), LOWEST DELAY always. A manual mode, and
+Refresh Sync ON / OFF, are as set; without an EDID, everything is as before (`AA_HDMI_AUTO=0`: as before too).
+
+Measured on the box (DMA wide, PAL camera on the air, 1080p, TEAR-FREE unless said, capture to HDMI out from the
+receiver's stamps, `AA_LATDBG=1`, rows 20 .. 300 of the field; the 100 / 120 Hz modes were sent to the capture card,
+which takes them although its EDID does not list them, with the EDID of a screen that does, see "on the bench"):
+
+| Mode | Median | Mean | Top row - bottom row (median) | p99 | Notes |
+|---|---|---|---|---|---|
+| 50 Hz + Refresh Sync | 25.5 ms | 25.5 ms | 25.1 - 25.8 | 26.3 | the capture card's AUTO; 25.7 ms again in a second run |
+| 100 Hz + Refresh Sync | 19.8 ms | 20.1 ms | 24.7 - 17.3 | 24.9 | lock "every second refresh" |
+| 120 Hz fixed | 20.9 ms | 21.0 ms | 26.3 - 17.7 | 29.9 | judder (fields shown 2 and 3 refreshes) |
+| 100 Hz fixed | 27.4 ms | 27.8 ms | 32.3 - 25.0 | 33.0 | one phase; any phase gives 18 - 28 ms, mean about 23 |
+| 60 Hz fixed | 29.1 ms | 29.2 ms | 29.8 - 27.8 | 38.8 | judder (one field in five shown twice); the phase sweeps |
+| 50 Hz fixed | 35.1 / 26.4 ms | | | | two runs, two phases; any phase gives 23 - 43 ms, mean about 33 |
+| LOW DELAY, 50 Hz + Refresh Sync | 5.9 ms | 5.9 ms | | 6.6 | 100 % of fields raced, 1 of 2814 with late rows |
+
+- A double rate shortens the scan-out: the bottom of the picture leaves the port 8 ms sooner at 100 Hz than at
+  50 Hz; the top row waits the same. Mean 20.1 against 25.5 ms.
+- With fixed timing the wait for the next refresh is anywhere from the margin to a whole refresh, fixed for a
+  while (camera and screen drift slowly); that is what Refresh Sync removes. At 120 Hz a refresh is short, so the
+  fixed 120 Hz mode of the glasses is about as quick as 100 Hz with the lock, at the price of the judder.
+- The model (`app/modepick.c` `mp_model_us`, mid row: 1.95 ms + half a field + the wait + 0.52 refresh; the wait
+  3.15 ms with the lock, 0.7 ms + half a refresh without) gives 25.5 / 20.3 / 21.2 / 22.9 / 29.7 / 33.1 ms for the
+  rows of the table, within 0.5 ms of the means. For NTSC (59.94 Hz fields) it gives 59.94 Hz + lock 22.1, 119.88 Hz
+  + lock 17.8, 120 Hz fixed 19.5, 90 Hz fixed 22.3 (judder), 60 Hz fixed 28.0 ms (not measured: the bench camera is
+  PAL; 59.94 Hz + lock measured 22.4 - 23.2 ms on 2026-12-05).
+
+The order AUTO follows, then (the first the screen lists at the size):
+
+| Camera | VRR / multisync screen | Screen with fixed rates (glasses) |
+|---|---|---|
+| NTSC | 119.88 Hz + lock, 120 + lock, 59.94 + lock, 60 + lock, 90 (judder) | 120 fixed, 59.94 + lock if it lists that detailed timing, 60 fixed, 90 fixed (judder) |
+| PAL | 100 Hz + lock, 50 + lock, 120 (judder), 60 (judder) | 100 fixed, 50 + lock if it lists that detailed timing, 120 fixed (judder), 50 fixed, 60 fixed (judder) |
+
+So nobody gets more delay than before: the capture card and TVs keep the camera's rate with the lock (or gain the
+double rate where they list it); glasses get their own fastest listed rate, which is 120 Hz on the XREAL and Rokid
+Max EDIDs we have (about 19.5 ms NTSC / 21 ms PAL against 22.1 / 25.5 ms for the camera's rate with the lock that
+they cannot show), and exactly 60 Hz only on glasses that list nothing else.
+
+On the bench (2026-12-08): the fpvOS kernel (6.12, Rockchip vendor HDMI driver) accepts a debugfs
+`edid_override` but its HDMI driver does not use it (the connector's EDID and modes stay the screen's), and
+`drm.edid_firmware` should go the same way (the same path in the kernel; not tried). `AA_EDID_FILE=PATH` (bench only) therefore puts an EDID in place of the
+screen's inside the receiver and adds the modes it lists from a kernel mode with the same totals (1080p120 from
+1080p60 at twice the clock): the choice, the menu and the HDMI output then run as for that screen. Real VRR
+signalling (FreeSync's infoframe, HDMI 2.1 VRR) is not available on the RK3568's HDMI 2.0 output with this kernel
+(debugfs `vrr_range` 0 - 0); FreeSync over HDMI would need the receiver to send AMD's vendor infoframe itself, not
+tried.
 
 ## Low delay: rows ahead of the beam
 

@@ -114,6 +114,21 @@ static int cli_sel, mode_by_std = 1, menu_cap_w = 1280, menu_cap_h = 720, max_cl
 static volatile int ui_list_read;                  // the menu just read the list: its next out_apply is its stored mode
 static volatile int hp_pending, hp_from_event, redetect_req;    // a hot-plug to handle; it came from the kernel; re-detect asked
 static int redetect_done_gen = -1;                 // (re-detect at most once per screen change)
+// The screen's EDID (app/edid.c), read again with every probe: the automatic mode and Refresh Sync (AUTO) go by what the
+// screen lists (app/modepick.c mp_flags: AR glasses that list 60 / 90 / 120 Hz only get one of those, with a fixed frame
+// length) and by the latency model (mp_model_us: 120 Hz where listed, a field shown twice but scanned out in half the
+// time). AA_HDMI_AUTO=0: as before 0.1.0-beta7 (the kernel's list as it is, the camera's rate first, Refresh Sync by its
+// setting alone).
+static edid_info_t scr_edid;                       // (under modes_m)
+static int hdmi_auto = 1;
+static volatile int rs_menu = 2;                   // SIGNAL > Refresh Sync: 0 off, 1 on, 2 AUTO (by the screen)
+static volatile int vl_force = -1;                 // debug hook "lock N": the lock held at N (-1: by the setting)
+static char disp_why[128], scr_name[24];           // the menu's SYSTEM > Screen: why this mode and Refresh Sync; the screen's name
+static pthread_mutex_t why_m = PTHREAD_MUTEX_INITIALIZER;
+static void edid_refresh(void) {                   // (under modes_m, after a probe)
+    if (out.edid_len >= 128) edid_parse(out.edid, (size_t)out.edid_len, &scr_edid); else memset(&scr_edid, 0, sizeof scr_edid);
+    pthread_mutex_lock(&why_m); snprintf(scr_name, sizeof scr_name, "%s", !out.connected ? "none" : scr_edid.valid ? (scr_edid.name[0] ? scr_edid.name : scr_edid.mfg) : "no EDID"); pthread_mutex_unlock(&why_m);
+}
 static pthread_mutex_t rq_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t rq_c;   // (monotonic: mono_conds)
 // (flight safety) the timed waits on the monotonic clock: on the wall clock, set back while running (the box has no
 // clock battery; time from a phone, GPS or the network), the display thread's 100 ms wait lasted as long as the step
@@ -241,6 +256,7 @@ static void vl_mode_to_lock(void) {               // the mode in use -> the lock
     const vlk_mode_t m = {(int)out.mode.clock, out.mode.htotal, out.mode.vtotal, out.mode.vsync_start, out.mode.vsync_end, out.dst_y};
     vlk_set_mode(&vk, &m);
 }
+static void vl_auto(void);
 static void vl_init(void) {
     const char *e = getenv("AA_VSYNC_LOCK");
     vl_env = e ? atoi(e) : -1;
@@ -269,7 +285,7 @@ static void vl_init(void) {
     if (vl_env >= 0) vl_mode = can_lock ? vl_env : 0;
     else if (can_lock && lock_menu()) vl_mode = 1;     // (the menu's default; its stored setting follows when the menu starts)
     vl_ready = 1;
-    if (have_out) vl_mode_to_lock();
+    if (have_out) { vl_mode_to_lock(); vl_auto(); }
 }
 // once per refresh, just after the vblank (display thread)
 static void vl_tick(uint32_t seq, int64_t v0) {
@@ -347,15 +363,21 @@ static void show_buffer(int b, int vis, int w) {   // (display thread) b on scre
 // for a slower beat at best. A camera measured at 60.000 still gets 60 from 59.94; one at 59.94 keeps 59.94 through an
 // estimate up to 0.075 % off (box 2026-12-05: a fit over 101 fields read 59.985 Hz, the camera 59.94). AA_CAM_KEEP_MHZ:
 // the band (0 = none).
-static mp_ctx_t mode_ctx(void) {
+// Refresh Sync's setting as mp_flags takes it: 0 off, 1 on, 2 by the screen (AA_VSYNC_LOCK, no lock here: as given)
+static int rs_setting(void) { return vl_force >= 0 ? vl_force > 0 : vl_env >= 0 ? (can_lock && vl_env > 0) : !can_lock || !lock_menu() ? 0 : rs_menu; }
+// (under modes_m) fl: DRMOUT_MAXMODES flags for the mode list, filled when the EDID is used
+static mp_ctx_t mode_ctx(unsigned char *fl) {
     int cam = cam_mhz();
     static int keep = -1; if (keep < 0) keep = getenv("AA_CAM_KEEP_MHZ") ? atoi(getenv("AA_CAM_KEEP_MHZ")) : 45;
     if (have_out && cur_mhz > 0 && mp_in_class(cur_mhz, field_pal ? 50000 : 59940, 1) && abs(cur_mhz - cam) <= keep) cam = cur_mhz;
-    const mp_ctx_t c = {cam, lowlat || menu_low, mode_by_std, max_clock_khz, auto_max_w, auto_max_h}; return c;
+    const int use = hdmi_auto && scr_edid.valid && fl;
+    if (use) mp_flags(out.modes, out.nmodes, &scr_edid, rs_setting(), fl);
+    const mp_ctx_t c = {cam, lowlat || menu_low, mode_by_std, max_clock_khz, auto_max_w, auto_max_h, use ? fl : NULL, use, lowlat}; return c;
 }
 static int pick_mode(const mp_sel_t *sel, struct drm_mode_modeinfo *m) {
-    const mp_ctx_t c = mode_ctx();
+    unsigned char fl[DRMOUT_MAXMODES];
     pthread_mutex_lock(&modes_m);
+    const mp_ctx_t c = mode_ctx(fl);
     const int i = mp_pick(out.modes, out.nmodes, sel, &c);
     if (i >= 0) *m = out.modes[i];
     pthread_mutex_unlock(&modes_m);
@@ -365,14 +387,23 @@ static void mode_snapshot(void) { cur_w = (int)out.w; cur_h = (int)out.h; cur_mh
 static void edid_str(const unsigned char id[10], int have, const char *name, char *b, size_t n) {
     if (!have) { snprintf(b, n, "no EDID"); return; }
     const unsigned mk = (unsigned)id[0] << 8 | id[1];
-    snprintf(b, n, "%s%s%c%c%c product %04x serial %08x", name && name[0] ? name : "", name && name[0] ? ", " : "", '@' + (mk >> 10 & 31), '@' + (mk >> 5 & 31), '@' + (mk & 31),
-             (unsigned)id[2] | (unsigned)id[3] << 8, (unsigned)id[4] | (unsigned)id[5] << 8 | (unsigned)id[6] << 16 | (unsigned)id[7] << 24);
+    snprintf(b, n, "%s%s%c%c%c product %04x", name && name[0] ? name : "", name && name[0] ? ", " : "", '@' + (mk >> 10 & 31), '@' + (mk >> 5 & 31), '@' + (mk & 31),
+             (unsigned)id[2] | (unsigned)id[3] << 8);                  // (no serial number: the log goes into diagnostic captures)
 }
 static void log_screen(const char *what) {
     char d[96]; edid_str(out.edid_id, out.have_edid, out.sink_name, d, sizeof d);
     const int p = mp_preferred(out.modes, out.nmodes);
     fprintf(stderr, "app: display: %s: %s, %d modes, preferred %s%dx%d at %.3f Hz\n", what, d, out.nmodes, p < 0 ? "none, " : "",
             p < 0 ? 0 : out.modes[p].hdisplay, p < 0 ? 0 : out.modes[p].vdisplay, p < 0 ? 0.0 : drmout_mode_mhz(&out.modes[p]) / 1000.0);
+    if (scr_edid.valid) {                              // (what it lists, once per screen: the summary, line by line)
+        static char sm[6144]; edid_summary(&scr_edid, sm, sizeof sm);
+        for (char *l = sm, *e; *l; l = e + 1) { e = strchr(l, '\n'); if (!e) break; *e = 0; fprintf(stderr, "app: edid: %s\n", l); }
+        int mn, mx; const int vrr = edid_vrr_range(&scr_edid, &mn, &mx);
+        unsigned char fl[DRMOUT_MAXMODES]; const int kind = mp_flags(out.modes, out.nmodes, &scr_edid, 2, fl);
+        fprintf(stderr, "app: edid: kind: %s%s\n", kind == MP_SINK_VRR ? "follows a changing frame length (VRR)" : kind == MP_SINK_MULTI ? "multisync (a range over 50 and 60 Hz)" : "strict (fixed rates)",
+                vrr ? "" : hdmi_auto ? "" : " (AA_HDMI_AUTO=0: not used)");
+        (void)mn; (void)mx;
+    }
 }
 // The modeset away from core 0. The display thread runs on core 0 at real-time priority above the tracking thread;
 // a modeset that changes the HDMI pixel clock much (1440p <-> 1080p, 60 <-> 120 Hz) keeps its caller busy in the
@@ -425,7 +456,7 @@ static int apply_mode(const struct drm_mode_modeinfo *m) {
     for (uint32_t x = 0; x < out.w && x < 4096; x++) xmap[x] = (int)((uint64_t)x * AA_COLS / out.w);
     fg.have = 0; fg.late = 0;
     mode_snapshot();
-    if (vl_ready) vl_mode_to_lock();
+    if (vl_ready) { vl_mode_to_lock(); vl_auto(); }
     aa_status_t s1; memset(&s1, 0, sizeof s1); if (engine_up) aa_get_status(&s1);
     fprintf(stderr, "app: display: %s (%.0f ms; camera %.3f Hz, %d fields fit; the receiver dropped %llu frames meanwhile)\n", r ? "that mode was refused; the one before is kept" : "mode changed",
             (double)(now_ns() - t0) / 1e6, cam_mhz() / 1000.0, vk.fit_n, (unsigned long long)(s1.blocks_dropped - s0.blocks_dropped));
@@ -458,8 +489,8 @@ static int display_bringup(void) {
     }
     for (uint32_t x = 0; x < out.w && x < 4096; x++) xmap[x] = (int)((uint64_t)x * AA_COLS / out.w);
     mode_snapshot();
-    if (vl_ready) vl_mode_to_lock();
     __atomic_store_n(&have_out, 1, __ATOMIC_RELEASE);
+    if (vl_ready) { vl_mode_to_lock(); vl_auto(); }
     // HDMI sound: silence (an HDMI output without any sound can make a screen or capture device play noise).
     // AA_AUDIO=DEVICE instead of the board's, AA_AUDIO=none: no sound output.
     if (!audio_on) { const char *ad = getenv("AA_AUDIO") ? getenv("AA_AUDIO") : aa_board.audio_dev; if (ad && strcmp(ad, "none")) audio_start(ad); audio_on = 1; }
@@ -472,6 +503,7 @@ static void display_hotplug(void) {
     const int64_t t0 = now_ns();
     pthread_mutex_lock(&modes_m);
     const int r = drmout_probe(&out, 1);
+    if (r >= 0) edid_refresh();
     pthread_mutex_unlock(&modes_m);
     if (r < 0) { fprintf(stderr, "app: display: probe failed: %s\n", strerror(errno)); return; }
     if (r & 2) { out_gen++; log_screen((r & 1) ? "screen" : "disconnected"); fprintf(stderr, "app: display: probed in %.0f ms\n", (double)(now_ns() - t0) / 1e6); }
@@ -483,7 +515,7 @@ static void display_hotplug(void) {
         return;
     }
     if (!have_out) { if (display_bringup() == 0) fprintf(stderr, "app: display: up\n"); return; }
-    if (r & 2) repick("for this screen");
+    if (r & 2) { repick("for this screen"); if (vl_ready) vl_auto(); }
 }
 // requests from other threads: a mode (menu, debug hook), or a new pick (standard, Display setting)
 static void handle_requests(void) {
@@ -510,6 +542,37 @@ static int mode_request(const mp_sel_t *s) {
     return r;
 }
 static void repick_request(void) { pthread_mutex_lock(&rq_m); rq.repick = 1; pthread_mutex_unlock(&rq_m); }
+// Refresh Sync for the mode in use (its setting AUTO: where the screen follows a changing frame length; ON / OFF: as
+// set; the debug hook "lock N" and AA_VSYNC_LOCK over that), and the menu's reason line for the mode and the lock.
+// Called after every mode change and with the setting's changes.
+static void vl_auto(void) {
+    unsigned char fl[DRMOUT_MAXMODES]; int idx = -1, kind = MP_SINK_NONE, f = 0;
+    pthread_mutex_lock(&modes_m);
+    const int use = hdmi_auto && scr_edid.valid;
+    if (use) kind = mp_flags(out.modes, out.nmodes, &scr_edid, rs_setting(), fl);
+    for (int i = 0; i < out.nmodes && have_out; i++) if (drmout_same_timing(&out.modes[i], &out.mode)) { idx = i; break; }
+    if (use && idx >= 0) f = fl[idx];
+    int vmin = 0, vmax = 0; const int vrr = use && edid_vrr_range(&scr_edid, &vmin, &vmax);
+    const int rmin = scr_edid.vmin_hz, rmax = scr_edid.vmax_hz;
+    pthread_mutex_unlock(&modes_m);
+    const int st = rs_setting();
+    int on = vl_force >= 0 ? vl_force : vl_env >= 0 ? (can_lock ? vl_env : 0) : !can_lock || !lock_menu() ? 0 : st == 2 ? (!use || (f & MP_SYNC)) : st;
+    if (on != vl_mode) { vl_mode = on; fprintf(stderr, "app: display lock %s for %dx%d at %.3f Hz (Refresh Sync %s%s)\n", on ? "on" : "off", cur_w, cur_h, cur_mhz / 1000.0,
+                                                 st == 2 ? "AUTO" : st ? "ON" : "OFF", use ? "" : ", no EDID used"); }
+    char rs[16], b[128]; mp_rate_str(rs, sizeof rs, cur_mhz);
+    const char *how = !have_out ? "" : user_sel.w || user_sel.h || user_sel.mhz ? "Chosen" : "AUTO";
+    const char *lst = !use ? "" : (f & MP_EXACT) ? "listed" : (f & MP_TWIN) ? "twin of a listed rate" : "not in its EDID";
+    char kd[48] = "";
+    if (use) {
+        if (vrr) snprintf(kd, sizeof kd, "VRR %d-%d Hz", vmin, vmax);
+        else if (kind == MP_SINK_MULTI) snprintf(kd, sizeof kd, "range %d-%d Hz", rmin, rmax);
+        else snprintf(kd, sizeof kd, "fixed rates");
+    }
+    if (!have_out) snprintf(b, sizeof b, "No screen.");
+    else snprintf(b, sizeof b, "%s %dx%d %s Hz%s%s%s%s%s. Refresh Sync %s%s", how, cur_w, cur_h, rs, use ? " (" : "", lst, use ? "; " : "", use ? kd : "", use ? ")" : "",
+                  vl_mode ? "on" : "off", st == 2 && can_lock && lock_menu() && vl_env < 0 && vl_force < 0 ? " (AUTO)." : ".");
+    pthread_mutex_lock(&why_m); snprintf(disp_why, sizeof disp_why, "%s", b); pthread_mutex_unlock(&why_m);
+}
 
 static void sleep_until_ns(int64_t t) { struct timespec ts = {(time_t)(t / 1000000000), (long)(t % 1000000000)}; while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {} }
 static void *display_thread(void *arg) {
@@ -988,7 +1051,10 @@ static const char *radio_image_name(void) {
 //   stream.aar3  about 1 s of the radio's sample stream as the radio sent it (the "rec" debug hook's format:
 //                build/rxfile replays it through the demodulator on a PC, e.g. with other settings or a fixed build);
 //                on the sample path DMA stream.aadr instead: the DMA frames as AADR records, 0.65 s (2600 frames);
-//   field.pgm    the last field's luma as this receiver decoded it (rows doubled), to compare with the replay.
+//   field.pgm    the last field's luma as this receiver decoded it (rows doubled), to compare with the replay;
+//   edid.bin     the screen's EDID as the kernel read it, its serial numbers taken out (edid_strip_serial);
+//   edid.txt     what it lists (app/edid.c edid_summary), the kernel's modes with how the EDID lists them and the
+//                latency model's figure, the mode in use and why, Refresh Sync's setting.
 // The stream goes into memory first: the engine's reader thread copies each frame (about 18 MB/s, a memcpy per frame,
 // no file I/O on the stream's path) into a buffer touched beforehand. Then this thread, in the idle class, writes the
 // file: about 18 MB, a few seconds on an SD card, after the capture, so the card's writes never overlap the captured
@@ -1087,6 +1153,7 @@ static void *diag_thread(void *arg) {
         }
         DI("display: screen %d, %dx%d at %.3f Hz, %s, refresh sync %d; fields in %lu, dropped %lu, flips %lu, refreshes without a new field %lu\n",
            have_out, cur_w, cur_h, cur_mhz / 1000.0, lowlat ? "lowest delay" : "tear-free", vl_mode, fields_in, fields_dropped, flips, refr_repeat);
+        { char w2[128]; pthread_mutex_lock(&why_m); memcpy(w2, disp_why, sizeof w2); pthread_mutex_unlock(&why_m); DI("display mode: %s\n", w2); }
         DI("dvr: recording %d, playing %d\ncapture: %d frames asked\n", dvr_rec_active(), playing, frames);
         DI("--- engine before the capture\n"); if (o < ninfo) o += (size_t)aa_diag_info(info + o, ninfo - o);
     }
@@ -1117,16 +1184,44 @@ static void *diag_thread(void *arg) {
         __atomic_store_n(&diag_pic_want, 0, __ATOMIC_RELEASE);
         diag_st = 2;
         aa_status_t ss; aa_get_status(&ss);                // (sample path DMA: the stream's AADR records, rxfile reads both)
-        zent_t e[3] = {{"info.txt", (const uint8_t *)info, o, 0, 0}, {ss.sample_path ? "stream.aadr" : "stream.aar3", raw, nraw, 0, 0}, {"field.pgm", pgm, npgm, 0, 0}};
+        // the screen's EDID (edid.bin, its serial numbers taken out) and what was made of it (edid.txt)
+        static uint8_t eb[DRMOUT_EDID_MAX]; size_t neb = 0; char *et = malloc(16384); size_t nt = 0;
+        if (et) {
+            pthread_mutex_lock(&modes_m);
+            if (out.edid_len >= 128) { neb = (size_t)out.edid_len; memcpy(eb, out.edid, neb); edid_strip_serial(eb, neb); }
+            nt = edid_summary(&scr_edid, et, 16384);
+            unsigned char fl[DRMOUT_MAXMODES]; const mp_ctx_t c = mode_ctx(fl);
+            int k = snprintf(et + nt, 16384 - nt, "--- the kernel's modes (EDID: how it lists them; auto: the automatic choice may take it; sync: Refresh Sync AUTO runs there; model: capture -> HDMI out, mid row, ms)\n");
+            if (k > 0) nt = nt + (size_t)k > 16383 ? 16383 : nt + (size_t)k;
+            for (int i = 0; i < out.nmodes && nt < 16000; i++) {
+                const struct drm_mode_modeinfo *m = &out.modes[i];
+                k = snprintf(et + nt, 16384 - nt, "  %ux%u%s %.3f Hz%s: %s%s%s, model %.1f\n", m->hdisplay, m->vdisplay, (m->flags & DRM_MODE_FLAG_INTERLACE) ? "i" : "", drmout_mode_mhz(m) / 1000.0,
+                             drmout_same_timing(m, &out.mode) ? " (in use)" : "", !c.flags ? "-" : (fl[i] & MP_EXACT) ? "listed" : (fl[i] & MP_TWIN) ? "twin" : "not listed",
+                             c.flags && (fl[i] & MP_AUTO) ? ", auto" : "", c.flags && (fl[i] & MP_SYNC) ? ", sync" : "", mp_model_us(mp_mhz(m), c.cam_mhz, !c.flags || (fl[i] & MP_SYNC)) / 1000.0);
+                if (k > 0) nt = nt + (size_t)k > 16383 ? 16383 : nt + (size_t)k;
+            }
+            pthread_mutex_unlock(&modes_m);
+            pthread_mutex_lock(&why_m);
+            k = snprintf(et + nt, 16384 - nt, "--- in use\n%s\nRefresh Sync setting: %s, lock %s\nAA_HDMI_AUTO: %d\n", disp_why, rs_menu == 2 ? "AUTO" : rs_menu ? "ON" : "OFF", vl_mode ? "on" : "off", hdmi_auto);
+            pthread_mutex_unlock(&why_m);
+            if (k > 0) nt = nt + (size_t)k > 16383 ? 16383 : nt + (size_t)k;
+            if (nt > 16383) nt = 16383;
+        }
+        zent_t e[5] = {{"info.txt", (const uint8_t *)info, o, 0, 0}, {ss.sample_path ? "stream.aadr" : "stream.aar3", raw, nraw, 0, 0}};
+        int ne = 2;
+        if (pgm) { e[ne].name = "field.pgm"; e[ne].d = pgm; e[ne].n = npgm; ne++; }
+        if (et) { e[ne].name = "edid.txt"; e[ne].d = (const uint8_t *)et; e[ne].n = nt; ne++; }
+        if (neb) { e[ne].name = "edid.bin"; e[ne].d = eb; e[ne].n = neb; ne++; }
         FILE *f = fopen(tmp, "wb");
         if (!f) why = "the card could not be written";
         else {
-            int w = zip_write(f, e, pgm ? 3 : 2, &tm);
+            int w = zip_write(f, e, ne, &tm);
             if (fflush(f) || fsync(fileno(f))) w = -1;          // (the data on the card before the rename: a card taken out
             if (fclose(f) || w || rename(tmp, path)) { why = "the card could not be written"; unlink(tmp); }   // right after SAVED keeps a whole file)
             else { const int dfd = open(aa_board.dvr_path, O_RDONLY | O_DIRECTORY); if (dfd >= 0) { (void)fsync(dfd); close(dfd); } }   // (the rename too)
         }
         aa_diag_release();
+        free(et);
     }
     __atomic_store_n(&diag_pic_want, 0, __ATOMIC_RELEASE);
     free(pgm); free(info);
@@ -1233,7 +1328,9 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_GAIN:       aa_set_gain(v == UI_AUTO ? -1 : 16 + 4 * v); break;      // levels 1..10 = gain 20..56
         case UI_SET_NO_SIGNAL:  aa_set_no_signal(v); break;
         case UI_SET_DISPLAY:    menu_lowlat = v == 1; menu_low = v == 2; if (have_out && !user_sel.mhz) repick_request(); break;   // (AUTO's rate suits the Display setting)
-        case UI_SET_VSYNC_LOCK: if (vl_env < 0 && can_lock && lock_menu()) vl_mode = v ? 1 : 0; break;   // (AA_VSYNC_LOCK wins for the run)
+        case UI_SET_VSYNC_LOCK:                       // (0 off, 1 on, 2 AUTO: by the screen; AA_VSYNC_LOCK wins for the run)
+            if (rs_menu != v) { rs_menu = v; if (vl_ready) vl_auto(); if (have_out && !user_sel.mhz && hdmi_auto) repick_request(); }   // (the model counts the lock)
+            break;
         case UI_SET_FINE_TUNE:  aa_set_lo_offset(-3000 + (v == UI_AUTO ? 0 : v * 1000)); break;
         case UI_SET_STANDARD:   aa_set_standard(v); break;                     // 0 auto, 1 NTSC, 2 PAL
         case UI_SET_SEARCH_BANDS: search_n = v ? 48 : UI_BANDS * 8; break;                // 48 = the common bands A B E F R L
@@ -1361,6 +1458,11 @@ static void ui_fill(ui_state_t *s) {
     // the display mode
     s->out_modes_gen = out_gen; s->out_w = have_out ? cur_w : 0; s->out_h = have_out ? cur_h : 0; s->out_millihz = have_out ? cur_mhz : 0;
     s->can_vsync_lock = can_lock && lock_menu(); s->display_hint = display_hint();
+    {   // SYSTEM > Screen (copied by the library)
+        static char nm[24], why[128];
+        pthread_mutex_lock(&why_m); memcpy(nm, scr_name, sizeof nm); memcpy(why, disp_why, sizeof why); pthread_mutex_unlock(&why_m);
+        s->screen_name = nm; s->screen_why = why;
+    }
     s->can_diag = aa_board.dvr_path != NULL; s->diag = diag_st; s->diag_msg = diag_msg;
 }
 // The menu's display modes (SIGNAL > Resolution / Refresh rate): the screen's modes as the kernel validated them
@@ -1368,12 +1470,26 @@ static void ui_fill(ui_state_t *s) {
 // from the menu thread.
 static int ops_out_modes(void *u, ui_out_mode_t *list, int max) {
     (void)u;
-    mp_sel_t l[UI_OUT_MAX_MODES]; const mp_ctx_t c = mode_ctx();
+    mp_sel_t l[UI_OUT_MAX_MODES]; unsigned char fl[DRMOUT_MAXMODES];
     pthread_mutex_lock(&modes_m);
+    const mp_ctx_t c = mode_ctx(fl);
     const int n = mp_list(out.modes, out.nmodes, &c, l, max < UI_OUT_MAX_MODES ? max : UI_OUT_MAX_MODES);
     pthread_mutex_unlock(&modes_m);
     for (int i = 0; i < n; i++) { list[i].w = l[i].w; list[i].h = l[i].h; list[i].millihz = l[i].mhz; }
     ui_list_read = 1;
+    return n;
+}
+// SIGNAL > HDMI test's modes, best first (app/modepick.c mp_rank: the automatic choice first, then by the latency model;
+// with an EDID the modes it lists, then the twins it does not trust for AUTO). Called from the menu thread.
+static int ops_out_candidates(void *u, ui_out_mode_t *list, int max) {
+    (void)u;
+    unsigned char fl[DRMOUT_MAXMODES]; int idx[UI_OUT_MAX_MODES], n;
+    pthread_mutex_lock(&modes_m);
+    const mp_ctx_t c = mode_ctx(fl);
+    n = mp_rank(out.modes, out.nmodes, &c, idx, max < UI_OUT_MAX_MODES ? max : UI_OUT_MAX_MODES);
+    for (int i = 0; i < n; i++) { list[i].w = out.modes[idx[i]].hdisplay; list[i].h = out.modes[idx[i]].vdisplay; list[i].millihz = mp_mhz(&out.modes[idx[i]]); }
+    pthread_mutex_unlock(&modes_m);
+    fprintf(stderr, "app: display: HDMI test modes:"); for (int i = 0; i < n; i++) fprintf(stderr, " %dx%d@%.3f", list[i].w, list[i].h, list[i].millihz / 1000.0); fprintf(stderr, "\n");
     return n;
 }
 // Set a mode (0 = automatic, size and rate each): the display thread does it while this (idle-class) menu thread
@@ -1440,13 +1556,16 @@ static void cmd_if_asked(void) {
         pthread_mutex_lock(&modes_m); log_screen("modes"); pthread_mutex_unlock(&modes_m);
         for (int i = 0; i < n; i++) fprintf(stderr, "app: display mode %d: %d %d %d\n", i, l[i].w, l[i].h, l[i].millihz);
         pthread_mutex_lock(&modes_m);
-        for (int i = 0; i < out.nmodes; i++) { const struct drm_mode_modeinfo *m = &out.modes[i]; fprintf(stderr, "app: kernel mode %d: %ux%u%s at %.3f Hz, clock %u kHz, %u x %u, vsync %u-%u, type 0x%x flags 0x%x\n", i, m->hdisplay, m->vdisplay, (m->flags & DRM_MODE_FLAG_INTERLACE) ? "i" : "", drmout_mode_mhz(m) / 1000.0, m->clock, m->htotal, m->vtotal, m->vsync_start, m->vsync_end, m->type, m->flags); }
+        unsigned char fl[DRMOUT_MAXMODES]; const mp_ctx_t c = mode_ctx(fl);
+        for (int i = 0; i < out.nmodes; i++) { const struct drm_mode_modeinfo *m = &out.modes[i]; fprintf(stderr, "app: kernel mode %d: %ux%u%s at %.3f Hz, clock %u kHz, %u x %u, vsync %u-%u, type 0x%x flags 0x%x; EDID %s%s%s%s, model %.1f ms\n", i, m->hdisplay, m->vdisplay, (m->flags & DRM_MODE_FLAG_INTERLACE) ? "i" : "", drmout_mode_mhz(m) / 1000.0, m->clock, m->htotal, m->vtotal, m->vsync_start, m->vsync_end, m->type, m->flags,
+                                                   !c.flags ? "-" : (fl[i] & MP_EXACT) ? "listed" : (fl[i] & MP_TWIN) ? "twin" : "not listed", c.flags && (fl[i] & MP_AUTO) ? " auto" : "", c.flags && (fl[i] & MP_SYNC) ? " sync" : "", "",
+                                                   mp_model_us(mp_mhz(m), c.cam_mhz, !c.flags || (fl[i] & MP_SYNC)) / 1000.0); }
         pthread_mutex_unlock(&modes_m);
     }
     else if (!strncmp(ln, "probe", 5)) { hp_from_event = 1; hp_pending = 1; fprintf(stderr, "app: display: probe asked\n"); }
     else if (!strncmp(ln, "redetect", 8)) { redetect_req = 1; fprintf(stderr, "app: display: re-detect asked\n"); }
     else if (sscanf(ln, "lockstyle %d %d", &a, &b) >= 1) { if (a >= 0 && a <= 2) { vl_pull_req = b > 0 && b <= 20 ? b : 0; vl_style_req = a; } fprintf(stderr, "app: display lock style %d asked\n", a); }
-    else if (sscanf(ln, "lock %d", &a) == 1) { if (can_lock) vl_mode = a; fprintf(stderr, "app: display lock %d asked (available: %d)\n", a, can_lock); }
+    else if (sscanf(ln, "lock %d", &a) == 1) { vl_force = a < 0 ? -1 : can_lock ? a : 0; if (vl_force >= 0) vl_mode = vl_force; vl_auto(); fprintf(stderr, "app: display lock %d asked (available: %d; -1: by the setting)\n", a, can_lock); }
     else if (!strncmp(ln, "display", 7)) display_report("app: display");
     else if (sscanf(ln, "aspect %d", &a) == 1) { drmout_aspect(&out, a); fprintf(stderr, "app: aspect %d\n", a); }
     else if (sscanf(ln, "antenna %d", &a) == 1) { aa_set_antenna(a); fprintf(stderr, "app: antenna %d (radio can hold one: %d)\n", a, aa_can_force_antenna()); }
@@ -1547,9 +1666,9 @@ static void *uithread(void *arg) {
     const int hooks = aa_debug_hooks();
     static const ui_ops_t ops_dvr = {.tune = ops_tune, .setting = ops_setting, .action = ops_action, .rec_count = ops_rec_count,
                                      .rec_info = ops_rec_info, .rec_play = ops_rec_play, .rec_delete = ops_rec_delete, .player = ops_player,
-                                     .out_modes = ops_out_modes, .out_apply = ops_out_apply};
+                                     .out_modes = ops_out_modes, .out_apply = ops_out_apply, .out_candidates = ops_out_candidates};
     static const ui_ops_t ops_nodvr = {.tune = ops_tune, .setting = ops_setting, .action = ops_action,     // (no recordings row)
-                                       .out_modes = ops_out_modes, .out_apply = ops_out_apply};
+                                       .out_modes = ops_out_modes, .out_apply = ops_out_apply, .out_candidates = ops_out_candidates};
     const ui_ops_t *ops = dvr_available() ? &ops_dvr : &ops_nodvr;
     for (int b = 0; b < UI_BANDS; b++) for (int k = 0; k < 8; k++) chan_khz[8 * b + k] = ui_channel_khz(b, k);
     int sub = 0, seen_osd = -1, sw = 0, shh = 0; unsigned t_draw_max = 0; uint32_t *shadow = NULL;
@@ -1668,7 +1787,7 @@ static void app_poll(void *u) {
         aa_status_t st; aa_get_status(&st);
         const int nom = field_pal ? 50000 : 59940;
         struct drm_mode_modeinfo m;
-        if (st.locked && !mp_in_class(cur_mhz, nom, 1) && pick_mode(&user_sel, &m) >= 0 && !drmout_same_timing(&m, &out.mode)) {
+        if (st.locked && (!mp_in_class(cur_mhz, nom, 1) || (hdmi_auto && scr_edid.valid)) && pick_mode(&user_sel, &m) >= 0 && !drmout_same_timing(&m, &out.mode)) {
             if (++std_n >= 20) { std_n = 0; repick_request(); fprintf(stderr, "app: %s picture: display to %ux%u at %.3f Hz\n", field_pal ? "PAL" : "NTSC", m.hdisplay, m.vdisplay, drmout_mode_mhz(&m) / 1000.0); }
         } else std_n = 0;
     }
@@ -1706,7 +1825,7 @@ static void startup_identity_check(void) {
     const int r = aa_board.display->redetect(out.conn_name);
     fprintf(stderr, "app: display: %s re-detect: %s\n", out.conn_name, r ? "failed" : "done");
     usleep(200000);
-    pthread_mutex_lock(&modes_m); const int p = drmout_probe(&out, 1); if (p >= 0) log_screen("now"); pthread_mutex_unlock(&modes_m);
+    pthread_mutex_lock(&modes_m); const int p = drmout_probe(&out, 1); if (p >= 0) { edid_refresh(); log_screen("now"); } pthread_mutex_unlock(&modes_m);
     if (p >= 0 && (p & 2)) out_gen++;
 }
 
@@ -1804,6 +1923,8 @@ int main(int argc, char **argv) {
     // AA_PRIMARY_OFF=0 / 1 and AA_MENU_AUTOOFF=0 / 1 over that; the standard path keeps both on (as before) by default.
     if (!headless && drmout_open(&out, aa_board.drm_card) == 0) {
         out_open = 1;
+        hdmi_auto = !(getenv("AA_HDMI_AUTO") && !atoi(getenv("AA_HDMI_AUTO")));
+        edid_refresh();
         out.primary_off = getenv("AA_PRIMARY_OFF") ? atoi(getenv("AA_PRIMARY_OFF")) > 0 : sp_run;
         if (out.connected) log_screen("screen");
         startup_identity_check();
