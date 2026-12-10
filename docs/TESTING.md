@@ -80,9 +80,9 @@ scp -O root@<box address>:/var/log/analogascention.log root@<box address>:/var/l
 Open an issue on [this repository](https://github.com/abdukir/AnalogAscention/issues/new/choose), not on fpvOS.
 The forms ask for the details above:
 
-- **Something does not work** ([bug_report.md](../.github/ISSUE_TEMPLATE/bug_report.md)): the picture, the menu,
+- **Bug report**: the picture, the menu,
   recording, or the switch between HD and analog.
-- **Test report** ([test_report.md](../.github/ISSUE_TEMPLATE/test_report.md)): results of a test build's sessions.
-- **Another box** ([other_box.md](../.github/ISSUE_TEMPLATE/other_box.md)): trying it on hardware other than the VRX Pro.
+- **Test report**: results of a test build's sessions.
+- **Other hardware**: trying it on hardware other than the VRX Pro.
 
 GitHub takes `.zip` files up to 25 MB; for recordings, a link to a cloud folder is fine.
