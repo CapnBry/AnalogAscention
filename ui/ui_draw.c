@@ -1320,6 +1320,34 @@ static void draw_heat_mark(dc_t *c)
     text(c, SB, 20, 0, x + 12, base_mid(mid, 20), C_WARN, buf);
 }
 
+/* live view, Signal meter LEFT / RIGHT: under the place of the HOT / REC marks, as tall as they are and as far in from
+ * the picture's edge. A flag: the antenna in use (A / B) on a panel-coloured tag, then the last METER_N C/N samples
+ * (one every CN_UPDATE_MS, the newest on the right) as columns on black, from METER_LO dB (nothing) to METER_HI
+ * (full height; anything above shows as METER_HI). Columns 3 wide on a pitch of 4: whole pixels at 720 and 1080 lines */
+#define METER_LO 7
+#define METER_HI 35
+static void draw_signal_meter(dc_t *c)
+{
+    const ui_view_t *v = c->v;
+    const float h = 6 + 26 + 6, pad = 3, colw = 3, pitch = 4;
+    float lw = tw(c, SB, 20, 0, "A"), lb = tw(c, SB, 20, 0, "B");
+    float aw = 10 + (lw > lb ? lw : lb) + 10;
+    float gw = pad + METER_N * pitch - (pitch - colw) + pad, w = aw + gw;
+    float x = v->meter == 2 ? c->PR - 24 - w : c->PL + 24, y = 24 + h + 8;
+    fill(c, x, y, aw, h, C_PANEL);
+    text_c(c, SB, 20, 0, x + aw / 2, base_mid(y + h / 2, 20), C_TEXT, v->meter_ant ? "B" : "A");
+    float gx = x + aw;
+    fill(c, gx, y, gw, h, 0xFF000000u);
+    float gh = h - 2 * pad, base = y + h - pad;
+    for (int i = 0; i < v->meter_n; i++) {
+        int db = v->meter_hist[i];
+        if (db <= METER_LO) continue;
+        if (db > METER_HI) db = METER_HI;
+        float ch = gh * (float)(db - METER_LO) / (METER_HI - METER_LO);
+        fill(c, gx + pad + (METER_N - v->meter_n + i) * pitch, base - ch, colw, ch, C_ACCENT);
+    }
+}
+
 /* the player's bar: in the banner's place and style */
 static void draw_player(dc_t *c)
 {
@@ -1419,6 +1447,7 @@ void ui_render(ui_t *ui, ui_surface_t *dst)
         if (ui->v.banner) draw_banner(&c);
         if (ui->v.rec_mark) draw_rec_mark(&c);
         if (ui->v.heat) draw_heat_mark(&c);
+        if (ui->v.meter) draw_signal_meter(&c);
         break;
     case ST_CHANNELS:
     case ST_MENU: {

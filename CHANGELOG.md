@@ -39,6 +39,12 @@ tried with real glasses.
   ignores the debugfs edid_override). Not for flying.
 - Real VRR signalling (FreeSync infoframe, HDMI 2.1 VRR) is not available on the RK3568's HDMI output with this
   kernel; not done.
+- **SIGNAL > Signal meter** (new, OFF by default; LEFT / RIGHT, settings key `signal_meter`): a small graph in the
+  live view of the last 5 s of C/N, one column every 0.25 s with the newest on the right. Columns start above 7 dB and
+  are full height at 35 dB or more. A tag on the graph's left shows the antenna in use (A / B). It is as tall as the
+  REC / HOT marks and sits under their place, the same distance in from the picture's edge. It is hidden while NO SIGNAL
+  shows and over the menus; a new channel starts it afresh. Tested on the bench box with the quad's VTX: power steps and
+  pit mode.
 
 For the beta7 test guide: pilots with AR glasses or a screen that stayed dark, please (1) try the default AUTO and
 say whether the picture shows, (2) if not, run SIGNAL > HDMI test and say which mode they kept, (3) send a SYSTEM >

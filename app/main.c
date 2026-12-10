@@ -1650,9 +1650,17 @@ static void cmd_if_asked(void) {
 // idle class this thread ran 18 ticks in 110 s: the menu and the debug hooks did not answer for over 30 s; at nice 10 on
 // cores 1..3 a redraw (12 ms of CPU) took 8-10 s. Core 0's display and tracker threads are real-time (FIFO): the menu
 // there takes only what they leave.
+// Signal meter (box, 2026-12-10, 1920x1080 at 59.94 Hz, LOWEST DELAY, C/N 35-38 dB, 60 s each, AA_UIDBG=1): a redraw is
+// 3.7 ms of CPU (4.4 max) and 13 ms of wall time (42 max), almost all of it the copy of the whole 1280x720 buffer
+// (3.7 MB) into the uncached menu buffer. Meter OFF: no redraws, 23 fields with rows late, 579 rows late. Meter LEFT:
+// 251 redraws (this thread about 1.2 s of CPU), 126 fields with rows late (3.5 % of fields), 9212 rows late. Meter OFF
+// with AA_UISTRESS=1 (10 redraws a second, the menu plane off): 543 redraws, 264 fields and 14507 rows late. So the
+// copy, not the meter's drawing or the plane being on, makes the late rows (about 0.4-0.5 more late fields a redraw;
+// any redraw does it: the REC timer, the banner's C/N, the menu). Demodulator drops, radio losses and late commits:
+// none in all three. The fix to try: copy only the rows that changed.
 static const char *conf_path;
 // Sample path DMA (AA_MENU_AUTOOFF=0 / 1 over it): the menu plane is taken off the screen while the menu has drawn
-// nothing on it (the live view without banner, no-signal note or REC mark; ui_overlay_empty) and put back after the
+// nothing on it (the live view without banner, no-signal note, REC / HOT mark or signal meter; ui_overlay_empty) and put back after the
 // redraw that puts something there. A plane change is a display commit of its own (it may hold the picture's commit
 // for a refresh): it happens only when that changes, not at every redraw.
 static int menu_autooff(void) { static int v = -1; if (v < 0) v = getenv("AA_MENU_AUTOOFF") ? atoi(getenv("AA_MENU_AUTOOFF")) > 0 : sp_run; return v; }

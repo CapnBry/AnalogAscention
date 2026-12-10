@@ -37,6 +37,7 @@ static const ui_choice_t c_narrow[]    = { { 0, "OFF" }, { 1, "AUTO" }, { 2, "AL
 static const ui_choice_t c_spath[]     = { { 0, "STANDARD" }, { 1, "DMA" } };
 static const ui_choice_t c_dmadet[]    = { { 0, "STANDARD" }, { 1, "FINE" }, { 2, "CRISP" } };
 static const ui_choice_t c_rsync[]     = { { 2, "AUTO" }, { 1, "ON" }, { 0, "OFF" } };
+static const ui_choice_t c_meter[]     = { { 0, "OFF" }, { 1, "LEFT" }, { 2, "RIGHT" } };
 static const ui_choice_t c_audio[]     = { { 0, "OFF" }, { 1, "ON (6.5 MHz)" }, { 2, "ON (6.0 MHz)" } };
 
 #define CH(arr) arr, (int)(sizeof arr / sizeof arr[0])
@@ -108,6 +109,8 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_AUDIO]           = { "audio",           "Audio",           0, 0, 0, CH(c_audio),    1, 0, NULL, 0, 0 },
     /* (USB video: new after 0.1.0-beta5; a file without it starts at OFF) */
     [UI_SET_USB_VIDEO]       = { "usb_video",       "USB video",       0, 0, 0, CH(c_offon),    1, 0, NULL, 0, 0 },
+    /* (Signal meter: new after 0.1.0-beta6; a file without it starts at OFF) */
+    [UI_SET_SIGNAL_METER]    = { "signal_meter",    "Signal meter",    0, 0, 0, CH(c_meter),    1, 0, NULL, 0, 0 },
 };
 
 const char *ui_setting_key(int id)

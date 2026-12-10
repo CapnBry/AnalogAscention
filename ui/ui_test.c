@@ -382,6 +382,22 @@ static void sc_live_rec_mark_nosig(ui_t *ui)
     st.recording = 1; st.rec_seconds = 3725; st.locked = 0; adv(ui, 4300);
 }
 static void sc_live_heat(ui_t *ui) { go_live(ui); st.temp_c = 76; st.cpu_cap_mhz = 1416; adv(ui, 4200); }
+/* the signal meter: 5 s of a fade and a recovery, from below its floor (7 dB) to above its top (35 dB) */
+static void meter_fill(ui_t *ui)
+{
+    static const int cn[] = { 31, 33, 38, 40, 34, 28, 22, 16, 11, 8, 5, 0, 6, 9, 14, 19, 25, 29, 32, 30, 27, 33 };
+    for (unsigned i = 0; i < sizeof cn / sizeof cn[0]; i++) { st.cn_db = cn[i]; adv(ui, CN_UPDATE_MS); }
+}
+static void sc_live_meter_left(ui_t *ui)
+{
+    go_live(ui); ui->val[UI_SET_SIGNAL_METER] = 1; ui->val[UI_SET_BANNER] = 0;
+    st.temp_c = 76; st.antenna = 1; adv(ui, 4200); meter_fill(ui);
+}
+static void sc_live_meter_right(ui_t *ui)
+{
+    go_live(ui); ui->val[UI_SET_SIGNAL_METER] = 2;
+    st.recording = 1; st.rec_seconds = 754; st.antenna = 0; adv(ui, 4200); meter_fill(ui);
+}
 static void sc_channels_open(ui_t *ui) { go_live(ui); fill_levels(ui); key(ui, UI_KEY_OK); tick(ui); }
 
 /* ------------------------------------------------------------------ fake display (modes) */
@@ -546,6 +562,8 @@ static const struct { const char *name; scene_fn fn; } scenes[] = {
     { "44_live_heat_throttled", sc_live_heat },
     { "45_menu_hdmi_test", sc_menu_hdmi_test },
     { "46_menu_system_screen", sc_menu_system_screen },
+    { "47_live_signal_meter_left_heat", sc_live_meter_left },
+    { "48_live_signal_meter_right_rec", sc_live_meter_right },
 };
 #define NSCENES (int)(sizeof scenes / sizeof scenes[0])
 
@@ -2135,6 +2153,89 @@ static void test_themes(const char *dir)
     ui_free(ui);
 }
 
+/* SIGNAL > Signal meter: the row under Banner, OFF / LEFT / RIGHT; a uint8_t history of 5 s, one sample every
+   CN_UPDATE_MS; shown only in the live view and never without signal */
+static void test_signal_meter(void)
+{
+    int at = -1, banner_at = -1;
+    for (int i = 0; i < ui_tabs[2].nrows; i++) {
+        if (ui_tabs[2].rows[i].kind != ROW_SET) continue;
+        if (ui_tabs[2].rows[i].id == UI_SET_SIGNAL_METER) at = i;
+        if (ui_tabs[2].rows[i].id == UI_SET_BANNER) banner_at = i;
+    }
+    CHECK(banner_at >= 0 && at == banner_at + 1, "Signal meter row right under Banner");
+    CHECK(!strcmp(ui_setting_key(UI_SET_SIGNAL_METER), "signal_meter") && ui_setdesc[UI_SET_SIGNAL_METER].def == 0 &&
+          !strcmp(ui_setdesc[UI_SET_SIGNAL_METER].name, "Signal meter"), "signal_meter key, OFF by default");
+    char lab[32];
+    set_label(UI_SET_SIGNAL_METER, 0, lab, sizeof lab); CHECK(!strcmp(lab, "OFF"), "OFF");
+    set_label(UI_SET_SIGNAL_METER, 1, lab, sizeof lab); CHECK(!strcmp(lab, "LEFT"), "LEFT");
+    set_label(UI_SET_SIGNAL_METER, 2, lab, sizeof lab); CHECK(!strcmp(lab, "RIGHT"), "RIGHT");
+    ui_t *ui = fresh(NULL);
+    CHECK(METER_N == 20 && sizeof ui->mhist[0] == 1 && sizeof ui->v.meter_hist[0] == 1, "20 samples of uint8_t");
+    go_live(ui);
+    ui->val[UI_SET_BANNER] = 0;
+    adv(ui, 5000);
+    CHECK(!ui->v.meter && ui_overlay_empty(ui), "OFF: no meter");
+    ui->val[UI_SET_SIGNAL_METER] = 2; tick(ui);
+    CHECK(ui->v.meter == 2 && !ui_overlay_empty(ui) && ui->v.meter_n == METER_N, "RIGHT: shown, history full");
+
+    /* the rate: one sample per CN_UPDATE_MS, on its grid, with ticks every 50 ms or 100 ms */
+    int n0 = 0;
+    for (int k = 0; k < METER_N; k++) { st.cn_db = 10 + k; adv(ui, CN_UPDATE_MS); }
+    CHECK(ui->v.meter_hist[METER_N - 1] == 10 + METER_N - 1 && ui->v.meter_hist[0] == 10, "the last 5 s, oldest first");
+    ui_surface_t sf = { surf_px, 1280, 720, 1280 };
+    ui_draw(ui, &sf);
+    st.cn_db = 30;
+    for (int k = 0; k < 5; k++) {
+        T += 50;
+        if (tick(ui)) { n0++; ui_draw(ui, &sf); }
+    }
+    CHECK(n0 == 1 && ui->v.meter_hist[METER_N - 1] == 30, "redrawn once in 250 ms (%d)", n0);
+    {   /* count samples over 10 s with 100 ms ticks: a running counter as C/N shows each sample once */
+        int ns = 0, prev = ui->mhist[METER_N - 1];
+        for (int k = 0; k < 100; k++) { st.cn_db = k + 1 > 255 ? 255 : k + 1; T += 100; tick(ui); if (ui->mhist[METER_N - 1] != prev) { ns++; prev = ui->mhist[METER_N - 1]; } }
+        CHECK(ns == 40, "10 s with ticks every 100 ms: 40 samples (%d)", ns);
+    }
+    st.cn_db = 300; T += CN_UPDATE_MS; tick(ui);
+    CHECK(ui->mhist[METER_N - 1] == 255, "clamped into uint8_t");
+    st.cn_db = 31;
+
+    /* the antenna follows at the sample rate */
+    st.antenna = 0; T += 50; tick(ui);
+    int ant_early = ui->v.meter_ant;
+    adv(ui, CN_UPDATE_MS);
+    CHECK(ant_early == 1 && ui->v.meter_ant == 0, "antenna taken with the samples");
+
+    /* no signal: gone with NO SIGNAL; back with the lock */
+    st.locked = 0; adv(ui, 300);
+    CHECK(ui->v.meter, "a short drop: still shown");
+    adv(ui, 400);
+    CHECK(ui->v.nosig && !ui->v.meter, "NO SIGNAL: no meter");
+    st.locked = 1; tick(ui);
+    CHECK(ui->v.meter, "the lock back: shown");
+
+    /* a channel change starts afresh */
+    st.khz = 5760000; tick(ui);
+    CHECK(ui->v.meter_n == 1, "new channel: history cleared (%d)", ui->v.meter_n);
+    adv(ui, CN_UPDATE_MS * 3);
+    CHECK(ui->v.meter_n == 4, "and filling (%d)", ui->v.meter_n);
+
+    /* only in the live view; drawn with the banner too, under the HOT mark's place */
+    key(ui, UI_KEY_ESC); tick(ui);
+    CHECK(ui->v.banner && ui->v.meter, "with the banner");
+    key(ui, UI_KEY_OK); tick(ui);
+    CHECK(!ui->v.meter, "not over the channel panel");
+    key(ui, UI_KEY_ESC); adv(ui, 4100);
+    ui->val[UI_SET_SIGNAL_METER] = 1; tick(ui);
+    ui_draw(ui, &sf);
+    {   /* LEFT: the tag's panel colour at the picture's left edge + 24, under the 38-high marks' row (y 70 .. 108) */
+        const int pl = (1280 - 960) / 2;
+        CHECK(surf_px[72 * 1280 + pl + 26] != 0 && surf_px[60 * 1280 + pl + 26] == 0 && surf_px[110 * 1280 + pl + 26] == 0,
+              "LEFT: drawn from y 70 to 108 at the picture's edge + 24");
+    }
+    ui_free(ui);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -2160,6 +2261,8 @@ int main(int argc, char **argv)
     test_display(dir);
     printf("HDMI test checks\n");
     test_hdmi_test();
+    printf("signal meter checks\n");
+    test_signal_meter();
 
     printf("renders and timing\n");
     static const int sizes[][2] = { { 1280, 720 }, { 1920, 1080 } };

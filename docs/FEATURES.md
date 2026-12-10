@@ -109,6 +109,7 @@ Chain A is the box's right antenna port, chain B the left one (the side of the p
 | Row | Choices | Default | Key | What it does |
 |---|---|---|---|---|
 | Banner | OFF, BRIEF, ALWAYS | BRIEF | `banner` | When the channel banner shows: never, for 4 seconds after a change, or all the time. Starting or stopping a recording always shows it. |
+| Signal meter | OFF, LEFT, RIGHT | OFF | `signal_meter` | A graph of the last 5 s of signal (C/N, one column every 0.25 s, 7 dB empty to 35 dB full) with the antenna in use, in a top corner of the picture under the REC / HOT marks' place. Hidden without signal. |
 | Signal readout | BARS, dB, BARS + dB | BARS + dB | `signal_readout` | How the banner shows the signal: bars, a dB number (carrier to noise), or both. |
 | Without signal | STATIC, BLACK, LAST PICTURE | STATIC | `without_signal` | What the screen shows when the picture is lost. The NO SIGNAL marker always shows. |
 

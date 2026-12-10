@@ -68,6 +68,7 @@ enum { SP_RUNNING, SP_LIST, SP_NOTHING };
 #define SAVE_DELAY_MS   2000
 #define NOTHING_MS      3000
 #define CN_UPDATE_MS    250
+#define METER_N         (5000 / CN_UPDATE_MS)   /* signal meter: samples kept, one every CN_UPDATE_MS (5 s) */
 #define DEL_ARM_MS      5000
 #define PLAYER_BAR_MS   4000
 #define REC_MAX         2000    /* recordings listed at most */
@@ -102,6 +103,8 @@ typedef struct {
     int pl_bar, pl_paused, pl_secs, pl_total;
     int rl_msg, rec_mark;
     int heat, heat_c, heat_mhz;        /* the heat mark (live view): shown; SoC temperature; the CPU clock's cap (0 = not capped) */
+    int meter, meter_ant, meter_n;     /* the signal meter (live view): 0 hidden, 1 left, 2 right; antenna; samples held */
+    uint8_t meter_hist[METER_N];       /* C/N, dB, oldest first (meter_n of them) */
     int out_w, out_h, out_mhz, oc_active, oc_secs, out_msg;
     int ht_active, ht_i, ht_n, ht_secs, ht_w, ht_h, ht_mhz, ht_msg;   /* HDMI test: the mode tried, its place, seconds left; the outcome */
     char screen_name[24], screen_why[128];
@@ -139,6 +142,9 @@ struct ui {
     unsigned lost_since;
     int cn_shown;
     unsigned cn_ms;
+    uint8_t mhist[METER_N];            /* signal meter: C/N in dB, one every CN_UPDATE_MS, oldest first */
+    int mhist_n, mhist_ant, mhist_khz; /* samples held; the antenna at the last one; the channel they belong to */
+    unsigned mhist_ms;                 /* when the last sample was due */
     int drops;
     unsigned lock_since, ms_a, ms_b, last_tick;
     int prev_khz;

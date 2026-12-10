@@ -56,6 +56,7 @@ static const ui_row_t rows_signal[] = {
     { ROW_SET,    UI_SET_GAIN,      "Gain",           "AUTO sets the receiver gain itself; a fixed level can help very close to the transmitter." },
     { ROW_HEADER, 0,                "ON SCREEN",      NULL },
     { ROW_SET,    UI_SET_BANNER,    "Banner",         "When the channel banner shows: never, for 4 seconds after a change, or all the time." },
+    { ROW_SET,    UI_SET_SIGNAL_METER, "Signal meter", "A graph of the last 5 s of signal and the antenna in use, in a top corner of the picture." },
     { ROW_SET,    UI_SET_READOUT,   "Signal readout", "How the banner shows the signal: bars, a dB number, or both." },
     { ROW_SET,    UI_SET_NO_SIGNAL, "Without signal", "What the screen shows when the picture is lost; NO SIGNAL always shows." },
     { ROW_HEADER, HDR_OUTPUT,       "OUTPUT",         NULL },
@@ -338,7 +339,7 @@ int ui_picture_visible(const ui_t *ui) { return ui->state != ST_START && ui->sta
 int ui_overlay_empty(const ui_t *ui)
 {
     const ui_view_t *v = &ui->v;
-    if (v->state == ST_LIVE) return !v->nosig && !v->banner && !v->rec_mark && !v->heat;
+    if (v->state == ST_LIVE) return !v->nosig && !v->banner && !v->rec_mark && !v->heat && !v->meter;
     if (v->state == ST_PLAYER) return !v->pl_bar;
     return 0;
 }
@@ -1244,6 +1245,23 @@ int ui_tick(ui_t *ui, const ui_state_t *st, unsigned now_ms)
         ui->cn_ms = now_ms;
     }
 
+    /* signal meter: a sample every CN_UPDATE_MS whatever is on screen, the last METER_N kept; a new channel starts
+       afresh. The antenna is taken with it, so the meter redraws no more often than that. In flight C/N moves
+       nearly every sample, so a shown meter means a redraw (and the app's full menu-buffer copy) about 4 times a
+       second: see the cost measured in app/main.c (uithread) */
+    if (ui_cur_khz(ui) != ui->mhist_khz) {
+        ui->mhist_khz = ui_cur_khz(ui);
+        ui->mhist_n = 0;
+    }
+    if (ui->mhist_n == 0 || (int)(now_ms - ui->mhist_ms) >= CN_UPDATE_MS) {
+        /* (on the CN_UPDATE_MS grid while ticks come often; restarted after a gap, e.g. a stalled caller) */
+        ui->mhist_ms = ui->mhist_n == 0 || (int)(now_ms - ui->mhist_ms) >= 2 * CN_UPDATE_MS ? now_ms : ui->mhist_ms + CN_UPDATE_MS;
+        if (ui->mhist_n == METER_N) memmove(ui->mhist, ui->mhist + 1, METER_N - 1);
+        else ui->mhist_n++;
+        ui->mhist[ui->mhist_n - 1] = (uint8_t)(s->cn_db < 0 ? 0 : s->cn_db > 255 ? 255 : s->cn_db);
+        ui->mhist_ant = s->antenna;
+    }
+
     if (ui->hd_armed && (int)(now_ms - ui->hd_until) >= 0) {
         ui->hd_armed = 0;
         ui->dirty = 1;
@@ -1361,6 +1379,13 @@ void ui_build_view(ui_t *ui)
     /* heat: the SoC near its 75 C trip, or the CPU clock capped (throttled): a mark in the live view, also over the banner */
     ui->heat_on = s->cpu_cap_mhz > 0 || s->temp_c >= 70 || (ui->heat_on && s->temp_c >= 67);
     if (ui->state == ST_LIVE && ui->heat_on) { v->heat = 1; v->heat_c = s->temp_c; v->heat_mhz = s->cpu_cap_mhz; }
+    /* signal meter: in the live view, with or without the banner, never without signal */
+    if (ui->state == ST_LIVE && ui->val[UI_SET_SIGNAL_METER] && !v->nosig) {
+        v->meter = ui->val[UI_SET_SIGNAL_METER];
+        v->meter_ant = ui->mhist_ant;
+        v->meter_n = ui->mhist_n;
+        memcpy(v->meter_hist, ui->mhist, (size_t)ui->mhist_n);
+    }
     if (v->banner || v->rec_mark || ui->state == ST_CHANNELS || ui->state == ST_MENU || ui->state == ST_RECORDINGS) {
         v->rec = s->recording;
         v->rec_secs = s->recording ? s->rec_seconds : 0;

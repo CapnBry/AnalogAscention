@@ -101,6 +101,8 @@ enum ui_setting_id {
     UI_SET_AUDIO,           /* the transmitter's sound over HDMI (SIGNAL row, shown with Sample path DMA): 0 off, 1 the 6.5 MHz
                                sound subcarrier, 2 the 6.0 MHz one. Decoded on DMA with the wide filter only  0 */
     UI_SET_USB_VIDEO,       /* the picture as a USB webcam on the USB-C port, next to its USB network (app/usbvideo.h): 0 off, 1 on  0 */
+    UI_SET_SIGNAL_METER,    /* live view: a graph of the last 5 s of C/N with the antenna in use, under the HOT / REC marks:
+                               0 off, 1 left, 2 right                                        0 */
     UI_SET_COUNT
 };
 
@@ -246,7 +248,7 @@ int   ui_screen(const ui_t *ui);                /* enum ui_screen */
 int   ui_picture_visible(const ui_t *ui);       /* 0 on the start and search screens (they cover the picture);
                                                    on the player screen the picture is the recording */
 int   ui_overlay_empty(const ui_t *ui);         /* 1 when the last ui_draw drew nothing (all transparent): the live
-                                                   view without banner, no-signal note or REC mark; the player with
+                                                   view without banner, no-signal note, REC / HOT mark or signal meter; the player with
                                                    its bar hidden */
 int   ui_save_now(ui_t *ui);                    /* write the settings file now if anything changed; 0 = ok */
 void  ui_invalidate(ui_t *ui);                  /* the next ui_tick returns 1 (e.g. after the application changed the
