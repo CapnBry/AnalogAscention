@@ -135,7 +135,7 @@ typedef struct {
 // a stream's start: what the plan's watchdog does (reads and no sample kept for ~0.5 s); the engine's too.
 void ardsp_dma_restart(ardsp_tbd_t *tb);
 typedef struct {
-    int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg, cweak;   // (cweak: v3_rx_weak, the colour gate's choice)
+    int n, npre, wide, chain, m_pre, m_main, fill, hold, narrow, lev_ok, vsmooth, cr, lowcn, chroma, palimg, cweak;   // (cweak: v3_cg_weak, the colour gate's choice)
     int64_t t0; float T, Tn, tr0, fstep, g, qa, qb, dI, dQ, wtop, a2rec, c_prev; double sc0, fsc; float fir[9];
     int c_ok; volatile float *c_out;                       // (wide: the native clock's phase, from and for the frames around)
     int unif; float tu0;                                   // narrow: the samples are uniform, tt[i] = tu0 + i Tn (the hold count)

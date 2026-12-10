@@ -1734,9 +1734,9 @@ typedef float dmaw_f4 __attribute__((vector_size(16)));
 // 0.2, 0.35. It holds back the colour where the band's energy is not one tone: noise, and luma detail in the band. It
 // also takes colour from textured coloured surfaces (live36 chair: 21 % less than with 0.1, 0.25) and, on a weak
 // signal, from the burst before the picture (the burst's gain control then lifts the colour: 1.04 - 1.07 x at 6 - 8 dB).
-// Two gates (2026-12-10, colorgate): the weak signal's (above, the noise is what it is for) while the decoder's weak
-// flag is up (v3_rx_weak: the video SNR below ARDSP_RXCN, 15 dB, again above 16), and a lower one, 0.05, 0.15, on a
-// stronger signal. There the noise does not close the gate, but the textured, pale colours of a scene do: foliage,
+// Two gates (2026-12-10, colorgate): the weak signal's (above, the noise is what it is for) below a video SNR of
+// ARDSP_CGCN, 11 dB (v3_cg_weak in ardsp.c, with the measurement that put it there), again above 12, and a lower one,
+// 0.05, 0.15, on a stronger signal. There the noise does not close the gate, but the textured, pale colours of a scene do: foliage,
 // dark tape rolls (box, C/N 20 dB, sync tip -0.8 MHz, the AFC's target below the LO): trees |C| 1.1 -> 5.4 (no gate
 // 6.8), a navy roll 7.0 -> 24.9 (27.0), grass 16.2 -> 21.6 (22.0); their hue as with no gate. The weak gate stays the
 // default's, bit for bit. ardsp_set_dma_chroma_gate / ARDSP_DMAW_GTH=lo,hi: one gate at every level (as before);
