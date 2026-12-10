@@ -32,11 +32,14 @@ into fpvOS as a package. Until an fpvOS release includes it, you install it with
 - **NTSC and PAL in colour**, detected automatically.
 - **Two-antenna diversity**: the better antenna is chosen for every video line.
 - **About 20 ms median latency**, glass to glass.
-- **HDMI output** at your screen's own resolution, 4:3, 16:9 or zoom.
+- **HDMI output** at your screen's own resolution, 4:3, 16:9 or zoom. The receiver reads what your screen or AR
+  glasses support and picks the mode with the least delay by itself.
 - **DVR**: H.264 recording to the SD card, with playback on the box.
 - **On-screen menu**: channels, picture controls, signal readouts for both antennas.
 - **HD stays**: analog is a second mode next to fpvOS's HD mode. Nothing on the box is flashed.
 - **USB webcam output** over USB-C (experimental).
+- **Analog audio** (experimental, off by default): the decoder is built in but not yet tested with a real
+  transmitter's sound.
 
 ## Install
 
@@ -98,8 +101,8 @@ The full technical description, with measurements, is in [docs/OVERVIEW.md](docs
 
 ## What is next
 
-- Sound: the analog audio channel is not supported yet.
-- Automatic HDMI mode for strict screens such as AR glasses (next release).
+- Testing analog audio with real transmitters.
+- Reports from more screens and AR glasses for the automatic HDMI mode.
 - More range at the edge of reception, and lower latency.
 - Shipping inside an fpvOS release.
 
