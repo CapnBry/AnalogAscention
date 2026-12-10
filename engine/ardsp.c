@@ -4902,8 +4902,10 @@ void ardsp_set_dma_native(double tn) {
     else { dmaw_tnd = 125.0 / 7.0; dmaw_tnf = V3_NATIVE_CYC; dmaw_fsd = 22.4; dmaw_fsf = 22.4f; dmaw_mt = 0; }
 }
 double ardsp_dma_native(void) { return dmaw_mt ? dmaw_tnd : 0; }
-// The colour gate's thresholds on DMA wide (dma_wide.inc dmaw_gate_set; lo / hi in hundredths, default 20 / 35)
-void ardsp_set_dma_chroma_gate(ardsp_t *d, int lo, int hi) { (void)d; dmaw_gate_init(); dmaw_gate_set((float)lo / 100.0f, (float)hi / 100.0f); }
+// The colour gates' thresholds on DMA wide (dma_wide.inc dmaw_gate_set; lo / hi in hundredths): one at every level, or the weak
+// signal's (default 20 / 35) and the strong one's (5 / 15) apart
+void ardsp_set_dma_chroma_gate(ardsp_t *d, int lo, int hi) { (void)d; dmaw_gate_init(); dmaw_gate_set(0, (float)lo / 100.0f, (float)hi / 100.0f); dmaw_gate_set(1, (float)lo / 100.0f, (float)hi / 100.0f); }
+void ardsp_set_dma_chroma_gates(ardsp_t *d, int lo, int hi, int slo, int shi) { (void)d; dmaw_gate_init(); dmaw_gate_set(0, (float)lo / 100.0f, (float)hi / 100.0f); dmaw_gate_set(1, (float)slo / 100.0f, (float)shi / 100.0f); }
 void ardsp_set_noise_reduction(ardsp_t *d, int on) { d->tnr_on = on != 0; }
 void ardsp_set_weak_assist(ardsp_t *d, int mode) { d->weak_assist = mode != 0; }
 // The weak-signal decoder's parts from the menu (each -1: the built-in default; an ARDSP_RLEV / ARDSP_CR / ARDSP_LOWSYNC
