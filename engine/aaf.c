@@ -2064,7 +2064,16 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     // a field or two - 188 locks lost in 4.3 s on recording same_a, 2026-12-11. There: 48 lines without a pulse, and
     // the count at the 96th line, 26 asked - noise gives 19 +- 4.)
     const int young = d->wkv ? d->miss > 48 || (d->age == 96 && d->hits < 26) : d->miss > 24 || (d->age == 48 && d->hits < 20);
-    if (unconf || (d->age > 4000 ? d->miss > 200 : young)) {
+    // (A lock that has shown itself - 150 pulses found, on 60 % of its lines or more, its levels good - rides out 200
+    // lines without a pulse as an old one does; only a lock that has not, which noise can make, ends after 24. Before,
+    // that took 4000 lines, a quarter of a second: where every field has a stretch of 25 or more lines whose pulse is
+    // not found (flight logs of 2026-12-14: 18 - 36 lines a field in half of the locked fields), a lock once lost never
+    // got that old - it was lost again in every field, and every field had a band of rows from the raster without a
+    // lock, black and white, the field before's for the first second (the fade hold) - for 0.1 to 2.2 s at a time,
+    // 914 fields of one 147 s flight. Noise finds a pulse on one line in five; a lock at the wrong line length on about
+    // one in ten.)
+    const int proven = d->hits >= 150 && d->hits * 10 >= d->age * 6 && d->levgood;
+    if (unconf || (d->age > 4000 || proven ? d->miss > 200 : young)) {
         // (A lock that has held for a quarter of a second rides out 200 lines without a sync pulse, 13 ms, the lines
         // drawn where the flywheel puts them; a fresh one, which noise can make, 24 as before, and it ends at its
         // 48th line if fewer than 20 of them had a pulse: on noise one line in five has, at 7 dB C/N three in four.) Lost: the raster
