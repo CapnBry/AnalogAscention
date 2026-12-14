@@ -166,6 +166,7 @@ struct aaf {
     int cgate, cg_wkf, ln_gw, ce_ok[2]; float cg_l[2], cg_h[2], cg_rlo, cg_kg, cg_nb, cg_kt, cg_n0, cg_n1; int32_t ce[2][NC / 2 + CM + 40] AL16; int16_t cg_tu[NC + 40] AL16, cg_tv[NC + 40] AL16;   // (the bursts' band energy along the line, a cell each: sample x's at CEO + (x >> 1))              // the colour gate: on, the noise's share of the band's energy on the bursts, the strength on this line (Q15)
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
+    struct pf *pf; int pf_mode, pf_live;  // the pair stream (aaf_pairs.inc): its state, made with its first frame; aaf_set_fusion; pair frames are coming
 };
 
 // development: the CPU's counters per stage (the bench supplies aaf_pmu; -DAAF_PMU)
@@ -2581,6 +2582,31 @@ void aaf_set_audio(aaf_t *d, int khz, aaf_audio_fn fn, void *ctx) {
     d->aph = (uint32_t)(int64_t)llrint(d->slip * d->au_slot * 4294967296.0);
     d->au_fn = fn; d->au_ctx = ctx; d->au_on = 1;
 }
+// the weak-signal stages and what goes with them, from the envelope of the antenna read now (once a unit)
+static void wk_eval(aaf_t *d) {
+    // the weak-signal stage of the rows (weak_row): 1 under 13 dB C/N by the envelope of the antenna read (off over
+    // 14.5), 2 under 9.8 (off over 10.8). AAF_WEAK: 0 never, 1 by the signal (default), 2 / 3 stage 1 / 2 always
+    // (The antenna the radio reads now, not this unit's: the other one's figure is as old as its last units.
+    // Live, 2026-12-10: after pit mode A still read 9 dB with the radio on B at 32, every unit the radio then
+    // took from A switched the stage on for the rest of the field, and the strong picture came out filtered.)
+    const int au = d->st.share_b > 0.5;
+    const float r = d->rip_ok[au] ? d->rip[au] : 0.0f; int st = d->wk_sig;
+    if (r > 0.229f) st = 2; else if (r > 0.158f) st = st == 2 && r > 0.204f ? 2 : 1; else if (r > 0.133f) st = st ? 1 : 0; else st = 0;
+    d->wk_sig = st; d->wkv = st >= 1;                         // (wkv: the vertical sync by its broad pulses, line_begin; all slots out)
+    d->wk_want = d->wk_mode == 1 ? st : d->wk_mode >= 2 ? d->wk_mode - 1 : 0;
+    // the stronger noise filter over time (nr_row, the receiver's luma_720): the classic decoder's, which takes its
+    // "strong table" while the weak-signal assist is on and the signal under 15 dB C/N (off again over 16).
+    // (Capture card, pit mode, 11 dB C/N, both decoders on chain B at gain 77 / 78, 2026-12-11: without it the
+    // fast picture's mean change against the median of five fields was 4.95 levels, the classic's 2.01.)
+    if (r > 0.1259f) d->sig_wk = 1; else if (r < 0.1122f) d->sig_wk = 0;
+    // (the colour gate's thresholds: the weak signal's under 12.5 dB C/N by the envelope, the strong one's again over
+    // 13.5 - the classic decoder's v3_cg_weak, 11 and 12 dB of video SNR, which is 12.6 and 13.6 for the bench VTX)
+    if (r > 0.1679f) d->cg_wkf = 1; else if (r < 0.1496f) d->cg_wkf = 0;
+    d->nr_wk = d->wk_mode == 1 ? d->sig_wk : d->wk_mode >= 2;
+    // (the click repair, demod_c: by the same test of the signal, the assist on or off - as the classic decoder's,
+    // whose own menu setting, Click repair, switches it; AAF_CR: 0 never, 2 always)
+    d->cr_on = d->cr_mode >= 2 || (d->cr_mode && (d->sig_wk || d->wk_mode >= 2));
+}
 // One unit (reads raw, first read at pos0, bins; jumps jmp) and its change to the next (reads rawn, first read at
 // pos0n): group by group the phases (of the group after: a step ahead), the slot rows, the slots in time order (where the tracker or single pixels
 // want them), the tracker, the pixels.
@@ -2605,29 +2631,7 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
 #define LAP(f) do { if (d->prof) { const double tn = now_ns(); d->st.f += tn - tp; tp = tn; } } while (0)
     if (!d->ph_done && !d->pn_ok) phases_k(d, raw, 0, d->P2[0], ant);
     int ji = 0, dg = dl0, jprev = 1, amp = 0;                  // dg: the phase of the group's first burst (no jumps)
-    {   // the weak-signal stage of the rows (weak_row): 1 under 13 dB C/N by the envelope of the antenna read (off over
-        // 14.5), 2 under 9.8 (off over 10.8). AAF_WEAK: 0 never, 1 by the signal (default), 2 / 3 stage 1 / 2 always
-        // (The antenna the radio reads now, not this unit's: the other one's figure is as old as its last units.
-        // Live, 2026-12-10: after pit mode A still read 9 dB with the radio on B at 32, every unit the radio then
-        // took from A switched the stage on for the rest of the field, and the strong picture came out filtered.)
-        const int au = d->st.share_b > 0.5;
-        const float r = d->rip_ok[au] ? d->rip[au] : 0.0f; int st = d->wk_sig;
-        if (r > 0.229f) st = 2; else if (r > 0.158f) st = st == 2 && r > 0.204f ? 2 : 1; else if (r > 0.133f) st = st ? 1 : 0; else st = 0;
-        d->wk_sig = st; d->wkv = st >= 1;                         // (wkv: the vertical sync by its broad pulses, line_begin; all slots out)
-        d->wk_want = d->wk_mode == 1 ? st : d->wk_mode >= 2 ? d->wk_mode - 1 : 0;
-        // the stronger noise filter over time (nr_row, the receiver's luma_720): the classic decoder's, which takes its
-        // "strong table" while the weak-signal assist is on and the signal under 15 dB C/N (off again over 16).
-        // (Capture card, pit mode, 11 dB C/N, both decoders on chain B at gain 77 / 78, 2026-12-11: without it the
-        // fast picture's mean change against the median of five fields was 4.95 levels, the classic's 2.01.)
-        if (r > 0.1259f) d->sig_wk = 1; else if (r < 0.1122f) d->sig_wk = 0;
-        // (the colour gate's thresholds: the weak signal's under 12.5 dB C/N by the envelope, the strong one's again over
-        // 13.5 - the classic decoder's v3_cg_weak, 11 and 12 dB of video SNR, which is 12.6 and 13.6 for the bench VTX)
-        if (r > 0.1679f) d->cg_wkf = 1; else if (r < 0.1496f) d->cg_wkf = 0;
-        d->nr_wk = d->wk_mode == 1 ? d->sig_wk : d->wk_mode >= 2;
-        // (the click repair, demod_c: by the same test of the signal, the assist on or off - as the classic decoder's,
-        // whose own menu setting, Click repair, switches it; AAF_CR: 0 never, 2 always)
-        d->cr_on = d->cr_mode >= 2 || (d->cr_mode && (d->sig_wk || d->wk_mode >= 2));
-    }
+    wk_eval(d);
     for (int g = 0; g < 32; g += 4) { const int I = (int8_t)raw[128 * g], Q = (int8_t)raw[128 * g + 1]; amp += I * I + Q * Q; }
 #if defined(AAF_NEON) && !defined(AAF_DEBUG)
     const int fastu = !nj && !d->ref && !d->prof && !d->ph_done;
@@ -3151,10 +3155,13 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
 #undef EV
 }
 static void rs_resume(aaf_t *d, uint32_t fmc);
+static int pf_frame(aaf_t *d, const uint8_t *p, size_t len);
 int aaf_frame(aaf_t *d, const uint8_t *p, size_t len) {
+    if (len >= 78 && p[24] == AAF_PAIR_MODE && !memcmp(p, "AAD1", 4)) return pf_frame(d, p, len);   // (the pair stream: aaf_pairs.inc)
     if (len < 78 + 2 * 2 * U || memcmp(p, "AAD1", 4) || p[24] != 59 || p[27] < 5) return -1;
     uint32_t seq, k, lost; memcpy(&seq, p + 4, 4); memcpy(&k, p + 8, 4); memcpy(&lost, p + 28, 4);
     if (k != 2 * U) return -1;
+    if (d->pf_live) aaf_restart(d);                              // (pair frames before: a new stream)
     const uint8_t *s = p + 78;
     uint32_t fmc; memcpy(&fmc, p + 16, 4);
     if (d->pu.valid && seq - d->pu.seq - 0u > 2000u) { if (seq < 8) aaf_restart_soft(d); else aaf_restart(d); }   // (the count went back, or far on: another stream; from 0 again: asked for anew)
@@ -3206,7 +3213,9 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     pic_apply(d); design(d);
     return d;
 }
-void aaf_free(aaf_t *d) { if (!d) return; free(d->fb); free(d->atab[0]); free(d->atab[1]); free(d); }
+static void pf_free(aaf_t *d);
+static void pf_reset(aaf_t *d);
+void aaf_free(aaf_t *d) { if (!d) return; pf_free(d); free(d->fb); free(d->atab[0]); free(d->atab[1]); free(d); }
 void aaf_set_picture(aaf_t *d, const aaf_picture_t *p) { d->pic = *p; d->pic_dirty = 1; }
 void aaf_set_colour(aaf_t *d, int on) { d->colour = on != 0; }
 void aaf_set_sharpness(aaf_t *d, int level) { d->sharp = level < 0 ? 0 : level > 7 ? 7 : level; }
@@ -3251,6 +3260,7 @@ void aaf_restart(aaf_t *d) {
     if (d->locked) d->st.lock_losses++;
     d->locked = 0; d->vlock = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->st.restarts++;
     d->rs_quiet = 0; d->rs_pend = 0; d->ns_hist = 0;
+    pf_reset(d);
 }
 // The picture lock afresh, the stream as it is (the engine's lock watchdog: no picture for seconds on a strong
 // signal): the line and the vertical lock are dropped and found again, with them the levels (a new lock measures
@@ -3345,3 +3355,5 @@ void aaf_stats(const aaf_t *d, aaf_stats_t *st) {
     }
     st->burst_gain = d->g > 0 ? d->bl_amp / (0.5 * d->g) : 0; st->burst_noise = d->bl_amp > 0 ? sqrt(d->bl_n2) / d->bl_amp : 0; st->chroma_noise = d->cnz / 16.0;
 }
+
+#include "aaf_pairs.inc"

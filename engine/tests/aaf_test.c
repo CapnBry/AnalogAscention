@@ -32,6 +32,8 @@
 #define FINE 4                           // signal steps a native sample (89.6 MS/s)
 #define BOX 8                            // edge shaping: two running means of this many steps (about 100 ns rise)
 #define FRAME_S (2.0 * 2270 * 24 / 400e6) // a frame's length on air without stretches: 272.4 us
+#define HN 1024                          // the carrier's phase kept for this many signal steps (echoes up to 2.8 us)
+#define NSIN 48                          // sinusoids of a fading antenna's gain
 
 // ---- the camera, the transmitter and the radio -------------------------------------------------------------------
 typedef struct {
@@ -51,6 +53,15 @@ typedef struct {
     double sph, aph;                     // the camera's subcarrier phase and the sound's (turns)
     int64_t pos; uint32_t seq; int unit_no, started;
     uint32_t end_mc;                     // the last frame's end on the radio's cycle counter (32 bits, as the stamps)
+    double hist[HN];                     // the carrier's phase at the last HN signal steps (step k at k % HN)
+    // the pair stream (frame_pairs): both antennas read at once, each with its own channel, noise and gain
+    int pairs, G, NP;                    // on; radio cycles a pair; pairs a unit
+    int phi, lagB;                       // the native grid against the stamps (bins); B's native sample this many later (pairs not simultaneous)
+    double cn2[2];                       // C/N per antenna at its mean power, dB (99: no noise): the same receiver noise in both chains (the better antenna's C/N sets it), the other antenna's signal that much weaker
+    int fade; double v_ms, K;            // 0 static, 1 Rayleigh, 2 Rician (K); speed, m/s
+    double e_us[2], e_db[2], e_hz[2];    // per antenna an echo: delay (0: none), level, its phase's drift (Hz)
+    double agc;                          // the rms each chain's reads are held at (the gain from the unit before, in the header)
+    double fw[2][NSIN + 1], fp[2][NSIN + 1], e_ph[2], gl[2]; int ch_init;
 } gen_t;
 
 static double urand(gen_t *g) { g->rng ^= g->rng << 13; g->rng ^= g->rng >> 7; g->rng ^= g->rng << 17; return (double)(g->rng >> 11) / 9007199254740992.0; }
@@ -115,7 +126,7 @@ static double carrier(gen_t *g, int64_t n) {
             f += g->sound_mhz * 1e6 * cos(2 * M_PI * g->aph);
         }
         if (g->k) { g->ph += 0.5 * (f + g->f_prev) * dt; g->ph -= floor(g->ph); }
-        g->f_prev = f; g->k++;
+        g->f_prev = f; g->hist[g->k % HN] = g->ph; g->k++;
     }
     return g->ph;
 }
@@ -160,6 +171,86 @@ static gen_t gen_new(int pal) {
     return g;
 }
 
+// ---- the pair stream: both antennas at once (aaf.h AAF_PAIR_MODE; engine/aaf_pairs.inc) ---------------------------
+// The same camera and transmitter. Each antenna has its own channel: a complex gain (static; Rayleigh or Rician
+// K fading as a sum of 48 sinusoids at the Doppler of v at 5.8 GHz, E|h|^2 = 1 - as bandwidth/fusion_sim/fusion.py),
+// optionally an echo (delayed copy, its phase drifting), its own receiver noise (C/N at its mean power), its own gain
+// control (each unit's gain from the unit before's power, in the header) and zero. A pair holds native sample
+// floor((place + phi) / 125) of both chains (B lagB later: pairs not simultaneous), the pairs G cycles apart, N a unit.
+// the carrier's phase (turns) at native sample nf (a fraction: echoes), from the steps kept
+static double ph_at(gen_t *g, double nf) {
+    const double K = nf * FINE; const int64_t k0 = (int64_t)floor(K);
+    if (g->k <= k0 + 1) carrier(g, (k0 + 1) / FINE + 1);
+    const double p0 = g->hist[k0 % HN], p1 = g->hist[(k0 + 1) % HN]; double dp = p1 - p0; dp -= floor(dp + 0.5);
+    return p0 + (K - (double)k0) * dp;
+}
+static void chan_init(gen_t *g) {
+    for (int a = 0; a < 2; a++) {
+        for (int m = 0; m <= NSIN; m++) { g->fw[a][m] = cos(2 * M_PI * urand(g)); g->fp[a][m] = 2 * M_PI * urand(g); }
+        g->e_ph[a] = 2 * M_PI * urand(g); g->gl[a] = g->agc > 0 ? g->agc : 90;
+    }
+    g->ch_init = 1;
+}
+// antenna a's direct path at time t (s)
+static void chan_gain(const gen_t *g, int a, double t, double *re, double *im) {
+    if (!g->fade) { const double p = 0.3 + 1.1 * a; *re = cos(p); *im = sin(p); return; }
+    const double fd = g->v_ms / (3e8 / 5.8e9); double r = 0, i = 0;
+    for (int m = 0; m < NSIN; m++) { const double p = 2 * M_PI * fd * g->fw[a][m] * t + g->fp[a][m]; r += cos(p); i += sin(p); }
+    r /= sqrt((double)NSIN); i /= sqrt((double)NSIN);
+    if (g->fade == 2) { const double k1 = sqrt(g->K / (g->K + 1)), k2 = sqrt(1 / (g->K + 1)), p = 2 * M_PI * fd * g->fw[a][NSIN] * t + g->fp[a][NSIN]; r = k1 * cos(p) + k2 * r; i = k1 * sin(p) + k2 * i; }
+    *re = r; *im = i;
+}
+static void put16(uint8_t *p, int v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+#define PLEN(n) (78 + 8 * (n))
+static void frame_pairs(gen_t *g, uint8_t *p) {
+    if (!g->started) { g->started = 1; g->pos = 7 * 1000; if (!g->rng) g->rng = 88172645463325252ull; }
+    if (!g->ch_init) chan_init(g);
+    const int N = g->NP; const int64_t G7 = 7 * (int64_t)g->G;
+    memset(p, 0, PLEN(N)); memcpy(p, "AAD1", 4); put32(p + 4, g->seq++); put32(p + 8, 2 * (uint32_t)N); p[24] = 61; p[26] = (uint8_t)g->G; p[27] = 8;
+    put32(p + 16, (uint32_t)(g->pos / 7));
+    double sg[2], sa[2]; const double cr = g->cn2[0] > g->cn2[1] ? g->cn2[0] : g->cn2[1];
+    for (int a = 0; a < 2; a++) { sg[a] = cr >= 99 ? 0 : pow(10.0, -cr / 20.0) * M_SQRT1_2; sa[a] = cr >= 99 ? 1 : pow(10.0, (g->cn2[a] - cr) / 20.0); }
+    for (int u = 0; u < 2; u++) {
+        g->unit_no++;
+        const int r = g->nostamp_every && g->unit_no % g->nostamp_every == g->nostamp_every / 2 ? 0xffff : 8;
+        uint8_t *q = p + 78 + 4 * N * u; uint32_t mc = 0; double pw[2] = {0, 0}; int gq[2];
+        for (int a = 0; a < 2; a++) { gq[a] = (int)lrint(320.0 * log10(g->gl[a])); g->gl[a] = pow(10.0, gq[a] / 320.0); put16(p + 70 + 4 * u + 2 * a, gq[a]); }
+        double h0[2][2], h1[2][2]; int64_t t0 = -1;
+        for (int i = 0; i < N; i++) {
+            const int64_t at = g->pos + G7 * i;
+            if (i == r) mc = (uint32_t)(at / 7);
+            if (!(i & 31)) {                                             // (the channels every 32 pairs, a straight line between)
+                t0 = at; const int64_t t1 = at + 32 * G7;
+                for (int a = 0; a < 2; a++) { chan_gain(g, a, t0 / 2.8e9, &h0[a][0], &h0[a][1]); chan_gain(g, a, t1 / 2.8e9, &h1[a][0], &h1[a][1]); }
+            }
+            const double fr = (double)(at - t0) / (32.0 * G7);
+            const int64_t nA = (at + g->phi) / 125;
+            for (int a = 0; a < 2; a++) {
+                const int64_t n = nA + (a ? g->lagB : 0);
+                const double hr = sa[a] * (h0[a][0] + fr * (h1[a][0] - h0[a][0])), hi = sa[a] * (h0[a][1] + fr * (h1[a][1] - h0[a][1]));
+                double I = 0, Q = 0;
+                if (g->signal) {
+                    const double ph = 2 * M_PI * ph_at(g, (double)n), c = cos(ph), s_ = sin(ph);
+                    I = hr * c - hi * s_; Q = hr * s_ + hi * c;
+                    if (g->e_us[a] > 0) {
+                        const double ge = sa[a] * pow(10.0, g->e_db[a] / 20.0), pe = 2 * M_PI * ph_at(g, (double)n - g->e_us[a] * 22.4) + g->e_ph[a] + 2 * M_PI * g->e_hz[a] * (at / 2.8e9);
+                        I += ge * cos(pe); Q += ge * sin(pe);
+                    }
+                }
+                if (sg[a] > 0) { I += sg[a] * noise(n + (a ? (1ll << 40) : 0), 0); Q += sg[a] * noise(n + (a ? (1ll << 40) : 0), 1); }
+                pw[a] += I * I + Q * Q;
+                const long li = lrint(g->gl[a] * I + (a ? -1 : 2)), lq = lrint(g->gl[a] * Q + (a ? 3 : -2));   // (each chain's zero)
+                q[4 * i + 2 * a] = (uint8_t)(int8_t)(li < -128 ? -128 : li > 127 ? 127 : li); q[4 * i + 2 * a + 1] = (uint8_t)(int8_t)(lq < -128 ? -128 : lq > 127 ? 127 : lq);
+            }
+        }
+        if (g->agc > 0) for (int a = 0; a < 2; a++) { const double rms = sqrt(pw[a] / N); g->gl[a] = rms > 1e-3 ? g->agc / rms : 1000; if (g->gl[a] > 1000) g->gl[a] = 1000; }
+        p[u ? 54 : 44] = (uint8_t)r; p[u ? 55 : 45] = (uint8_t)(r >> 8); put32(p + (u ? 50 : 46), mc);
+        g->pos += G7 * N;
+        g->end_mc = (uint32_t)(g->pos / 7);
+        if (urand(g) < g->p_change) g->pos += 14 * (1 + (int)(urand(g) * 3));   // (a unit change stretched by 2 .. 6 cycles)
+    }
+}
+
 // ---- the decoder's fields, measured ------------------------------------------------------------------------------
 typedef struct {
     aaf_t *d; int keep;                          // keep: the fields are measured (bars) from now on
@@ -170,6 +261,7 @@ typedef struct {
     uint64_t dots, dot_px;                       // pixels of the bars' rows more than 24 levels from the row above; pixels looked at
     double lag[8192]; int nlag; double fend;     // per row handed out: its line's end on air to the end of the newest frame given to the decoder (s); that end, cycles
     int32_t (*au)[2]; int64_t au_first, au_last;   // sound: the blocks' sums by their number (a block can come in parts: they add up, as in the engine's reader)
+    double ws[AAF_COLS], ws2[AAF_COLS]; int wn;    // the white bar's pixels: sums and squares per column over the rows kept (its noise)
 } cap_t;
 static void on_line(void *user, int row, const uint8_t *luma, const uint8_t *chroma, int pal) {
     cap_t *c = user; (void)row; (void)luma; (void)chroma; (void)pal;
@@ -213,10 +305,20 @@ static void on_field(void *user, const uint8_t *luma, const uint8_t *chroma, int
     // colour changes the subcarrier's rest in the luma differs from row to row, in the classic decoder as here.)
     for (int r = r0 + 1; r < r1; r++)
         for (int x = pal ? 26 : 44; x < (pal ? 104 : 120); x++) { const int dv = luma[r * AAF_COLS + x] - luma[(r - 1) * AAF_COLS + x]; c->dots += dv > 24 || dv < -24; c->dot_px++; }
+    for (int r = r0 + 1; r < r1; r++) for (int x = pal ? 34 : 52; x < (pal ? 96 : 112); x++) { const double v = luma[r * AAF_COLS + x]; c->ws[x] += v; c->ws2[x] += v * v; }
+    c->wn += r1 - r0 - 1;
 }
 static void cap_reset(cap_t *c) {
     c->keep = 1; c->dots = 0; c->dot_px = 0; c->nlag = 0; c->lines_min = 9999; c->lines_max = 0; c->parity_ok = 1; c->last_parity = -1; c->nacc = 0; c->nband = 0; c->band_row = 0;
     memset(c->sy, 0, sizeof c->sy); memset(c->su, 0, sizeof c->su); memset(c->sv, 0, sizeof c->sv);
+    memset(c->ws, 0, sizeof c->ws); memset(c->ws2, 0, sizeof c->ws2); c->wn = 0;
+}
+// the white bar's noise: rms of its pixels about their column's mean (levels)
+static double white_noise(const cap_t *c, int pal) {
+    double v = 0; int n = 0;
+    if (c->wn < 2) return -1;
+    for (int x = pal ? 34 : 52; x < (pal ? 96 : 112); x++) { const double m = c->ws[x] / c->wn; v += c->ws2[x] / c->wn - m * m; n++; }
+    return sqrt(v / n);
 }
 typedef struct { double y[7], hue[7], sat[7], white_c, left, width; int ok; } barm_t;
 typedef struct { int bri, con, sat, hue; } adj_t;   // the picture settings of a case (neutral: 0, 100, 100, 0)
@@ -301,7 +403,7 @@ static int check(int ok, const char *fmt, ...) {
 }
 // (-q: these four, which between them run every NEON kernel - under an emulator a case takes a minute or two)
 static int in_quick(const char *name) {
-    static const char *const q[] = {"ntsc bars", "two antennas, stretches, units without a stamp, pal", "weak signal, 10 dB", "sound subcarrier 6.5 MHz"};
+    static const char *const q[] = {"ntsc bars", "two antennas, stretches, units without a stamp, pal", "weak signal, 10 dB", "sound subcarrier 6.5 MHz", "pairs: static, C/N 14", "pairs: Rayleigh 20 m/s, C/N 14, against selection"};
     for (unsigned i = 0; i < sizeof q / sizeof *q; i++) if (!strcmp(name, q[i])) return 1;
     return 0;
 }
@@ -317,7 +419,7 @@ static void dump(const run_t *r) {
     FILE *f = fopen(name, "wb"); if (!f) return;
     fprintf(f, "P5\n%d %d\n255\n", AAF_COLS, r->c.lines); fwrite(r->c.y, 1, (size_t)r->c.lines * AAF_COLS, f); fclose(f);
 }
-static void end(run_t *r) { dump(r); if (cur_bad) fails++; if (nsum < NSUM) sums[use_ref][nsum++] = r->c.sum; if (r->d) { aaf_free(r->d); r->d = NULL; } free(r->c.au); }
+static void end(run_t *r) { if (verbose) printf("      the fields' checksum %08x\n", r->c.sum); dump(r); if (cur_bad) fails++; if (nsum < NSUM) sums[use_ref][nsum++] = r->c.sum; if (r->d) { aaf_free(r->d); r->d = NULL; } free(r->c.au); }
 // the bars against the standard, within the given tolerances
 static void check_bars(const cap_t *c, int pal, double tol_y, double tol_hue, double tol_sat, double tol_geo) {
     const barm_t m = bars_measure(c);
@@ -499,6 +601,92 @@ static void case_sound(int khz) {
     end(&r);
 }
 
+// ---- the pair stream's cases -----------------------------------------------------------------------------------
+// The same stream decoded twice: combined (the default) and by a second decoder taking one chain alone (cmp 1: A,
+// 2: B) or the better chain per block (3: selection). The combined picture must keep the bars' colour, lock and hand
+// its rows out as soon as the mode 59 cases ask, and its white bar's noise must be gain_min dB under the other's.
+typedef struct {
+    const char *name; int pal, G; double cnA, cnB; int fade; double v, K; double eA_us, eA_db, eB_us, eB_db, e_hz; int lagB, cmp;
+    double tol_y, tol_hue, tol_sat, gain_min, lock_ms; int expect_fb; double p_change; int nostamp;
+} pcase_t;
+static cap_t c2;
+static void on_field2(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) { on_field(user, luma, chroma, lines, pal, line_us, parity, no); }
+static void prun_for(run_t *r, aaf_t *d2, double seconds) {
+    const int n = (int)(seconds / (2.0 * r->g.NP * r->g.G / 400e6));
+    for (int i = 0; i < n; i++) {
+        uint8_t *b = fbuf[r->nf++ & 1]; frame_pairs(&r->g, b);
+        const uint64_t m64 = aaf_mc64(r->d, r->g.end_mc); r->c.fend = m64 ? (double)m64 : 0;
+        if (aaf_frame(r->d, b, PLEN(r->g.NP)) || (d2 && aaf_frame(d2, b, PLEN(r->g.NP)))) { printf("    frame refused\n"); fails++; return; }
+    }
+    r->t += seconds;
+}
+static double prun_until_locked(run_t *r, aaf_t *d2, double max) {
+    for (double t = 0; t < max; t += 0.002) { aaf_stats_t s; aaf_stats(r->d, &s); if (s.locked && s.vlock) return t; prun_for(r, d2, 0.002); }
+    return -1;
+}
+static void case_pairs(const pcase_t *k) {
+    run_t r; if (!begin(k->name)) return;
+    run_open(&r, k->pal);
+    r.g.pairs = 1; r.g.G = k->G; r.g.NP = 1008; r.g.phi = 37; r.g.agc = 60; r.g.cn2[0] = k->cnA; r.g.cn2[1] = k->cnB;
+    r.g.fade = k->fade; r.g.v_ms = k->v; r.g.K = k->K; r.g.e_us[0] = k->eA_us; r.g.e_db[0] = k->eA_db; r.g.e_us[1] = k->eB_us; r.g.e_db[1] = k->eB_db; r.g.e_hz[0] = k->e_hz; r.g.e_hz[1] = -0.7 * k->e_hz;
+    r.g.lagB = k->lagB; r.g.p_change = k->p_change; r.g.nostamp_every = k->nostamp;
+    memset(&c2, 0, sizeof c2); c2.last_parity = -1;
+    aaf_t *d2 = aaf_new(on_field2, &c2); c2.d = d2;
+    aaf_set_weak(r.d, 0); aaf_set_weak(d2, 0);                  // (the combining's gain alone: no weak-signal row filters, which one decoder would switch on and the other not)
+    { const aaf_picture_t pp = {0, -1, A.bri, A.con, A.sat, A.hue, 100, 1, 100, 0, 0, 0}; aaf_set_picture(d2, &pp); aaf_set_ref(d2, use_ref); aaf_set_fusion(d2, k->cmp); }
+    const double tl = prun_until_locked(&r, d2, 1.0);
+    check(tl >= 0 && tl * 1e3 <= k->lock_ms, "line and vertical lock %.0f ms after the stream's start (limit %.0f)", tl * 1e3, k->lock_ms);
+    prun_for(&r, d2, 0.3); cap_reset(&r.c); cap_reset(&c2); prun_for(&r, d2, 0.4);
+    aaf_stats_t s, s2; aaf_stats(r.d, &s); aaf_stats(d2, &s2);
+    check(s.pf_on && s.pf_g == k->G && s.pf_units > 1000, "pair frames decoded: G %d, %llu units", s.pf_g, (unsigned long long)s.pf_units);
+    // (tol_sat 1 and more: the stock bus's 7.7 M pairs/s, where the simulation has the colour lost and the decoder's steps
+    // of 3 native samples a window of 7.5 MHz for a band of 6.6: only that it decodes and finds the lock is asked)
+    const int bw = k->tol_sat >= 1.0;
+    if (!bw) check(s.locked && s.vlock && s.lock_losses == 0, "the lock holds (lost %llu times)", (unsigned long long)s.lock_losses);
+    else if (verbose) printf("      lock %d / %d, lost %llu times\n", s.locked, s.vlock, (unsigned long long)s.lock_losses);
+    if (!bw) check(r.c.lines_min >= (k->pal ? 312 : 262) && r.c.lines_max <= (k->pal ? 313 : 263) && r.c.parity_ok, "fields of %d and %d lines, in turn", r.c.lines_min, r.c.lines_max);
+    if (!bw) check_bars(&r.c, k->pal, k->tol_y, k->tol_hue, k->tol_sat, 1.0);
+    if (check(r.c.nlag > 1000, "rows were handed out one by one (%d)", r.c.nlag)) {
+        qsort(r.c.lag, (size_t)r.c.nlag, sizeof(double), cmpd);
+        const double med = r.c.lag[r.c.nlag / 2] * 1e6, mx = r.c.lag[r.c.nlag - 1] * 1e6;
+        check(med <= 330 && mx <= 480, "a row comes out %.0f us after its line's end on air (median; longest %.0f; limits 330, 480, as mode 59)", med, mx);
+    }
+    const double n1 = white_noise(&r.c, k->pal), n2 = white_noise(&c2, k->pal), gain = n1 > 0 && n2 > 0 ? 20 * log10(n2 / n1) : -99;
+    static const char *const cn[4] = {"combined", "chain A alone", "chain B alone", "the better chain per block"};
+    if (!bw) check(gain >= k->gain_min, "the white bar's noise %.2f levels combined, %.2f with %s: %+.1f dB (limit %+.1f)", n1, n2, cn[k->cmp], gain, k->gain_min);
+    if (!bw) check(k->expect_fb ? s.pf_fallbacks > 0 && s.pf_fallback : s.pf_fallbacks == 0, "pairs %ssimultaneous: |rho| %.2f, at +-1 pair %.2f (evidence %+.3f), C/N A %.1f B %.1f dB, %s (fallbacks %llu)", k->expect_fb ? "not " : "", s.pf_rho, s.pf_rho_lag, s.pf_lag_ev, s.pf_snr_a, s.pf_snr_b, s.pf_fallback ? "one chain" : "combined", (unsigned long long)s.pf_fallbacks);
+    if (verbose) printf("      A's share of the weights %.2f, grid phase %d bins (made: %d; %llu searches), C/N read %.1f dB (other decoder %.1f), dots %llu of %llu (other %llu of %llu), lock losses of the other %llu\n",
+                        s.pf_wa, s.pf_phi, r.g.phi, (unsigned long long)s.pf_acq, s.cn_db, s2.cn_db, (unsigned long long)r.c.dots, (unsigned long long)r.c.dot_px, (unsigned long long)c2.dots, (unsigned long long)c2.dot_px, (unsigned long long)s2.lock_losses);
+    if (verbose) {
+        const barm_t m2 = bars_measure(&c2); double eh = 0, es = 0;
+        for (int i = 1; i < 7; i++) { if (fabs(m2.hue[i]) > eh) eh = fabs(m2.hue[i]); if (fabs(m2.sat[i] - 1) > es) es = fabs(m2.sat[i] - 1); }
+        printf("      the other decoder's bars: %s, worst hue %.1f deg, saturation %.1f %%\n", m2.ok ? "found" : "not found", eh, 100 * es);
+    }
+    r.c.sum = (r.c.sum ^ c2.sum) * 16777619u;
+    aaf_free(d2);
+    end(&r);
+}
+static void pairs_all(void) {
+    //                name                                                   pal G   C/N A  B   fade v   K  echo A      echo B       Hz  lagB cmp  luma hue  sat   gain  lock fb  stretch nostamp
+    static const pcase_t P[] = {
+        {"pairs: static, C/N 30",                                            0, 36, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  1.5, 2.0, 0.04, 1.5,  100, 0, 0.1, 0},
+        {"pairs: static, C/N 14",                                            0, 36, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.06, 2.0,  100, 0, 0,   0},
+        {"pairs: static, C/N 10",                                            0, 36, 10, 10,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 6.0, 0.15, 2.5,  300, 0, 0,   0},
+        {"pairs: static, C/N 14, pal",                                       1, 36, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.08, 2.0,  100, 0, 0,   0},
+        {"pairs: one antenna faded (A 14, B -3 dB)",                         0, 36, 14, -3,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.08, -0.3, 100, 0, 0,   0},
+        {"pairs: Rayleigh 20 m/s, C/N 14",                                   0, 36, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   1,  4.0, 6.0, 0.15, 6.0,  300, 0, 0,   0},
+        {"pairs: Rayleigh 20 m/s, C/N 14, against selection",                0, 36, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 6.0, 0.15, 2.0,  300, 0, 0,   0},
+        {"pairs: Rician K=3 20 m/s, C/N 14",                                 0, 36, 14, 14,  2, 20, 3, 0, 0,     0, 0,      0,   0,   1,  4.0, 6.0, 0.15, 5.0,  300, 0, 0,   0},
+        {"pairs: Rayleigh 1 m/s, C/N 14",                                    0, 36, 14, 14,  1, 1,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 6.0, 0.15, 5.0,  300, 0, 0,   0},
+        {"pairs: echoes (A 0.5 us -6 dB, B 1 us -10 dB), C/N 30",            0, 36, 30, 30,  0, 0,  0, 0.5, -6,  1.0, -10,  400, 0,   1,  3.0, 10., 0.15, 1.5,  100, 0, 0,   0},
+        {"pairs: echoes (A 0.1 us -6 dB, B 0.5 us -15 dB), C/N 14",          0, 36, 14, 14,  0, 0,  0, 0.1, -6,  0.5, -15,  400, 0,   1,  4.0, 10., 0.20, 2.0,  300, 0, 0,   0},
+        {"pairs: not simultaneous (B 3 native samples late)",                0, 36, 30, 20,  0, 0,  0, 0, 0,     0, 0,      0,   3,   1,  2.0, 3.0, 0.06, -1.0, 100, 1, 0,   0},
+        {"pairs: G 32 (12.5 M pairs/s), C/N 14",                             0, 32, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.06, 2.0,  100, 0, 0,   150},
+        {"pairs: G 52 (7.7 M pairs/s, stock bus), C/N 30",                   0, 52, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  8.0, 180, 1.0,  0.0,  100, 0, 0,   0},
+    };
+    for (unsigned i = 0; i < sizeof P / sizeof *P; i++) case_pairs(&P[i]);
+}
+
 static void all(void) {
     case_bars("ntsc bars", 0, 0);
     case_bars("pal bars", 1, 0);
@@ -524,6 +712,7 @@ static void all(void) {
     case_settings("settings: hue +45 degrees", (adj_t){0, 100, 100, 45});
     case_sound(6500);
     case_sound(6000);
+    pairs_all();
 }
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) { if (!strcmp(argv[i], "-v")) verbose = 1; else if (!strcmp(argv[i], "-q")) quick = 1; else only = argv[i]; }

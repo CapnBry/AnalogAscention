@@ -46,7 +46,7 @@ build/analogascention: $(APP) $(ENGINE) $(AAF_OBJ) engine/aa_fast.h engine/aaf.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(DEFS) -pthread -o $@ $(APP) $(ENGINE) $(AAF_OBJ) $(UI) $(LINK) -lm
 
-$(AAF_OBJ): engine/aaf.c engine/aaf.h
+$(AAF_OBJ): engine/aaf.c engine/aaf.h engine/aaf_pairs.inc
 	@mkdir -p build
 	$(CC) $(AAF_CFLAGS) -c -o $@ engine/aaf.c
 

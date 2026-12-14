@@ -34,6 +34,18 @@ void aaf_free(aaf_t *d);
 // The frame's memory must stay as it is until the next call of aaf_frame returns (or aaf_free): its second half is
 // decoded then, when the next frame's time stamp closes it. Two read buffers used in turn do it; nothing is copied.
 int aaf_frame(aaf_t *d, const uint8_t *p, size_t len);
+// The pair stream (a prototype: the radio's side is not built yet; the format is this decoder's assumption): both
+// antennas read at once. A frame as mode 59's ('AAD1', the same 78-byte header, two units) but byte 24 = AAF_PAIR_MODE,
+// byte 26 = G, the radio cycles from one pair to the next (36, 32 or 52), byte 27 = 8, the word at 8 = the pairs in the
+// frame (2 N), and each unit N pairs of 4 bytes: A's I, Q then B's I, Q (int8), all on one grid of G cycles; the units'
+// stamps (44 / 46, 50 / 54) as mode 59's, r the stamped pair; int16 at 70 / 72 (unit 0) and 74 / 76 (unit 1): chain A's
+// and B's gain in 1/16 dB (0 if the radio does not say: both chains taken alike). aaf_frame takes these frames too: the
+// two chains are combined into one sample a pair (weights from the 2 x 2 covariance per 8 us block, aaf_pairs.inc) and
+// the decoder runs on that stream. Mode 59 frames are decoded as before, byte for byte.
+#define AAF_PAIR_MODE 61
+// what the pair stream gives the decoder: 0 both combined (default), 1 chain A only, 2 chain B only, 3 the better
+// chain per block (selection, for comparisons)
+void aaf_set_fusion(aaf_t *d, int mode);
 void aaf_set_picture(aaf_t *d, const aaf_picture_t *p);
 void aaf_set_colour(aaf_t *d, int on);
 void aaf_set_sharpness(aaf_t *d, int level);          // 0 soft .. 7 (2)
@@ -108,6 +120,10 @@ typedef struct {
     double iq_a[2], iq_b[2], iq_ratio[2], iq_corr[2];                       // the I / Q balance in use per antenna (Q' = Q + a Q + b I); measured: power ratio I / Q, correlation
     double cn_db, cn_db_a, cn_db_b, env_a, env_b, clip_pct; int lev_ok;     // carrier to noise from the envelope's spread (of the antenna read more; each); mean read size; % of reads at a rail; sync and porch at their levels
     double ns_ang, ns_tl, ns_dem, ns_trk, ns_luma, ns_chroma;               // with aaf_set_prof: time spent, ns
+    // the pair stream (aaf_frame with an AAF_PAIR_MODE frame; 0 otherwise): pairs taken, the combining's last state
+    uint64_t pf_units, pf_pairs, pf_blocks, pf_gaps, pf_acq, pf_fallbacks;
+    int pf_on, pf_g, pf_fallback, pf_phi;                                   // pair frames seen; cycles a pair; single antenna because the pairs are not simultaneous; the grid's native phase (bins)
+    double pf_wa, pf_rho, pf_rho_lag, pf_lag_ev, pf_snr_a, pf_snr_b, pf_ns_fuse, pf_ns_dem;   // A's share of the weights (|wA|^2 / |w|^2); |rho| at lag 0 and the larger of lags +-1 pair (smoothed); per chain C/N (dB) from the pairs; with aaf_set_prof: ns in the combining and in the pair grid's slots
 } aaf_stats_t;
 void aaf_stats(const aaf_t *d, aaf_stats_t *st);
 
