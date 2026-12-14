@@ -102,6 +102,7 @@ typedef struct {
     double line_us, sync_mhz, blank_mhz, tip_noise_mhz, snr_db;             // levels above the LO; noise on the sync tip (rms, a slot); video SNR from it (dB, white - black over rms)
     uint64_t holes;                                                         // receiver-off holes seen
     uint64_t held_rows;                                                     // rows kept from the field before by the fade hold
+    int miss_run, miss_run_line;                                            // the field handed out last (as its callback runs): the most lines in a row whose sync pulse was not found (the fade hold's lines neither count nor break a run), and the field line that run began on (-1: no run, or no vertical lock then); a run still going at the field's end counts in both fields
     double chroma_noise;                                                    // the colour cells' noise as the smoothing takes it (levels)
     double sc_hz, burst_gain, burst_noise;                                  // subcarrier against the receiver's clock; burst / half the sync height; the burst's noise over its size (rms, a line)
     double amp_a, amp_b; uint64_t units_b;                                  // carrier amplitude per antenna (running), units read from antenna B

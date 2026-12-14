@@ -43,6 +43,7 @@ typedef struct {
     double p_change;                     // share of unit changes stretched likewise
     int nostamp_every;                   // one unit in this many comes without a time stamp (0: none; the radio: one in 740, never two in a row)
     int ant_run;                         // 0: antenna A only; n: n units on A, n on B and so on
+    int nosync_lo, nosync_hi;            // field lines lo .. hi - 1 (both fields) have no sync pulse (0, 0: none)
     double amp[2], cph[2]; int dc[2][2]; // per antenna: carrier amplitude (counts), phase (turns), DC offset of I and Q
     int sound_khz; double sound_dev, sound_hz, sound_mhz;   // sound subcarrier: kHz (0 none), its deviation (Hz), the tone, its size in the video (MHz of carrier deviation)
     // state
@@ -82,6 +83,7 @@ static void camera(const gen_t *g, double t, double *Y, double *U, double *V) {
     *Y = 0; *U = 0; *V = 0;
     if (v1 || v2) { if (th < (broad ? tbroad : teq)) *Y = sync; return; }
     if ((h & 1) && tl < H / 2) return;                                    // (the half line before the second field's first sync)
+    if (tl < tsync && g->nosync_hi > g->nosync_lo) { const int hl = pal ? (h < 625 ? h : h - 625) : (h < 525 ? h : h - 525); if (hl / 2 >= g->nosync_lo && hl / 2 < g->nosync_hi) return; }   // (a pulse the receiver cannot find)
     if (tl < tsync) { *Y = sync; return; }
     const int hf = pal ? (h < 625 ? h : h - 625) : (h < 525 ? h : h - 525);
     const int first = pal ? 46 : 42, picline = hf >= first && hf < (pal ? 620 : 520);
@@ -368,6 +370,37 @@ static void case_bars(const char *name, int pal, double df) {
     }
     end(&r);
 }
+// The reception log's figure for the fast decoder (aaf_stats_t.miss_run, .miss_run_line, read as each field is handed
+// out): the field's longest run of lines whose sync pulse was not found, and the field line it began on. A clean
+// signal has next to none; a stretch of 31 lines without a pulse from field line 30 on in every field (what flight logs
+// of 2026-12-14 showed, 18 - 36 lines) is counted as 31 lines from line 30 or 31 (the second field is a line longer at
+// its start), and an old lock rides it out.
+static void case_miss_run(void) {
+    run_t r; if (!begin("ntsc, the longest run of lines without a sync pulse in each field")) return;
+    run_open(&r, 0); r.g.cn_db = 30;
+    run_until_locked(&r, 1.0); run_for(&r, 0.3);
+    aaf_stats_t s; aaf_stats(r.d, &s); uint64_t f0 = s.fields; const uint64_t l0 = s.lock_losses;
+    int n = 0, cmax = -1;
+    for (int i = 0; i < 1000 && n < 12; i++) { run_for(&r, FRAME_S); aaf_stats(r.d, &s); if (s.fields != f0) { f0 = s.fields; n++; if (s.miss_run > cmax) cmax = s.miss_run; } }
+    check(n == 12 && cmax >= 0 && cmax <= 3, "a clean signal: at most %d lines in a row without a pulse in %d fields (limit 3)", cmax, n);
+    r.g.nosync_lo = 30; r.g.nosync_hi = 61; run_for(&r, 0.05);
+    aaf_stats(r.d, &s); f0 = s.fields; n = 0;
+    int rmin = 9999, rmax = -1, lmin = 9999, lmax = -1;
+    for (int i = 0; i < 1000 && n < 12; i++) {
+        run_for(&r, FRAME_S); aaf_stats(r.d, &s);
+        if (s.fields == f0) continue;
+        f0 = s.fields; n++;
+        if (s.miss_run < rmin) rmin = s.miss_run;
+        if (s.miss_run > rmax) rmax = s.miss_run;
+        if (s.miss_run_line < lmin) lmin = s.miss_run_line;
+        if (s.miss_run_line > lmax) lmax = s.miss_run_line;
+    }
+    check(n == 12 && rmin == 31 && rmax == 31, "31 lines without a pulse in every field: counted %d .. %d in %d fields", rmin, rmax, n);
+    check(lmin >= 30 && lmax <= 31, "from field line 30 or 31: %d .. %d", lmin, lmax);
+    aaf_stats(r.d, &s);
+    check(s.lock_losses == l0, "the lock rode it out (lost %llu times)", (unsigned long long)(s.lock_losses - l0));
+    end(&r);
+}
 // what the stream does to the read grid and the antenna: the picture must not show it
 static void case_stream(const char *name, int pal, double p_jump, double p_change, int nostamp_every, int ant_run, int dot_lim) {
     run_t r; if (!begin(name)) return;
@@ -512,6 +545,7 @@ static void all(void) {
     case_stream("units without a stamp", 0, 0.3, 0.1, 150, 0, 300);
     case_stream("two antennas in turn", 0, 0.05, 0.02, 0, 3, 2000);
     case_stream("two antennas, stretches, units without a stamp, pal", 1, 0.3, 0.1, 150, 5, 300);
+    case_miss_run();
     case_weak("weak signal, 10 dB", 0, 10, 4, 6, 0.15);
     case_weak("weak signal, 8 dB, pal", 1, 8, 8, 10, 0.35);    // (the colour gate takes saturation off a signal this weak)
     case_nosignal();

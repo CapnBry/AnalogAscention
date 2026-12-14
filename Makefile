@@ -104,10 +104,12 @@ colourtest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -o build/colourbars engine/tests/colourbars.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/colourbars
 
-# the reception log (engine/aa_rxlog.c) against 10 s of synthetic frames and fields; then tools/rxlog_stats.py reads it
+# the reception log (engine/aa_rxlog.c) against 10 s of synthetic frames and fields, and its fast-decoder columns
+# (engine/tests/rxlog_fast_test.c: totals that go back, the miss-run columns); then tools/rxlog_stats.py reads them
 rxlogtest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -pthread -o build/rxlog_test engine/tests/rxlog_test.c engine/aa_rxlog.c -lm && build/rxlog_test build/rxlog_test.csv && python3 -I tools/rxlog_stats.py build/rxlog_test.csv
+	$(HOSTCC) -O2 -Wall -Wextra -pthread -o build/rxlog_fast_test engine/tests/rxlog_fast_test.c engine/aa_rxlog.c -lm && build/rxlog_fast_test build/rxlog_fast_test.csv && python3 -I tools/rxlog_stats.py build/rxlog_fast_test.csv
 
 # the weak-signal benchmark: clean recordings under ../sessions (NTSC and PAL, the owner's camera and OSD) with noise
 # added to the radio's I/Q, 20 .. 0 dB C/N; prints lines kept, fields locked, lock losses and relock time, luma PSNR,

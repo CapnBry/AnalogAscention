@@ -217,6 +217,8 @@ typedef struct {
     double amp, clip_pct;                     // mean I/Q amplitude (0..180) and % of clipped samples
     int weak_active;                          // the low-C/N processing is acting now (video SNR below its threshold: click repair, and the weak-signal assist when it is on)
     uint64_t held_frames;                     // stream frames held by the fade hold so far
+    uint64_t held_rows;                       // the fast decoder: picture rows the fade hold kept from the field before, so far (0 here)
+    int miss_run, miss_run_line;              // the fast decoder, the field handed out last: the most lines in a row without a sync pulse found, and the field line the run began on (-1 here: not counted)
     uint64_t fallbacks;                       // times the line loop fell back from the sync edge to the template
     const char *lost_why;                     // reason of the last lock loss (hlost), "" before the first
     double amp_ch[2];                         // mean I/Q amplitude per receive chain (A, B), each over its own stream lines

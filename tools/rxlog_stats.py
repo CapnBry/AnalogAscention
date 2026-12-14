@@ -51,6 +51,23 @@ def summary(rows, label):
               % (pct(tips, 0.5), pct(tips, 0.1), pct(tips, 0.9), 100.0 * len(notch) / n, min(f('afc_khz')), max(f('afc_khz'))))
     w = sum(f('weak_assist'))
     print('    weak-signal assist acting %.1f %% of the time; fade hold held %d stream frames (%.0f ms)' % (100.0 * w / n, sum(f('held_frames')), sum(f('held_frames')) * 0.38))
+    if 'sync_miss_run' in rows[0]:                       # (the fast decoder's columns, logs from 0.1.0-beta9 on)
+        runs = [r for r in rows if r['locked'] and r['sync_miss_run'] >= 0]
+        if runs:
+            ln = [r['sync_miss_run'] for r in runs]
+            long_ = [r for r in runs if r['sync_miss_run'] >= 18]
+            print('    fast decoder: the fade hold kept %d picture rows; longest run of lines without a sync pulse in a field: median %d, 90 %% below %d,'
+                  ' max %d; fields with a run of 18 or more lines %.1f %% (25 or more: %.1f %%)'
+                  % (sum(f('held_rows')), pct(ln, 0.5), pct(ln, 0.9), max(ln), 100.0 * len(long_) / len(runs),
+                     100.0 * sum(1 for r in runs if r['sync_miss_run'] >= 25) / len(runs)))
+            if long_:
+                at = [r['sync_miss_line'] for r in long_ if r['sync_miss_line'] >= 0]
+                if at:
+                    bands = {}
+                    for a in at: bands[int(a) // 10] = bands.get(int(a) // 10, 0) + 1
+                    top = sorted(bands.items(), key=lambda kv: -kv[1])[:3]
+                    print('      where those runs began (field line): median %d; most often %s'
+                          % (pct(at, 0.5), ', '.join('%d - %d (%d fields)' % (10 * b, 10 * b + 9, k) for b, k in top)))
 
 def read(fn):
     segs = []; opts = 'options: (none noted)'; rows = []; head = []
