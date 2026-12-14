@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The fast decoder no longer loses its lock in every field after one loss when, in flight, a stretch of 25 or
+  more lines of each field has no sync pulse found: the bands of torn, shifted rows that came for up to 2 s at a time.
+
 ## 0.1.0-beta8 (2026-12-12)
 
 A new decoder for the DMA stream, the fast decoder, is the default. It decodes the radio's frames as they are read,
