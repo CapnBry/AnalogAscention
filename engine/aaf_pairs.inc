@@ -78,7 +78,7 @@ typedef struct pf {
     uint8_t cmode[PF_MAXN / PF_CH]; int16_t psc[PF_MAXN / PF_CH]; int acb;
     // (the radio's stream, alt 2) B's place: tau7 bins after A's read am pairs on; the per-unit test's scores; the
     // timeline (t0 made 64-bit, A's stamp against it); the slips found; a gap to fill; the last slot's value
-    int am, tau7, c0, pend_fill, phr, lock, kind, neon_ok, uni, so_ok, sov, mreg; int lv_lo, lv_n; int32_t lv_k, lv_b; int64_t pos0; int wm_t1, wm_g; double wm_c, wm_s; double ec; uint64_t vunw;   // (uni: the unit's samples all 7 G / 2 bins apart)
+    int am, tau7, c0, pend_fill, phr, lock, kind, neon_ok, uni, so_ok, sov, mreg, so_m, st_bad, st_off; int lv_lo, lv_n; int32_t lv_k, lv_b; int64_t pos0; int wm_t1, wm_g; double wm_c, wm_s; double ec; uint64_t vunw;   // (uni: the unit's samples all 7 G / 2 bins apart)
     struct { const int16_t *T; int ok; int8_t dk[6]; int16_t w[5][3]; } spat[420];   // (the slots' pattern by the first boundary's place in its step: 140 places at dt 140, 280 at 280; neon_ok: the decoder's NEON kernels, not the reference)
     int64_t ganc; int ganc_ok;           // (alt 2, locked) a read's place on the 20-cycle grid the units' starts are put on
 double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4 * PF_CH] AL16;   // (alternating) per chunk: 0 both, 1 A alone, 2 B alone; B's turn (65536 a turn); chunks into the block
@@ -576,7 +576,9 @@ static void pf_alt_place(aaf_t *d, pf_t *f, const uint8_t *s) {
     }
     int b = 0; for (int m = 1; m < 3; m++) if (sc[m] > sc[b]) b = m;
     double sec = -1; for (int m = 0; m < 3; m++) if (m != b && sc[m] > sec) sec = sc[m];
-    if (sc[b] - sec > 0.6 && b != f->am) { f->am = b; f->am_changes++; }
+    if (sc[b] - sec > 0.6) { if (b != f->am) { f->am = b; f->am_changes++; } }
+    else if (f->so_m >= 0 && f->so_m != f->am) { f->am = f->so_m; f->am_changes++; d->st.pf_stamp_units++; }   // (the test undecided - a flat scene, no picture: the end stamps' place where they are sure, else the unit before's)
+    else if (f->so_m >= 0) d->st.pf_stamp_units++;
     memcpy(f->am_sc, sc, sizeof sc); if (own) f->am_ref = sA;
     // B where none of the places puts it: no m wins (all turn with the picture alike), unit after unit, both chains
     // with a signal (6 dB): the share of such units over the last 16 or so. (A's test against its own neighbours,
@@ -597,7 +599,26 @@ static void pf_alt_place(aaf_t *d, pf_t *f, const uint8_t *s) {
 PF_NI static void pf_alt_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
     int64_t dt[4] = {0, 0, 0, 0}; f->ua = f->ub = 0;
     int8_t dz[4]; for (int k = 0; k < 4; k++) dz[k] = (int8_t)((f->dc[k] + 8) >> 4);
-    if (f->alt == 2 && !f->kind) { PM(16); pf_alt_place(d, f, s); PM(12); }   // (PM 16: B's place, 17: the blocks' weights)
+    static int sfirst = -1; if (sfirst < 0) sfirst = getenv("AAF_STAMP_FIRST") && atoi(getenv("AAF_STAMP_FIRST"));
+    if (f->alt == 2 && !f->kind && !sfirst) { PM(16); pf_alt_place(d, f, s); PM(12); }   // (the stamps: pf_alt_place's tie-break)
+    else if (f->alt == 2 && !f->kind) {
+        // (AAF_STAMP_FIRST=1, a trial: B's place from the end stamps where they are sure, the test on the samples only
+        // every 16th unit as a check - 3 checks running that pick another place, and the stamps are not taken for 4096
+        // units. Not the default: the stamps are wrong in 2 % of the sure units (fusion-radio BENCH.md), and a unit with
+        // B misplaced is a stripe of noise - on the synthetic bars, 2 % wrong stamps took the white bar's noise from
+        // under one chain's to 5 dB over it, 2026-12-15.)
+        const int stamp = f->so_m >= 0 && f->st_off <= 0;
+        if (f->st_off > 0) f->st_off--;
+        if (!stamp || !(d->st.pf_units & 15)) {
+            PM(16); pf_alt_place(d, f, s); PM(12);
+            if (stamp) {
+                d->st.pf_stamp_checks++;
+                if (f->am != f->so_m) { d->st.pf_stamp_disagree++; if (++f->st_bad >= 3) { f->st_off = 4096; f->st_bad = 0; d->st.pf_stamp_off++; } }
+                else f->st_bad = 0;
+            }
+        }
+        if (stamp && f->st_off <= 0) { if (f->am != f->so_m) { f->am = f->so_m; f->am_changes++; d->st.pf_am_changes = f->am_changes; } d->st.pf_am = f->am; d->st.pf_stamp_units++; }
+    }   // (PM 16: B's place, 17: the blocks' weights)
     const int m = f->alt == 2 && !f->kind ? f->am : 0;
     pf_claim(f->z, (size_t)(4 * PF_CH * f->nch));                // (all of it written below, chunk by chunk)
     if (f->kind) {                                              // (one antenna on both channels: its samples in turn, as they are - no turn, no sums, no place)
@@ -1428,6 +1449,7 @@ int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *
     d->anc_mc = f->m64; d->anc_m32 = u->t0; d->anc_bin = 7 * (int64_t)f->m64; d->anc_ok = 1;
     f->started = 1;
     f->kind = u->kind & 3; if (f->kind == 3) f->kind = 0;
+    f->so_m = u->order_conf == 2 && u->order >= 0 && u->order <= 2 ? u->order : -1;   // (the stamps' B place, where sure)
     pf_unit(d, f, pairs, 7 * first, gap);
     f->pos = 7 * first + 7 * (int64_t)G * N; f->seq = u->seq;
     return 0;
@@ -1437,6 +1459,16 @@ static int pf_frame_aap1(aaf_t *d, const uint8_t *p, size_t len) {
     memcpy(&u.seq, p + 4, 4); memcpy(&k, p + 8, 4); memcpy(&u.t0, p + 20, 4); memcpy(&u.p256, p + 28, 4); memcpy(&u.rate_word, p + 36, 4); memcpy(&u.e90_a, p + 40, 2); memcpy(&u.e90_b, p + 44, 4); u.flags = p[25]; u.kind = p[76] & 3;
     if (u.flags & 4) return 0;
     if (p[27] != 16 || k > PF_MAXN || len < 78 + (size_t)k * 4) return -1;
+    {   // (the order from the end stamps: A's @16, B's @60, e90 ticks, wrap 1703937; chain flags @64 - aa_fusion.c's rule,
+        // there order_conf 2 right in 98 % of the CPU-armed units, fusion-radio BENCH.md)
+        uint32_t ea, eb; memcpy(&ea, p + 16, 4); memcpy(&eb, p + 60, 4); const int chain = p[64]; enum { E90P = 1703937 };
+        u.order = 0; u.order_conf = 0;
+        if ((chain || ea || eb) && ea < E90P && eb < E90P && !(chain & 8)) {
+            int dd = (int)eb - (int)ea; if (dd > E90P / 2) dd -= E90P; else if (dd < -E90P / 2) dd += E90P;
+            const int o = dd >= 0 ? dd / 10 : -((-dd + 9) / 10), m = dd - 10 * o;
+            u.order = o; u.order_conf = (chain & 1) && (o > 8 || o < -8) ? 0 : (chain & 1) || m == 0 || m == 9 ? 1 : 2;
+        }
+    }
     return aaf_pair_unit(d, p + 78, (int)k, &u);
 }
 // a pair frame: its two units in turn, each placed by its stamp (or after the one before, without one)
