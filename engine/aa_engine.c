@@ -3024,6 +3024,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         int r = poke(1, 1, t, back); fprintf(stderr, "aa: step filter code %d -> %d, reg9f8=0x%08x\n", wide_code, r, back[0]);
     }
     narrow_env = getenv("AA_NARROW") ? atoi(getenv("AA_NARROW")) : -1;   // (test switch over the menu's choice)
+    if (fusion_on) narrow_env = 0;                                     // (the pair stream: its 20 MS/s geometry is the wide code 4's; never the narrow filter)
     if (getenv("AA_NARROW_CODE")) narrow_code = atoi(getenv("AA_NARROW_CODE"));
     if (getenv("AA_NARROW_LO")) narrow_lo_khz = atoi(getenv("AA_NARROW_LO"));
     if (getenv("AA_NARROW_DN")) narrow_dn_db = atof(getenv("AA_NARROW_DN"));
