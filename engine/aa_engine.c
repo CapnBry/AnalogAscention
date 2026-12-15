@@ -408,7 +408,7 @@ static void *fusionctl(void *arg) {
                 fprintf(stderr, "aa: pair decoder: %llu frames taken, %llu dropped at its queue (%llu all told); %.1f us CPU a frame of %.1f us (%.0f %% of a core); read -> decoded %.0f us (most %.0f); C/N %.1f dB\n",
                         (unsigned long long)fus_pushed, (unsigned long long)fus_dropped, (unsigned long long)fi.dropped, fi.cpu_us, fus_us, fus_us > 0 ? 100.0 * fi.cpu_us / fus_us : 0.0, fi.lat_us, fi.lat_max_us, fi.cn_a);
             }
-            { char sl[640]; if (fast_dec && aa_fast_stage_line(sl, sizeof sl)) fprintf(stderr, "aa: pair stages (AA_PAIR_STAGES): %s\n", sl); }
+            { char sl[1024]; if (fast_dec && aa_fast_stage_line(sl, sizeof sl)) fprintf(stderr, "aa: pair stages (AA_PAIR_STAGES): %s\n", sl); }
             s0 = s;
             if (df) t_ok = now; else if (now - t_ok > 5) fprintf(stderr, "aa: pair stream: no frames for %.0f s\n", now - t_ok);
         }

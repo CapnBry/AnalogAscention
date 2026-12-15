@@ -234,12 +234,13 @@ static void pf_alt_sums_neon(const int8_t *z, int64_t *sum) {
 // B's turn off B's phases (every second one), chunk by chunk, each chunk's turn its own; chunks with one chain left
 // out lose the other's samples (in place: the samples only move towards the start). The samples' places with them.
 // A unit's output written whole (the samples less their zeros, the phases, the places, the steps): the cache lines wholly in it are claimed
-// without being read from memory first (DC ZVA, 64-byte blocks; AA_PAIR_ZVA=0: not). Live, the phases took 1.8 times
-// the bench's time - their 8 KB stored into lines gone from the caches, read in first, 2026-12-15.
+// without being read from memory first (DC ZVA, the CPU's block size; AA_PAIR_ZVA=1 - off by default: on the box the
+// phases' time moved into the next stage rather than going, the claims themselves cost 3 % of the decoder, and with the
+// caches walked through it was 5 us slower, v7 2026-12-15).
 static int pf_zva = -1;                                          // (the block's size in bytes, 0: none; 64 on the A55)
 static inline void pf_claim(void *p, size_t n) {
 #ifdef __aarch64__
-    if (pf_zva < 0) { uint64_t v; __asm__("mrs %0, dczid_el0" : "=r"(v)); pf_zva = !(v & 16) && (v & 15) <= 9 && !(getenv("AA_PAIR_ZVA") && !atoi(getenv("AA_PAIR_ZVA"))) ? 4 << (v & 15) : 0; }
+    if (pf_zva < 0) { uint64_t v; __asm__("mrs %0, dczid_el0" : "=r"(v)); pf_zva = !(v & 16) && (v & 15) <= 9 && getenv("AA_PAIR_ZVA") && atoi(getenv("AA_PAIR_ZVA")) ? 4 << (v & 15) : 0; }
     if (!pf_zva) return;
     const uintptr_t B = (uintptr_t)pf_zva; uintptr_t a = ((uintptr_t)p + B - 1) & ~(B - 1); const uintptr_t e = ((uintptr_t)p + n) & ~(B - 1);
     for (; a < e; a += B) __asm__ volatile("dc zva, %0" : : "r"(a) : "memory");
@@ -257,10 +258,33 @@ PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
     if (m) {                                                    // (B a pair or two on: the samples merged in time order; B's from a copy)
         f->uni = 0;
         int16_t *PB = f->A;                                      // (A is free until the steps)
+#if defined(AAF_NEON)
+        if (f->neon_ok && PF_CH == 16) {
+            // (the live stream: B's place found a read on, every unit - so this path, not the in-place one, is the common
+            // case there; 25 us a frame of the A55 scalar. 8 at a time where A's 8 and B's 8 are all of chunks with both)
+            for (int c = 0; c < f->nch; c++) { const int16x8_t pv = vdupq_n_s16(f->psc[c]);
+                for (int k = 0; k < 2; k++) vst1q_s16(PB + 16 * c + 8 * k, vsubq_s16(vld2q_s16(P + 32 * c + 16 * k).val[1], pv)); }
+            for (int j = 0; j < N;) {
+                if (j >= m && j + 8 <= N && !f->cmode[j / PF_CH] && !f->cmode[(j + 7) / PF_CH] && !f->cmode[(j - m) / PF_CH] && !f->cmode[(j - m + 7) / PF_CH]) {
+                    int16x8x2_t o; o.val[0] = vld2q_s16(P + 2 * j).val[0]; o.val[1] = vld1q_s16(PB + j - m);   // (A's read before the store: n <= 2 j - m)
+                    vst2q_s16(P + n, o);
+                    static const int32_t io[4] = {0, 1, 2, 3};
+                    int32x4_t a4 = vmlaq_n_s32(vdupq_n_s32(G7 * j), vld1q_s32(io), G7); const int32x4_t h = vdupq_n_s32(H7), st = vdupq_n_s32(4 * G7);
+                    for (int k = 0; k < 2; k++) { const int32x4_t b4 = vaddq_s32(a4, h); vst1q_s32(f->so + n + 8 * k, vzip1q_s32(a4, b4)); vst1q_s32(f->so + n + 8 * k + 4, vzip2q_s32(a4, b4)); a4 = vaddq_s32(a4, st); }
+                    n += 16; j += 8; continue;
+                }
+                if (f->cmode[j / PF_CH] != 2) { P[n] = P[2 * j]; f->so[n++] = G7 * j; }
+                if (j >= m && f->cmode[(j - m) / PF_CH] != 1) { P[n] = PB[j - m]; f->so[n++] = G7 * j + H7; }
+                j++;
+            }
+        } else
+#endif
+        {
         for (int i = 0; i < N; i++) PB[i] = (int16_t)(P[2 * i + 1] - f->psc[i / PF_CH]);
         for (int j = 0; j < N; j++) {                            // (A_j's output place is never past 2 j: in place)
             if (f->cmode[j / PF_CH] != 2) { P[n] = P[2 * j]; f->so[n++] = G7 * j; }
             if (j >= m && f->cmode[(j - m) / PF_CH] != 1) { P[n] = PB[j - m]; f->so[n++] = G7 * j + H7; }
+        }
         }
         for (int i = N - m; i < N; i++) if (f->cmode[i / PF_CH] != 1) { P[n] = PB[i]; f->so[n++] = G7 * (i + m) + H7; }
         f->nz = n; return;
@@ -721,6 +745,10 @@ static void pf_dq_fill(pf_t *f, int j0, int j1) {
             const int32x4_t a = vsubq_s32(vld1q_s32(f->so + j + 1), vld1q_s32(f->so + j)), b = vsubq_s32(vld1q_s32(f->so + j + 5), vld1q_s32(f->so + j + 4));
             vst1q_s16(f->dq + j, vcombine_s16(vmovn_s32(vminq_s32(vmaxq_s32(a, lo), hi)), vmovn_s32(vminq_s32(vmaxq_s32(b, lo), hi))));
         }
+    if (f->sov) {                                                // (the places not written out (ti stale): the last few from so too - they came from ti before, wrong: NEON != C on B a read on, 2026-12-15)
+        for (; j < j1; j++) { const int32_t dl = f->so[j + 1] - f->so[j]; f->dq[j] = (int16_t)(dl < 0 ? 0 : dl > 30000 ? 30000 : dl); }
+        return;
+    }
     for (; j + 4 <= j1; j += 4) {
         const int64x2_t d0 = vsubq_s64(vld1q_s64(f->ti + j + 1), vld1q_s64(f->ti + j)), d1 = vsubq_s64(vld1q_s64(f->ti + j + 3), vld1q_s64(f->ti + j + 2));
         const int32x4_t q = vminq_s32(vmaxq_s32(vcombine_s32(vqmovn_s64(d0), vqmovn_s64(d1)), lo), hi);

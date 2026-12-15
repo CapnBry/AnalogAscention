@@ -308,6 +308,9 @@ static void on_field(void *u, const uint8_t *luma, const uint8_t *chroma, int li
     else field_call(lines, pal, line_us, parity, no);
     if (f_stg) aaf_stage_mark(fd, st_);
 }
+// AA_PAIR_STAGES: the window's slowest frame (its time, the stage that held it), the longest wait in the queue, the
+// deepest queue, frames over 1 ms (aa_fast_stage_line)
+static double sw_dur, sw_wait, sw_st[AAF_STAGES]; static int sw_depth; static uint64_t sw_n1ms, sw_n5ms;
 // AA_PAIR_STAGES=1: the decoder's time per stage over the last call's interval, us a frame (the engine's 5 s line)
 int aa_fast_stage_line(char *buf, size_t n) {
     if (!f_on || !fd) return 0;
@@ -320,6 +323,15 @@ int aa_fast_stage_line(char *buf, size_t n) {
     for (int i = 0; i < AAF_STAGES && o < n; i++) if (us[i] - prev[i] > 0) o += (size_t)snprintf(buf + o, n - o, " %s %.1f", nm[i], (us[i] - prev[i]) * k);
     memcpy(prev, us, sizeof prev); pf = fr;
     aaf_stats_t a; aaf_stats(fd, &a);                             // (and whether it makes fields: all, without a lock, locks)
+    if (o < n) {                                                  // (the window's slowest frame and its two biggest stages; the queue)
+        int i1 = 0, i2 = 1;
+        for (int i = 0; i < AAF_STAGES; i++) if (sw_st[i] > sw_st[i1]) i1 = i;
+        if (i2 == i1) i2 = 0;
+        for (int i = 0; i < AAF_STAGES; i++) if (i != i1 && sw_st[i] > sw_st[i2]) i2 = i;
+        o += (size_t)snprintf(buf + o, n - o, "; slowest frame %.0f us (%s %.0f, %s %.0f), %llu over 1 ms; queue: deepest %d, longest wait %.0f us, %llu waited over 5 ms",
+                              sw_dur, nm[i1], sw_st[i1], nm[i2], sw_st[i2], (unsigned long long)sw_n1ms, sw_depth, sw_wait, (unsigned long long)sw_n5ms);
+        sw_dur = sw_wait = 0; sw_depth = 0; sw_n1ms = sw_n5ms = 0; memset(sw_st, 0, sizeof sw_st);
+    }
     if (r_on && o < n) o += (size_t)snprintf(buf + o, n - o, "; rows thread: core %d, %llu wakes, %llu dropped", r_core, (unsigned long long)r_wakes, (unsigned long long)r_dropped);
     if (o < n) o += (size_t)snprintf(buf + o, n - o, "; fields %llu (no lock %llu), locked %d, lock losses %llu, restarts %llu, retunes %llu, slot restarts %llu, gaps filled %llu",
                                      (unsigned long long)a.fields, (unsigned long long)a.nosig_fields, a.locked, (unsigned long long)a.lock_losses, (unsigned long long)a.restarts, (unsigned long long)a.retunes, (unsigned long long)a.pf_gaps, (unsigned long long)a.pf_fills);
@@ -355,7 +367,17 @@ static inline void decode_one(fq_t *f, int *gen) {
     if (f->fresh) aaf_restart_soft(fd);                          // (a stream asked for anew: the picture's rows go on where they were, if the break was short)
     const int64_t t0 = aa_lat_on || prof_on || f_inline ? aa_lat_ns() : 0;
     { const int k = w_audio; if (k != f_audio) { f_audio = k; aaf_set_audio(fd, k, au_block, NULL); } }
-    aaf_frame(fd, f->buf, f->len);
+    if (f_stg) {
+        double u0[AAF_STAGES], u1[AAF_STAGES]; uint64_t fr; aaf_stage_get(fd, u0, &fr);
+        const int64_t a = aa_lat_ns(); const int dep = (int)(__atomic_load_n(&fq_head, __ATOMIC_ACQUIRE) - fq_tail);
+        aaf_frame(fd, f->buf, f->len);
+        const int64_t b = aa_lat_ns(); const double dur = (double)(b - a) * 1e-3, wait = f->t_rd ? (double)(a - f->t_rd) * 1e-3 : 0;
+        if (dur > 1000) sw_n1ms++;
+        if (wait > 5000) sw_n5ms++;
+        if (wait > sw_wait) sw_wait = wait;
+        if (dep > sw_depth) sw_depth = dep;
+        if (dur > sw_dur) { sw_dur = dur; aaf_stage_get(fd, u1, &fr); for (int i = 0; i < AAF_STAGES; i++) sw_st[i] = u1[i] - u0[i]; }
+    } else aaf_frame(fd, f->buf, f->len);
     const int64_t t1 = aa_lat_ns(); const double us = (double)(t1 - (f->t_rd ? f->t_rd : t0)) * 1e-3;   // (read() returned -> decoded, rows and fields handed on)
     if (prof_on) pr_frame += t1 - t0;
     if (f_inline) wall_ns += (double)(t1 - t0);
