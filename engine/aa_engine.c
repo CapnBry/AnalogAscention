@@ -28,6 +28,7 @@
 #include "aa_latdbg.h"
 #include "aa_fast.h"
 #include "aa_rxlog.h"
+#include "aa_fusion.h"
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
@@ -336,7 +337,79 @@ static void dma_taps_init(void) {
     dma_taps_have_old = 1;
     fprintf(stderr, "aa: AA_DMA_TAPS: %d words from BB+0x%03x (radio's 0x%08x -> 0x%08x ...)\n", dma_ntaps, dma_ntaps ? dma_taps[0] : 0, dma_ntaps ? dma_taps_old[0] : 0, dma_ntaps ? dma_taps[1] : 0);
 }
+// The two-antenna pair stream (test setting AA_FUSION_STREAM=1 with the DMA sample path; radio image
+// analogascention-dmafuse.img, firmware/dmafuse; engine/aa_fusion.h): STREAM mode 61 with the bus clock at 300 MHz, the
+// rate word 0x30000000 (native 20.0 MS/s) and the taps w20a, all set by aa_fusion_radio_start and put back by
+// aa_fusion_radio_stop. Its frames ('AAP1') go to aa_fusion_frame (counted, then the hook aa_fusion_set_hook: the
+// pair decoder's meeting point; without one nothing is shown). The fusion thread renews the clock's dead man every
+// second, restarts the stream when the radio has lowered the clock (its dead man, an error stop), sends the antenna
+// setting as the source policy (A / B held: one antenna on both channels; AUTO: AA_FUSION_POLICY, default dual) and
+// logs the stream. A start the radio refuses (another image, a clock not at stock): mode 59 as without the setting.
+static int fusion_on; static aa_fusion_ctl_t fus; static pthread_mutex_t fus_mu = PTHREAD_MUTEX_INITIALIZER;
+static int fus_req(void *u, uint32_t id, const void *in, uint32_t inlen, void *out, uint32_t cap, uint32_t *got) {
+    (void)u; pthread_mutex_lock(&req_mu);
+    const int r = arlink_request(id, in, inlen, out, cap, got, 2000);
+    pthread_mutex_unlock(&req_mu);
+    return r;
+}
+static int fusion_request(void) {
+    pthread_mutex_lock(&fus_mu);
+    const int r = aa_fusion_radio_start(&fus);
+    fprintf(stderr, "aa: pair stream (STREAM mode 61, hclk %s, rate word %s, taps %s, policy %d) -> %d%s%s\n", fus.hclk ? "300" : "stock",
+            fus.rate ? "0x30000000" : "as it is", fus.taps ? "w20a" : "as they are", fus.policy, r, r ? " at " : "", r ? fus.last_step : "");
+    pthread_mutex_unlock(&fus_mu);
+    if (!r) { dma_mode = AA_FUSION_MODE; dma_chain = 0; }
+    return r;
+}
+static void fusion_stop(void) {
+    pthread_mutex_lock(&fus_mu);
+    aa_fusion_radio_stop(&fus);
+    fprintf(stderr, "aa: pair stream stopped: STREAM 0, hclk back (0x%08x), rate word 0x%08x and the radio's taps back%s\n", fus.hclk_reply[0], fus.rate_old,
+            fus.rate_set || fus.taps_set ? " (NOT all written back)" : "");
+    pthread_mutex_unlock(&fus_mu);
+}
+static void pin(int core);
+static void *fusionctl(void *arg) {
+    (void)arg; pin(3);
+    const int pol0 = fus.policy; int pol_sent = fus.policy; double t_renew = now_s(), t_log = t_renew, t_rs = 0, back = 1, t_ok = t_renew;
+    aa_fusion_stats_t s0; aa_fusion_stats(&s0);
+    while (running) {
+        usleep(20000);
+        const double now = now_s();
+        {   // (the menu's antenna: A / B held = that antenna on both channels; AUTO = AA_FUSION_POLICY's, default dual)
+            const int aw = ant_want, pol = aw == 1 ? 2 : aw == 2 ? 3 : pol0;
+            if (pol != pol_sent) {
+                pthread_mutex_lock(&fus_mu); const int r = aa_fusion_radio_policy(&fus, pol); pthread_mutex_unlock(&fus_mu);
+                fprintf(stderr, "aa: pair stream: source policy %d (%s) -> %d\n", pol, pol == 0 ? "both antennas" : pol == 1 ? "the radio's choice per unit" : pol == 2 ? "antenna A on both channels" : "antenna B on both channels", r);
+                if (!r) pol_sent = pol;
+            }
+        }
+        if (now - t_renew >= 1.0) {                                   // (the clock's dead man: renewed every second)
+            t_renew = now;
+            pthread_mutex_lock(&fus_mu); const int r = aa_fusion_radio_renew(&fus); const uint32_t code = fus.hclk_reply[11]; pthread_mutex_unlock(&fus_mu);
+            if (r == -1 && running && now - t_rs >= back) {           // (the radio lowered it: its dead man, or mode 61 stopped)
+                fprintf(stderr, "aa: pair stream: the radio has lowered the bus clock (mode 61's last stop code %u): the stream asked for again\n", code);
+                t_rs = now; back = back * 2 > 10 ? 10 : back * 2;
+                (void)fusion_request();
+            } else if (r && r != -1) fprintf(stderr, "aa: pair stream: dead-man renewal -> %d\n", r);
+            if (now - t_rs > 30) back = 1;
+        }
+        if (now - t_log >= 5.0) {
+            aa_fusion_stats_t s; aa_fusion_stats(&s); const double dt = now - t_log; t_log = now;
+            const uint64_t df = s.frames - s0.frames, dp = s.pairs - s0.pairs;
+            fprintf(stderr, "aa: pair stream: %.0f frames/s, %.3f M pairs/s, %.2f MB/s, P %.3f cycles, rate word 0x%08x; units dual %llu / A %llu / B %llu (%llu probe tails), levels A %u B %u; seq gaps %llu, unit gaps %llu, restarts %llu, broken %llu, bad %llu, error frames %llu (last code %u); %s\n",
+                    df / dt, dp / dt / 1e6, (double)dp * 4.0 / dt / 1e6, s.p256 / 256.0, s.rate_word,
+                    (unsigned long long)(s.kind[0] - s0.kind[0]), (unsigned long long)(s.kind[1] - s0.kind[1]), (unsigned long long)(s.kind[2] - s0.kind[2]), (unsigned long long)(s.tails - s0.tails), s.level_a, s.level_b,
+                    (unsigned long long)s.seq_gaps, (unsigned long long)s.unit_gaps, (unsigned long long)s.restarts, (unsigned long long)s.broken, (unsigned long long)s.bad, (unsigned long long)s.errors, s.last_error,
+                    s.hooked ? "frames to the pair decoder" : "no pair decoder hooked: no picture (counted only)");
+            s0 = s;
+            if (df) t_ok = now; else if (now - t_ok > 5) fprintf(stderr, "aa: pair stream: no frames for %.0f s\n", now - t_ok);
+        }
+    }
+    return NULL;
+}
 static int dma_request(int chain) {
+    if (fusion_on) return fusion_request();
     if (dma_base == 53) chain = 0;                                    // (mode 53: the radio picks the chain; tap A in the request)
     const int mode = dma_base == 29 || chain ? 29 : dma_base;          // (chain B: mode 29 of the same image, above)
     const int r = dma_send(mode, chain);
@@ -350,6 +423,7 @@ static int dma_request(int chain) {
     return r;
 }
 static int stream(int on) {
+    if (sample_dma && fusion_on && !on) { fusion_stop(); return 0; }
     if (sample_dma && on) return dma_request(dma_chain);
     uint8_t in[12] = {0}; in[0] = on ? stream_mode : 0;
     uint8_t o[16]; uint32_t got = 0;
@@ -1086,6 +1160,17 @@ static int stall_test_drop(int64_t now) {          // AA_STALLTEST=S:D: this fra
     const double s = (double)(now - t_start) * 1e-9;
     return s >= stall_t0 && s < stall_t0 + stall_d;
 }
+// (the pair stream, AA_FUSION_STREAM: counted and handed to the hook, aa_fusion.c; the "rec" hook records it as aaprec
+// does ('AADR' records), for the lab's prana.py)
+static void reader_fusion(const uint8_t *p, size_t len, int64_t t_rd) {
+    aa_fusion_frame(p, len, t_rd);
+    r_frames++; r_bytes += len;
+    if (rec_f) {
+        const uint32_t rh[2] = {0x52444141u, (uint32_t)len}; const uint64_t ns = (uint64_t)(now_s() * 1e9);
+        fwrite(rh, 4, 2, rec_f); fwrite(&ns, 8, 1, rec_f); fwrite(p, 1, len, rec_f);
+        if (--rec_left <= 0) { FILE *t_ = rec_f; rec_f = NULL; fclose(t_); rename(AA_HOOK "rec.tmp", AA_HOOK "rec.bin"); }
+    }
+}
 static void *reader(void *arg) {
     (void)arg; pin(3); rt_prio(10);
     int64_t t_fill = 0; last_frame_ns = mono_ns();
@@ -1116,6 +1201,7 @@ static void *reader(void *arg) {
         }
         const uint8_t *p = buf + sizeof(struct arlink_sock_rec);
         size_t len = (size_t)r - sizeof(struct arlink_sock_rec);
+        if (sample_dma && fusion_on) { reader_fusion(p, len, t_rd); continue; }
         if (sample_dma) { reader_dma(p, len, t_rd, &last_seq, &have); continue; }
         if (memcmp(p, "AAS3", 4)) continue;                    // the analog image's frame format 3 only
         uint32_t seq = le32(p + 4), nl = le32(p + 8);
@@ -2613,9 +2699,9 @@ static void *scanthread(void *arg) {
 // The tracking thread: takes the demodulated blocks in order and runs the line / field tracker over them (which
 // calls the application's line and field callbacks). Core 0 to itself, real-time priority 9, uses ~75 % of it.
 static bb_host_t *g_host;
-static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, th_track, th_dmadiv, th_plan;
+static pthread_t th_reader, th_worker[4], th_agc, th_sweep, th_lsync, th_scan, th_track, th_dmadiv, th_plan, th_fusion;
 // which of them run (each joined once, by aa_stop), and how far aa_start got with the radio
-static int have_reader, have_worker[4], have_agc, have_sweep_th, have_lsync_th, have_scan, have_track, have_dmadiv, have_plan;
+static int have_reader, have_worker[4], have_agc, have_sweep_th, have_lsync_th, have_scan, have_track, have_dmadiv, have_plan, have_fusion;
 static int connected, streaming, set_env_sweep, set_env_debug, set_env_dmaw;
 // The lock watchdog (flight safety; tracker, once a second). No picture for AA_LOCKWD (3) s while the tracker measures
 // a strong signal (C/N >= AA_LOCKWD_CN, 15 dB) and no search runs: the levels, the line lock and the vertical lock start
@@ -2695,7 +2781,7 @@ static void *tracker(void *arg) {
         }
         double now = now_s();
         if (stuck_s > 0 && now - t0 >= stuck_s) { fprintf(stderr, "aa: AA_STUCKTEST: the tracker stops at %.1f s\n", now - t0); while (running) usleep(100000); break; }
-        if (sample_dma && (now - twd >= 0.25 || twd == t0)) { dma_watch(now, now - t0, twd == t0); twd = now; }   // (the engine's DMA watchdog)
+        if (sample_dma && !fusion_on && (now - twd >= 0.25 || twd == t0)) { dma_watch(now, now - t0, twd == t0); twd = now; }   // (the engine's DMA watchdog; not on the pair stream: no decoder is fed there yet)
         if (now - tk >= 1.0) {                    // the picture lock, checked once a second; its changes always go out
             tk = now;
             ardsp_stats_t st; eng_stats(&st);
@@ -2833,7 +2919,7 @@ static int start_thread(pthread_t *t, int *have, void *(*fn)(void *), void *arg)
     else {                                              // (named, for top -H and /proc/PID/task/*/comm)
         char nm[32];
         snprintf(nm, sizeof nm, "%s", fn == reader ? "aa-reader" : fn == agc ? "aa-agc" : fn == sweepctl ? "aa-sweep" :
-                 fn == lsyncctl ? "aa-lsync" : fn == dmadiv ? "aa-dmadiv" : fn == planner ? "aa-plan" : fn == scanthread ? "aa-scan" : fn == tracker ? "aa-track" : "aa-thread");
+                 fn == lsyncctl ? "aa-lsync" : fn == dmadiv ? "aa-dmadiv" : fn == fusionctl ? "aa-fusion" : fn == planner ? "aa-plan" : fn == scanthread ? "aa-scan" : fn == tracker ? "aa-track" : "aa-thread");
         if (fn == worker) snprintf(nm, sizeof nm, "aa-worker%d", 1 + (int)(intptr_t)arg);
         nm[15] = 0; pthread_setname_np(*t, nm);
     }
@@ -2851,7 +2937,7 @@ static int dma_probe(void) {
         const ssize_t r = read(sfd, b, sizeof b);
         if (r < (ssize_t)(sizeof(struct arlink_sock_rec) + 46)) continue;
         const uint8_t *p = b + sizeof(struct arlink_sock_rec);
-        if (!memcmp(p, "AAD1", 4)) return 0;
+        if (!memcmp(p, "AAD1", 4) || (fusion_on && !memcmp(p, "AAP1", 4))) return 0;
         if (!memcmp(p, "AAS3", 4)) return -2;
     }
     return -3;
@@ -2875,6 +2961,11 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (sample_dma && !dma_fixed && (getenv("AA_DMA_DIV59") ? atoi(getenv("AA_DMA_DIV59")) != 0 : 1) && !(cfg.bwcode >= 0 && cfg.bwcode <= 5 && cfg.bwcode != 4) && !getenv("AA_DMA_RATE")) {
         dma_base = 53; dma_grid = 59; dma_try59 = 1;
     }
+    // (the pair stream, AA_FUSION_STREAM=1: mode 61 instead, see fusion_request; off by default)
+    fusion_on = AA_FUSION_BUILT && sample_dma && getenv("AA_FUSION_STREAM") && atoi(getenv("AA_FUSION_STREAM")) == 1;
+    if (fusion_on) { dma_base = AA_FUSION_MODE; dma_grid = 0; dma_try59 = 0; dma_fixed = 1; aa_fusion_ctl_init(&fus, fus_req, NULL); aa_fusion_reset();
+                     // (no pair decoder yet: no fields, and the application's engine watchdog ends a run after 5 s without one)
+                     if (!getenv("AA_FIELD_WD") || atof(getenv("AA_FIELD_WD")) > 0) fprintf(stderr, "aa: pair stream: set AA_FIELD_WD=0 too while no pair decoder is hooked (no fields come)\n"); }
     dma_mode = dma_base; dma_b_narrow = 0; dma_b_fail = 0;
     dma_chain = dma_base == 29 && ant_want == 2; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;
     n_workers = cfg.workers < 1 ? 1 : cfg.workers > 4 ? 4 : cfg.workers; fixed_gain = cfg.fixed_gain; lo_off_khz = cfg.lo_offset_khz;
@@ -2983,7 +3074,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     }
     dma_rate_on = 0;
     {   // AA_DMA_RATE (above dma_rate_write): the native period before ardsp_new and the prewarm (the filters are designed for it)
-        const char *e = sample_dma ? getenv("AA_DMA_RATE") : NULL;
+        const char *e = sample_dma && !fusion_on ? getenv("AA_DMA_RATE") : NULL;   // (the pair stream sets its own)
         if (e && *e && strcmp(e, "0") && strcmp(e, "off")) {
             const int c3 = wide_code == 3;
             const uint32_t w = !strcmp(e, "match") ? (c3 ? 0x10b100c7u : 0x4162018fu) : (uint32_t)strtoul(e, NULL, 16);
@@ -3018,9 +3109,16 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
             uint32_t v = 0; if (!peek_word(0x20c, &v) && v) dma_rate_old = v;
             fprintf(stderr, "aa: DMA native rate: BB+0x20c was 0x%08x\n", v);
         }
-        if (dma_rate_on || getenv("AA_DMA_TAPS")) dma_taps_init();   // (AA_DMA_TAPS: the radio's own words, before ours)
+        if (!fusion_on && (dma_rate_on || getenv("AA_DMA_TAPS"))) dma_taps_init();   // (AA_DMA_TAPS: the radio's own words, before ours)
         int r = stream(1);
         if (!r) r = dma_probe();
+        if (r && fusion_on) {                                          // (the pair stream not started: mode 59, as without the setting)
+            fprintf(stderr, "aa: sample path DMA: the pair stream (AA_FUSION_STREAM) did not start (%d): STREAM mode 59 instead\n", r);
+            stream(0); fusion_on = 0;
+            dma_base = dma_mode = 53; dma_grid = 59; dma_try59 = 1; dma_fixed = 0; dma_chain = 0;
+            r = stream(1);
+            if (!r) r = dma_probe();
+        }
         if (r && dma_try59) {                                          // (an image without the diversity mode: mode 43, as before)
             fprintf(stderr, "aa: sample path DMA: STREAM mode 59 (antenna diversity) -> %d (not in this radio image): mode 43\n", r);
             dma_base = dma_mode = 43; dma_grid = 0; dma_chain = 0;
@@ -3074,7 +3172,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     // reader's thread (plan_inline), the workers on cores 1 and 2. AA_DMA_PLANTHREAD=1: the plan thread as before;
     // =0: the plan in the reader without the evidence apart (the old AA_DMA_PLANTHREAD=0))
     plan_inline = sample_dma && !getenv("AA_DMA_PLANTHREAD") && (dma_grid == 57 || dma_grid == 59) && cfg.bwcode == 4 && !dma_rate_on;
-    plan_thread = sample_dma && !plan_inline && (getenv("AA_DMA_PLANTHREAD") ? atoi(getenv("AA_DMA_PLANTHREAD")) != 0 : dma_base != 29);
+    plan_thread = sample_dma && !plan_inline && !fusion_on && (getenv("AA_DMA_PLANTHREAD") ? atoi(getenv("AA_DMA_PLANTHREAD")) != 0 : dma_base != 29);
     { const char *e = getenv("AA_DMA_WARM_MS"); const double ms = e ? atof(e) : 300; warm_frames = sample_dma && (plan_thread || plan_inline) && ms > 0 ? (uint64_t)(ms * 1000.0 / 245.6) : 0; }
     if (plan_thread) {
         if (!pq) { pq = calloc(PQN, sizeof *pq); for (int i = 0; pq && i < PQN; i++) if (!(pq[i].ev = ardsp_dmaev_new())) { free(pq); pq = NULL; } }
@@ -3087,7 +3185,8 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (start_thread(&th_agc, &have_agc, agc, NULL)) return start_failed();
     if (sweep_ok && sweep_lock && start_thread(&th_sweep, &have_sweep_th, sweepctl, NULL)) return start_failed();
     if (!sample_dma && stream_mode == 27 && !getenv("AA_NOLSYNC") && start_thread(&th_lsync, &have_lsync_th, lsyncctl, NULL)) return start_failed();
-    if (sample_dma && start_thread(&th_dmadiv, &have_dmadiv, dmadiv, NULL)) return start_failed();
+    if (sample_dma && !fusion_on && start_thread(&th_dmadiv, &have_dmadiv, dmadiv, NULL)) return start_failed();
+    if (sample_dma && fusion_on && start_thread(&th_fusion, &have_fusion, fusionctl, NULL)) return start_failed();
     if (start_thread(&th_scan, &have_scan, scanthread, NULL)) return start_failed();
     if (start_thread(&th_track, &have_track, tracker, NULL)) return start_failed();
     return 0;
@@ -3097,9 +3196,12 @@ static void join(pthread_t t, int *have) { if (*have) { pthread_join(t, NULL); *
 void aa_stop(void) {
     running = 0;
     join(th_track, &have_track);
+    join(th_fusion, &have_fusion);                                // (before the stream stops: its renewals end first)
     if (connected && es_on) es_leave("stop");                     // (the radio as a fresh start has it)
     es_want = 0;
     if (streaming) { stream(0); streaming = 0; }
+    else if (fusion_on) fusion_stop();                            // (the pair stream asked for but not streaming: undone all the same)
+    fusion_on = 0;
     if (sample_dma && (d53_ds() >> 28 & 1u)) { const uint32_t t[3] = {0x208, 0, 4}; const int r = poke(1, 1, t, NULL); fprintf(stderr, "aa: tap swap off (BB+0x208 bit 2 <- 0) -> %d\n", r); }   // (AA_D53_GST bit 2)
     if (dma_rate_on) { dma_rate_write(dma_rate_old, 1); dma_rate_on = 0; ardsp_set_dma_native(0); }   // (AA_DMA_RATE: the radio's own ratio back)
     if (dma_ntaps && dma_taps_have_old) { dma_taps_write(1); fprintf(stderr, "aa: AA_DMA_TAPS: the radio's own %d words back\n", dma_ntaps); dma_ntaps = 0; }
@@ -3177,7 +3279,7 @@ void aa_set_weak_decoder(int rlev, int cr, int lowsync) {
 void aa_set_afc_target(double wide_mhz, double narrow_mhz) { if (wide_mhz != 0) afc_wide = wide_mhz; if (narrow_mhz != 0) afc_narrow = narrow_mhz; }   // (below the LO too: 0 keeps)
 void aa_set_narrow_colour(int on) { ncol_want = on != 0; if (dsp) ardsp_set_narrow_colour(dsp, ncol_want); rxl_options_changed(); }
 // (sample path DMA: the dmadiv thread holds the chain asked for, on the 32-bit stream (mode 29) by itself)
-int  aa_can_force_antenna(void) { return (fw_level >= 1 && have_lsync_th) || (sample_dma && have_dmadiv && !dma_b_fail); }
+int  aa_can_force_antenna(void) { return (fw_level >= 1 && have_lsync_th) || (sample_dma && have_dmadiv && !dma_b_fail) || (fusion_on && have_fusion); }
 // A 43 run, from the dmadiv thread (see dma_base): antenna B held = the narrow filter first (rx_tick takes it at the next
 // sweep hole; the narrow layer decodes mode 43 at code 3), then the stream as mode 29 on chain B; back to A (or AUTO) =
 // mode 43 first, then the filter the Narrow filter setting asks for. 0.5 s at least between two changes. AUTO stays on A.

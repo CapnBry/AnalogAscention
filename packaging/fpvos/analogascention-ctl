@@ -28,6 +28,11 @@ IMG=${AA_IMG:-analogascention.img}
 IMG_DIV=${AA_IMG_DIV:-analogascention-dmadiv.img}
 IMG_DMA=${AA_IMG_DMA:-analogascention-dmawide.img}
 IMG_DMA_OLD=${AA_IMG_DMA_OLD:-analogascention-dmastream.img}
+# The two-antenna pair stream (a test setting, off by default: AA_FUSION_STREAM=1 in the environment or a
+# test-settings file below): IMG_FUSE (firmware/open8030-analog-dmafuse.patch: the dmadiv image plus STREAM mode 61
+# and the guarded bus clock) on the DMA path instead of IMG_DIV, when it is there; not installed by the package (copy it
+# into AA_FWDIR by hand). Without the setting, or without the file, nothing changes.
+IMG_FUSE=${AA_IMG_FUSE:-analogascention-dmafuse.img}
 # The receiver's settings file (its menu's SIGNAL > Sample path: "sample_path: 0" there for STANDARD)
 CONF=${AA_CONF:-/etc/analogascention.conf}
 # The radio config is not shipped (its content is the radio vendor's, see docs/THIRD_PARTY.md): it is made at each
@@ -205,7 +210,18 @@ pick_image() {
         pick_note "sample path standard: the fallback after DMA failed ($(cat "$STATE/fallback" 2> /dev/null)); DMA again after a stop or restart"
     fi
     [ "$sp" = dma ] || return 0
-    if [ -f "$FWDIR/$IMG_DIV" ]; then IMG=$IMG_DIV; pick_note "sample path DMA: radio image $IMG (16 MHz stream, antenna diversity)"
+    fu=$AA_FUSION_STREAM
+    if [ -z "$fu" ]; then
+        for f in "$TESTENV" "$DVRENV"; do
+            [ -f "$f" ] || continue
+            v=$(tr -d '\r' < "$f" | sed -n 's/^AA_FUSION_STREAM=\([0-9]*\)$/\1/p' | tail -n 1)
+            [ -z "$v" ] || fu=$v
+        done
+    fi
+    if [ "$fu" = 1 ] && [ -f "$FWDIR/$IMG_FUSE" ]; then IMG=$IMG_FUSE; pick_note "sample path DMA: radio image $IMG (the pair stream, AA_FUSION_STREAM=1; mode 59 as the dmadiv image too)"
+    elif [ "$fu" = 1 ]; then pick_note "AA_FUSION_STREAM=1 but no $FWDIR/$IMG_FUSE: the default image"; fi
+    if [ "$IMG" = "$IMG_FUSE" ] && [ "$fu" = 1 ]; then :
+    elif [ -f "$FWDIR/$IMG_DIV" ]; then IMG=$IMG_DIV; pick_note "sample path DMA: radio image $IMG (16 MHz stream, antenna diversity)"
     elif [ -f "$FWDIR/$IMG_DMA" ]; then IMG=$IMG_DMA; pick_note "sample path DMA: radio image $IMG (16 MHz stream)"
     elif [ -f "$FWDIR/$IMG_DMA_OLD" ]; then
         IMG=$IMG_DMA_OLD; pick_note "sample path DMA: $FWDIR/$IMG_DMA missing: the older radio image $IMG (narrow filter only)"

@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention. The two-antenna pair stream's frames and radio requests: see aa_fusion.h.
+#ifndef AA_FUSION
+#define AA_FUSION 1
+#endif
+#include "aa_fusion.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* bandwidth/fir/req/w20a.req (report 10's follow-up): BB+0x210 .. 0x290 for the 20 MS/s rate: -1.7 dB at 9.0 MHz,
+   -4 dB at 9.5 - 9.8 (measured on the box, 2026-12-16) */
+const uint32_t aa_fusion_w20a[AA_FUSION_NTAPS] = {
+    0x00000000, 0x00000000, 0x00010000, 0xffff0000, 0x00020001, 0xfffdfffe, 0x00040003, 0xfffafffa, 0x00070009, 0xfff8fff2,
+    0x00090014, 0xfff7ffe4, 0x00080025, 0xfffbffcf, 0x00000040, 0x0008ffaf, 0xffec0064, 0x0025ff86, 0xffc50092, 0x0059ff54,
+    0xff8000c8, 0x00b1ff1b, 0xff110103, 0x013dfedf, 0xfe60013f, 0x0221fea5, 0xfd350176, 0x03b8fe73, 0xfae301a2, 0x0786fe4e,
+    0xf30a01be, 0x2786fe3a, 0x00003ffe};
+/* the radio's own taps at code 4 (bandwidth/fir/req/w20_restore.req, read back on the box by rfir): written back only
+   if the words read at the start were ours already (a run before that did not end) */
+const uint32_t aa_fusion_taps_stock[AA_FUSION_NTAPS] = {
+    0x0000ffff, 0x00000001, 0xfffffffd, 0x00020004, 0xfffbfffb, 0x00090005, 0xfff2fffb, 0x00130002, 0xffe70003, 0x001dfff5,
+    0xffe20016, 0x001cffdb, 0xffed0036, 0x0003ffb8, 0x00160059, 0xffc9ff9a, 0x0060006b, 0xff70ff9a, 0x00c20051, 0xff0effd6,
+    0x011affef, 0xfece0063, 0x0133ff35, 0xfeee0146, 0x00c5fe2f, 0xffbe0268, 0xff76fcff, 0x01b70397, 0xfc83fbe0, 0x06660494,
+    0xf381fb13, 0x28600525, 0x00003ac8};
+
+static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static void wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+
+/* ---- the frames ---- */
+int aa_fusion_parse(const uint8_t *p, size_t len, aa_fusion_frame_t *f)
+{
+    memset(f, 0, sizeof *f);
+    if (len < 78 || memcmp(p, "AAP1", 4)) return -1;
+    if (p[24] != AA_FUSION_MODE || p[27] != 16) return -2;
+    f->seq = rd32(p + 4); f->k = rd32(p + 8); f->unit = rd32(p + 12); f->t0 = rd32(p + 20); f->flags = p[25];
+    f->p256 = rd32(p + 28); f->cyc = rd32(p + 32); f->rate_word = rd32(p + 36); f->e90_a = rd16(p + 40); f->e90_b = rd32(p + 44);
+    f->items0 = rd16(p + 48); f->items1 = rd16(p + 50); f->breaks = rd32(p + 52); f->level_a = rd16(p + 56); f->level_b = rd16(p + 58);
+    f->misa = p[65]; f->pack16 = rd16(p + 66); f->busy = rd32(p + 68); f->full = rd32(p + 72); f->sources = p[76];
+    f->kind = p[76] & 3; f->tail = (p[76] >> 2) & 1; f->policy = (p[76] >> 4) & 3;
+    if (f->flags & 4) { f->error = (int)f->cyc; return f->k == 0 ? 1 : -3; }
+    if (f->kind > 2 || f->k < 64 || f->k > 4096 || (f->k & 31) || len < 78 + 4 * (size_t)f->k) return -3;
+    f->pairs = p + 78;
+    return 0;
+}
+static aa_fusion_hook_fn hook; static void *hook_user;
+static aa_fusion_stats_t st; static uint32_t last_seq, last_unit; static int have_seq, have_unit;
+void aa_fusion_set_hook(aa_fusion_hook_fn fn, void *user) { hook_user = user; __atomic_store_n(&hook, fn, __ATOMIC_RELEASE); }
+void aa_fusion_reset(void) { memset(&st, 0, sizeof st); have_seq = have_unit = 0; }
+void aa_fusion_stats(aa_fusion_stats_t *s) { *s = st; }
+void aa_fusion_frame(const uint8_t *p, size_t len, int64_t t_rd)
+{
+    aa_fusion_frame_t f;
+    const int r = aa_fusion_parse(p, len, &f);
+    if (r < 0) { st.bad++; return; }
+    st.frames++;
+    if (have_seq && f.seq > last_seq + 1) st.seq_gaps += f.seq - last_seq - 1;
+    else if (have_seq && f.seq <= last_seq) { st.restarts++; have_unit = 0; }   /* (a restarted stream counts from 0 again) */
+    last_seq = f.seq; have_seq = 1;
+    if (r == 1) { st.errors++; st.last_error = (uint32_t)f.error; have_unit = 0; }
+    else {
+        if (have_unit && f.unit > last_unit + 1) st.unit_gaps += f.unit - last_unit - 1;
+        last_unit = f.unit; have_unit = 1;
+        st.pairs += f.k; st.broken += (f.flags & 2) != 0; st.kind[f.kind]++; st.tails += f.tail;
+        st.p256 = f.p256; st.rate_word = f.rate_word; st.policy = f.policy;
+        if (f.level_a || f.level_b) { st.level_a = f.level_a; st.level_b = f.level_b; }
+    }
+    const aa_fusion_hook_fn h = __atomic_load_n(&hook, __ATOMIC_ACQUIRE);
+    if (h) { st.hooked++; h(hook_user, p, len, &f, t_rd); }
+}
+
+/* ---- the radio's side ---- */
+static int env_i(const char *n, int d) { const char *e = getenv(n); return e && *e ? atoi(e) : d; }
+void aa_fusion_ctl_init(aa_fusion_ctl_t *c, aa_fusion_req_fn req, void *u)
+{
+    memset(c, 0, sizeof *c);
+    c->req = req; c->u = u;
+    c->hclk = env_i("AA_FUSION_HCLK", 1) != 0; c->rate = env_i("AA_FUSION_RATE", 1) != 0; c->taps = env_i("AA_FUSION_TAPS", 1) != 0;
+    const int dm = env_i("AA_FUSION_DEADMAN_MS", 3000); c->dead_ms = dm < 1000 ? 1000u : dm > 120000 ? 120000u : (uint32_t)dm;
+    const char *p = getenv("AA_FUSION_POLICY");
+    c->policy = !p || !*p ? 0 : !strcmp(p, "dual") ? 0 : !strcmp(p, "auto") ? 1 : !strcmp(p, "a") || !strcmp(p, "A") ? 2 : !strcmp(p, "b") || !strcmp(p, "B") ? 3 : atoi(p) & 3;
+    const int hy = env_i("AA_FUSION_HY", 0), fl = env_i("AA_FUSION_FLOOR", 0);
+    c->hy = hy >= 101 && hy <= 1000 ? (uint32_t)hy : 0u; c->floor = fl >= 1 && fl <= 16384 ? (uint32_t)fl : 0u;
+    c->last_step = "-";
+}
+static int stream_req(aa_fusion_ctl_t *c, uint32_t mode, uint32_t n)
+{
+    uint8_t in[12], o[16]; uint32_t got = 0;
+    wr32(in, mode); wr32(in + 4, 0); wr32(in + 8, n);
+    return c->req(c->u, AA_FUSION_REQ_STREAM, in, 12, o, sizeof o, &got);
+}
+static int hclk_req(aa_fusion_ctl_t *c, uint32_t op, uint32_t a, uint32_t b, uint32_t cc)
+{
+    uint8_t in[20], o[64]; uint32_t got = 0;
+    wr32(in, 0x4b43524du); wr32(in + 4, op); wr32(in + 8, a); wr32(in + 12, b); wr32(in + 16, cc);
+    memset(o, 0, sizeof o);
+    const int r = c->req(c->u, AA_FUSION_REQ_HCLK, in, 20, o, sizeof o, &got);
+    for (int i = 0; i < 16; i++) c->hclk_reply[i] = 4 * (uint32_t)i + 4 <= got ? rd32(o + 4 * i) : 0;
+    return r;
+}
+static int peek(aa_fusion_ctl_t *c, uint32_t off, uint32_t n, uint32_t *v)
+{
+    uint8_t in[8], o[4 * AA_FUSION_NTAPS]; uint32_t got = 0;
+    if (n > AA_FUSION_NTAPS) return -22;
+    wr32(in, 0x0a110000u + off); wr32(in + 4, n);
+    const int r = c->req(c->u, AA_FUSION_REQ_PEEK, in, 8, o, sizeof o, &got);
+    if (r) return r;
+    if (got < 4 * n) return -5;
+    for (uint32_t i = 0; i < n; i++) v[i] = rd32(o + 4 * i);
+    return 0;
+}
+/* POKE with the radio's read-back: n words from BB+off, 16 a request; every word read back as written, else -5 */
+static int poke(aa_fusion_ctl_t *c, uint32_t off, uint32_t n, const uint32_t *v)
+{
+    for (uint32_t i0 = 0; i0 < n; i0 += 16) {
+        const uint32_t m = n - i0 < 16 ? n - i0 : 16;
+        uint8_t in[8 + 12 * 16], o[64]; uint32_t got = 0;
+        wr32(in, m); wr32(in + 4, 1);
+        for (uint32_t i = 0; i < m; i++) { wr32(in + 8 + 12 * i, off + 4 * (i0 + i)); wr32(in + 12 + 12 * i, v[i0 + i]); wr32(in + 16 + 12 * i, 0xffffffffu); }
+        const int r = c->req(c->u, AA_FUSION_REQ_POKE, in, 8 + 12 * m, o, sizeof o, &got);
+        if (r) return r;
+        if (got < 4 * m) return -5;
+        for (uint32_t i = 0; i < m; i++) if (rd32(o + 4 * i) != v[i0 + i]) return -5;
+    }
+    return 0;
+}
+#define STEP(name, expr) do { c->last_step = name; const int r_ = (expr); if (r_) { c->last_status = r_; goto fail; } } while (0)
+int aa_fusion_radio_start(aa_fusion_ctl_t *c)
+{
+    c->last_status = 0;
+    STEP("STREAM 0", stream_req(c, 0, 0));
+    c->streaming = 0;
+    if (!c->have_old && (c->rate || c->taps)) {   /* (once a run: a restart must not take our own words for the radio's) */
+        STEP("PEEK 0x20c", peek(c, 0x20c, 1, &c->rate_old));
+        STEP("PEEK taps", peek(c, 0x210, AA_FUSION_NTAPS, c->taps_old));
+        if (c->rate_old == AA_FUSION_RATE) c->rate_old = AA_FUSION_RATE_STOCK;
+        if (!memcmp(c->taps_old, aa_fusion_w20a, sizeof c->taps_old)) memcpy(c->taps_old, aa_fusion_taps_stock, sizeof c->taps_old);
+        c->have_old = 1;
+    }
+    if (c->hclk) { STEP("HCLK raise 300", hclk_req(c, 1, 300, c->dead_ms, 0)); c->raised = 1; }
+    STEP("HCLK policy", hclk_req(c, 9, (uint32_t)c->policy, c->hy, c->floor));
+    if (c->taps) { c->taps_set = 1; STEP("POKE taps w20a", poke(c, 0x210, AA_FUSION_NTAPS, aa_fusion_w20a)); }
+    if (c->rate) { const uint32_t w = AA_FUSION_RATE; c->rate_set = 1; STEP("POKE 0x20c", poke(c, 0x20c, 1, &w)); }
+    STEP("STREAM 61", stream_req(c, AA_FUSION_MODE, AA_FUSION_N));
+    c->streaming = 1; c->last_step = "running";
+    return 0;
+fail:;
+    const int r = c->last_status; const char *s = c->last_step;
+    aa_fusion_radio_stop(c);
+    c->last_status = r; c->last_step = s;
+    return r;
+}
+int aa_fusion_radio_renew(aa_fusion_ctl_t *c)
+{
+    if (!c->raised) return 0;
+    const int r = hclk_req(c, 2, 0, c->dead_ms, 0);
+    if (r == -1) c->raised = 0;                  /* (the radio lowered it: its dead man, or mode 61 stopped) */
+    return r;
+}
+int aa_fusion_radio_policy(aa_fusion_ctl_t *c, int policy)
+{
+    c->policy = policy & 3;
+    return hclk_req(c, 9, (uint32_t)c->policy, c->hy, c->floor);
+}
+void aa_fusion_radio_stop(aa_fusion_ctl_t *c)
+{
+    (void)stream_req(c, 0, 0);                   /* (mode 61 off; the radio lowers a raised clock as it stops) */
+    c->streaming = 0;
+    if (c->raised || c->hclk) { (void)hclk_req(c, 3, 0, 0, 0); c->raised = 0; }
+    if (c->rate_set) { if (!poke(c, 0x20c, 1, &c->rate_old)) c->rate_set = 0; }
+    if (c->taps_set) { if (!poke(c, 0x210, AA_FUSION_NTAPS, c->taps_old)) c->taps_set = 0; }
+}

@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Part of AnalogAscention.
+/* The two-antenna pair stream (radio image analogascention-dmafuse.img, firmware/dmafuse/fuse.inc): STREAM mode 61
+ * with the bus clock at 300 MHz, the receive resampler at 20.0 MS/s and the FIR taps w20a. A test setting
+ * (AA_FUSION_STREAM=1 with the DMA sample path), off by default; the default path does not touch any of this.
+ *
+ * Two parts, both without the engine's state, so that engine/tests/fusion_test.c runs them against a simulated radio:
+ * - the radio's side of a run: aa_fusion_radio_start / _renew / _policy / _stop, through a request function the
+ *   engine gives (its arlink_request under its request lock). start: STREAM 0, the radio's own rate word and taps
+ *   read (once a run), the bus clock raised (HCLK op 1, the dead man armed), the source policy (op 9), the taps and
+ *   the rate word written and read back, STREAM 61. Any refusal: everything undone. stop: STREAM 0 (the radio
+ *   lowers the clock as mode 61 stops), HCLK op 3, the rate word and the taps the radio had. renew: HCLK op 2.
+ * - the frames: aa_fusion_parse checks one 'AAP1' frame as the radio sends it; aa_fusion_frame (the engine's reader)
+ *   parses, counts and hands every frame to the hook, the meeting point with the pair decoder (the fast decoder's
+ *   pair branch, fusion-pairs: aaf_frame takes 'AAP1' frames as they are). No hook: counted only. */
+#ifndef AA_FUSION_H
+#define AA_FUSION_H
+#include <stddef.h>
+#include <stdint.h>
+
+#define AA_FUSION_MODE 61
+#define AA_FUSION_N 0xbfu                 /* STREAM n: U = 2016 pairs a frame, the hardware-handshake variant */
+#define AA_FUSION_RATE 0x30000000u        /* BB+0x20c at code 4: native 20.0 MS/s, every 20-cycle read its own sample */
+#define AA_FUSION_RATE_STOCK 0x276db6dcu  /* code 4's own (22.4 MS/s) */
+#define AA_FUSION_NTAPS 33                /* FIR taps: BB+0x210 .. 0x290 */
+#define AA_FUSION_REQ_STREAM 0x0c5a0045u
+#define AA_FUSION_REQ_PEEK 0x0c5a0040u
+#define AA_FUSION_REQ_POKE 0x0c5a004au
+#define AA_FUSION_REQ_HCLK 0x0c5a004eu
+
+/* ---- the frames ---- */
+typedef struct {
+    uint32_t seq, k, unit, t0, p256, cyc, rate_word, e90_b, breaks, busy, full;
+    uint16_t e90_a, items0, items1, level_a, level_b, pack16;
+    uint8_t flags, sources, misa;
+    int error;                            /* an error frame (flags 4): its code (in cycles) */
+    int kind;                             /* sources [1:0]: 0 A | B, 1 A on both channels, 2 B on both */
+    int tail, policy;                     /* sources [2], [5:4] */
+    const uint8_t *pairs;                 /* k words: channel 0's read [15:0] | channel 1's read [31:16] */
+} aa_fusion_frame_t;
+/* the hook: every frame that parsed (data and error frames; f says which), on the engine's reader thread: return
+   quickly (copy or queue; the frame's memory is the reader's and is reused for the next one) */
+typedef void (*aa_fusion_hook_fn)(void *user, const uint8_t *p, size_t len, const aa_fusion_frame_t *f, int64_t t_rd);
+typedef struct {
+    uint64_t frames, pairs, bad, errors, seq_gaps, restarts, unit_gaps, broken, hooked, kind[3], tails;
+    uint32_t last_error, p256, rate_word, level_a, level_b; int policy;
+} aa_fusion_stats_t;
+
+/* ---- the radio's side of a run ---- */
+/* the request function: as arlink_request (status: 0, the radio's negative status, or a link error) */
+typedef int (*aa_fusion_req_fn)(void *u, uint32_t reqid, const void *in, uint32_t inlen, void *out, uint32_t outcap, uint32_t *got);
+typedef struct {
+    aa_fusion_req_fn req; void *u;
+    /* options (aa_fusion_ctl_init: from AA_FUSION_* in the environment) */
+    int hclk, rate, taps;                 /* 1 = raise the clock / write the rate word / the taps (default all 1) */
+    uint32_t dead_ms;                     /* the dead man (default 3000; renewed every second) */
+    int policy; uint32_t hy, floor;       /* HCLK op 9 (default 0 = dual; hy 0 / floor 0: the radio's defaults) */
+    /* state */
+    int have_old, raised, rate_set, taps_set, streaming;
+    uint32_t rate_old, taps_old[AA_FUSION_NTAPS];
+    uint32_t hclk_reply[16]; int last_status; const char *last_step;
+} aa_fusion_ctl_t;
+
+/* Built in with AA_FUSION defined (the application's Makefile does); without it (the engine's other tests) the
+   functions below do nothing and the engine never starts the pair stream. */
+#ifdef AA_FUSION
+#define AA_FUSION_BUILT 1
+extern const uint32_t aa_fusion_w20a[AA_FUSION_NTAPS];   /* bandwidth/fir/req/w20a.req: +-9.5 MHz at 20 MS/s */
+extern const uint32_t aa_fusion_taps_stock[AA_FUSION_NTAPS];   /* the radio's default taps (read back on the box) */
+/* p: the frame from 'AAP1' on (the sample socket's record after its arlink_sock_rec). 0 = a data frame, 1 = an error
+   frame, < 0 = not a mode-61 frame or not whole (-1 too short / magic, -2 mode / format, -3 length against k) */
+int  aa_fusion_parse(const uint8_t *p, size_t len, aa_fusion_frame_t *f);
+void aa_fusion_set_hook(aa_fusion_hook_fn fn, void *user);   /* NULL: frames counted only */
+void aa_fusion_frame(const uint8_t *p, size_t len, int64_t t_rd);   /* the reader's: parse, count, hook */
+void aa_fusion_reset(void);                                         /* counters to 0 (a new run) */
+void aa_fusion_stats(aa_fusion_stats_t *s);
+void aa_fusion_ctl_init(aa_fusion_ctl_t *c, aa_fusion_req_fn req, void *u);   /* options from the environment */
+int  aa_fusion_radio_start(aa_fusion_ctl_t *c);   /* 0: mode 61 runs; else the step's status, all undone */
+int  aa_fusion_radio_renew(aa_fusion_ctl_t *c);   /* 0; -1: the radio has lowered the clock (dead man, a stop) */
+int  aa_fusion_radio_policy(aa_fusion_ctl_t *c, int policy);   /* HCLK op 9 now (while streaming too) */
+void aa_fusion_radio_stop(aa_fusion_ctl_t *c);    /* everything back as the radio had it; any number of calls */
+#else
+#define AA_FUSION_BUILT 0
+static inline void aa_fusion_set_hook(aa_fusion_hook_fn fn, void *user) { (void)fn; (void)user; }
+static inline void aa_fusion_frame(const uint8_t *p, size_t len, int64_t t_rd) { (void)p; (void)len; (void)t_rd; }
+static inline void aa_fusion_reset(void) {}
+static inline void aa_fusion_stats(aa_fusion_stats_t *s) { *s = (aa_fusion_stats_t){0}; }
+static inline void aa_fusion_ctl_init(aa_fusion_ctl_t *c, aa_fusion_req_fn req, void *u) { *c = (aa_fusion_ctl_t){0}; c->req = req; c->u = u; c->last_step = "-"; }
+static inline int  aa_fusion_radio_start(aa_fusion_ctl_t *c) { (void)c; return -38; }
+static inline int  aa_fusion_radio_renew(aa_fusion_ctl_t *c) { (void)c; return 0; }
+static inline int  aa_fusion_radio_policy(aa_fusion_ctl_t *c, int policy) { (void)c; (void)policy; return -38; }
+static inline void aa_fusion_radio_stop(aa_fusion_ctl_t *c) { (void)c; }
+#endif
+#endif
