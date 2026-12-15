@@ -10,3 +10,7 @@ Session g1 (`fuse.sh` stages; the unit back in HD after the session):
   twice. 9.70-9.92 M pairs/s.
 - F5: dead man 2 s without renewal: error frame code 85 at ~2 s, clock back at stock.
 Not yet run: F6 (engine end to end with AA_FUSION_STREAM=1) and anything with a picture.
+- F6: this branch's receiver (static aarch64 build), RAM-staged, `AA_FUSION_STREAM=1 AA_FIELD_WD=0`, image dmafuse:
+  the engine started mode 61 with hclk 300 + 20 MS/s + w20a, 9.81-9.83 M pairs/s, 39.2-39.3 MB/s, 4865-4875
+  frames/s, 0 seq/unit gaps, restarts, broken, bad or error frames over 25 s; whole receiver 9.8 % CPU of 400
+  (reader thread 7.0 %; no decoder hooked, so no picture). `analogascention-ctl stop` returned the unit to HD.
