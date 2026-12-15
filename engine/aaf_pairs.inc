@@ -484,14 +484,15 @@ static void pf_alt_place(aaf_t *d, pf_t *f, const uint8_t *s) {
         for (int i = 0; i < L + 3; i++) { ar[i] = (int8_t)s[4 * (i0 + i)] - zc[0]; ai[i] = (int8_t)s[4 * (i0 + i) + 1] - zc[1]; }
         for (int i = 0; i < L; i++) { const double br = (int8_t)s[4 * (i0 + i) + 2] - zc[2], bi = (int8_t)s[4 * (i0 + i) + 3] - zc[3]; qr[i] = br * br - bi * bi; qi[i] = 2 * br * bi; }
         for (int k = 0; k < L + 2; k++) { Pr[k] = ar[k] * ar[k + 1] - ai[k] * ai[k + 1]; Pi[k] = ar[k] * ai[k + 1] + ai[k] * ar[k + 1]; }   // (the same products as per m before)
-        for (int m = 0; m < 3; m++) {
-            double ur = 0, ui = 0, uu = 0;
-            for (int i = 0; i < L; i++) {
-                const double pr = Pr[i + m], pi = Pi[i + m];
-                const double xr = qr[i] * pr + qi[i] * pi, xi = qi[i] * pr - qr[i] * pi;
-                ur += xr; ui += xi; uu += xr * xr + xi * xi;
-            }
-            if (uu > 0) sc[m] += (ur * ur + ui * ui) / (L * uu);
+        {   // (the three m side by side: three sums at once for the in-order core, each in the same order as alone)
+            double ur[3] = {0, 0, 0}, ui[3] = {0, 0, 0}, uu[3] = {0, 0, 0};
+            for (int i = 0; i < L; i++)
+                for (int m = 0; m < 3; m++) {
+                    const double pr = Pr[i + m], pi = Pi[i + m];
+                    const double xr = qr[i] * pr + qi[i] * pi, xi = qi[i] * pr - qr[i] * pi;
+                    ur[m] += xr; ui[m] += xi; uu[m] += xr * xr + xi * xi;
+                }
+            for (int m = 0; m < 3; m++) if (uu[m] > 0) sc[m] += (ur[m] * ur[m] + ui[m] * ui[m]) / (L * uu[m]);
         }
         if (!own) continue;                                          // (A's own test: the figures only (pf_rho_lag), 1 unit in 16)
         double ur = 0, ui = 0, uu = 0;                              // (A's own: a_j+1 between a_j and a_j+2)
@@ -676,7 +677,6 @@ static void pf_steps8_neon(pf_t *f, int T1, int dt, int j, int n8) {   // (n8 x 
     const int16x8_t K = vdupq_n_s16((int16_t)(uint16_t)(kT - 4 * cA)), C = vdupq_n_s16((int16_t)cA);
     const int16_t rq = (int16_t)PF_RQ[dt];
     const int16_t *P = f->P + j; int16_t *A = f->A + j, *R = f->r0 + j;
-#pragma GCC unroll 2
     for (int k = 0; k < n8; k++, P += 8, A += 8, R += 8) {
         const int16x8_t y = vsubq_s16(vld1q_s16(P), vld1q_s16(P + 1));
         const int16x8_t a0 = vaddq_s16(C, vshrq_n_s16(vaddq_s16(y, K), 2));
@@ -805,7 +805,6 @@ static void pf_unwrap8_neon(pf_t *f, int j, int dt, int n8) {   // (n8 x 8 steps
     const int q = (dt + 62) / 125; const int16_t sm = (int16_t)(PF_SC[dt] - 65536 * q), qq = (int16_t)q;   // (dt 126 .. 375: q 1 .. 3, |sm| < 2^15)
     const int16x8_t h = vdupq_n_s16(8192), m14 = vdupq_n_s16(16383);
     const int16_t *r = f->r0 + j; int16_t *A = f->A + j;
-#pragma GCC unroll 2
     for (int k = 0; k < n8; k++, r += 8, A += 8) {
         const int16x8_t ra = vld1q_s16(r - 2), rb = vld1q_s16(r - 1), rc = vld1q_s16(r + 1), re = vld1q_s16(r + 2);
         const int16x8_t lo = vmaxq_s16(vminq_s16(ra, rb), vminq_s16(rc, re)), hi = vminq_s16(vmaxq_s16(ra, rb), vmaxq_s16(rc, re));
@@ -1198,7 +1197,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
             memcpy(f->ring + at, f->sl + done, sizeof(int16_t) * (size_t)m); if (m < 72) memcpy(f->ring, f->sl + done + m, sizeof(int16_t) * (size_t)(72 - m));
             f->rn += 72;
         }
-        if (d->fb_n + 72 > FB_N + 20000) fb_room(d, 72 + 64);
+        if (d->fb_n + 72 > 2 * FB_N + 20000) fb_room(d, 72 + 64);
         pf_group(d, f->sl + done); done += 72;
     }
     if (done) { f->nsl -= done; memmove(f->sl, f->sl + done, sizeof(int16_t) * (size_t)f->nsl); }
