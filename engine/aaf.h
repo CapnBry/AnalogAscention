@@ -63,8 +63,9 @@ int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *
 void aaf_pair_prepare(aaf_t *d);
 // Time per stage, live (AA_PAIR_STAGES): 0 frame entry, 5 line end (fill, colour row, noise reduction, weak stages),
 // 7 groups, 8 tracker (sync, levels, the raster without a lock), 9 luma, 10 chroma, 11 field / the caller's callbacks
-// (aaf_stage_mark from them), 12 pair fusion, 13 phases / turn / places / gap fill, 14 steps / unwrap, 15 slots; mode 59: 1 - 4, 6
-#define AAF_STAGES 16
+// (aaf_stage_mark from them), 12 pair fusion (16 of it B's place, 17 the blocks), 13 phases, 14 steps / unwrap, 15 slots,
+// 18 B's turn / places / the grid's phase / weak-signal figures, 19 gap fill; mode 59: 1 - 4, 6
+#define AAF_STAGES 20
 void aaf_stages(aaf_t *d, int on);
 int  aaf_stage_mark(aaf_t *d, int stage);                   // from here on the time is the stage's; returns the one before
 void aaf_stage_get(const aaf_t *d, double us[AAF_STAGES], uint64_t *frames);   // since aaf_stages: us per stage, frames   // the pair branch's tables now (the phase table, the slots' weights of the 20 MS/s grids), not at the first frames

@@ -313,7 +313,7 @@ int aa_fast_stage_line(char *buf, size_t n) {
     if (!f_on || !fd) return 0;
     static double prev[AAF_STAGES]; static uint64_t pf; double us[AAF_STAGES]; uint64_t fr;
     aaf_stage_get(fd, us, &fr); if (fr == pf) return 0;
-    static const char *nm[AAF_STAGES] = {"entry", "m59 phase", "m59 timeline", "m59 demod", "m59 order", "line end", "m59 special", "groups", "tracker", "luma", "chroma", "field/app", "fusion", "phases", "steps", "slots"};
+    static const char *nm[AAF_STAGES] = {"entry", "m59 phase", "m59 timeline", "m59 demod", "m59 order", "line end", "m59 special", "groups", "tracker", "luma", "chroma", "field/app", "fusion", "phases", "steps", "slots", "place", "blocks", "turn+places", "gap fill"};
     const double k = 1.0 / (double)(fr - pf); double tot = 0; size_t o = 0;
     for (int i = 0; i < AAF_STAGES; i++) tot += us[i] - prev[i];
     o += (size_t)snprintf(buf + o, n - o, "%.1f us a frame:", tot * k);
@@ -391,6 +391,12 @@ static void *fast_main(void *arg) {
             if (t == __atomic_load_n(&fq_head, __ATOMIC_SEQ_CST) && f_run) futex_(&fq_word, FUTEX_WAIT_PRIVATE, w);
             __atomic_store_n(&fq_sleep, 0, __ATOMIC_SEQ_CST);
             continue;
+        }
+        {   // (the frame's 8 KB asked for from the reader's core at once, not line by line as the first stage reaches it; the
+            // next one's towards the shared cache, if it is in)
+            const fq_t *q = &fq[fq_bi[t % FQ]];
+            for (size_t o = 0; o < q->len; o += 64) __builtin_prefetch(q->buf + o, 0, 3);
+            if (t + 1 < __atomic_load_n(&fq_head, __ATOMIC_ACQUIRE)) { const fq_t *q1 = &fq[fq_bi[(t + 1) % FQ]]; for (size_t o = 0; o < q1->len; o += 64) __builtin_prefetch(q1->buf + o, 0, 1); }
         }
         decode_one(&fq[fq_bi[t % FQ]], &gen);
         __atomic_store_n(&fq_tail, t + 1, __ATOMIC_SEQ_CST);

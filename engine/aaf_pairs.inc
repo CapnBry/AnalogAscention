@@ -523,11 +523,26 @@ static void pf_alt_place(aaf_t *d, pf_t *f, const uint8_t *s) {
     }
     d->st.pf_fallback = f->fb_on; d->st.pf_am = f->am; d->st.pf_am_changes = f->am_changes; d->st.pf_rho = sc[b] / W; d->st.pf_rho_lag = f->am_ref / W;
 }
+// A unit's output written whole (the samples less their zeros, the phases): the cache lines wholly in it are claimed
+// without being read from memory first (DC ZVA, 64-byte blocks; AA_PAIR_ZVA=0: not). Live, the phases took 1.8 times
+// the bench's time - their 8 KB stored into lines gone from the caches, read in first, 2026-12-15.
+static int pf_zva = -1;                                          // (the block's size in bytes, 0: none; 64 on the A55)
+static inline void pf_claim(void *p, size_t n) {
+#ifdef __aarch64__
+    if (pf_zva < 0) { uint64_t v; __asm__("mrs %0, dczid_el0" : "=r"(v)); pf_zva = !(v & 16) && (v & 15) <= 9 && !(getenv("AA_PAIR_ZVA") && !atoi(getenv("AA_PAIR_ZVA"))) ? 4 << (v & 15) : 0; }
+    if (!pf_zva) return;
+    const uintptr_t B = (uintptr_t)pf_zva; uintptr_t a = ((uintptr_t)p + B - 1) & ~(B - 1); const uintptr_t e = ((uintptr_t)p + n) & ~(B - 1);
+    for (; a < e; a += B) __asm__ volatile("dc zva, %0" : : "r"(a) : "memory");
+#else
+    (void)p; (void)n;
+#endif
+}
 PF_NI static void pf_alt_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
     int64_t dt[4] = {0, 0, 0, 0}; f->ua = f->ub = 0;
     int8_t dz[4]; for (int k = 0; k < 4; k++) dz[k] = (int8_t)((f->dc[k] + 8) >> 4);
-    if (f->alt == 2 && !f->kind) pf_alt_place(d, f, s);
+    if (f->alt == 2 && !f->kind) { PM(16); pf_alt_place(d, f, s); PM(12); }   // (PM 16: B's place, 17: the blocks' weights)
     const int m = f->alt == 2 && !f->kind ? f->am : 0;
+    pf_claim(f->z, (size_t)(4 * PF_CH * f->nch));                // (all of it written below, chunk by chunk)
     if (f->kind) {                                              // (one antenna on both channels: its samples in turn, as they are - no turn, no sums, no place)
         for (int c = 0; c < f->nch; c++) {
 #ifdef AAF_NEON
@@ -565,7 +580,7 @@ PF_NI static void pf_alt_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
         }
         f->psc[c] = (int16_t)(f->T0[0] + (int32_t)(int16_t)(f->T1[0] - f->T0[0]) * (2 * f->acb + 1) / (2 * f->bch));   // (32-bit: |the product| under 2^31, the same quotient)
         f->cmode[c] = (uint8_t)(f->x_ok ? f->amode : 1);       // (until the first block: A alone)
-        if (++f->acb == f->bch) { pf_bflush(f); if (f->bn > 0) pf_block(d, f); f->acb = 0; }
+        if (++f->acb == f->bch) { pf_bflush(f); if (f->bn > 0) { PM(17); pf_block(d, f); PM(12); } f->acb = 0; }
     }
     pf_bflush(f);
     const int64_t np = (int64_t)((f->nch + 3) / 4) * PF_CH;
@@ -635,7 +650,7 @@ static void pf_phases_neon(const int8_t *z, int n, int16_t *P) {
 #endif
 PF_NI static void pf_phases(const aaf_t *d, pf_t *f, const int8_t *z, int n, int16_t *P) {
 #if defined(AAF_NEON) && defined(AAF_FP16)
-    if (!d->ref) { pf_phases_neon(z, n, P); return; }
+    if (!d->ref) { pf_claim(P, sizeof(int16_t) * (size_t)n); pf_phases_neon(z, n, P); return; }
 #endif
     (void)d;
     for (int i = 0; i < n; i++) P[i] = f->atab[(uint8_t)z[2 * i] | (uint16_t)(uint8_t)z[2 * i + 1] << 8];
@@ -1145,7 +1160,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     }
     if (f->alt) {                                               // (the phases of all the samples, then B's turn off and the chains left out)
         PM(13); pf_phases(d, f, f->z, 2 * f->N, f->P + f->nh);
-        pf_alt_turn(f, f->P + f->nh);
+        PM(18); pf_alt_turn(f, f->P + f->nh);                  // (PM 18: B's turn, the places, the grid's phase, the weak-signal figures; 19 the gap fill)
     }
     const int N = f->nz;
     const int nh = f->nh, nw = nh + N;
@@ -1191,7 +1206,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     if (nh2) f->uni = 0;                                         // (samples carried: their places are the unit before's)
     f->so_ok = !nh2 && (f->alt == 1 || f->lock);                 // (ti = pos + so: pf_nats copies sp)
     pf_nats(f, f->alt == 2 && !f->lock ? (nw2 < 4 ? nw2 : 4) : nw2);        // (alt 2: the rest with the slips, pf_track)
-    if (f->pend_fill && d->dm_init) {                           // (alt 2: the slots of the gap)
+    PM(19); if (f->pend_fill && d->dm_init) {                           // (alt 2: the slots of the gap)
         const int64_t nbn = PF_TI(f, 1) / 168 + 1, nf = nbn - f->nb + 1;
         if (nf >= 0 && nf <= 14000 && nh2 == 0) {   // (the gap between units, ~50 slots, or units dropped at the queue: up to 4 of 3360)
             // Locked: what the slots were 2 lines before (NTSC; 4 PAL: the subcarrier's phase the same), at the line's
@@ -1214,7 +1229,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
             if (f->nsl > 1024) pf_groups(d, f);                  // (units dropped at the queue: the fill handed on, the unit's own slots to have room)
         } else { d->dm_init = 0; d->st.pf_gaps++; }
     }
-    f->pend_fill = 0;
+    f->pend_fill = 0; PM(18);
     if (!d->dm_init) {                                           // the slots' count starts at the boundary after the second sample
         if (d->T1w != d->T1) { d->T1 = d->T1w; t1_tables(d); }
         const int64_t i1 = PF_TI(f, 1);
