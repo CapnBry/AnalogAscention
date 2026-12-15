@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -457,13 +458,36 @@ static void *fast_main(void *arg) {
     return NULL;
 }
 
+// The program's own pages (its code and tables, file-backed: read from the SD card at their first use, and dropped
+// again when the page cache needs room - a DVR recording) kept in memory, so the decoder never waits for the card:
+// a page read in the middle of a frame is tens of ms, the queue holds 7. mlock, else each page read once now.
+// (the pair stream; AA_FAST_NOLOCK=1: not)
+static void text_resident(void) {
+    if (getenv("AA_FAST_NOLOCK") && atoi(getenv("AA_FAST_NOLOCK"))) return;
+    char exe[512]; const ssize_t ne = readlink("/proc/self/exe", exe, sizeof exe - 1); if (ne <= 0) return; exe[ne] = 0;
+    FILE *m = fopen("/proc/self/maps", "r"); if (!m) return;
+    char ln[768]; size_t kb = 0, kbt = 0; int fail = 0, en = 0; const long pg = sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096;
+    while (fgets(ln, sizeof ln, m)) {
+        unsigned long a, b; char perm[8]; if (sscanf(ln, "%lx-%lx %7s", &a, &b, perm) != 3 || perm[0] != 'r') continue;
+        const char *path = strchr(ln, '/'); if (!path) continue;
+        const size_t pl = strcspn(path, "\n"); if (pl != (size_t)ne || memcmp(path, exe, pl)) continue;
+        if (!mlock((void *)a, b - a)) { kb += (b - a) / 1024; continue; }
+        en = fail ? en : errno; fail = 1; volatile unsigned char sink = 0;
+        for (unsigned long q = a; q < b; q += (unsigned long)pg) sink ^= *(volatile const unsigned char *)q;   // (read in at least)
+        (void)sink; kbt += (b - a) / 1024;
+    }
+    fclose(m);
+    fprintf(stderr, "aa: decoder: the program's pages kept in memory: %zu KB locked%s", kb, fail ? "" : "\n");
+    if (fail) fprintf(stderr, ", %zu KB only read in (mlock refused: %s)\n", kbt, strerror(en));
+}
+
 int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void (*pin)(int), int core, void (*rt)(int), int prio) {
     if (f_on) return 0;
     if (maps_init()) return -1;
     zva_init();
     fq = aligned_alloc(64, FQ * sizeof *fq); y720 = aligned_alloc(64, (size_t)ROWS * COLS); c720 = aligned_alloc(64, (size_t)ROWS * COLS);
     fd = aaf_new(on_field, NULL);
-    if (fd && f_want_thread) aaf_pair_prepare(fd);
+    if (fd && f_want_thread) { text_resident(); aaf_pair_prepare(fd); }
     if (fd && getenv("AA_PAIR_STAGES") && atoi(getenv("AA_PAIR_STAGES"))) { aaf_stages(fd, 1); f_stg = 1; }   // (the decoder's time per stage: aa_fast_stage_line)              // (the pair stream: its tables before the first frame)
     nr_step = aaf_nr_table(0); nr_rest = aaf_nr_table(1); nr_step_s = aaf_nr_table(2); nr_rest_s = aaf_nr_table(3);
     nr_weak = getenv("AA_FAST_NRWEAK") ? atoi(getenv("AA_FAST_NRWEAK")) != 0 : 1; nr_weakc = getenv("AA_FAST_NRWEAKC") ? atoi(getenv("AA_FAST_NRWEAKC")) != 0 : 0; nr_chk = getenv("AA_FAST_NRCHK") != NULL; nr_rows = nr_bad = 0; nr_now = 0;
