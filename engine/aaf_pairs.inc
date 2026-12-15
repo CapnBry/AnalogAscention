@@ -275,7 +275,21 @@ PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
             // case there; 25 us a frame of the A55 scalar. 8 at a time where A's 8 and B's 8 are all of chunks with both)
             for (int c = 0; c < f->nch; c++) { const int16x8_t pv = vdupq_n_s16(f->psc[c]);
                 for (int k = 0; k < 2; k++) vst1q_s16(PB + 16 * c + 8 * k, vsubq_s16(vld2q_s16(P + 32 * c + 16 * k).val[1], pv)); }
-            for (int j = 0; j < N;) {
+            int j0 = 0;
+            if (f->mreg && m < N) {                              // (both chains in every chunk: no modes to look at - A's alone up to m, then A and B in turn; as below)
+                const int32x4_t h = vdupq_n_s32(H7), st = vdupq_n_s32(4 * G7); static const int32_t io[4] = {0, 1, 2, 3};
+                for (; j0 < m; j0++) { P[n] = P[2 * j0]; f->so[n++] = G7 * j0; }
+                for (; j0 + 8 <= N; j0 += 8) {
+                    int16x8x2_t o; o.val[0] = vld2q_s16(P + 2 * j0).val[0]; o.val[1] = vld1q_s16(PB + j0 - m);
+                    vst2q_s16(P + n, o);
+                    if (!f->lv_n || n < f->lv_lo || n + 16 > f->lv_lo + f->lv_n) {
+                        int32x4_t a4 = vmlaq_n_s32(vdupq_n_s32(G7 * j0), vld1q_s32(io), G7);
+                        for (int k = 0; k < 2; k++) { const int32x4_t b4 = vaddq_s32(a4, h); vst1q_s32(f->so + n + 8 * k, vzip1q_s32(a4, b4)); vst1q_s32(f->so + n + 8 * k + 4, vzip2q_s32(a4, b4)); a4 = vaddq_s32(a4, st); }
+                    }
+                    n += 16;
+                }
+            }
+            for (int j = j0; j < N;) {
                 int ca, cb;
                 if (j >= m && j + 8 <= N && (ca = f->cmode[j / PF_CH]) == f->cmode[(j + 7) / PF_CH] && (cb = f->cmode[(j - m) / PF_CH]) == f->cmode[(j - m + 7) / PF_CH]) {
                     // (8 j's whose A's are of one chunk and B's of one: A's if their chunk has them (mode not 2), B's if
@@ -552,23 +566,45 @@ static void pf_lagtest(aaf_t *d, pf_t *f, const uint8_t *s) {
 static void pf_alt_place(aaf_t *d, pf_t *f, const uint8_t *s) {
     const int N = f->N, W = 8, L = 16; double sc[3] = {0, 0, 0}, sA = 0; const double zc[4] = {f->dc[0] / 16.0, f->dc[1] / 16.0, f->dc[2] / 16.0, f->dc[3] / 16.0};
     const int own = !(d->st.pf_units & 15);
+    const float zf[4] = {(float)zc[0], (float)zc[1], (float)zc[2], (float)zc[3]};
     for (int w = 0; w < W; w++) {
         const int i0 = (int)((int64_t)(N - L - 4) * w / (W - 1));
-        double ar[L + 3], ai[L + 3], qr[L], qi[L], Pr[L + 2], Pi[L + 2];
-        for (int i = 0; i < L + 3; i++) { ar[i] = (int8_t)s[4 * (i0 + i)] - zc[0]; ai[i] = (int8_t)s[4 * (i0 + i) + 1] - zc[1]; }
-        for (int i = 0; i < L; i++) { const double br = (int8_t)s[4 * (i0 + i) + 2] - zc[2], bi = (int8_t)s[4 * (i0 + i) + 3] - zc[3]; qr[i] = br * br - bi * bi; qi[i] = 2 * br * bi; }
-        for (int k = 0; k < L + 2; k++) { Pr[k] = ar[k] * ar[k + 1] - ai[k] * ai[k + 1]; Pi[k] = ar[k] * ai[k + 1] + ai[k] * ar[k + 1]; }   // (the same products as per m before)
-        {   // (the three m side by side: three sums at once for the in-order core, each in the same order as alone)
-            double ur[3] = {0, 0, 0}, ui[3] = {0, 0, 0}, uu[3] = {0, 0, 0};
-            for (int i = 0; i < L; i++)
-                for (int m = 0; m < 3; m++) {
-                    const double pr = Pr[i + m], pi = Pi[i + m];
-                    const double xr = qr[i] * pr + qi[i] * pi, xi = qi[i] * pr - qr[i] * pi;
-                    ur[m] += xr; ui[m] += xi; uu[m] += xr * xr + xi * xi;
-                }
-            for (int m = 0; m < 3; m++) if (uu[m] > 0) sc[m] += (ur[m] * ur[m] + ui[m] * ui[m]) / (L * uu[m]);
+        // (single precision, 4 lanes: ~9 us a unit of the A55 in double, v16. Each score to some 1e-6 of the double's:
+        // the choice of m moves only where two scores lie that close to each other or to the margin)
+        float far[L + 5], fai[L + 5], fqr[L], fqi[L], fPr[L + 4], fPi[L + 4];
+        for (int i = 0; i < L + 3; i++) { far[i] = (float)(int8_t)s[4 * (i0 + i)] - zf[0]; fai[i] = (float)(int8_t)s[4 * (i0 + i) + 1] - zf[1]; }
+        far[L + 3] = far[L + 4] = fai[L + 3] = fai[L + 4] = 0;
+        for (int i = 0; i < L; i++) { const float br = (float)(int8_t)s[4 * (i0 + i) + 2] - zf[2], bi = (float)(int8_t)s[4 * (i0 + i) + 3] - zf[3]; fqr[i] = br * br - bi * bi; fqi[i] = 2 * br * bi; }
+        float fur[3], fui[3], fuu[3];
+#if defined(AAF_NEON)
+        for (int k = 0; k < L + 4; k += 4) {
+            const float32x4_t a0 = vld1q_f32(far + k), a1 = vld1q_f32(far + k + 1), b0 = vld1q_f32(fai + k), b1 = vld1q_f32(fai + k + 1);
+            vst1q_f32(fPr + k, vsubq_f32(vmulq_f32(a0, a1), vmulq_f32(b0, b1))); vst1q_f32(fPi + k, vaddq_f32(vmulq_f32(a0, b1), vmulq_f32(b0, a1)));
         }
+        for (int m = 0; m < 3; m++) {
+            float32x4_t sr = vdupq_n_f32(0), si = sr, ss = sr;
+            for (int i = 0; i < L; i += 4) {
+                const float32x4_t q_r = vld1q_f32(fqr + i), q_i = vld1q_f32(fqi + i), pr = vld1q_f32(fPr + i + m), pi = vld1q_f32(fPi + i + m);
+                const float32x4_t xr = vaddq_f32(vmulq_f32(q_r, pr), vmulq_f32(q_i, pi)), xi = vsubq_f32(vmulq_f32(q_i, pr), vmulq_f32(q_r, pi));
+                sr = vaddq_f32(sr, xr); si = vaddq_f32(si, xi); ss = vaddq_f32(ss, vaddq_f32(vmulq_f32(xr, xr), vmulq_f32(xi, xi)));
+            }
+            fur[m] = vaddvq_f32(sr); fui[m] = vaddvq_f32(si); fuu[m] = vaddvq_f32(ss);
+        }
+#else
+        for (int k = 0; k < L + 4; k++) { fPr[k] = far[k] * far[k + 1] - fai[k] * fai[k + 1]; fPi[k] = far[k] * fai[k + 1] + fai[k] * far[k + 1]; }
+        for (int m = 0; m < 3; m++) {
+            float sr[4] = {0}, si[4] = {0}, ss[4] = {0};
+            for (int i = 0; i < L; i++) {
+                const float pr = fPr[i + m], pi = fPi[i + m], xr = fqr[i] * pr + fqi[i] * pi, xi = fqi[i] * pr - fqr[i] * pi;
+                sr[i & 3] += xr; si[i & 3] += xi; ss[i & 3] += xr * xr + xi * xi;
+            }
+            fur[m] = (sr[0] + sr[1]) + (sr[2] + sr[3]); fui[m] = (si[0] + si[1]) + (si[2] + si[3]); fuu[m] = (ss[0] + ss[1]) + (ss[2] + ss[3]);
+        }
+#endif
+        for (int m = 0; m < 3; m++) if (fuu[m] > 0) sc[m] += ((double)fur[m] * fur[m] + (double)fui[m] * fui[m]) / (L * (double)fuu[m]);
         if (!own) continue;                                          // (A's own test: the figures only (pf_rho_lag), 1 unit in 16)
+        double ar[L + 3], ai[L + 3];
+        for (int i = 0; i < L + 3; i++) { ar[i] = (int8_t)s[4 * (i0 + i)] - zc[0]; ai[i] = (int8_t)s[4 * (i0 + i) + 1] - zc[1]; }
         double ur = 0, ui = 0, uu = 0;                              // (A's own: a_j+1 between a_j and a_j+2)
         for (int i = 0; i < L; i++) {
             const double cr = ar[i + 1] * ar[i + 1] - ai[i + 1] * ai[i + 1], ci = 2 * ar[i + 1] * ai[i + 1];
@@ -828,7 +864,12 @@ static inline int pf_runend(const int16_t *dq, int j, int lim) { return pf_runen
 // (pf_steps' known run: dq[kr_lo .. kr_hi) all kr_v, written so this unit - the scan from its end)
 static inline int pf_runend_k(const pf_t *f, int j, int lim) {
     const int16_t *dq = f->dq;
-    if (j >= f->kr_lo && j < f->kr_hi && dq[j] == f->kr_v) return pf_runend_from(dq, j, f->kr_hi < lim ? (f->kr_hi > j + 1 ? f->kr_hi : j + 1) : lim, lim);
+    if (j < f->kr_hi && dq[j] == f->kr_v) {
+        int k = j + 1;
+        if (j < f->kr_lo) { if (f->kr_lo >= lim) return pf_runend_from(dq, j, k, lim); const int e = pf_runend_from(dq, j, k, f->kr_lo); if (e < f->kr_lo) return e; }   // (up to the run: then on past it)
+        k = f->kr_hi > k ? f->kr_hi : k;
+        return k >= lim ? lim : pf_runend_from(dq, j, k, lim);
+    }
     return pf_runend_from(dq, j, j + 1, lim);
 }
 // (pf_runend through a cache of the last run found: [rs, re) all one length, rt: re is where it changes - the slots
