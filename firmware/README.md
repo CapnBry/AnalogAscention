@@ -304,19 +304,29 @@ gate and the dead man, STREAM lowers a raised clock for any other mode, the HCLK
 `dmafuse/fuse.inc`, appended to `src/rf_device.c` by `dmafuse/mkfuse.py` (`dmafuse/mkfuse.sh` makes the patch). Its
 image, installed by hand as `analogascention-dmafuse.img` (the package does not ship it):
 
-    fad0062e5002744db9c84cc70b72054fd6137a620c4723f431943d5084d37221  analogascention.img   (pair-stream variant)
+    271f0342fbc89eebe6cf64216d3030d6841118ed9542e38fd0cdd09cd94a0c3b  analogascention.img   (pair-stream variant)
 
-This is also in `analogascention-dmafuse.img.sha256`. Built by `build.sh` in two fresh workdirs on 2026-12-15 with
+This is also in `analogascention-dmafuse.img.sha256`. Built by `build.sh` in two fresh workdirs on 2026-12-16 with
 the same toolchain that reproduced the dmadiv image `62af3c59...` byte for byte: the same bytes. The default
-image, its patch and its checksum are unchanged.
+image, its patch and its checksum are unchanged. (The image before chained units, measured on the bench in
+`dmafuse/BENCH.md` F1-F6, was `fad0062e...`; HCLK op 10 a = 1 gives its unit scheme back.)
 
 - **STREAM mode 61, the two-antenna pair stream**: two DMA channels on the hardware handshake (the UART TX requests,
-  mux 0x0604, put back at the stop) read chain A (BB+0xe78) and chain B (BB+0xe74) in turn, units of 2016 pairs, a
-  stamp (BB+0xe90) per unit and channel, frames 'AAP1' (the lab image mr2's 78-byte header, so its tools and the
-  fast decoder's pair branch read them). Per unit the sources: both antennas, or one antenna on both channels (then
-  every native sample of that antenna is read), by the host's policy: always both, the radio's choice per unit from
-  the levels of the unit before (within 3 dB both, else the stronger; a 16-read probe of the other antenna after a
-  single unit), or A / B held. Only the lab's hardware-handshake variant: no software pacing, no probes of the lab.
+  mux 0x0604, put back at the stop) read chain A (BB+0xe78) and chain B (BB+0xe74) in turn, units of 2016 pairs,
+  frames 'AAP1' (the lab image mr2's 78-byte header, so its tools and the fast decoder's pair branch read them). Per
+  unit the sources: both antennas, or one antenna on both channels (then every native sample of that antenna is
+  read), by the host's policy: always both, the radio's choice per unit from the levels of a unit before (within
+  3 dB both, else the stronger; a 16-read probe of the other antenna on both channels after a single unit), or A / B
+  held. Only the lab's hardware-handshake variant: no software pacing, no probes of the lab.
+- **Chained units**: while a unit's data are read, the radio links the next unit's LLIs to it (with the interrupts
+  off, only while both channels are at least 256 reads from the end of the data, then checked by the channels' LLP),
+  so the DMA goes from unit to unit without the CPU: per channel one end-stamp read of BB+0xe90 and two LLI fetches
+  between units, where the CPU arm took about 1000-1250 cycles. No free slot in time: the chain ends, the CPU arms
+  the next unit (a gap, flagged in the header). A unit is done when the DMA has written its end stamps.
+- **Stamps for the order of the channels**: per unit and channel the e90 read just before its first data read and
+  just after its last (header 40 / 44 and 16 / 60); the DMA cannot mark exactly which channel read first (fuse.inc,
+  "THE ORDER OF THE CHANNELS"). HCLK op 10: no chaining, the counter source (both channels read e90 as data: the
+  bench's truth for the order), the stamp reads a block (1-3) and the channel priorities, for the bench.
 - **HCLK (request 0x0c5a004e, the lab's 'MRCK' layout)**: the bus clock hclk to 300 MHz for mode 61, refused unless
   both clock words hold this image's boot values; a dead man (the host renews it; at its end the stream stops and
   the clock goes back); the clock goes back at every stop of mode 61, at any other STREAM request and on error,
@@ -326,7 +336,8 @@ image, its patch and its checksum are unchanged.
 - **Checked offline**: `make fusiontest` (the radio code against a simulated DMA controller, clock block and USB
   queue; the host side against a simulated radio); `dmafuse/clkscan.py` on the image's disassembly (clock-block
   stores only in `ar_fu_ck_up` / `ar_fu_ck_down` with the three words, and stock boot code; no BB store by the new
-  code; no BB+0xa20 store but the stock `configure_monitor`). Not yet run on a box.
+  code; no BB+0xa20 store but the stock `configure_monitor`). The image before chained units ran on the bench
+  (`dmafuse/BENCH.md`); this one not yet.
 
 ```sh
 dmafuse/mkfuse.sh                          # after a change to fuse.inc or mkfuse.py: the patch again

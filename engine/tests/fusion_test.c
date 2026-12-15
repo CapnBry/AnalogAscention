@@ -19,7 +19,7 @@ static int fails;
 
 /* ---- the simulated radio ---- */
 static struct {
-    uint32_t hck, mode, rate, taps[33], armed, policy;
+    uint32_t hck, mode, rate, taps[33], armed, policy, opt;
     int has61, hashclk, raise_status, poke_bad_at, stream61_status;   /* failure injection */
     char log[64][32]; int nlog; int pokes;
 } R;
@@ -60,13 +60,14 @@ static int sim_req(void *u, uint32_t id, const void *in_, uint32_t inlen, void *
     }
     if (id == AA_FUSION_REQ_HCLK) {
         const uint32_t op = rd32(in + 4), a = rd32(in + 8);
-        snprintf(b, sizeof b, "HCLK %u %u", op, op == 9 ? a : op == 1 ? rd32(in + 12) : 0); logs(b);
+        snprintf(b, sizeof b, "HCLK %u %u", op, op == 9 || op == 10 ? a : op == 1 ? rd32(in + 12) : 0); logs(b);
         if (!R.hashclk) return -2;
         int st = 0;
         if (op == 1) { st = R.raise_status ? R.raise_status : R.mode ? -16 : R.hck != 0x12001101u ? -1 : 0; if (!st) { R.hck = 0x94001101u; R.armed = 1; } }
         else if (op == 2) st = R.armed ? 0 : -1;
         else if (op == 3) { R.hck = 0x12001101u; R.armed = 0; if (R.mode == 61) R.mode = 0; }
         else if (op == 9) R.policy = a;
+        else if (op == 10) st = R.mode == 61 ? -16 : (a & ~0xff1fu) ? -22 : (R.opt = a, 0);
         memset(out, 0, 64); wr32(out, R.hck); *got = 64; return st;
     }
     return -2;
@@ -109,8 +110,8 @@ int main(void)
     CHECK(c.hclk && c.rate && c.taps && c.dead_ms == 3000 && c.policy == 0, "defaults");
     int r = aa_fusion_radio_start(&c);
     {
-        const char *const w[] = {"STREAM 0", "PEEK 20c 1", "PEEK 210 33", "HCLK 1 3000", "HCLK 9 0", "POKE 210 16", "POKE 250 16", "POKE 290 1", "POKE 20c 1", "STREAM 61"};
-        CHECK(r == 0 && logis(w, 10), "start: %d", r); if (!logis(w, 10)) logdump();
+        const char *const w[] = {"STREAM 0", "PEEK 20c 1", "PEEK 210 33", "HCLK 1 3000", "HCLK 9 0", "HCLK 10 0", "POKE 210 16", "POKE 250 16", "POKE 290 1", "POKE 20c 1", "STREAM 61"};
+        CHECK(r == 0 && logis(w, 11), "start: %d", r); if (!logis(w, 11)) logdump();
     }
     CHECK(R.mode == 61 && R.hck == 0x94001101u && R.rate == AA_FUSION_RATE && !memcmp(R.taps, aa_fusion_w20a, sizeof R.taps) && c.streaming && c.raised, "running state");
     R.nlog = 0; CHECK(aa_fusion_radio_renew(&c) == 0 && R.nlog == 1 && !strcmp(R.log[0], "HCLK 2 0"), "renew");
@@ -121,8 +122,8 @@ int main(void)
     /* a restart: the radio's own words are not read again (the radio holds ours now) */
     R.nlog = 0; r = aa_fusion_radio_start(&c);
     {
-        const char *const w[] = {"STREAM 0", "HCLK 1 3000", "HCLK 9 0", "POKE 210 16", "POKE 250 16", "POKE 290 1", "POKE 20c 1", "STREAM 61"};
-        CHECK(r == 0 && logis(w, 8) && c.rate_old == AA_FUSION_RATE_STOCK, "restart: %d", r); if (!logis(w, 8)) logdump();
+        const char *const w[] = {"STREAM 0", "HCLK 1 3000", "HCLK 9 0", "HCLK 10 0", "POKE 210 16", "POKE 250 16", "POKE 290 1", "POKE 20c 1", "STREAM 61"};
+        CHECK(r == 0 && logis(w, 9) && c.rate_old == AA_FUSION_RATE_STOCK, "restart: %d", r); if (!logis(w, 9)) logdump();
     }
     CHECK(aa_fusion_radio_policy(&c, 1) == 0 && R.policy == 1, "policy while streaming");
     R.nlog = 0; aa_fusion_radio_stop(&c);
@@ -162,8 +163,8 @@ int main(void)
     radio_reset(); aa_fusion_ctl_init(&c, sim_req, NULL);
     R.nlog = 0; r = aa_fusion_radio_start(&c);
     {
-        const char *const w[] = {"STREAM 0", "HCLK 1 3000", "HCLK 9 3", "STREAM 61"};
-        CHECK(r == 0 && c.policy == 3 && logis(w, 4), "rate and taps off: neither read nor written"); if (!logis(w, 4)) logdump();
+        const char *const w[] = {"STREAM 0", "HCLK 1 3000", "HCLK 9 3", "HCLK 10 0", "STREAM 61"};
+        CHECK(r == 0 && c.policy == 3 && logis(w, 5), "rate and taps off: neither read nor written"); if (!logis(w, 5)) logdump();
     }
     aa_fusion_radio_stop(&c); CHECK(stock(), "stop (no rate / taps)");
     unsetenv("AA_FUSION_POLICY"); unsetenv("AA_FUSION_RATE"); unsetenv("AA_FUSION_TAPS"); unsetenv("AA_FUSION_HY"); unsetenv("AA_FUSION_DEADMAN_MS");
@@ -174,7 +175,24 @@ int main(void)
     n = mkframe(8, 4, 2016, 0x40, 0x15, 900, 30);
     CHECK(aa_fusion_parse(fb, n, &f) == 0 && f.kind == 1 && f.tail == 1 && f.policy == 1 && f.level_a == 900 && f.level_b == 30, "a single-A frame with the probe tail, policy 1");
     CHECK(aa_fusion_parse(fb, n - 1, &f) == -3, "short frame");
-    n = mkframe(8, 4, 2016, 0x40, 0x03, 0, 0); CHECK(aa_fusion_parse(fb, n, &f) == -3, "kind 3 is not a kind");
+    n = mkframe(8, 4, 2016, 0x40, 0x03, 0, 0); CHECK(aa_fusion_parse(fb, n, &f) == -3, "kind 3 without the counter-source bit is not a kind");
+    fb[64] = 0x07; wr32(fb + 16, 0x5678); wr32(fb + 60, 0x15678);
+    CHECK(aa_fusion_parse(fb, n, &f) == 0 && f.kind == 3 && f.chain == 7 && f.e90_a_end == 0x5678 && f.e90_b_end == 0x15678, "the counter source (a test), chained, end stamps");
+    {   /* the order from the end stamps: floor((B - A) / 10) e90 ticks; sure only for a CPU-armed unit off a boundary */
+        struct { uint8_t ch; uint32_t ea, eb; int o, conf; const char *what; } T[] = {
+            {0x00, 1000, 1006, 0, 2, "armed, B 6 ticks after A: 0, sure"}, {0x00, 1000, 1012, 1, 2, "armed, 12: 1, sure"},
+            {0x00, 1000, 1010, 1, 1, "armed, 10 (a boundary): 1, likely"}, {0x00, 1000, 1009, 0, 1, "armed, 9: 0, likely"},
+            {0x03, 1000, 1023, 2, 1, "chained, 23: 2, likely"}, {0x01, 1000, 988, -2, 1, "chained, -12: -2, likely"},
+            {0x01, 1000, 1095, 9, 0, "chained, 95: 9, no estimate (the order moves inside such units)"},
+            {0x01, 1703930u, 2, 0, 1, "chained, across e90's wrap (B 9 ticks after A): 0"}, {0x08, 1000, 1006, 0, 0, "end stamps after probe tails: none"},
+            {0x00, 0, 0, 0, 0, "no end stamps (an image before them): none"}, {0x00, 1703937u, 5, 0, 0, "a stamp out of e90's range: none"}};
+        for (unsigned i = 0; i < sizeof T / sizeof T[0]; i++) {
+            n = mkframe(20 + i, 5, 2016, 0x40, 0, 0, 0); fb[64] = T[i].ch; wr32(fb + 16, T[i].ea); wr32(fb + 60, T[i].eb);
+            CHECK(aa_fusion_parse(fb, n, &f) == 0 && f.order == T[i].o && f.order_conf == T[i].conf, "order: %s (got %d conf %d)", T[i].what, f.order, f.order_conf);
+        }
+        n = mkframe(9, 0, 0, 0x44, 0x10, 0, 0); wr32(fb + 16, 1000); wr32(fb + 60, 1012);
+        CHECK(aa_fusion_parse(fb, n, &f) == 1 && f.order_conf == 0, "order: an error frame has none");
+    }
     n = mkframe(8, 4, 100, 0x40, 0, 0, 0); CHECK(aa_fusion_parse(fb, n, &f) == -3, "k not a multiple of 32");
     n = mkframe(9, 0, 0, 0x44, 0x10, 0, 0); CHECK(aa_fusion_parse(fb, n, &f) == 1 && f.error == 85, "an error frame");
     n = mkframe(9, 0, 2016, 0, 0, 0, 0); memcpy(fb, "AAD1", 4); CHECK(aa_fusion_parse(fb, n, &f) == -1, "AAD1 is not ours");
@@ -194,6 +212,6 @@ int main(void)
     CHECK(hook_n == 11 && s.hooked == 11 && hook_seq == 0 && hook_p == fb, "hook: %d calls", hook_n);
     aa_fusion_set_hook(NULL, NULL); n = mkframe(1, 1, 2016, 0x40, 0, 0, 0); aa_fusion_frame(fb, n, 0);
     CHECK(hook_n == 11, "no hook: counted only");
-    printf(fails ? "%d FAILURES\n" : "PASS (pair stream host side: start / renew / restart / stop / refusals undone / options; AAP1 parser, counters, hook)\n", fails);
+    printf(fails ? "%d FAILURES\n" : "PASS (pair stream host side: start / renew / restart / stop / refusals undone / options; AAP1 parser, the order estimate, counters, hook)\n", fails);
     return fails ? 1 : 0;
 }
