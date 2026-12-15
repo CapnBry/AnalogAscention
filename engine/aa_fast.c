@@ -10,6 +10,7 @@
 #include <linux/futex.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +33,19 @@
 typedef struct { size_t len; int fresh; int64_t t_rd, t_q; uint8_t buf[FRAME_MAX + 2]; } __attribute__((aligned(64))) fq_t;
 static fq_t *fq;
 static uint64_t fq_head, fq_tail;                     // (atomics: the reader writes head, the decoder tail)
+// (which buffer an entry's frame is in. The reader takes the buffer freed last - the frame decoded the one before the
+// last, whose lines are still in the caches - not the next of the 32 in turn: going round all of them, 260 KB of the
+// pair stream's frames, pushed the decoder's own memory out of the 512 KB L3 - its first stages were twice as slow
+// live as on the bench, 2026-12-15. The decoder keeps the frame before the one it decodes, so that one is not free.)
+static uint8_t fq_bi[FQ];
+static int fq_take(uint64_t h, uint64_t t) {
+    const uint64_t u0 = t ? t - 1 : 0; uint32_t used = 0;
+    for (uint64_t i = u0; i < h; i++) used |= 1u << fq_bi[i % FQ];
+    const uint64_t lo = h >= FQ ? h - FQ : 0;
+    for (uint64_t i = u0; i-- > lo;) if (!(used & 1u << fq_bi[i % FQ])) return fq_bi[i % FQ];
+    for (int b = 0; b < FQ; b++) if (!(used & 1u << b)) return b;
+    return -1;
+}
 static int fq_word, fq_sleep;                         // the futex word (counts frames queued), the decoder sleeps on it
 static volatile int f_run, f_on;
 static __thread int f_here;                          // (set on the decoding thread)
@@ -204,6 +218,49 @@ static inline void rows_720(int row, const uint8_t *luma, const uint8_t *chroma,
 
 // ---------------------------------------------------------------- the decoder's rows and fields
 static int f_stg;   // (AA_PAIR_STAGES: the callbacks' time as their own stage)
+// The pair stream: the rows (to 720 columns, the application's row call: NV12 into the screen's buffer) and the
+// fields' calls on a thread of their own, core AA_PAIR_ROWS_CORE (1: no USB interrupts there; -1: on the decoder's
+// thread as before), in order behind a ring. Live they took 23 us of the decoder's 213 a frame, 2026-12-15. The rows
+// are read from the decoder's field (it writes a row again a field later); a row waits for the thread to wake (tens of
+// us) - the decoder's thread only puts it in the ring and, if the thread sleeps, wakes it.
+typedef struct { int kind, row, pal, lines, parity; const uint8_t *l, *c; double line_us; uint64_t no; } rmsg_t;
+#define RQ 1024
+static rmsg_t *rq; static uint64_t rq_head, rq_tail; static int rq_word, rq_sleep, r_on; static volatile int r_run; static pthread_t r_th;
+static int r_core = 1; static volatile uint64_t r_dropped, r_wakes;
+static void on_line_(void *u, int row, const uint8_t *luma, const uint8_t *chroma, int pal);
+static void field_call(int lines, int pal, double line_us, int parity, uint64_t no);
+static int rq_put(const rmsg_t *m) {
+    const uint64_t h = rq_head;
+    if (h - __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE) >= RQ) {
+        if (m->kind == 0) { r_dropped++; return -1; }            // (a row: dropped, the screen keeps the one before)
+        const int64_t t0 = aa_lat_ns();                          // (a field's call: waited for, up to 5 ms)
+        while (h - __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE) >= RQ) { if (aa_lat_ns() - t0 > 5000000) { r_dropped++; return -1; } sched_yield(); }
+    }
+    rq[h % RQ] = *m;
+    __atomic_store_n(&rq_head, h + 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&rq_sleep, __ATOMIC_SEQ_CST)) { __atomic_add_fetch(&rq_word, 1, __ATOMIC_SEQ_CST); futex_(&rq_word, FUTEX_WAKE_PRIVATE, 1); r_wakes++; }
+    return 0;
+}
+static void *rows_main(void *arg) {
+    (void)arg; f_here = 1;
+    if (f_pin && r_core >= 0) f_pin(r_core);
+    if (f_rt && f_prio > 0) f_rt(f_prio);
+    while (1) {
+        const uint64_t t = rq_tail;
+        if (t == __atomic_load_n(&rq_head, __ATOMIC_SEQ_CST)) {
+            if (!r_run) break;
+            const int w = __atomic_load_n(&rq_word, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&rq_sleep, 1, __ATOMIC_SEQ_CST);
+            if (t == __atomic_load_n(&rq_head, __ATOMIC_SEQ_CST) && r_run) futex_(&rq_word, FUTEX_WAIT_PRIVATE, w);
+            __atomic_store_n(&rq_sleep, 0, __ATOMIC_SEQ_CST);
+            continue;
+        }
+        const rmsg_t m = rq[t % RQ];
+        if (m.kind == 0) on_line_(NULL, m.row, m.l, m.c, m.pal); else field_call(m.lines, m.pal, m.line_us, m.parity, m.no);
+        __atomic_store_n(&rq_tail, t + 1, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
 static void on_line_(void *u, int row, const uint8_t *luma, const uint8_t *chroma, int pal) {
     (void)u;
     if (row < 0 || row >= ROWS) return;
@@ -229,16 +286,26 @@ static void on_line_(void *u, int row, const uint8_t *luma, const uint8_t *chrom
     f_line(f_user, row, y720[row], pal);
 }
 static void on_line(void *u, int row, const uint8_t *luma, const uint8_t *chroma, int pal) {
+    if (r_on) {
+        const int st_ = f_stg ? aaf_stage_mark(fd, 11) : 0;
+        const rmsg_t m = {0, row, pal, 0, 0, luma, chroma, 0, 0}; rq_put(&m);
+        if (f_stg) aaf_stage_mark(fd, st_);
+        return;
+    }
     if (!f_stg) { on_line_(u, row, luma, chroma, pal); return; }
     const int st_ = aaf_stage_mark(fd, 11); on_line_(u, row, luma, chroma, pal); aaf_stage_mark(fd, st_);
+}
+static void field_call(int lines, int pal, double line_us, int parity, uint64_t no) {
+    const int64_t a = prof_on ? aa_lat_ns() : 0;
+    if (f_field) f_field(f_user, &y720[0][0], lines, pal, line_us, parity, no);
+    if (prof_on) pr_field += aa_lat_ns() - a;
 }
 static void on_field(void *u, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) {
     n_fields_++;
     const int st_ = f_stg ? aaf_stage_mark(fd, 11) : 0;              // (the application's field call: its own stage)
     (void)u; (void)luma; (void)chroma;
-    const int64_t a = prof_on ? aa_lat_ns() : 0;
-    if (f_field) f_field(f_user, &y720[0][0], lines, pal, line_us, parity, no);
-    if (prof_on) pr_field += aa_lat_ns() - a;
+    if (r_on) { const rmsg_t m = {1, 0, pal, lines, parity, NULL, NULL, line_us, no}; rq_put(&m); }
+    else field_call(lines, pal, line_us, parity, no);
     if (f_stg) aaf_stage_mark(fd, st_);
 }
 // AA_PAIR_STAGES=1: the decoder's time per stage over the last call's interval, us a frame (the engine's 5 s line)
@@ -253,6 +320,7 @@ int aa_fast_stage_line(char *buf, size_t n) {
     for (int i = 0; i < AAF_STAGES && o < n; i++) if (us[i] - prev[i] > 0) o += (size_t)snprintf(buf + o, n - o, " %s %.1f", nm[i], (us[i] - prev[i]) * k);
     memcpy(prev, us, sizeof prev); pf = fr;
     aaf_stats_t a; aaf_stats(fd, &a);                             // (and whether it makes fields: all, without a lock, locks)
+    if (r_on && o < n) o += (size_t)snprintf(buf + o, n - o, "; rows thread: core %d, %llu wakes, %llu dropped", r_core, (unsigned long long)r_wakes, (unsigned long long)r_dropped);
     if (o < n) o += (size_t)snprintf(buf + o, n - o, "; fields %llu (no lock %llu), locked %d, lock losses %llu, restarts %llu, retunes %llu, slot restarts %llu, gaps filled %llu",
                                      (unsigned long long)a.fields, (unsigned long long)a.nosig_fields, a.locked, (unsigned long long)a.lock_losses, (unsigned long long)a.restarts, (unsigned long long)a.retunes, (unsigned long long)a.pf_gaps, (unsigned long long)a.pf_fills);
     return 1;
@@ -324,7 +392,7 @@ static void *fast_main(void *arg) {
             __atomic_store_n(&fq_sleep, 0, __ATOMIC_SEQ_CST);
             continue;
         }
-        decode_one(&fq[t % FQ], &gen);
+        decode_one(&fq[fq_bi[t % FQ]], &gen);
         __atomic_store_n(&fq_tail, t + 1, __ATOMIC_SEQ_CST);
     }
     return NULL;
@@ -349,13 +417,22 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     prof_on = getenv("AA_FAST_PROF") && atoi(getenv("AA_FAST_PROF"));
     lw_test_s = getenv("AA_FAST_LWTEST") ? atof(getenv("AA_FAST_LWTEST")) : -1; lw_test_done = 0; lw_test_t0 = (double)aa_lat_ns() * 1e-9;
     f_field = field; f_line = line; f_user = user; f_pin = pin; f_core = core; f_rt = rt; f_prio = prio;
-    fq_head = fq_tail = 0; fq_word = 0; n_frames = n_dropped = 0; cpu_us = lat_us = lat_max = 0;
+    fq_head = fq_tail = 0; fq_word = 0; for (int i = 0; i < FQ; i++) fq_bi[i] = (uint8_t)i; n_frames = n_dropped = 0; cpu_us = lat_us = lat_max = 0;
     // On the reader thread, frame by frame as read (the default: no hand-over, no second thread to wake), or on a
     // thread of its own behind a queue (AA_FAST_THREAD=1)
     f_inline = !f_want_thread && !(getenv("AA_FAST_THREAD") && atoi(getenv("AA_FAST_THREAD"))); in_gen = 0; in_k = 0; nf_ = 0; wall_ns = 0;
     if (f_inline) { f_on = 1; return 0; }
+    r_core = getenv("AA_PAIR_ROWS_CORE") ? atoi(getenv("AA_PAIR_ROWS_CORE")) : 1; r_on = 0; rq_head = rq_tail = 0; rq_word = rq_sleep = 0; r_dropped = r_wakes = 0;
+    if (f_want_thread && r_core >= 0 && (rq = calloc(RQ, sizeof *rq))) {   // (the pair stream: the rows' thread)
+        r_run = 1;
+        if (pthread_create(&r_th, NULL, rows_main, NULL)) { r_run = 0; free(rq); rq = NULL; } else r_on = 1;
+    }
     f_run = 1;
-    if (pthread_create(&f_th, NULL, fast_main, NULL)) { f_run = 0; aaf_free(fd); fd = NULL; free(fq); free(y720); free(c720); fq = NULL; y720 = c720 = NULL; return -1; }
+    if (pthread_create(&f_th, NULL, fast_main, NULL)) {
+        f_run = 0;
+        if (r_on) { r_run = 0; __atomic_add_fetch(&rq_word, 1, __ATOMIC_SEQ_CST); futex_(&rq_word, FUTEX_WAKE_PRIVATE, 1); pthread_join(r_th, NULL); r_on = 0; free(rq); rq = NULL; }
+        aaf_free(fd); fd = NULL; free(fq); free(y720); free(c720); fq = NULL; y720 = c720 = NULL; return -1;
+    }
     f_on = 1;
     return 0;
 }
@@ -366,6 +443,10 @@ void aa_fast_stop(void) {
         f_run = 0;
         __atomic_add_fetch(&fq_word, 1, __ATOMIC_SEQ_CST); futex_(&fq_word, FUTEX_WAKE_PRIVATE, 1);
         pthread_join(f_th, NULL);
+        if (r_on) {                                              // (the rows' thread: the rows in its ring done, then it ends)
+            r_run = 0; __atomic_add_fetch(&rq_word, 1, __ATOMIC_SEQ_CST); futex_(&rq_word, FUTEX_WAKE_PRIVATE, 1);
+            pthread_join(r_th, NULL); r_on = 0; free(rq); rq = NULL;
+        }
     }
     if (nr_chk) fprintf(stderr, "fast: noise reduction check: %llu rows, %llu differ from the plain rule\n", (unsigned long long)nr_rows, (unsigned long long)nr_bad);
     aaf_free(fd); fd = NULL; free(fq); fq = NULL; free(y720); free(c720); y720 = c720 = NULL;
@@ -390,7 +471,10 @@ int aa_fast_push(const uint8_t *p, size_t len, int64_t t_rd, int fresh) {
     }
     const uint64_t h = fq_head;
     if (h - __atomic_load_n(&fq_tail, __ATOMIC_SEQ_CST) >= (f_want_thread ? FQ : FQ_59) - 2) { n_dropped++; return -1; }
-    fq_t *f = &fq[h % FQ];
+    const int b = fq_take(h, __atomic_load_n(&fq_tail, __ATOMIC_SEQ_CST));
+    if (b < 0) { n_dropped++; return -1; }
+    fq_bi[h % FQ] = (uint8_t)b;
+    fq_t *f = &fq[b];
     f->len = len; f->fresh = fresh; f->t_rd = t_rd ? t_rd : aa_lat_ns(); memcpy(f->buf, p, len); f->t_q = aa_lat_on ? aa_lat_ns() : 0;
     __atomic_store_n(&fq_head, h + 1, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&fq_word, 1, __ATOMIC_SEQ_CST);
