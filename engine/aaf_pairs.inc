@@ -78,7 +78,7 @@ typedef struct pf {
     uint8_t cmode[PF_MAXN / PF_CH]; int16_t psc[PF_MAXN / PF_CH]; int acb;
     // (the radio's stream, alt 2) B's place: tau7 bins after A's read am pairs on; the per-unit test's scores; the
     // timeline (t0 made 64-bit, A's stamp against it); the slips found; a gap to fill; the last slot's value
-    int am, tau7, c0, pend_fill, phr, lock, kind, neon_ok, uni, so_ok, sov, mreg; int64_t pos0; int wm_t1, wm_g; double wm_c, wm_s; double ec; uint64_t vunw;   // (uni: the unit's samples all 7 G / 2 bins apart)
+    int am, tau7, c0, pend_fill, phr, lock, kind, neon_ok, uni, so_ok, sov, mreg; int lv_lo, lv_n; int32_t lv_k, lv_b; int64_t pos0; int wm_t1, wm_g; double wm_c, wm_s; double ec; uint64_t vunw;   // (uni: the unit's samples all 7 G / 2 bins apart)
     struct { const int16_t *T; int ok; int8_t dk[6]; int16_t w[5][3]; } spat[420];   // (the slots' pattern by the first boundary's place in its step: 140 places at dt 140, 280 at 280; neon_ok: the decoder's NEON kernels, not the reference)
     int64_t ganc; int ganc_ok;           // (alt 2, locked) a read's place on the 20-cycle grid the units' starts are put on
 double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4 * PF_CH] AL16;   // (alternating) per chunk: 0 both, 1 A alone, 2 B alone; B's turn (65536 a turn); chunks into the block
@@ -257,10 +257,14 @@ static inline void pf_claim(void *p, size_t n) {
 PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
     const int32_t G7 = 7 * f->G, H7 = f->alt == 2 ? f->tau7 : G7 / 2; const int m = f->alt == 2 && !f->kind ? f->am : 0, N = f->N; int n = 0;
     pf_claim(f->so, sizeof(int32_t) * (size_t)(2 * N));          // (the places: up to 2N written below, none read past the unit's count)
-    f->mreg = 0;
+    f->mreg = 0; f->lv_n = 0;
     if (m) {                                                    // (B a pair or two on: the samples merged in time order; B's from a copy)
         f->uni = 0;
         { int a = 1; for (int c = 0; c < f->nch; c++) if (f->cmode[c]) { a = 0; break; } f->mreg = a && 2 * H7 == G7; }   // (both chains everywhere: the places a straight line but at the two ends - pf_steps' lengths)
+        // (and then not written there: so[n] = H7 (n + m) for n in [m, 2N - m) - A_j at 2 j H7, B_j-m H7 on; kept in the
+        // table at both ends (32 each side: the steps' lengths there, the carried ones). The places' 16 KB a unit were the
+        // merge's main cost on a locked signal, v12. Only where nothing is carried (sov): PF_TI reads them.)
+        if (f->mreg && f->lock && !f->nh && f->neon_ok && N >= 64) { f->lv_lo = 32; f->lv_n = 2 * N - 64; f->lv_k = H7; f->lv_b = H7 * m; }
         int16_t *PB = f->A;                                      // (A is free until the steps)
 #if defined(AAF_NEON)
         if (f->neon_ok && PF_CH == 16) {
@@ -278,7 +282,8 @@ PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
                     if (ca != 2 && cb != 1) {
                         int16x8x2_t o; o.val[0] = vld2q_s16(P + 2 * j).val[0]; o.val[1] = vld1q_s16(PB + j - m);   // (A's read before the store: n <= 2 j - m)
                         vst2q_s16(P + n, o);
-                        for (int k = 0; k < 2; k++) { const int32x4_t b4 = vaddq_s32(a4, h); vst1q_s32(f->so + n + 8 * k, vzip1q_s32(a4, b4)); vst1q_s32(f->so + n + 8 * k + 4, vzip2q_s32(a4, b4)); a4 = vaddq_s32(a4, st); }
+                        if (!f->lv_n || n < f->lv_lo || n + 16 > f->lv_lo + f->lv_n)
+                            for (int k = 0; k < 2; k++) { const int32x4_t b4 = vaddq_s32(a4, h); vst1q_s32(f->so + n + 8 * k, vzip1q_s32(a4, b4)); vst1q_s32(f->so + n + 8 * k + 4, vzip2q_s32(a4, b4)); a4 = vaddq_s32(a4, st); }
                         n += 16;
                     } else if (ca != 2 || cb != 1) {
                         const int16x8_t v = ca != 2 ? vld2q_s16(P + 2 * j).val[0] : vld1q_s16(PB + j - m);
@@ -712,7 +717,9 @@ PF_NI static void pf_phases(const aaf_t *d, pf_t *f, const int8_t *z, int n, int
 // where each sample's native sample starts (bins): simultaneous, the 22.4 MS/s sample its place falls in; alternating,
 // every read its own native sample (its place)
 // a sample's native start: from the 32-bit places when the unit's are not written out (sov: on the read grid, nothing carried)
-#define PF_TI(f, j) ((f)->sov ? (f)->pos0 + (int64_t)(f)->so[j] : (f)->ti[j])
+// (lv: the places so[j] = lv_k j + lv_b for j in [lv_lo, lv_lo + lv_n), not written - pf_alt_turn)
+#define PF_SO(f, j) ((unsigned)((j) - (f)->lv_lo) < (unsigned)(f)->lv_n ? (f)->lv_k * (j) + (f)->lv_b : (f)->so[j])
+#define PF_TI(f, j) ((f)->sov ? (f)->pos0 + (int64_t)PF_SO(f, j) : (f)->ti[j])
 static void pf_nats(pf_t *f, int nw) {
     if (f->alt == 1 || f->lock) { f->ti = f->sp; return; }       // (the same numbers: no copy)
     f->ti = f->tib;
@@ -1231,6 +1238,7 @@ static void pf_groups(aaf_t *d, pf_t *f) {
 }
 static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped) {
     double tp = d->prof ? now_ns() : 0;
+    f->lv_n = 0;                                                 // (the places all in the table until pf_alt_turn says otherwise)
     f->neon_ok = !d->ref;
     PM(12); pf_fuse_unit(d, f, s);   // (PM: the bench's stages - 12 fusion, 13 phases and places, 14 steps and turns, 15 slots, 7 groups)
     if (d->prof) { const double tn = now_ns(); d->st.pf_ns_fuse += tn - tp; tp = tn; }
