@@ -154,7 +154,7 @@ struct aaf {
     uint32_t pub_seq; double lt_t, lt_per, lt_ls, lt_la; int lt_fl, lt_flr, lt_n, lt_pf;
     int hl_n, hl_valid, hl_open, hl_len; float hl_fl; double hl_pos, hl_start, hl_last; uint64_t hl_runs;
     // sound (aaf_set_audio; au_group)
-    int au_on, au_have; uint32_t au_f32, aph; double au_slot; int64_t au_blk; int32_t au_re, au_im; int16_t au_wc[9], au_ws[9]; int au_nr, au_swc, au_sws, au_pwc[10], au_pws[10]; int32_t au_lc[8], au_ls[8]; int au_qn; int64_t au_qb[AU_QN]; int32_t au_qr[AU_QN], au_qi[AU_QN];
+    int au_on, au_have, au_pairs; uint32_t au_f32, aph; double au_slot; int64_t au_blk; int32_t au_re, au_im; int16_t au_wc[9], au_ws[9]; int au_nr, au_swc, au_sws, au_pwc[10], au_pws[10]; int32_t au_lc[8], au_ls[8]; int au_qn; int64_t au_qb[AU_QN]; int32_t au_qr[AU_QN], au_qi[AU_QN];
     aaf_audio_fn au_fn; void *au_ctx;
     int inj_on; double inj_f, inj_b, inj_tone, inj_mi;
     float bz_r, bz_i, sw_q; int bz_ok, sw_par, sw_dis;       // PAL: the line before's burst against the loop; the V switch's flywheel
@@ -2638,15 +2638,23 @@ static void au_slots(aaf_t *d, int64_t n, int cnt, int v, uint32_t aph) {
         au_lane(d, b0, (v - d->foffi) * 4096, 0, d->au_f32 * (uint32_t)n + aph);
     }
 }
+// A burst's rows' weights. Mode 59: the read gap's two slots out, the edges tapered (FAST.md "Sound in the fast
+// decoder"). The pair stream's uniform grid has no gap: all nine alike (synthetic bars, 6.5 MHz, C/N 30: 9 dB with
+// mode 59's weights, 21 dB with these; mode 59's own on the same bars 22 dB). AAF_AU_W / AAF_AU_WP: other weights.
+static void au_weights(aaf_t *d) {
+    double w[9] = {0.4, 0.9, 1, 1, 1, 0.9, 0.4, 0, 0};
+    if (d->au_pairs) for (int r = 0; r < 9; r++) w[r] = 1;
+    const char *e = getenv(d->au_pairs ? "AAF_AU_WP" : "AAF_AU_W"); if (e) sscanf(e, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", w, w + 1, w + 2, w + 3, w + 4, w + 5, w + 6, w + 7, w + 8);
+    for (int r = 0; r < 9; r++) { const double a = 2 * M_PI * d->au_slot * r; d->au_wc[r] = (int16_t)lrint(4096.0 * w[r] * cos(a)); d->au_ws[r] = (int16_t)lrint(4096.0 * w[r] * sin(a)); }
+    d->au_nr = 0; d->au_swc = d->au_sws = 0;
+    for (int r = 0; r < 9; r++) { d->au_pwc[r] = d->au_swc; d->au_pws[r] = d->au_sws; d->au_swc += d->au_wc[r]; d->au_sws += d->au_ws[r]; if (d->au_wc[r] || d->au_ws[r]) d->au_nr = r + 1; }
+    d->au_pwc[9] = d->au_swc; d->au_pws[9] = d->au_sws;   // (the weights' sums before each row: the level's part of a burst's first rows)
+}
 void aaf_set_audio(aaf_t *d, int khz, aaf_audio_fn fn, void *ctx) {
     d->au_on = 0; d->au_have = 0; d->au_qn = 0;
     if (khz <= 0 || !fn) { d->au_fn = NULL; d->au_slot = 0; return; }
     d->au_slot = khz * 1e3 / FS_SLOT; d->au_f32 = (uint32_t)llrint(d->au_slot * 4294967296.0);
-    { double w[9] = {0.4, 0.9, 1, 1, 1, 0.9, 0.4, 0, 0}; const char *e = getenv("AAF_AU_W"); if (e) sscanf(e, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", w, w + 1, w + 2, w + 3, w + 4, w + 5, w + 6, w + 7, w + 8);
-    for (int r = 0; r < 9; r++) { const double a = 2 * M_PI * d->au_slot * r; d->au_wc[r] = (int16_t)lrint(4096.0 * w[r] * cos(a)); d->au_ws[r] = (int16_t)lrint(4096.0 * w[r] * sin(a)); } }
-    d->au_nr = 0; d->au_swc = d->au_sws = 0;
-    for (int r = 0; r < 9; r++) { d->au_pwc[r] = d->au_swc; d->au_pws[r] = d->au_sws; d->au_swc += d->au_wc[r]; d->au_sws += d->au_ws[r]; if (d->au_wc[r] || d->au_ws[r]) d->au_nr = r + 1; }
-    d->au_pwc[9] = d->au_swc; d->au_pws[9] = d->au_sws;   // (the weights' sums before each row: the level's part of a burst's first rows)
+    d->au_pairs = d->pf_live; au_weights(d);
     for (int m = 0; m < 8; m++) { const double a = 2 * M_PI * d->au_slot * 9 * m; d->au_lc[m] = (int32_t)lrint(8192.0 * cos(a)); d->au_ls[m] = (int32_t)lrint(8192.0 * sin(a)); }
     d->aph = (uint32_t)(int64_t)llrint(d->slip * d->au_slot * 4294967296.0);
     d->au_fn = fn; d->au_ctx = ctx; d->au_on = 1;
@@ -3241,6 +3249,7 @@ static int aaf_frame_(aaf_t *d, const uint8_t *p, size_t len) {
     uint32_t seq, k, lost; memcpy(&seq, p + 4, 4); memcpy(&k, p + 8, 4); memcpy(&lost, p + 28, 4);
     if (k != 2 * U) return -1;
     if (d->pf_live) aaf_restart(d);                              // (pair frames before: a new stream)
+    if (d->au_pairs) { d->au_pairs = 0; if (d->au_on) au_weights(d); }   // (the sound's weights mode 59's again)
     const uint8_t *s = p + 78;
     uint32_t fmc; memcpy(&fmc, p + 16, 4);
     if (d->pu.valid && seq - d->pu.seq - 0u > 2000u) { if (seq < 8) aaf_restart_soft(d); else aaf_restart(d); }   // (the count went back, or far on: another stream; from 0 again: asked for anew)

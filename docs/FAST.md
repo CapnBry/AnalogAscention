@@ -1176,6 +1176,38 @@ Not verified with this change: the bench unit was not connected when it was made
 decoder as the default was not run on it (the same decoder with `AA_DECODER=fast` was, as 0.1.0-beta7-fast2; the
 colour gate of fast3 only offline).
 
+## Sound on the pair stream (2026-12-15)
+
+The pair stream (two antennas, `AA_FUSION_STREAM=1`) feeds the same slot rows to the same sound code as mode 59
+(`au_group`), so Audio on (menu SIGNAL > Audio, off by default) gives sound there too, through the same reader and
+player. What changed: a burst's rows' weights. Mode 59 leaves out the two slots of its read gap and tapers the
+edges; the pair stream's grid is uniform (20 MS/s, A and B in turn), so all nine rows count alike
+(`au_weights` in `engine/aaf.c`, picked when pair frames start and back when mode 59 frames come; mode 59's sound
+and fields unchanged, `cmp2L`: 24 of 24 cases the same as `develop`).
+
+Synthetic streams (`engine/tests/aaf_test.c`, a 1 kHz tone at +-25 kHz on a subcarrier that deviates the carrier
+by 400 kHz, colour bars, tone against everything else below 15 kHz):
+
+| stream | combined | one chain alone | mode 59 on the same bars |
+|---|---|---|---|
+| PAL, 6.5 MHz, C/N 30 | 21.4 dB (with mode 59's weights 9.1) | 0.5 dB | 12.8 dB |
+| PAL, 6.5 MHz, C/N 14 | 13.0 dB | -2.4 dB | 7.6 dB |
+| NTSC, 4.5 MHz, C/N 14 | 19.5 dB | 13.6 dB | |
+| PAL, 6.0 MHz, Rayleigh 20 m/s, C/N 20 | -6.6 dB | -11.8 dB | |
+| NTSC, 6.5 MHz, C/N 14, `r_sig14s` (box bench recording) | 9.6 dB | | |
+
+- One chain alone is 10 MS/s: under the 6.0 / 6.5 MHz subcarriers' Nyquist rate. Only the combined stream carries
+  them; the "stronger chain" is not an option for sound at 6 MHz and up (4.5 MHz: yes, 6 dB under the combined).
+- Fast fading: where the combiner leaves a chain out (a block more than 3 dB under the other), that block is
+  10 MS/s and the subcarrier is gone from it, so the sound clicks in every fade. At C/N 20 never leaving a chain
+  out (`AAF_PFDROP=0`) gave 9.8 dB instead of -6.6; at C/N 14 dropping only 10 dB under (`AAF_PFD=10`) gave 1.2 dB
+  instead of -7.9, the picture's white bar 2.7 dB noisier. Not changed: the picture first.
+- Cost on the A55: box bench `run.sh`, `r_sig14s` with `PF_AUDIO=6500` / `FD_AUDIO=6500` (Audio off / on). Mode 59
+  measured 25 us a frame for the decoder's part; the sound reader is ~15 us on its own thread.
+- NEON = the reference: the sound blocks are in the checksum of the pair sound case that `make fasttest-a64` runs.
+
+Not checked: a real sound subcarrier (the bench VTX has none), the box's figures (to be measured).
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty

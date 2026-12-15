@@ -1512,6 +1512,7 @@ int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *
     pf_t *f = pf_get(d); if (!f) return -1;
     if (!d->pf_live || (f->started && (G != f->G || N != f->N || f->alt != 2 || lock != f->lock || u->seq - f->seq - 1u > 2000u))) aaf_restart(d);
     d->pf_live = 1;
+    if (!d->au_pairs) { d->au_pairs = 1; if (d->au_on) au_weights(d); }   // (the sound's weights for the uniform grid)
     if (!f->started || G != f->G || N != f->N || f->alt != 2 || lock != f->lock) { pf_geometry(f, G, N); f->alt = 2; f->lock = lock; f->tau7 = 7 * G / 2; f->T0[0] = f->T1[0] = 0; f->ganc_ok = 0; }
     d->st.frames++; d->st.pf_on = 1; d->st.pf_g = G; d->st.pf_alt = lock ? 3 : 2;
     const int gap = f->started && u->seq != f->seq + 1u;
@@ -1559,6 +1560,7 @@ static int pf_frame(aaf_t *d, const uint8_t *p, size_t len) {
     pf_t *f = pf_get(d); if (!f) return -1;
     if (!d->pf_live || (f->started && (G != f->G || N != f->N || alt != f->alt || seq - f->seq - 1u > 2000u))) { aaf_restart(d); }   // (a new stream, or mode 59 before it)
     d->pf_live = 1;
+    if (!d->au_pairs) { d->au_pairs = 1; if (d->au_on) au_weights(d); }   // (the sound's weights for the uniform grid)
     if (!f->started || G != f->G || N != f->N || alt != f->alt) { pf_geometry(f, G, N); f->alt = alt; if (alt) f->T0[0] = f->T1[0] = 0; }
     d->st.pf_alt = alt;
     d->st.frames++; d->st.pf_on = 1; d->st.pf_g = G;
