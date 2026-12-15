@@ -345,6 +345,9 @@ static void dma_taps_init(void) {
 // second, restarts the stream when the radio has lowered the clock (its dead man, an error stop), sends the antenna
 // setting as the source policy (A / B held: one antenna on both channels; AUTO: AA_FUSION_POLICY, default dual) and
 // logs the stream. A start the radio refuses (another image, a clock not at stock): mode 59 as without the setting.
+// The radio's options (HCLK op 10, sent at every start): AA_FUSION_OPT (bits: 1 no chained units, 2 the counter
+// source for the bench, 4 / 8 channel 0 / 1 priority, 16 no link check; [15:8] chain length), AA_FUSION_N0 / _N1
+// (stamp reads 1 .. 3).
 static int fusion_on; static aa_fusion_ctl_t fus; static pthread_mutex_t fus_mu = PTHREAD_MUTEX_INITIALIZER;
 static int fus_req(void *u, uint32_t id, const void *in, uint32_t inlen, void *out, uint32_t cap, uint32_t *got) {
     (void)u; pthread_mutex_lock(&req_mu);
@@ -397,9 +400,9 @@ static void *fusionctl(void *arg) {
         if (now - t_log >= 5.0) {
             aa_fusion_stats_t s; aa_fusion_stats(&s); const double dt = now - t_log; t_log = now;
             const uint64_t df = s.frames - s0.frames, dp = s.pairs - s0.pairs;
-            fprintf(stderr, "aa: pair stream: %.0f frames/s, %.3f M pairs/s, %.2f MB/s, P %.3f cycles, rate word 0x%08x; units dual %llu / A %llu / B %llu (%llu probe tails), levels A %u B %u; seq gaps %llu, unit gaps %llu, restarts %llu, broken %llu, bad %llu, error frames %llu (last code %u); %s\n",
+            fprintf(stderr, "aa: pair stream: %.0f frames/s, %.3f M pairs/s, %.2f MB/s, P %.3f cycles, rate word 0x%08x; units dual %llu / A %llu / B %llu / counter %llu (%llu probe tails, %llu chained in), levels A %u B %u; seq gaps %llu, unit gaps %llu, restarts %llu, broken %llu, bad %llu, error frames %llu (last code %u); %s\n",
                     df / dt, dp / dt / 1e6, (double)dp * 4.0 / dt / 1e6, s.p256 / 256.0, s.rate_word,
-                    (unsigned long long)(s.kind[0] - s0.kind[0]), (unsigned long long)(s.kind[1] - s0.kind[1]), (unsigned long long)(s.kind[2] - s0.kind[2]), (unsigned long long)(s.tails - s0.tails), s.level_a, s.level_b,
+                    (unsigned long long)(s.kind[0] - s0.kind[0]), (unsigned long long)(s.kind[1] - s0.kind[1]), (unsigned long long)(s.kind[2] - s0.kind[2]), (unsigned long long)(s.kind[3] - s0.kind[3]), (unsigned long long)(s.tails - s0.tails), (unsigned long long)(s.chained - s0.chained), s.level_a, s.level_b,
                     (unsigned long long)s.seq_gaps, (unsigned long long)s.unit_gaps, (unsigned long long)s.restarts, (unsigned long long)s.broken, (unsigned long long)s.bad, (unsigned long long)s.errors, s.last_error,
                     s.hooked ? "frames to the pair decoder" : "no pair decoder hooked: no picture (counted only)");
             s0 = s;

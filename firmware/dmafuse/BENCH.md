@@ -14,3 +14,22 @@ Not yet run: F6 (engine end to end with AA_FUSION_STREAM=1) and anything with a 
   the engine started mode 61 with hclk 300 + 20 MS/s + w20a, 9.81-9.83 M pairs/s, 39.2-39.3 MB/s, 4865-4875
   frames/s, 0 seq/unit gaps, restarts, broken, bad or error frames over 25 s; whole receiver 9.8 % CPU of 400
   (reader thread 7.0 %; no decoder hooked, so no picture). `analogascention-ctl stop` returned the unit to HD.
+
+# Image 271f0342... (chained units, the order stamps, HCLK op 10): to run (2026-12-16, offline-built, not yet on the box)
+
+Stages `g1`-`g7` of `bandwidth/fusionradio/bench/run/fuse2.sh` (same layout as `fuse.sh`; the request files of
+`bench/req` now also hold `opt_*.req`); `bench/order.py` and `bench/kinds.py` on the `r_g*.bin` records.
+- g1: op 10 a 32 refused (-22), the defaults taken (0); clock words unchanged.
+- g2 (taps, chained, hclk 300 + 20 MS/s + w20a, 120 s): 0 error frames; header 64 bit 0 set in every unit but the
+  first (order.py "chained in" ~100 %); more pairs/s than fad0062e's 9.836 (its units every ~81985 cycles: 80640 of
+  reads + ~1345 of CPU arm; chained: one end-stamp read and two LLI fetches a channel, ~200 cycles: about 9.97 M
+  pairs/s, inferred); the clock at stock after the stop.
+- g3 (counter source, chained, 20 s): order.py: o per unit and "o not constant over the unit" (lab n6: 1.5 %); the
+  time between units per channel (expected ~150-250 cycles); "o change from a unit to the chained one after it":
+  mostly 0 is good; a spread (a random walk of o) means chains should be cut (op 10 a [15:8]); the start / end
+  stamp differences per o (whether they tell o apart).
+- g4 (counter source, not chained): o after a fresh start each unit (lab n6: 0 71 %, 1 29 %).
+- g5 (counter source with n1 2 / 3, n0 2, priority 0 / 1): looking for an option where every unit has the same o.
+- g6 (policy 1, chained, taps): kinds.py "single units whose two halves are all equal: 0"; units after a probe-tail
+  unit as aligned as others (the tail now on both channels).
+- g7 (dead man while chained): error frame 85 at ~2 s; the clock back at stock.
