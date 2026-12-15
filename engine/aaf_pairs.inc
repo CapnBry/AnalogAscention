@@ -1000,12 +1000,13 @@ PF_NI static void pf_group(aaf_t *d, const int16_t *sl) {
     memcpy(fo, sl, 72 * sizeof(int16_t)); d->fb_n += 72;
     const uint32_t aphg = d->aph; const double Sg = d->slip; const uint32_t sphg = d->sph;
     if (d->au_on) au_group(d, (const int16_t (*)[8])F, tg, aphg, 0, 0, 0);
-    if (d->fb_n0 + d->fb_n >= d->trk_at) trk_run(d);
+    if (d->fb_n0 + d->fb_n >= d->trk_at) { PM(8); trk_run(d); }
     if (d->ln_on) {
-        if (d->ln_emit) luma_group(d, (const int16_t (*)[8])F, (const int16_t (*)[8])Fp, (double)tg + Sg, 0, 1);
-        if (d->ln_cuse) chroma_group(d, (const int16_t (*)[8])F, (const int16_t (*)[8])Fp, tg, Sg, sphg, 0, 0, 0, 1);
+        if (d->ln_emit) { PM(9); luma_group(d, (const int16_t (*)[8])F, (const int16_t (*)[8])Fp, (double)tg + Sg, 0, 1); }
+        if (d->ln_cuse) { PM(10); chroma_group(d, (const int16_t (*)[8])F, (const int16_t (*)[8])Fp, tg, Sg, sphg, 0, 0, 0, 1); }
     }
     d->hcur ^= 1;
+    PM(7);
 }
 
 // ---------------------------------------------------------------- the grid's native phase
@@ -1045,7 +1046,7 @@ static int pf_phase_fit(const aaf_t *d, pf_t *f, int j0, int n, const int *cand,
 static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped) {
     double tp = d->prof ? now_ns() : 0;
     f->neon_ok = !d->ref;
-    pf_fuse_unit(d, f, s);
+    PM(12); pf_fuse_unit(d, f, s);   // (PM: the bench's stages - 12 fusion, 13 phases and places, 14 steps and turns, 15 slots, 7 groups)
     if (d->prof) { const double tn = now_ns(); d->st.pf_ns_fuse += tn - tp; tp = tn; }
     {   // the envelope figures (C/N, the weak-signal stages, the colour gate) as for a mode 59 unit, on the combined samples
         const int N = f->alt ? 2 * f->N : f->nz; int i = 0;   // (alternating: both chains' samples as they come)
@@ -1070,7 +1071,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
         } else if (gapped || gp > 125 * PF_KMAX - 125 || gp < 100) { f->nh = 0; d->dm_init = 0; d->st.pf_gaps++; }
     }
     if (f->alt) {                                               // (the phases of all the samples, then B's turn off and the chains left out)
-        pf_phases(d, f, f->z, 2 * f->N, f->P + f->nh);
+        PM(13); pf_phases(d, f, f->z, 2 * f->N, f->P + f->nh);
         pf_alt_turn(f, f->P + f->nh);
     }
     const int N = f->nz;
@@ -1154,14 +1155,14 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     // the steps (those carried are taken again: the same values, their neighbours after them are here now), the
     // final turns up to the step whose fourth neighbour is in, the slots up to the boundary that needs it
     const int j0 = nh2 ? 2 : 0;                                  // (the first two carried keep their turns: their neighbours before are gone)
-    if (f->alt == 2 && !f->lock) pf_track(d, f, nw2); else pf_steps(d, f, nw2, j0);
+    PM(14); if (f->alt == 2 && !f->lock) pf_track(d, f, nw2); else pf_steps(d, f, nw2, j0);
     d->st.pf_nsteps += (uint64_t)(nw2 - 1 - j0); d->st.pf_vunwrap = f->vunw;
     const int jfin = nw2 - 4;                                    // steps 0 .. jfin final
     pf_unwrap(f, nw2, j0, jfin + 1);
-    pf_slots(d, f, nw2, jfin);
+    PM(15); pf_slots(d, f, nw2, jfin);
     if (d->prof) { const double tn = now_ns(); d->st.pf_ns_dem += tn - tp; tp = tn; }
     // the groups
-    fb_room(d, f->nsl + 2 * 72 + 64);
+    PM(7); fb_room(d, f->nsl + 2 * 72 + 64);
     int done = 0;
     while (f->nsl - done >= 72) {
         if (f->alt == 2) {                                       // (the ring of the gaps' fill: 72 slots in one or two pieces)
@@ -1209,6 +1210,7 @@ static void pf_geometry(pf_t *f, int G, int N) {
 // Any other rate word: the 22.4 MS/s stream read on the same grid (the night before's; kept): the native grid against
 // the reads from the signal (pf_phase_fit2) and the reads' slips (pf_track).
 int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *u) {
+    PM(0);
     if (u->flags & 4) return 0;                                 // (an error frame: no pairs)
     int G = (int)((u->p256 + 128) >> 8); if (G >= 38 && G <= 42) G = 40; else if (G >= 49 && G <= 55) G = 52;
     const int N = n, nat = (u->rate_word & 0x03ffffffu) == 0 ? (int)(u->rate_word >> 26) + 8 : 0, lock = nat > 0 && 2 * nat == G;
