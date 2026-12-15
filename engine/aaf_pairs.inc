@@ -799,27 +799,38 @@ static inline int pf_dq8(const int16_t *dq, int j) {          // (dq[j .. j + 7]
 }
 #define PF_DT_NEON(dt) ((dt) >= 126 && (dt) <= 375)              // (the NEON steps' / turns' lengths: RQ in int16, the turn's scale q + Q16 part)
 #endif
-PF_NI static void pf_steps(const aaf_t *d, pf_t *f, int nw, int j0) {
+PF_NI static void pf_unwrap(pf_t *f, int nw, int j0, int j1);
+// (returns where the turns are done to: the NEON path unwraps [j0, that) as it goes - each 256 steps' turns right after
+// them, while they are in the first cache (the turns' order is free: each needs only its own step and the rates of
+// the four around it); the rest is pf_unwrap's after)
+PF_NI static int pf_steps(const aaf_t *d, pf_t *f, int nw, int j0, int j1) {
     if (nw - 1 > j0) { const size_t b = sizeof(int16_t) * (size_t)(nw - 1 - j0); pf_claim(f->dq + j0, b); pf_claim(f->A + j0, b); pf_claim(f->r0 + j0, b); }   // (every step from j0 written below)
 #if defined(AAF_NEON)
     if (!d->ref && f->lock) {
         int j = j0;
         if (f->uni) { const int16x8_t c = vdupq_n_s16((int16_t)(7 * f->G / 2)); int k = j0; for (; k + 8 <= nw - 1; k += 8) vst1q_s16(f->dq + k, c); for (; k < nw - 1; k++) f->dq[k] = (int16_t)(7 * f->G / 2); }   // (every step 7 G / 2 bins: pf_alt_turn's uni)
         else pf_dq_fill(f, j0, nw - 1);
-        const int lim = nw - 1;
+        const int lim = nw - 1; int uw = j0;
         while (j < lim) {                                        // (runs of one length: 8 at a time, the run's last 8 overlapping)
             const int dt = f->dq[j], e = f->uni ? lim : pf_runend(f->dq, j, lim);
             if (PF_DT_NEON(dt) && e - j >= 8) {
-                const int n8 = (e - j) / 8;
-                pf_steps8_neon(f, d->T1, dt, j, n8); if ((e - j) & 7) pf_steps8_neon(f, d->T1, dt, e - 8, 1);
+                for (int s0 = j; s0 < e;) {                      // (in pieces of 256, the last one 8 or more: its overlap stays in the piece)
+                    const int s1 = e - s0 >= 256 + 8 ? s0 + 256 : e;
+                    pf_steps8_neon(f, d->T1, dt, s0, (s1 - s0) / 8); if ((s1 - s0) & 7) pf_steps8_neon(f, d->T1, dt, s1 - 8, 1);
+                    const int u1 = s1 - 2 < j1 ? s1 - 2 : j1;   // (a turn needs the rates two steps on)
+                    if (u1 > uw) { pf_unwrap(f, nw, uw, u1); uw = u1; }
+                    s0 = s1;
+                }
                 ((aaf_t *)d)->st.pf_vsteps += (uint64_t)(e - j);
             } else for (int k = j; k < e; k++) pf_step1(f, d->T1, k);
             j = e;
         }
-        return;
+        return uw;
     }
 #endif
+    (void)j1;
     for (int j = j0; j < nw - 1; j++) pf_step1(f, d->T1, j);
+    return j0;
 }
 // (alt 2) a step of y over k native samples against the rate ref: how far off, the turn left free (16384 a turn)
 static inline int pf_kerr(int y, int k, int T1, int ref) {
@@ -1308,10 +1319,12 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     // the steps (those carried are taken again: the same values, their neighbours after them are here now), the
     // final turns up to the step whose fourth neighbour is in, the slots up to the boundary that needs it
     const int j0 = nh2 ? 2 : 0;                                  // (the first two carried keep their turns: their neighbours before are gone)
-    PM(14); if (f->alt == 2 && !f->lock) pf_track(d, f, nw2); else pf_steps(d, f, nw2, j0);
-    d->st.pf_nsteps += (uint64_t)(nw2 - 1 - j0); d->st.pf_vunwrap = f->vunw;
     const int jfin = nw2 - 4;                                    // steps 0 .. jfin final
-    pf_unwrap(f, nw2, j0, jfin + 1);
+    int uwd = j0;                                                // (the turns done with the steps)
+    PM(14); if (f->alt == 2 && !f->lock) pf_track(d, f, nw2); else uwd = pf_steps(d, f, nw2, j0, jfin + 1);
+    d->st.pf_nsteps += (uint64_t)(nw2 - 1 - j0);
+    if (uwd < jfin + 1) pf_unwrap(f, nw2, uwd, jfin + 1);
+    d->st.pf_vunwrap = f->vunw;
     PM(15); pf_slots(d, f, nw2, jfin);
     if (d->prof) { const double tn = now_ns(); d->st.pf_ns_dem += tn - tp; tp = tn; }
     // the groups
