@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "../aaf.h"
 
 #ifndef M_PI
@@ -680,6 +681,8 @@ typedef struct {
     double p_m1, p_slip; int tau2; double p_tau2; int jit;   // (alt 2: B a pair later in this share of units; slips a pair; B's other place; jittered stamps)
     int kind_every;                                         // (one unit of kind 1 in this many)
     int stamps; double p_stamp_bad;                         // (the end stamps on; wrong in this share of the units)
+    double m59_s;                                           // (mode 59 frames this long first, as the engine starts)
+    double fresh_gap_s;                                     // (0.1 s of the stream, then asked for anew (a retune) and on after this long)
 } pcase_t;
 static cap_t c2;
 static void on_field2(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) { on_field(user, luma, chroma, lines, pal, line_us, parity, no); }
@@ -701,6 +704,7 @@ static double prun_until_locked(run_t *r, aaf_t *d2, double max) {
 static void case_pairs(const pcase_t *k) {
     run_t r; if (!begin(k->name)) return;
     run_open(&r, k->pal);
+    if (k->m59_s > 0) { run_for(&r, k->m59_s); r.g.tcyc = 1200000000; }   // (and the radio's cycle count 3 s on, as after a boot)
     r.g.pairs = 1; r.g.G = k->G; r.g.NP = k->alt >= 2 ? 2016 : 1008;
     r.g.tau = k->tau2 ? k->G - k->tau2 : k->G / 2;   // (stock: 28 or 24)
     r.g.tau2 = k->tau2; r.g.p_tau2 = k->p_tau2; r.g.p_m1 = k->p_m1; r.g.p_slip = k->p_slip; r.g.stamp_jit = k->jit; r.g.gap_lo = 1030; r.g.gap_hi = 1240; r.g.phi = 37; r.g.agc = 60; r.g.cn2[0] = k->cnA; r.g.cn2[1] = k->cnB;
@@ -712,6 +716,18 @@ static void case_pairs(const pcase_t *k) {
     aaf_t *d2 = aaf_new(on_field2, &c2); c2.d = d2;
     aaf_set_weak(r.d, 0); aaf_set_weak(d2, 0);                  // (the combining's gain alone: no weak-signal row filters, which one decoder would switch on and the other not)
     { const aaf_picture_t pp = {0, -1, A.bri, A.con, A.sat, A.hue, 100, 1, 100, 0, 0, 0}; aaf_set_picture(d2, &pp); aaf_set_ref(d2, use_ref); aaf_set_fusion(d2, k->cmp); }
+    if (k->m59_s > 0) prun_for(&r, d2, 0.002);                  // (mode 59's lock let go at the first pair frame: the lock's time from there)
+    if (k->fresh_gap_s > 0) {                                    // (as aa_fast with a frame marked fresh: the stream asked for anew, the radio's count gone on meanwhile)
+        prun_for(&r, d2, 0.1); aaf_restart_soft(r.d); aaf_restart_soft(d2); r.g.tcyc += (int64_t)(k->fresh_gap_s * 400e6);
+        aaf_stats_t sb; aaf_stats(r.d, &sb);
+        aaf_stages(r.d, 1); prun_for(&r, d2, 0.002);             // (the decoder's own time: the stage timer's sum)
+        double su[AAF_STAGES]; uint64_t sf; aaf_stage_get(r.d, su, &sf); double ms = 0; for (int i = 0; i < AAF_STAGES; i++) ms += su[i] * 1e-3;
+        aaf_stages(r.d, 0);
+        if (verbose) { printf("      stages (us):"); for (int i = 0; i < AAF_STAGES; i++) if (su[i] >= 50) printf(" %d:%.0f", i, su[i]); printf("\n"); }
+        aaf_stats_t s0; aaf_stats(r.d, &s0);
+        check(s0.pf_slot_skip == 0 && s0.pf_nslots - sb.pf_nslots < 40000, "the first 2 ms of the stream after it: %llu slots (limit 40000: 14.9 a us), %llu slot boundaries before a unit's first sample (limit 0), %.1f ms to decode", (unsigned long long)(s0.pf_nslots - sb.pf_nslots), (unsigned long long)s0.pf_slot_skip, ms);
+        check(s0.pf_wbins - sb.pf_wbins <= 4 * (s0.pf_wunits - sb.pf_wunits), "weight tables made a few bins a unit: %llu bins in %llu units (limit 4 a unit; ~20 us each on the A55)", (unsigned long long)(s0.pf_wbins - sb.pf_wbins), (unsigned long long)(s0.pf_wunits - sb.pf_wunits));
+    }
     const double tl = prun_until_locked(&r, d2, 1.0);
     check(tl >= 0 && tl * 1e3 <= k->lock_ms, "line and vertical lock %.0f ms after the stream's start (limit %.0f)", tl * 1e3, k->lock_ms);
     prun_for(&r, d2, 0.3); cap_reset(&r.c); cap_reset(&c2); prun_for(&r, d2, 0.4);
@@ -721,7 +737,7 @@ static void case_pairs(const pcase_t *k) {
     // (tol_sat 1 and more: the stock bus's 7.7 M pairs/s, where the simulation has the colour lost and the decoder's steps
     // of 3 native samples a window of 7.5 MHz for a band of 6.6: only that it decodes and finds the lock is asked)
     const int bw = k->tol_sat >= 1.0;
-    if (!bw) check(s.locked && s.vlock && s.lock_losses == 0, "the lock holds (lost %llu times)", (unsigned long long)s.lock_losses);
+    if (!bw) check(s.locked && s.vlock && s.lock_losses <= (k->m59_s > 0 || k->fresh_gap_s > 0), "the lock holds (lost %llu times%s)", (unsigned long long)s.lock_losses, k->m59_s > 0 ? "; once is mode 59's at the switch" : k->fresh_gap_s > 0 ? "; once may be the restart's" : "");
     else if (verbose) printf("      lock %d / %d, lost %llu times\n", s.locked, s.vlock, (unsigned long long)s.lock_losses);
     if (!bw) check(r.c.lines_min >= (k->pal ? 312 : 262) && r.c.lines_max <= (k->pal ? 313 : 263) && r.c.parity_ok, "fields of %d and %d lines, in turn", r.c.lines_min, r.c.lines_max);
     if (!bw) check_bars(&r.c, k->pal, k->tol_y, k->tol_hue, k->tol_sat, 1.0);
@@ -735,6 +751,7 @@ static void case_pairs(const pcase_t *k) {
     if (!bw) check(gain >= k->gain_min, "the white bar's noise %.2f levels combined, %.2f with %s: %+.1f dB (limit %+.1f)", n1, n2, cn[k->cmp], gain, k->gain_min);
     if (!bw && !k->alt) check(k->expect_fb ? s.pf_fallbacks > 0 && s.pf_fallback : s.pf_fallbacks == 0, "pairs %ssimultaneous: |rho| %.2f, at +-1 pair %.2f (evidence %+.3f), C/N A %.1f B %.1f dB, %s (fallbacks %llu)", k->expect_fb ? "not " : "", s.pf_rho, s.pf_rho_lag, s.pf_lag_ev, s.pf_snr_a, s.pf_snr_b, s.pf_fallback ? "one chain" : "combined", (unsigned long long)s.pf_fallbacks);
     if (verbose && s.pf_nsteps) printf("      steps %llu (NEON %.1f %%, unwrapped by NEON %.1f %%), slots %llu (NEON %.1f %%)\n", (unsigned long long)s.pf_nsteps, 100.0 * s.pf_vsteps / s.pf_nsteps, 100.0 * s.pf_vunwrap / s.pf_nsteps, (unsigned long long)s.pf_nslots, s.pf_nslots ? 100.0 * s.pf_vslots / s.pf_nslots : 0.0);
+    if (k->m59_s > 0) check(s.pf_slot_skip == 0 && s.restarts >= 1, "the slots counted afresh with the pair stream: %llu slot boundaries before a unit's first sample (limit 0), %llu restarts", (unsigned long long)s.pf_slot_skip, (unsigned long long)s.restarts);
     if (k->stamps) {                                            // (B's place from the stamps where they are right; the test's checks find wrong ones)
         check(s.pf_stamp_units > 0, "the end stamps read: B's place from them in %.1f %% of units, where the place test was undecided", 100.0 * s.pf_stamp_units / s.pf_units);
     }
@@ -756,38 +773,41 @@ static void pairs_all(void) {
     static const pcase_t P[] = {
         // the target (bench 2026-12-15): 'AAP1', hclk 300, native rate 20.0 MS/s locked to the reads, A and B alternating
         // on its samples (each antenna 10 MS/s, B one sample after A), units of 2016 pairs 1030 .. 1240 cycles apart
-        {"radio stream: static, C/N 30",                                     0, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  1.5, 2.5, 0.08, 0.0,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0},
-        {"radio stream: static, C/N 14",                                     0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0},
-        {"radio stream: static, C/N 10",                                     0, 40, 10, 10,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.18, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0},
-        {"radio stream: static, C/N 14, pal",                                1, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.18, 0.0,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0},
-        {"radio stream: one antenna faded (A 14, B -3 dB)",                  0, 40, 14, -3,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, -9,   100, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0},
-        {"radio stream: Rayleigh 20 m/s, C/N 14",                            0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.25, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0},
-        {"radio stream: Rayleigh 20 m/s, C/N 14, against selection",         0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 7.0, 0.25, -9,   300, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0},
-        {"radio stream: Rician K=3 20 m/s, C/N 14",                          0, 40, 14, 14,  2, 20, 3, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.20, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0},
-        {"radio stream: Rayleigh 1 m/s, C/N 14",                             0, 40, 14, 14,  1, 1,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.25, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0},
-        {"radio stream: echoes (A 0.5 us -6 dB, B 1 us -10 dB), C/N 30",     0, 40, 30, 30,  0, 0,  0, 0.5, -6,  1.0, -10,  400, 0,   1,  3.0, 15., 0.20, -0.5,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0},
-        {"radio stream: echoes (A 0.1 us -6 dB, B 0.5 us -15 dB), C/N 14",   0, 40, 14, 14,  0, 0,  0, 0.1, -6,  0.5, -15,  400, 0,   1,  4.0, 12., 0.25, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0},
-        {"radio stream: B after A's next read in 27 % of units",             0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   3,  0.27, 0,       0,  0,   0, 0, 0, 0},
+        {"radio stream: static, C/N 30",                                     0, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  1.5, 2.5, 0.08, 0.0,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
+        {"radio stream: static, C/N 14",                                     0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
+        {"radio stream: static, C/N 10",                                     0, 40, 10, 10,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.18, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
+        {"radio stream: static, C/N 14, pal",                                1, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.18, 0.0,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
+        {"radio stream: one antenna faded (A 14, B -3 dB)",                  0, 40, 14, -3,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, -9,   100, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
+        {"radio stream: Rayleigh 20 m/s, C/N 14",                            0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.25, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
+        {"radio stream: Rayleigh 20 m/s, C/N 14, against selection",         0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 7.0, 0.25, -9,   300, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
+        {"radio stream: Rician K=3 20 m/s, C/N 14",                          0, 40, 14, 14,  2, 20, 3, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.20, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
+        {"radio stream: Rayleigh 1 m/s, C/N 14",                             0, 40, 14, 14,  1, 1,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.25, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
+        {"radio stream: echoes (A 0.5 us -6 dB, B 1 us -10 dB), C/N 30",     0, 40, 30, 30,  0, 0,  0, 0.5, -6,  1.0, -10,  400, 0,   1,  3.0, 15., 0.20, -0.5,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
+        {"radio stream: echoes (A 0.1 us -6 dB, B 0.5 us -15 dB), C/N 14",   0, 40, 14, 14,  0, 0,  0, 0.1, -6,  0.5, -15,  400, 0,   1,  4.0, 12., 0.25, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
+        {"radio stream: B after A's next read in 27 % of units",             0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   3,  0.27, 0,       0,  0,   0, 0, 0, 0, 0, 0},
         // the end stamps (image 271f0342, CPU-armed units: the order sure): B's place where the place test is undecided; right, and wrong in 2 % of units
-        {"radio stream: end stamps (27 % of units B a read on)",              0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   3,  0.27, 0,       0,  0,   0, 0, 1, 0},
-        {"radio stream: end stamps wrong in 2 % of units",                   0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   3,  0.27, 0,       0,  0,   0, 0, 1, 0.02},
-        {"radio stream: all of it (B's place per unit, stamps +-2 ticks), Rayleigh 20 m/s, C/N 14", 0, 40, 14, 14, 1, 20, 0, 0, 0, 0, 0, 0, 0, 1, 4.0, 8.0, 0.30, 0.0, 300, 0, 0, 0, 3, 0.27, 0, 0, 0, 1, 0, 0, 0},
-        {"radio stream: every 4th unit A on both channels (kind 1), C/N 14", 0, 40, 14, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2.0, 4.5, 0.13, 0.0, 100, 0, 0, 0, 3, 0, 0, 0, 0, 0, 4, 0, 0},
-        {"radio stream: B half a pair off its place",                        0, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   1,   1,  2.0, 3.0, 0.06, -9,   100, 1, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0},
+        {"radio stream: end stamps (27 % of units B a read on)",              0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   3,  0.27, 0,       0,  0,   0, 0, 1, 0, 0, 0},
+        {"radio stream: end stamps wrong in 2 % of units",                   0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   3,  0.27, 0,       0,  0,   0, 0, 1, 0.02, 0, 0},
+        {"radio stream: all of it (B's place per unit, stamps +-2 ticks), Rayleigh 20 m/s, C/N 14", 0, 40, 14, 14, 1, 20, 0, 0, 0, 0, 0, 0, 0, 1, 4.0, 8.0, 0.30, 0.0, 300, 0, 0, 0, 3, 0.27, 0, 0, 0, 1, 0, 0, 0, 0, 0},
+        {"radio stream: every 4th unit A on both channels (kind 1), C/N 14", 0, 40, 14, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2.0, 4.5, 0.13, 0.0, 100, 0, 0, 0, 3, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0},
+        // the engine starts with mode 59 frames, then the pair stream (live 2026-12-15: the slots' count kept from mode 59, one frame of 48 ms)
+        {"radio stream after mode 59 frames",                                0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0.2, 0},
+        {"radio stream asked for anew after 0.6 s (a retune)",               0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0.6},
+        {"radio stream: B half a pair off its place",                        0, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   1,   1,  2.0, 3.0, 0.06, -9,   100, 1, 0,   0,   3,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
         // the 22.4 MS/s stream read on the same grid (the night before's: the native grid found from the signal; its slips
         // and the stock clock's 24 / 28-cycle B are not handled - bandwidth/fusiondec/radio1.txt - and not tested here)
-        {"radio stream 22.4: static, C/N 14",                                0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   2,  0,    0,       0,  0,   0, 0, 0, 0},
+        {"radio stream 22.4: static, C/N 14",                                0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   2,  0,    0,       0,  0,   0, 0, 0, 0, 0, 0},
         // A and B on alternate native samples of a stream at the read rate (the first correction's geometry; kept)
-        {"alternating: static, C/N 14",                                      0, 36, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.06, 0.0,  100, 0, 0,   0,   1, 0, 0, 0, 0, 0, 0, 0, 0},
-        {"alternating: Rayleigh 20 m/s, C/N 14, against selection",          0, 36, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 6.0, 0.20, -9,   300, 0, 0,   0,   1, 0, 0, 0, 0, 0, 0, 0, 0},
-        {"alternating: B a read late",                                       0, 36, 30, 20,  0, 0,  0, 0, 0,     0, 0,      0,   1,   1,  2.0, 3.0, 0.06, -9,   100, 1, 0,   0,   1, 0, 0, 0, 0, 0, 0, 0, 0},
+        {"alternating: static, C/N 14",                                      0, 36, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.06, 0.0,  100, 0, 0,   0,   1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {"alternating: Rayleigh 20 m/s, C/N 14, against selection",          0, 36, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 6.0, 0.20, -9,   300, 0, 0,   0,   1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {"alternating: B a read late",                                       0, 36, 30, 20,  0, 0,  0, 0, 0,     0, 0,      0,   1,   1,  2.0, 3.0, 0.06, -9,   100, 1, 0,   0,   1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
         // simultaneous pairs (the first prototype; the wide stream cannot give them: kept for an exact-pair mode)
-        {"pairs: static, C/N 30",                                            0, 36, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  1.5, 2.0, 0.04, 1.5,  100, 0, 0.1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-        {"pairs: static, C/N 14",                                            0, 36, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.06, 2.0,  100, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-        {"pairs: static, C/N 10",                                            0, 36, 10, 10,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 6.0, 0.15, 2.5,  300, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-        {"pairs: Rayleigh 20 m/s, C/N 14, against selection",                0, 36, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 6.0, 0.15, 2.0,  300, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-        {"pairs: echoes (A 0.5 us -6 dB, B 1 us -10 dB), C/N 30",            0, 36, 30, 30,  0, 0,  0, 0.5, -6,  1.0, -10,  400, 0,   1,  3.0, 10., 0.15, 1.5,  100, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-        {"pairs: not simultaneous (B 3 native samples late)",                0, 36, 30, 20,  0, 0,  0, 0, 0,     0, 0,      0,   3,   1,  2.0, 3.0, 0.06, -1.0, 100, 1, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {"pairs: static, C/N 30",                                            0, 36, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  1.5, 2.0, 0.04, 1.5,  100, 0, 0.1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {"pairs: static, C/N 14",                                            0, 36, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.06, 2.0,  100, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {"pairs: static, C/N 10",                                            0, 36, 10, 10,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 6.0, 0.15, 2.5,  300, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {"pairs: Rayleigh 20 m/s, C/N 14, against selection",                0, 36, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 6.0, 0.15, 2.0,  300, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {"pairs: echoes (A 0.5 us -6 dB, B 1 us -10 dB), C/N 30",            0, 36, 30, 30,  0, 0,  0, 0.5, -6,  1.0, -10,  400, 0,   1,  3.0, 10., 0.15, 1.5,  100, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {"pairs: not simultaneous (B 3 native samples late)",                0, 36, 30, 20,  0, 0,  0, 0, 0,     0, 0,      0,   3,   1,  2.0, 3.0, 0.06, -1.0, 100, 1, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
     };
     for (unsigned i = 0; i < sizeof P / sizeof *P; i++) case_pairs(&P[i]);
 }

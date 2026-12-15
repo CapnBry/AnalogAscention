@@ -312,6 +312,16 @@ static void on_field(void *u, const uint8_t *luma, const uint8_t *chroma, int li
 // AA_PAIR_STAGES: the window's slowest frame (its time, the stage that held it), the longest wait in the queue, the
 // deepest queue, frames over 1 ms (aa_fast_stage_line)
 static double sw_dur, sw_wait, sw_st[AAF_STAGES]; static int sw_depth; static uint64_t sw_n1ms, sw_n5ms;
+// (AA_PAIR_STAGES: what happens around the drops - the first EVN events since the start, printed with the next stage
+// line: D a frame dropped at the queue (its depth), S a frame decoded in over 1 ms (the stage that held it), P the
+// decoder not running for over 1 ms with frames waiting (another thread had its core), ms since aa_fast_start)
+#define EVN 48
+static struct { float ms, v, cpu; char k; int8_t st; } ev[EVN]; static volatile int ev_n; static int ev_shown; static int64_t ev_t0;
+static void ev_add(char k, double v, int st, double cpu) {
+    const float ms = (float)((double)(aa_lat_ns() - ev_t0) * 1e-6);
+    if (k == 'D') { const int l = ev_n - 1; if (l >= 0 && l < EVN && ev[l].k == 'D' && ms - ev[l].cpu < 5) { ev[l].v += 1; ev[l].cpu = ms; return; } v = 1; cpu = ms; }   // (a run of drops: one event, its count; cpu: the last one's time)
+    const int i = __atomic_fetch_add(&ev_n, 1, __ATOMIC_RELAXED); if (i < EVN) { ev[i].ms = (float)((double)(aa_lat_ns() - ev_t0) * 1e-6); ev[i].v = (float)v; ev[i].cpu = (float)cpu; ev[i].k = k; ev[i].st = (int8_t)st; } }
+static int64_t th_cpu_ns(void) { struct timespec c; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c); return (int64_t)c.tv_sec * 1000000000 + c.tv_nsec; }
 // AA_PAIR_STAGES=1: the decoder's time per stage over the last call's interval, us a frame (the engine's 5 s line)
 int aa_fast_stage_line(char *buf, size_t n) {
     if (!f_on || !fd) return 0;
@@ -332,6 +342,18 @@ int aa_fast_stage_line(char *buf, size_t n) {
         o += (size_t)snprintf(buf + o, n - o, "; slowest frame %.0f us (%s %.0f, %s %.0f), %llu over 1 ms; queue: deepest %d, longest wait %.0f us, %llu waited over 5 ms",
                               sw_dur, nm[i1], sw_st[i1], nm[i2], sw_st[i2], (unsigned long long)sw_n1ms, sw_depth, sw_wait, (unsigned long long)sw_n5ms);
         sw_dur = sw_wait = 0; sw_depth = 0; sw_n1ms = sw_n5ms = 0; memset(sw_st, 0, sizeof sw_st);
+    }
+    {   const int ne = ev_n < EVN ? ev_n : EVN;
+        if (ev_shown < ne && o < n) {
+            o += (size_t)snprintf(buf + o, n - o, "; events (ms since the start):");
+            for (; ev_shown < ne && o + 40 < n; ev_shown++) {
+                if (ev[ev_shown].k == 'S') o += (size_t)snprintf(buf + o, n - o, " S%.0f:%.0fus/%s/cpu%.0f", ev[ev_shown].ms, ev[ev_shown].v, ev[ev_shown].st >= 0 ? nm[ev[ev_shown].st] : "?", ev[ev_shown].cpu);
+                else if (ev[ev_shown].k == 'P') o += (size_t)snprintf(buf + o, n - o, " P%.0f:%.1fms/q%d", ev[ev_shown].ms, ev[ev_shown].v * 1e-3, ev[ev_shown].st);
+                else if (ev[ev_shown].k == 'O') o += (size_t)snprintf(buf + o, n - o, " O%.0f:%.0fus", ev[ev_shown].ms, ev[ev_shown].v);
+                else o += (size_t)snprintf(buf + o, n - o, " D%.0f-%.0f:%.0f", ev[ev_shown].ms, ev[ev_shown].cpu, ev[ev_shown].v);
+            }
+            if (ev_n > EVN && ev_shown == EVN) { o += (size_t)snprintf(buf + o, n - o, " (+%d more)", ev_n - EVN); ev_shown++; }
+        }
     }
     if (r_on && o < n) o += (size_t)snprintf(buf + o, n - o, "; rows thread: core %d, %llu wakes, %llu rows and %llu field calls dropped (ring full)", r_core, (unsigned long long)r_wakes, (unsigned long long)r_dropped, (unsigned long long)r_fdropped);
     if (o < n) o += (size_t)snprintf(buf + o, n - o, "; fields %llu (no lock %llu), locked %d, lock losses %llu, restarts %llu, retunes %llu, slot restarts %llu, gaps filled %llu",
@@ -363,6 +385,7 @@ static void au_block(void *ctx, int64_t blk, int32_t re, int32_t im) { (void)ctx
 #define AU_LVL_K 0.047                               // (kHz of the subcarrier's deviation a unit of the reader's level: a synthetic one of 300 kHz reads 6200 - 6450, eight recordings)
 void aa_fast_set_audio(int khz) { w_audio = khz < 0 ? 0 : khz; ardsp_audio_ext_rate(khz > 0 ? AAF_AU_RATE : 0, AU_LVL_K); }
 static inline void decode_one(fq_t *f, int *gen) {
+    const int64_t t_in = f_stg ? aa_lat_ns() : 0; int64_t t_fr = 0;
     take_settings(gen);
     { static int seen; const int r = __atomic_load_n(&w_retune, __ATOMIC_ACQUIRE); if (r != seen) { seen = r; aaf_retune(fd); lw_test_done = 1; } }
     if (f->fresh) aaf_restart_soft(fd);                          // (a stream asked for anew: the picture's rows go on where they were, if the break was short)
@@ -370,16 +393,17 @@ static inline void decode_one(fq_t *f, int *gen) {
     { const int k = w_audio; if (k != f_audio) { f_audio = k; aaf_set_audio(fd, k, au_block, NULL); } }
     if (f_stg) {
         double u0[AAF_STAGES], u1[AAF_STAGES]; uint64_t fr; aaf_stage_get(fd, u0, &fr);
-        const int64_t a = aa_lat_ns(); const int dep = (int)(__atomic_load_n(&fq_head, __ATOMIC_ACQUIRE) - fq_tail);
+        const int64_t a = aa_lat_ns(), ca = th_cpu_ns(); const int dep = (int)(__atomic_load_n(&fq_head, __ATOMIC_ACQUIRE) - fq_tail);
         aaf_frame(fd, f->buf, f->len);
-        const int64_t b = aa_lat_ns(); const double dur = (double)(b - a) * 1e-3, wait = f->t_rd ? (double)(a - f->t_rd) * 1e-3 : 0;
-        if (dur > 1000) sw_n1ms++;
+        const int64_t b = aa_lat_ns(); t_fr = b - a; const double dur = (double)(b - a) * 1e-3, wait = f->t_rd ? (double)(a - f->t_rd) * 1e-3 : 0;
+        if (dur > 1000) { sw_n1ms++; int i1 = 0; double u2[AAF_STAGES]; uint64_t f2; aaf_stage_get(fd, u2, &f2); for (int i = 0; i < AAF_STAGES; i++) if (u2[i] - u0[i] > u2[i1] - u0[i1]) i1 = i; ev_add('S', dur, i1, (double)(th_cpu_ns() - ca) * 1e-3); }
         if (wait > 5000) sw_n5ms++;
         if (wait > sw_wait) sw_wait = wait;
         if (dep > sw_depth) sw_depth = dep;
         if (dur > sw_dur) { sw_dur = dur; aaf_stage_get(fd, u1, &fr); for (int i = 0; i < AAF_STAGES; i++) sw_st[i] = u1[i] - u0[i]; }
     } else aaf_frame(fd, f->buf, f->len);
     const int64_t t1 = aa_lat_ns(); const double us = (double)(t1 - (f->t_rd ? f->t_rd : t0)) * 1e-3;   // (read() returned -> decoded, rows and fields handed on)
+    if (f_stg && t1 - t_in > 1000000 + t_fr) ev_add('O', (double)(t1 - t_in - t_fr) * 1e-3, -1, 0);   // (over 1 ms outside the frame's decoding: the settings, a restart)
     if (prof_on) pr_frame += t1 - t0;
     if (f_inline) wall_ns += (double)(t1 - t0);
     lat_us += 0.01 * (us - lat_us); if (us > lat_max) lat_max = us;
@@ -421,6 +445,12 @@ static void *fast_main(void *arg) {
             for (size_t o = 0; o < q->len; o += 64) __builtin_prefetch(q->buf + o, 0, 3);
             if (t + 1 < __atomic_load_n(&fq_head, __ATOMIC_ACQUIRE)) { const fq_t *q1 = &fq[fq_bi[(t + 1) % FQ]]; for (size_t o = 0; o < q1->len; o += 64) __builtin_prefetch(q1->buf + o, 0, 1); }
         }
+        if (f_stg) {                                             // (not running with frames waiting: preempted)
+            static int64_t te; static int dw; const int64_t a = aa_lat_ns();
+            if (te && dw > 0 && a - te > 1000000) ev_add('P', (double)(a - te) * 1e-3, dw, 0);
+            decode_one(&fq[fq_bi[t % FQ]], &gen);
+            te = aa_lat_ns(); dw = (int)(__atomic_load_n(&fq_head, __ATOMIC_ACQUIRE) - (t + 1));
+        } else
         decode_one(&fq[fq_bi[t % FQ]], &gen);
         __atomic_store_n(&fq_tail, t + 1, __ATOMIC_SEQ_CST);
     }
@@ -444,6 +474,7 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     if (getenv("AA_FAST_IQ")) aaf_set_iqbal(fd, atoi(getenv("AA_FAST_IQ")));              // (test switches: 0 / 1 / 2; colour smoothing 0 / 1)
     if (getenv("AA_FAST_CSMOOTH")) aaf_set_csmooth(fd, atoi(getenv("AA_FAST_CSMOOTH")));
     prof_on = getenv("AA_FAST_PROF") && atoi(getenv("AA_FAST_PROF"));
+    ev_n = 0; ev_shown = 0; ev_t0 = aa_lat_ns();
     lw_test_s = getenv("AA_FAST_LWTEST") ? atof(getenv("AA_FAST_LWTEST")) : -1; lw_test_done = 0; lw_test_t0 = (double)aa_lat_ns() * 1e-9;
     f_field = field; f_line = line; f_user = user; f_pin = pin; f_core = core; f_rt = rt; f_prio = prio;
     fq_head = fq_tail = 0; fq_word = 0; for (int i = 0; i < FQ; i++) fq_bi[i] = (uint8_t)i; n_frames = n_dropped = 0; cpu_us = lat_us = lat_max = 0;
@@ -499,7 +530,7 @@ int aa_fast_push(const uint8_t *p, size_t len, int64_t t_rd, int fresh) {
         return 0;
     }
     const uint64_t h = fq_head;
-    if (h - __atomic_load_n(&fq_tail, __ATOMIC_SEQ_CST) >= (f_want_thread ? FQ : FQ_59) - 2) { n_dropped++; return -1; }
+    if (h - __atomic_load_n(&fq_tail, __ATOMIC_SEQ_CST) >= (f_want_thread ? FQ : FQ_59) - 2) { n_dropped++; if (f_stg) ev_add('D', (double)(h - fq_tail), -1, 0); return -1; }
     const int b = fq_take(h, __atomic_load_n(&fq_tail, __ATOMIC_SEQ_CST));
     if (b < 0) { n_dropped++; return -1; }
     fq_bi[h % FQ] = (uint8_t)b;

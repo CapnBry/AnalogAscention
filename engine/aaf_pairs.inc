@@ -78,7 +78,7 @@ typedef struct pf {
     uint8_t cmode[PF_MAXN / PF_CH]; int16_t psc[PF_MAXN / PF_CH]; int acb;
     // (the radio's stream, alt 2) B's place: tau7 bins after A's read am pairs on; the per-unit test's scores; the
     // timeline (t0 made 64-bit, A's stamp against it); the slips found; a gap to fill; the last slot's value
-    int am, tau7, c0, pend_fill, phr, lock, kind, neon_ok, uni, so_ok, sov, mreg, so_m, st_bad, st_off; int lv_lo, lv_n; int32_t lv_k, lv_b; int64_t pos0; int wm_t1, wm_g; double wm_c, wm_s; double ec; uint64_t vunw;   // (uni: the unit's samples all 7 G / 2 bins apart)
+    int am, tau7, c0, pend_fill, phr, lock, kind, neon_ok, uni, so_ok, sov, mreg, so_m, st_bad, st_off; int lv_lo, lv_n; int32_t lv_k, lv_b; int kr_lo, kr_hi, kr_v; int64_t pos0; int wm_t1, wm_g; double wm_c, wm_s; double ec; uint64_t vunw;   // (uni: the unit's samples all 7 G / 2 bins apart)
     struct { const int16_t *T; int ok; int8_t dk[6]; int16_t w[5][3]; } spat[420];   // (the slots' pattern by the first boundary's place in its step: 140 places at dt 140, 280 at 280; neon_ok: the decoder's NEON kernels, not the reference)
     int64_t ganc; int ganc_ok;           // (alt 2, locked) a read's place on the 20-cycle grid the units' starts are put on
 double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4 * PF_CH] AL16;   // (alternating) per chunk: 0 both, 1 A alone, 2 B alone; B's turn (65536 a turn); chunks into the block
@@ -104,7 +104,8 @@ double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4
     // the slots
     int64_t nb; int jb, e_ok; int32_t eb;  // the next slot boundary (slot count) and the sample at or before the last one, its interpolation part
     int16_t sl[72 * 64 + 72]; int nsl;
-    struct { int set, dp, d, dn; int16_t *t; } wc[64]; int nwc, lwc; int8_t wh[256];   // boundary weights per (set, step before, step, step after (bins)): Q14 x 3 per bin of the step
+    struct { int set, dp, d, dn; int16_t *t; } wc[64]; int nwc, lwc; int8_t wh[256];
+    struct { int set, dp, d, dn, n; unsigned last; int16_t *t; } wp; int wbud; unsigned wu; uint64_t nwb, nwu;   // (a table being made, n bins of d done; the bins left to make in this unit: pf_wget)   // boundary weights per (set, step before, step, step after (bins)): Q14 x 3 per bin of the step
     int16_t *atab;                       // the reference's phase table (the combined stream has no zero and no I / Q balance to take off)
     int8_t env[2 * U]; int nenv;         // combined samples for the envelope figures (dc_take's unit of 2016)
 } pf_t;
@@ -112,11 +113,13 @@ double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4
 static void pf_free(aaf_t *d) {
     pf_t *f = d->pf; if (!f) return;
     for (int i = 0; i < f->nwc; i++) free(f->wc[i].t);
+    free(f->wp.t);
     free(f->atab); free(f); d->pf = NULL;
 }
 // a new stream: the grid's phase and the combining afresh (the tables stay)
 static void pf_reset(aaf_t *d) {
     pf_t *f = d->pf; if (!f) return;
+    d->dm_init = 0;                                              // (the slots' count afresh too: mode 59's, or the stream's before, is not this one's - live 2026-12-15: a 48 ms frame)
     f->started = 0; f->phi_ok = 0; f->r_ok = 0; f->v_ok = 0; f->bcn = 0; f->bn = 0; f->nh = 0; f->e_ok = 0; f->nsl = 0; f->nenv = 0; f->fb_on = 0; f->fb_cnt = 0; f->e_n = 0;
     f->x_ok = 0; f->amode = 0; f->amode_n = 0; f->ab_n = 0; f->e_ev = 0; f->psi = 0; f->acb = 0;
     if (f->alt) f->T0[0] = f->T1[0] = 0;
@@ -808,8 +811,8 @@ static void pf_dq_fill(pf_t *f, int j0, int j1) {
     for (; j < j1; j++) { const int64_t dl = f->ti[j + 1] - f->ti[j]; f->dq[j] = (int16_t)(dl < 0 ? 0 : dl > 30000 ? 30000 : dl); }
 }
 // the end of the run of dq[j]'s value from j on: the first k in (j, lim) with another value, or lim (8 at a time)
-static inline int pf_runend(const int16_t *dq, int j, int lim) {
-    const int16x8_t v = vdupq_n_s16(dq[j]); int k = j + 1;
+static inline int pf_runend_from(const int16_t *dq, int j, int k, int lim) {   // (dq[j + 1 .. k) known to be dq[j])
+    const int16x8_t v = vdupq_n_s16(dq[j]);
     for (; k + 32 <= lim; k += 32) {                             // (32 at a time while all the same: one move to a core register a block, slow on the A55)
         const uint16x8_t e = vandq_u16(vandq_u16(vceqq_s16(vld1q_s16(dq + k), v), vceqq_s16(vld1q_s16(dq + k + 8), v)), vandq_u16(vceqq_s16(vld1q_s16(dq + k + 16), v), vceqq_s16(vld1q_s16(dq + k + 24), v)));
         if (!vminvq_u16(e)) break;
@@ -821,11 +824,18 @@ static inline int pf_runend(const int16_t *dq, int j, int lim) {
     for (; k < lim; k++) if (dq[k] != dq[j]) return k;
     return lim;
 }
+static inline int pf_runend(const int16_t *dq, int j, int lim) { return pf_runend_from(dq, j, j + 1, lim); }
+// (pf_steps' known run: dq[kr_lo .. kr_hi) all kr_v, written so this unit - the scan from its end)
+static inline int pf_runend_k(const pf_t *f, int j, int lim) {
+    const int16_t *dq = f->dq;
+    if (j >= f->kr_lo && j < f->kr_hi && dq[j] == f->kr_v) return pf_runend_from(dq, j, f->kr_hi < lim ? (f->kr_hi > j + 1 ? f->kr_hi : j + 1) : lim, lim);
+    return pf_runend_from(dq, j, j + 1, lim);
+}
 // (pf_runend through a cache of the last run found: [rs, re) all one length, rt: re is where it changes - the slots
 // ask again at every boundary near a run's end)
-static inline int pf_runend_c(const int16_t *dq, int js, int lim, int *rs, int *re, int *rt) {
+static inline int pf_runend_c(const pf_t *f, int js, int lim, int *rs, int *re, int *rt) {
     if (js >= *rs && js < *re && (*rt || lim <= *re)) return lim < *re ? lim : *re;
-    const int e = pf_runend(dq, js, lim); *rs = js; *re = e; *rt = e < lim; return e;
+    const int e = pf_runend_k(f, js, lim); *rs = js; *re = e; *rt = e < lim; return e;
 }
 static inline int pf_dq8(const int16_t *dq, int j) {          // (dq[j .. j + 7] all dq[j]: that, else 0)
     const int16x8_t v = vld1q_s16(dq + j);
@@ -842,12 +852,13 @@ PF_NI static void pf_steps(const aaf_t *d, pf_t *f, int nw, int j0) {
         else if (f->mreg && f->so_ok && nw - 1 - j0 > 64) {     // (B a read on, both chains everywhere: H7 bins every step but near the ends - those from the places)
             const int e0 = j0 + 8, e1 = nw - 1 - 8; pf_dq_fill(f, j0, e0);
             const int16x8_t c = vdupq_n_s16((int16_t)f->tau7); int k = e0; for (; k + 8 <= e1; k += 8) vst1q_s16(f->dq + k, c); for (; k < e1; k++) f->dq[k] = (int16_t)f->tau7;
+            f->kr_lo = e0; f->kr_hi = e1; f->kr_v = (int16_t)f->tau7;
             pf_dq_fill(f, e1, nw - 1);
         }
         else pf_dq_fill(f, j0, nw - 1);
         const int lim = nw - 1;
         while (j < lim) {                                        // (runs of one length: 8 at a time, the run's last 8 overlapping)
-            const int dt = f->dq[j], e = f->uni ? lim : pf_runend(f->dq, j, lim);
+            const int dt = f->dq[j], e = f->uni ? lim : pf_runend_k(f, j, lim);
             if (PF_DT_NEON(dt) && e - j >= 8) {
                 const int n8 = (e - j) / 8;
                 pf_steps8_neon(f, d->T1, dt, j, n8); if ((e - j) & 7) pf_steps8_neon(f, d->T1, dt, e - 8, 1);
@@ -992,7 +1003,7 @@ PF_NI static void pf_unwrap(pf_t *f, int nw, int j0, int j1) {
 #define PF_UW1(k) do { const int dt_ = f->dq[k]; if (pf_ok(dt_)) { const int a_ = (k) >= 2 ? (k) - 2 : 0, b_ = (k) >= 1 ? (k) - 1 : 0, c_ = (k) + 1 < nw - 1 ? (k) + 1 : (k), e_ = (k) + 2 < nw - 1 ? (k) + 2 : c_; \
             const int pred_ = pf_sc(cr_med4(f->r0[a_], f->r0[b_], f->r0[c_], f->r0[e_]), dt_), a0_ = f->A[k]; f->A[k] = (int16_t)(pred_ + (((a0_ - pred_) + 8192) & 16383) - 8192); } } while (0)
         while (j < j1) {                                         // (runs of one length: NEON where the neighbours are inside the steps, 8 at a time, the last 8 overlapping)
-            const int dt = f->dq[j], e = f->uni ? j1 : pf_runend(f->dq, j, j1);
+            const int dt = f->dq[j], e = f->uni ? j1 : pf_runend_k(f, j, j1);
             const int a = j > 2 ? j : 2, b = e < nw - 3 ? e : nw - 3;
             if (PF_DT_NEON(dt) && b - a >= 8) {
                 for (int k = j; k < a; k++) PF_UW1(k);
@@ -1020,17 +1031,14 @@ PF_NI static void pf_unwrap(pf_t *f, int nw, int j0, int j1) {
 // constant frequency, least squares over the band with the colour subcarrier weighted; set 0: the straight line),
 // written as weights on the three steps (before, this one, after): e = w0 A_before + w1 A + w2 A_after, Q14. Made
 // when first needed (a grid has a few: alternating one, simultaneous G = 36 four), kept.
-static const int16_t *pf_wget(pf_t *f, int set, int dp, int dd, int dn) {
-    int i = f->lwc;
-    if (i < f->nwc && f->wc[i].set == set && f->wc[i].dp == dp && f->wc[i].d == dd && f->wc[i].dn == dn) return f->wc[i].t;
-    const unsigned h = ((unsigned)dp * 31u + (unsigned)dd * 7u + (unsigned)dn + 97u * (unsigned)set) & 255u;   // (wh: the table's index + 1 by a hash, else a search)
-    i = f->wh[h] - 1;
-    if (i >= 0 && i < f->nwc && f->wc[i].set == set && f->wc[i].dp == dp && f->wc[i].d == dd && f->wc[i].dn == dn) { f->lwc = i; return f->wc[i].t; }
-    for (i = 0; i < f->nwc; i++) if (f->wc[i].set == set && f->wc[i].dp == dp && f->wc[i].d == dd && f->wc[i].dn == dn) { f->lwc = i; f->wh[h] = (int8_t)(i + 1); return f->wc[i].t; }
-    if (f->nwc == (int)(sizeof f->wc / sizeof f->wc[0])) return NULL;
-    int16_t *T = malloc(sizeof(int16_t) * 3 * (size_t)dd); if (!T) return NULL;
+// A table's bins cost the A55 some 20 us each (gi_weights: 5.6 us on the PC): a new one (a step length the grid
+// rarely has: a read left out, 420 bins) is made PF_WBUD bins a unit at most, the straight line in its place until it
+// is whole (live 2026-12-15: a frame of 48 ms at the start, several made at once, ~200 frames dropped). aaf_pair_prepare
+// makes the usual ones whole beforehand.
+#define PF_WBUD 4
+static void pf_wbins(int16_t *T, int set, int dp, int dd, int dn, int x0, int x1) {
     static const double FSC[3] = {0, 3.579545, 4.43361875};
-    for (int x = 0; x < dd; x++) {
+    for (int x = x0; x < x1; x++) {
         double w[3];
         if (!set) { w[0] = 0; w[1] = (double)x / dd; w[2] = 0; }
         else {
@@ -1040,6 +1048,28 @@ static const int16_t *pf_wget(pf_t *f, int set, int dp, int dd, int dn) {
         }
         for (int k = 0; k < 3; k++) { const long q = lrint(w[k] * 16384.0); T[3 * x + k] = (int16_t)(q > 32767 ? 32767 : q < -32768 ? -32768 : q); }
     }
+}
+static const int16_t *pf_wget(pf_t *f, int set, int dp, int dd, int dn) {
+    int i = f->lwc;
+    if (i < f->nwc && f->wc[i].set == set && f->wc[i].dp == dp && f->wc[i].d == dd && f->wc[i].dn == dn) return f->wc[i].t;
+    const unsigned h = ((unsigned)dp * 31u + (unsigned)dd * 7u + (unsigned)dn + 97u * (unsigned)set) & 255u;   // (wh: the table's index + 1 by a hash, else a search)
+    i = f->wh[h] - 1;
+    if (i >= 0 && i < f->nwc && f->wc[i].set == set && f->wc[i].dp == dp && f->wc[i].d == dd && f->wc[i].dn == dn) { f->lwc = i; return f->wc[i].t; }
+    for (i = 0; i < f->nwc; i++) if (f->wc[i].set == set && f->wc[i].dp == dp && f->wc[i].d == dd && f->wc[i].dn == dn) { f->lwc = i; f->wh[h] = (int8_t)(i + 1); return f->wc[i].t; }
+    if (f->nwc == (int)(sizeof f->wc / sizeof f->wc[0]) || dd <= 0) return NULL;
+    if (f->wp.t && !(f->wp.set == set && f->wp.dp == dp && f->wp.d == dd && f->wp.dn == dn)) {
+        if (f->wu - f->wp.last < 64u) return NULL;               // (another one being made: this one after it, when it comes again)
+        free(f->wp.t); f->wp.t = NULL;                           // (that one not asked for in 64 units: this one instead)
+    }
+    if (!f->wp.t) {
+        f->wp.t = malloc(sizeof(int16_t) * 3 * (size_t)dd); if (!f->wp.t) return NULL;
+        f->wp.set = set; f->wp.dp = dp; f->wp.d = dd; f->wp.dn = dn; f->wp.n = 0;
+    }
+    f->wp.last = f->wu;
+    const int m = !set ? dd - f->wp.n : (dd - f->wp.n < f->wbud ? dd - f->wp.n : f->wbud);   // (the straight line's: no cost)
+    if (m > 0) { pf_wbins(f->wp.t, set, dp, dd, dn, f->wp.n, f->wp.n + m); f->wp.n += m; if (set) { if (f->wbud == PF_WBUD) f->nwu++; f->wbud -= m; f->nwb += (uint64_t)m; } }
+    if (f->wp.n < dd) return NULL;
+    int16_t *T = f->wp.t; f->wp.t = NULL;
     i = f->nwc++; f->wc[i].set = set; f->wc[i].dp = dp; f->wc[i].d = dd; f->wc[i].dn = dn; f->wc[i].t = T; f->lwc = i; f->wh[h] = (int8_t)(i + 1);
     return T;
 }
@@ -1133,25 +1163,29 @@ PF_NI static void pf_slots(aaf_t *d, pf_t *f, int nw, int jmax) {
     const int16_t *A = f->A, *dq = f->dq; int16_t *out = f->sl; const int set = d->iset;
     int64_t nb = f->nb, b = 168 * nb; int j = f->jb, jb = f->jb, nsl = f->nsl, ok = f->e_ok; int32_t eb = f->eb;
     const int cap = (int)(sizeof f->sl / sizeof f->sl[0]);
-    int lw[3] = {-1, -1, -1}; const int16_t *lT = NULL;
+    int lw[3] = {-1, -1, -1}; const int16_t *lT = NULL; int skip = 0;
+    // (the uniform grids' weights asked for whichever way the slots are made: a table made a few bins a unit is whole at
+    // the same unit for the NEON kernels and the C reference)
+    const int16_t *Tq = f->lock ? pf_wget(f, set, 140, 140, 140) : NULL, *Tq2 = Tq ? pf_wget(f, set, 280, 280, 280) : NULL;
+    (void)Tq2;
 #if defined(AAF_NEON)
-    const int16_t *Tu = f->neon_ok && f->lock ? pf_wget(f, set, 140, 140, 140) : NULL;   // (the uniform grids' weights: 20 slots at once)
-    const int16_t *Tu2 = Tu ? pf_wget(f, set, 280, 280, 280) : NULL;
+    const int16_t *Tu = f->neon_ok ? Tq : NULL;                  // (the uniform grids' weights: 20 slots at once)
+    const int16_t *Tu2 = Tu ? Tq2 : NULL;
     int crs = 0, cre = 0, crt = 0;                               // (pf_runend_c's cache)
 #endif
     for (; nsl < cap; b += 168, nb++) {
         if (j + 1 < nw) j += PF_TI(f, j + 1) <= b;                     // (a sample a boundary at most, but for steps under a slot)
         while (j + 1 < nw && PF_TI(f, j + 1) <= b) j++;
         if (j + 1 > jmax) break;
-        if (j < 1) continue;
+        if (j < 1) { skip++; continue; }
 #if defined(AAF_NEON)
         if (Tu && ok && nsl + 20 <= cap && j >= 3 && j + 27 <= nw) {
             const int dt = dq[j], x0 = (int)(b - PF_TI(f, j));
             const int dm = dt == 140 ? (x0 < 28 ? -2 : -1) : (x0 < 168 ? -1 : 0);
             if ((dt == 140 || dt == 280) && x0 >= 0 && x0 < dt && jb == j + dm && dq[j - 1] == dt &&   // (the cheap tests first; then the run's length)
-                (dt == 140 ? j + 24 <= jmax && (f->uni || pf_runend_c(dq, j - 1, j + 25, &crs, &cre, &crt) == j + 25) : Tu2 && j + 14 <= jmax && pf_runend_c(dq, j - 1, j + 14, &crs, &cre, &crt) == j + 14)) {   // (the run: every batch's steps the same and inside)
+                (dt == 140 ? j + 24 <= jmax && (f->uni || pf_runend_c(f, j - 1, nw - 1, &crs, &cre, &crt) >= j + 25) : Tu2 && j + 14 <= jmax && pf_runend_c(f, j - 1, nw - 1, &crs, &cre, &crt) >= j + 14)) {   // (the run to its end once, then from the cache: the same answer, j + 27 <= nw)   // (the run: every batch's steps the same and inside)
                 const int s4 = dt == 140 ? 24 : 12; int nbat = 1;
-                const int rend = (dt == 140 && f->uni) ? nw - 1 : pf_runend_c(dq, j - 1, nw - 1, &crs, &cre, &crt);   // (batch q needs dq[jq - 1 .. jq + 24] (140) / [.. jq + 13] (280) in the run)
+                const int rend = (dt == 140 && f->uni) ? nw - 1 : pf_runend_c(f, j - 1, nw - 1, &crs, &cre, &crt);   // (batch q needs dq[jq - 1 .. jq + 24] (140) / [.. jq + 13] (280) in the run)
                 while (nsl + 20 * (nbat + 1) <= cap && j + s4 * nbat + 27 <= nw && j + s4 * nbat + (dt == 140 ? 24 : 14) <= jmax && j + s4 * nbat + (dt == 140 ? 25 : 14) <= rend) nbat++;
                 const int jl = pf_slots_batches(f, A, dt == 140 ? Tu : Tu2, j, x0, nbat, &eb, out + nsl, dt);
                 if (jl >= 0) { nsl += 20 * nbat; f->lastv = out[nsl - 1]; j = jb = jl; b += 168 * (20 * (int64_t)nbat - 1); nb += 20 * (int64_t)nbat - 1; d->st.pf_vslots += 20 * (uint64_t)nbat; continue; }
@@ -1171,7 +1205,7 @@ PF_NI static void pf_slots(aaf_t *d, pf_t *f, int nw, int jmax) {
         if (ok) { int32_t v = e - eb + (A[jb] & -(j > jb)); for (int i = jb + 1; i < j; i++) v += A[i]; out[nsl++] = (int16_t)v; f->lastv = (int16_t)v; }
         eb = e; jb = j; ok = 1;
     }
-    d->st.pf_nslots += (uint64_t)(nsl - f->nsl);
+    d->st.pf_nslots += (uint64_t)(nsl - f->nsl); d->st.pf_slot_skip += (uint64_t)skip;
     f->nb = nb; f->jb = jb; f->nsl = nsl; f->e_ok = ok; f->eb = eb;
 }
 // 72 slots: a group of 8 "bursts" of 9 slots, as unit_run hands them on (the lanes before it, the line's pixels,
@@ -1259,7 +1293,8 @@ static void pf_groups(aaf_t *d, pf_t *f) {
 }
 static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped) {
     double tp = d->prof ? now_ns() : 0;
-    f->lv_n = 0;                                                 // (the places all in the table until pf_alt_turn says otherwise)
+    f->lv_n = 0; f->kr_hi = 0;                                   // (the places all in the table until pf_alt_turn says otherwise; no known run of steps)
+    f->wbud = PF_WBUD; f->wu++;                                  // (a new weight table: this many of its bins in this unit)
     f->neon_ok = !d->ref;
     PM(12); pf_fuse_unit(d, f, s);   // (PM: the bench's stages - 12 fusion, 13 phases and places, 14 steps and turns, 15 slots, 7 groups)
     if (d->prof) { const double tn = now_ns(); d->st.pf_ns_fuse += tn - tp; tp = tn; }
@@ -1284,7 +1319,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
             if (nh >= 4) { pf_unwrap(f, nh, nh - 3, nh - 1); pf_slots(d, f, nh, nh - 2); }
             f->nh = 0; f->pend_fill = 1;
         } else if (gapped || gp > 125 * PF_KMAX - 125 || gp < 100) { f->nh = 0; d->dm_init = 0; d->st.pf_gaps++; }
-    }
+    } else if (d->dm_init && !f->pend_fill) { d->dm_init = 0; d->st.pf_gaps++; }   // (nothing carried, no gap to fill: the slots' count is not this unit's)
     if (f->alt) {                                               // (the phases of all the samples, then B's turn off and the chains left out)
         PM(13); pf_phases(d, f, f->z, 2 * f->N, f->P + f->nh);
         PM(18); pf_alt_turn(f, f->P + f->nh);                  // (PM 18: B's turn, the places, the grid's phase, the weak-signal figures; 19 the gap fill)
@@ -1391,6 +1426,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     f->jb -= h0; f->nh = keep;
     if (d->au_qn) au_flush(d);
     d->st.amp_a += 0.05 * (sqrt((double)f->ua / N) - d->st.amp_a); d->st.amp_b += 0.05 * (sqrt((double)f->ub / N) - d->st.amp_b);
+    d->st.pf_wbins = f->nwb; d->st.pf_wunits = f->nwu;
     d->ucount++; d->st.units++; d->st.pf_units++; d->st.pf_pairs += (uint64_t)f->N;
 }
 
@@ -1421,7 +1457,9 @@ static void pf_geometry(pf_t *f, int G, int N) {
 void aaf_pair_prepare(aaf_t *d) {                              // (some 100 ms of the A55 at the first units else: a stall, frames dropped)
     pf_t *f = pf_get(d); if (!f) return;
     static const int L[2] = {140, 280};
+    f->wbud = 1 << 30;                                           // (whole, here)
     for (int set = 1; set <= 2; set++) for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) for (int c = 0; c < 2; c++) (void)pf_wget(f, set, L[a], L[b], L[c]);
+    f->wbud = 0;
     acq_cnt_prep();
 }
 int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *u) {

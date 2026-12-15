@@ -146,6 +146,8 @@ typedef struct {
     double ns_ang, ns_tl, ns_dem, ns_trk, ns_luma, ns_chroma;               // with aaf_set_prof: time spent, ns
     // the pair stream (aaf_frame with an AAF_PAIR_MODE frame; 0 otherwise): pairs taken, the combining's last state
     uint64_t pf_units, pf_pairs, pf_blocks, pf_gaps, pf_acq, pf_fallbacks;
+    uint64_t pf_slot_skip;               // (slot boundaries passed before a unit's first sample: 0 unless the slots' count is stale)
+    uint64_t pf_wbins, pf_wunits;        // (the slots' weight tables: bins made in the units, those units - aaf_pair_prepare's not counted)
     int pf_on, pf_g, pf_fallback, pf_phi, pf_alt, pf_am;   // (alt 2: B after A's read pf_am pairs on)
     uint64_t pf_stamp_units, pf_stamp_checks, pf_stamp_disagree, pf_stamp_off, pf_am_changes, pf_slips, pf_fills, pf_kind_units, pf_nsteps, pf_vsteps, pf_vunwrap, pf_nslots, pf_vslots, pf_psi_exact;   // (the steps / slots made, of them by the NEON kernels 8 / 20 at a time)   // (kind units: one antenna on both channels)                                   // pair frames seen; cycles a pair; single antenna because the pairs are not simultaneous; the grid's native phase (bins)
     double pf_wa, pf_rho, pf_rho_lag, pf_lag_ev, pf_snr_a, pf_snr_b, pf_ns_fuse, pf_ns_dem, pf_psi, pf_drop_share;   // (alternating: B's turn onto A, degrees; the share of blocks with one chain left out)
