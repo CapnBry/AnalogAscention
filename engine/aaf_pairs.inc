@@ -78,7 +78,8 @@ typedef struct pf {
     uint8_t cmode[PF_MAXN / PF_CH]; int16_t psc[PF_MAXN / PF_CH]; int acb;
     // (the radio's stream, alt 2) B's place: tau7 bins after A's read am pairs on; the per-unit test's scores; the
     // timeline (t0 made 64-bit, A's stamp against it); the slips found; a gap to fill; the last slot's value
-    int am, tau7, c0, pend_fill, phr, lock, kind; double ec;
+    int am, tau7, c0, pend_fill, phr, lock, kind, neon_ok, uni; double ec; uint64_t vunw;   // (uni: the unit's samples all 7 G / 2 bins apart)
+    struct { const int16_t *T; int ok; int8_t dk[6]; int16_t w[5][3]; } spat[140];   // (the slots' pattern by the first boundary's place in its step)   // (neon_ok: the decoder's NEON kernels, not the reference)
     int64_t ganc; int ganc_ok;           // (alt 2, locked) a read's place on the 20-cycle grid the units' starts are put on
 double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4 * PF_CH] AL16;   // (alternating) per chunk: 0 both, 1 A alone, 2 B alone; B's turn (65536 a turn); chunks into the block
     int16_t ring[8192]; int64_t rn, rn0;  // (alt 2) the slots handed on, the last 8192 (slot rn - 1 the newest; rn0 the first since the slots' start)
@@ -235,6 +236,7 @@ static void pf_alt_sums_neon(const int8_t *z, int64_t *sum) {
 PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
     const int32_t G7 = 7 * f->G, H7 = f->alt == 2 ? f->tau7 : G7 / 2; const int m = f->alt == 2 && !f->kind ? f->am : 0, N = f->N; int n = 0;
     if (m) {                                                    // (B a pair or two on: the samples merged in time order; B's from a copy)
+        f->uni = 0;
         int16_t *PB = f->A;                                      // (A is free until the steps)
         for (int i = 0; i < N; i++) PB[i] = (int16_t)(P[2 * i + 1] - f->psc[i / PF_CH]);
         for (int j = 0; j < N; j++) {                            // (A_j's output place is never past 2 j: in place)
@@ -244,13 +246,25 @@ PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
         for (int i = N - m; i < N; i++) if (f->cmode[i / PF_CH] != 1) { P[n] = PB[i]; f->so[n++] = G7 * (i + m) + H7; }
         f->nz = n; return;
     }
+    f->uni = 2 * H7 == G7;
     for (int c = 0; c < f->nch; c++) {
         const int md = f->cmode[c], i0 = c * PF_CH; const int16_t ps = f->psc[c];
         if (!md && n == 2 * i0) {                                // (both, in place: the common case)
             int16_t *q = P + n;
+#if defined(AAF_NEON)
+            if (f->neon_ok) {                                    // (B's turn off every second phase; the places a straight line, H7 apart)
+                const int16x8_t pv = vreinterpretq_s16_s32(vdupq_n_s32((int32_t)((uint32_t)(uint16_t)ps << 16)));
+                for (int k = 0; k < 4; k++) vst1q_s16(q + 8 * k, vsubq_s16(vld1q_s16(q + 8 * k), pv));
+                static const int32_t io[4] = {0, 1, 2, 3}; const int32x4_t st = vdupq_n_s32(4 * H7);
+                int32x4_t v = vmlaq_n_s32(vdupq_n_s32(G7 * i0), vld1q_s32(io), H7);
+                for (int k = 0; k < 8; k++) { vst1q_s32(f->so + n + 4 * k, v); v = vaddq_s32(v, st); }
+                n += 2 * PF_CH; continue;
+            }
+#endif
             for (int i = 0; i < PF_CH; i++) { q[2 * i + 1] = (int16_t)(q[2 * i + 1] - ps); f->so[n + 2 * i] = G7 * (i0 + i); f->so[n + 2 * i + 1] = G7 * (i0 + i) + H7; }
             n += 2 * PF_CH; continue;
         }
+        f->uni = 0;
         for (int i = i0; i < i0 + PF_CH; i++) {
             if (md != 2) { P[n] = P[2 * i]; f->so[n++] = G7 * i; }
             if (md != 1) { P[n] = (int16_t)(P[2 * i + 1] - ps); f->so[n++] = G7 * i + H7; }
@@ -613,7 +627,8 @@ static inline int pf_rate(int A, int k) {                       // (the simultan
 }
 static int32_t PF_RQ[126 * PF_KMAX];                            // 125 x 32768 / dt: a step's level to a rate a native sample (22.4 MS/s)
 static inline int pf_ok(int dt) { return dt >= 100 && dt <= 125 * PF_KMAX; }
-static inline int pf_sc(int v, int dt) { const int x = v * dt; return (x + (x >= 0 ? 62 : -62)) / 125; }   // v dt / 125, rounded
+static int32_t PF_SC[126 * PF_KMAX];                            // round(65536 dt / 125): a rate a native sample to a step's level, Q16
+static inline int pf_sc(int v, int dt) { return (int)(((int64_t)v * PF_SC[dt] + 32768) >> 16); }   // v dt / 125, rounded (Q16: the NEON steps' own)
 // The steps j -> j + 1 for j in [j0, nw - 1): each first in the window of its length around the band's middle (T1
 // less 5.6 MHz: +-11.2 MHz over its length in native samples of 22.4 MS/s), its rate a native sample from that;
 // then (pf_unwrap) its turn the one nearest its length times the median of the four rates around it (the two
@@ -627,7 +642,32 @@ static inline void pf_step1(pf_t *f, int T1, int j) {
     const int a0 = cA + ((int16_t)(uint16_t)(y + kT - 4 * cA) >> 2);
     f->A[j] = (int16_t)a0; f->r0[j] = (int16_t)(((int64_t)a0 * PF_RQ[dt] + 16384) >> 15);
 }
+#if defined(AAF_NEON)
+// The steps on a uniform grid (every step dt bins, 125 <= dt < 188: the target's 140), 8 at a time - pf_step1's
+// arithmetic in int16 lanes: y wraps as int16 does, the window's shift, the rate a native sample by RQ (Q15, rounded)
+static void pf_steps8_neon(pf_t *f, int T1, int dt, int j) {
+    const int kT = (T1 * dt + 62) / 125, cA = (4096 * dt + 62) / 125;
+    const int16x8_t K = vdupq_n_s16((int16_t)(uint16_t)(kT - 4 * cA)), C = vdupq_n_s16((int16_t)cA);
+    const int16x8_t y = vsubq_s16(vld1q_s16(f->P + j), vld1q_s16(f->P + j + 1));
+    const int16x8_t a0 = vaddq_s16(C, vshrq_n_s16(vaddq_s16(y, K), 2));
+    const int16_t rq = (int16_t)PF_RQ[dt];
+    const int16x8_t r = vcombine_s16(vrshrn_n_s32(vmull_n_s16(vget_low_s16(a0), rq), 15), vrshrn_n_s32(vmull_high_n_s16(a0, rq), 15));
+    vst1q_s16(f->A + j, a0); vst1q_s16(f->r0 + j, r); vst1q_s16(f->dq + j, vdupq_n_s16((int16_t)dt));
+}
+static inline int pf_uni8(const int64_t *ti, int j, int dt) { for (int i = 0; i < 8; i++) if (ti[j + i + 1] - ti[j + i] != dt) return 0; return 1; }
+#endif
 PF_NI static void pf_steps(const aaf_t *d, pf_t *f, int nw, int j0) {
+#if defined(AAF_NEON)
+    if (!d->ref && f->lock) {
+        int j = j0;
+        while (j < nw - 1) {
+            const int64_t dl = f->ti[j + 1] - f->ti[j]; const int dt = dl >= 125 && dl < 188 ? (int)dl : 0;
+            if (dt && j + 9 <= nw && (f->uni || pf_uni8(f->ti, j, dt))) { pf_steps8_neon(f, d->T1, dt, j); j += 8; ((aaf_t *)d)->st.pf_vsteps += 8; }
+            else { pf_step1(f, d->T1, j); j++; }
+        }
+        return;
+    }
+#endif
     for (int j = j0; j < nw - 1; j++) pf_step1(f, d->T1, j);
 }
 // (alt 2) a step of y over k native samples against the rate ref: how far off, the turn left free (16384 a turn)
@@ -703,7 +743,41 @@ PF_NI static void pf_track(aaf_t *d, pf_t *f, int nw) {
 #undef PF_NAT
     d->st.pf_slips = f->slips;
 }
+#if defined(AAF_NEON)
+// pf_unwrap's turn for 8 steps of dt bins each (all neighbours inside): cr_med4 by min / max and a halving add,
+// pf_sc's Q16 scale as dt = 125 + (SC - 65536) / 65536 parts (exact: v 65536 / 65536 = v), the turn mod 2^14
+static void pf_unwrap8_neon(pf_t *f, int j, int dt) {
+    const int16_t *r = f->r0 + j;
+    const int16x8_t ra = vld1q_s16(r - 2), rb = vld1q_s16(r - 1), rc = vld1q_s16(r + 1), re = vld1q_s16(r + 2);
+    const int16x8_t lo = vmaxq_s16(vminq_s16(ra, rb), vminq_s16(rc, re)), hi = vminq_s16(vmaxq_s16(ra, rb), vmaxq_s16(rc, re));
+    const int16x8_t med = vhaddq_s16(lo, hi);
+    const int16_t sm = (int16_t)(PF_SC[dt] - 65536);
+    const int16x8_t pred = vaddq_s16(med, vcombine_s16(vrshrn_n_s32(vmull_n_s16(vget_low_s16(med), sm), 16), vrshrn_n_s32(vmull_high_n_s16(med, sm), 16)));
+    const int16x8_t a0 = vld1q_s16(f->A + j);
+    const int16x8_t t = vsubq_s16(vandq_s16(vaddq_s16(vsubq_s16(a0, pred), vdupq_n_s16(8192)), vdupq_n_s16(16383)), vdupq_n_s16(8192));
+    vst1q_s16(f->A + j, vaddq_s16(pred, t));
+}
+#endif
 PF_NI static void pf_unwrap(pf_t *f, int nw, int j0, int j1) {
+#if defined(AAF_NEON)
+    if (f->neon_ok && f->lock) {                                // (the steps of the uniform grid 8 at a time, the rest one by one)
+        int j = j0;
+        while (j < j1) {
+            const int dt = f->dq[j];
+            if (j >= 2 && j + 8 <= j1 && j + 7 + 2 < nw - 1 && dt >= 125 && dt < 188) {
+                int u = 1; if (!f->uni) for (int i = 1; i < 8; i++) u &= f->dq[j + i] == dt;
+                if (u) { pf_unwrap8_neon(f, j, dt); j += 8; f->vunw += 8; continue; }
+            }
+            if (pf_ok(dt)) {
+                const int a = j >= 2 ? j - 2 : 0, b = j >= 1 ? j - 1 : 0, c = j + 1 < nw - 1 ? j + 1 : j, e = j + 2 < nw - 1 ? j + 2 : c;
+                const int pred = pf_sc(cr_med4(f->r0[a], f->r0[b], f->r0[c], f->r0[e]), dt), a0 = f->A[j];
+                f->A[j] = (int16_t)(pred + (((a0 - pred) + 8192) & 16383) - 8192);
+            }
+            j++;
+        }
+        return;
+    }
+#endif
     for (int j = j0; j < j1; j++) {
         const int dt = f->dq[j];
         if (!pf_ok(dt)) continue;
@@ -738,15 +812,75 @@ static const int16_t *pf_wget(pf_t *f, int set, int dp, int dd, int dn) {
     return T;
 }
 // the boundaries whose four samples have their steps final (A up to j + 1 <= jmax); each closes a slot
+#if defined(AAF_NEON)
+// 20 slots at once on the uniform grid of 140-bin steps (the target: 20 cycles a read, 24 a slot - 5 boundaries in
+// every 6 steps): 4 groups of 5 boundaries in the lanes, the first at sample jn, x0 bins into its step. The same
+// arithmetic as pf_slots' (e: the 3 weights of the boundary's place on the steps around it, int32 exact while the
+// weights' sum of sizes stays under 65536 - checked; the slot: e less the boundary before's, and the steps between
+// them). The A's for the 4 groups by a 4 x 8 transpose. Returns the last boundary's sample, or -1 (not taken).
+static int pf_slots_batch(pf_t *f, const int16_t *A, const int16_t *T, int jn, int x0, int32_t *eb, int16_t *out) {
+    if (f->spat[x0].T != T) {                                    // (the pattern from this place: made once)
+        int xk[5]; f->spat[x0].T = T; f->spat[x0].ok = 1;
+        for (int k = 0; k < 5; k++) { const int X = x0 + 168 * k; f->spat[x0].dk[k + 1] = (int8_t)(X / 140); xk[k] = X - 140 * (X / 140); }
+        f->spat[x0].dk[0] = (int8_t)(f->spat[x0].dk[5] - 6);
+        for (int k = 0; k < 5; k++) { int sa = 0; for (int i = 0; i < 3; i++) { f->spat[x0].w[k][i] = T[3 * xk[k] + i]; sa += T[3 * xk[k] + i] < 0 ? -T[3 * xk[k] + i] : T[3 * xk[k] + i]; } if (sa > 65535) f->spat[x0].ok = 0; }
+    }
+    if (!f->spat[x0].ok) return -1;
+    const int8_t *dk = f->spat[x0].dk; const int16_t (*w)[3] = f->spat[x0].w;
+    const int16x8_t r0 = vld1q_s16(A + jn - 2), r1 = vld1q_s16(A + jn + 4), r2 = vld1q_s16(A + jn + 10), r3 = vld1q_s16(A + jn + 16);
+    const int16x8x2_t t01 = vtrnq_s16(r0, r1), t23 = vtrnq_s16(r2, r3);
+    const int32x4x2_t u0 = vtrnq_s32(vreinterpretq_s32_s16(t01.val[0]), vreinterpretq_s32_s16(t23.val[0]));
+    const int32x4x2_t u1 = vtrnq_s32(vreinterpretq_s32_s16(t01.val[1]), vreinterpretq_s32_s16(t23.val[1]));
+    int16x4_t col[9];                                            // (col[c + 2], lane g: A[jn + 6 g + c], c = -2 .. 6)
+    col[0] = vget_low_s16(vreinterpretq_s16_s32(u0.val[0])); col[4] = vget_high_s16(vreinterpretq_s16_s32(u0.val[0]));
+    col[2] = vget_low_s16(vreinterpretq_s16_s32(u0.val[1])); col[6] = vget_high_s16(vreinterpretq_s16_s32(u0.val[1]));
+    col[1] = vget_low_s16(vreinterpretq_s16_s32(u1.val[0])); col[5] = vget_high_s16(vreinterpretq_s16_s32(u1.val[0]));
+    col[3] = vget_low_s16(vreinterpretq_s16_s32(u1.val[1])); col[7] = vget_high_s16(vreinterpretq_s16_s32(u1.val[1]));
+    col[8] = vext_s16(col[2], vdup_n_s16(A[jn + 24]), 1);
+    int32x4_t e[5], S[5];
+    for (int k = 0; k < 5; k++) {
+        const int c = dk[k + 1] + 2;
+        e[k] = vrshrq_n_s32(vmlal_n_s16(vmlal_n_s16(vmull_n_s16(col[c - 1], w[k][0]), col[c], w[k][1]), col[c + 1], w[k][2]), 14);
+        const int cp = dk[k] + 2;                                 // (the steps from the boundary before's sample on: 1 or 2)
+        S[k] = c - cp == 2 ? vaddl_s16(col[cp], col[cp + 1]) : vmovl_s16(col[cp]);
+    }
+    int16x4_t v[5];
+    const int32x4_t ep = vextq_s32(vdupq_n_s32(*eb), e[4], 3);
+    v[0] = vmovn_s32(vaddq_s32(vsubq_s32(e[0], ep), S[0]));
+    for (int k = 1; k < 5; k++) v[k] = vmovn_s32(vaddq_s32(vsubq_s32(e[k], e[k - 1]), S[k]));
+#define PF_ST(g) do { vst1_lane_s16(out + 5 * g + 0, v[0], g); vst1_lane_s16(out + 5 * g + 1, v[1], g); vst1_lane_s16(out + 5 * g + 2, v[2], g); vst1_lane_s16(out + 5 * g + 3, v[3], g); vst1_lane_s16(out + 5 * g + 4, v[4], g); } while (0)
+    PF_ST(0); PF_ST(1); PF_ST(2); PF_ST(3);
+#undef PF_ST
+    *eb = vgetq_lane_s32(e[4], 3);
+    return jn + 18 + dk[5];
+}
+static inline int pf_dq140(const int16_t *dq, int j) {        // (dq[j .. j + 31] all 140)
+    const int16x8_t c = vdupq_n_s16(140);
+    const uint16x8_t m = vandq_u16(vandq_u16(vceqq_s16(vld1q_s16(dq + j), c), vceqq_s16(vld1q_s16(dq + j + 8), c)), vandq_u16(vceqq_s16(vld1q_s16(dq + j + 16), c), vceqq_s16(vld1q_s16(dq + j + 24), c)));
+    return vminvq_u16(m) != 0;
+}
+#endif
 PF_NI static void pf_slots(aaf_t *d, pf_t *f, int nw, int jmax) {
     const int16_t *A = f->A, *dq = f->dq; const int64_t *ti = f->ti; int16_t *out = f->sl; const int set = d->iset;
     int64_t nb = f->nb, b = 168 * nb; int j = f->jb, jb = f->jb, nsl = f->nsl, ok = f->e_ok; int32_t eb = f->eb;
     const int cap = (int)(sizeof f->sl / sizeof f->sl[0]);
+#if defined(AAF_NEON)
+    const int16_t *Tu = f->neon_ok && f->lock ? pf_wget(f, set, 140, 140, 140) : NULL;   // (the uniform grid's weights: 20 slots at once)
+#endif
     for (; nsl < cap; b += 168, nb++) {
         if (j + 1 < nw) j += ti[j + 1] <= b;                     // (a sample a boundary at most, but for steps under a slot)
         while (j + 1 < nw && ti[j + 1] <= b) j++;
         if (j + 1 > jmax) break;
         if (j < 1) continue;
+#if defined(AAF_NEON)
+        if (Tu && ok && nsl + 20 <= cap && j >= 3 && j + 24 <= jmax && j + 33 <= nw && (f->uni || pf_dq140(dq, j - 1))) {
+            const int x0 = (int)(b - ti[j]), dm = x0 < 28 ? -2 : -1;
+            if (x0 >= 0 && x0 < 140 && jb == j + dm) {
+                const int jl = pf_slots_batch(f, A, Tu, j, x0, &eb, out + nsl);
+                if (jl >= 0) { nsl += 20; f->lastv = out[nsl - 1]; j = jb = jl; b += 168 * 19; nb += 19; d->st.pf_vslots += 20; continue; }
+            }
+        }
+#endif
         const int dp = dq[j - 1], dd = dq[j], dn = dq[j + 1], x = (int)(b - ti[j]);
         int32_t e; const int16_t *T;
         // (x outside the step: the two steps carried keep their lengths when the grid's phase moves a bin - the straight line there)
@@ -757,6 +891,7 @@ PF_NI static void pf_slots(aaf_t *d, pf_t *f, int nw, int jmax) {
         if (ok) { int32_t v = e - eb + (A[jb] & -(j > jb)); for (int i = jb + 1; i < j; i++) v += A[i]; out[nsl++] = (int16_t)v; f->lastv = (int16_t)v; }
         eb = e; jb = j; ok = 1;
     }
+    d->st.pf_nslots += (uint64_t)(nsl - f->nsl);
     f->nb = nb; f->jb = jb; f->nsl = nsl; f->e_ok = ok; f->eb = eb;
 }
 // 72 slots: a group of 8 "bursts" of 9 slots, as unit_run hands them on (the lanes before it, the line's pixels,
@@ -812,6 +947,7 @@ static int pf_phase_fit(const aaf_t *d, pf_t *f, int j0, int n, const int *cand,
 // ---------------------------------------------------------------- a unit
 static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped) {
     double tp = d->prof ? now_ns() : 0;
+    f->neon_ok = !d->ref;
     pf_fuse_unit(d, f, s);
     if (d->prof) { const double tn = now_ns(); d->st.pf_ns_fuse += tn - tp; tp = tn; }
     {   // the envelope figures (C/N, the weak-signal stages, the colour gate) as for a mode 59 unit, on the combined samples
@@ -874,6 +1010,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     const int nh2 = f->nh;                                       // (0 when the slots start afresh)
     if (nh2 != nh) { memmove(f->P, f->P + nh, sizeof(int16_t) * (size_t)N); memmove(f->sp, f->sp + nh, sizeof(int64_t) * (size_t)N); }
     const int nw2 = nh2 + N; (void)nw;
+    if (nh2) f->uni = 0;                                         // (samples carried: their places are the unit before's)
     pf_nats(f, f->alt == 2 && !f->lock ? (nw2 < 4 ? nw2 : 4) : nw2);        // (alt 2: the rest with the slips, pf_track)
     if (f->pend_fill && d->dm_init) {                           // (alt 2: the slots of the gap)
         const int64_t nbn = f->ti[1] / 168 + 1, nf = nbn - f->nb + 1;
@@ -914,6 +1051,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     // final turns up to the step whose fourth neighbour is in, the slots up to the boundary that needs it
     const int j0 = nh2 ? 2 : 0;                                  // (the first two carried keep their turns: their neighbours before are gone)
     if (f->alt == 2 && !f->lock) pf_track(d, f, nw2); else pf_steps(d, f, nw2, j0);
+    d->st.pf_nsteps += (uint64_t)(nw2 - 1 - j0); d->st.pf_vunwrap = f->vunw;
     const int jfin = nw2 - 4;                                    // steps 0 .. jfin final
     pf_unwrap(f, nw2, j0, jfin + 1);
     pf_slots(d, f, nw2, jfin);
@@ -943,7 +1081,7 @@ static pf_t *pf_get(aaf_t *d) {
     if (d->pf) return d->pf;
     pf_t *f = calloc(1, sizeof *f); if (!f) return NULL;
     pf_atab(f); if (!f->atab) { free(f); return NULL; }
-    for (int t = 1; t < 126 * PF_KMAX; t++) PF_RQ[t] = (int32_t)((125 * 32768 + t / 2) / t);
+    for (int t = 1; t < 126 * PF_KMAX; t++) { PF_RQ[t] = (int32_t)((125 * 32768 + t / 2) / t); PF_SC[t] = (int32_t)lrint(t * 65536.0 / 125.0); }
     d->pf = f; pf_reset(d);
     return f;
 }
