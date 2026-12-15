@@ -57,6 +57,7 @@ typedef struct {
     uint32_t p256;         // cycles a pair x 256 (40: hclk 300; 52: stock)
     uint32_t rate_word;    // BB+0x20c: 0x30000000 = 20.0 MS/s, every read its own native sample (the target); else 22.4 MS/s
     uint8_t flags;         // 4: an error frame
+    uint8_t kind;          // header byte 76 [1:0] (fusion-radio): 0 A and B; 1 A on both channels, 2 B on both (each pair two consecutive native samples of one antenna)
 } aaf_pair_unit_t;
 int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *u);
 void aaf_set_picture(aaf_t *d, const aaf_picture_t *p);
@@ -136,7 +137,7 @@ typedef struct {
     // the pair stream (aaf_frame with an AAF_PAIR_MODE frame; 0 otherwise): pairs taken, the combining's last state
     uint64_t pf_units, pf_pairs, pf_blocks, pf_gaps, pf_acq, pf_fallbacks;
     int pf_on, pf_g, pf_fallback, pf_phi, pf_alt, pf_am;   // (alt 2: B after A's read pf_am pairs on)
-    uint64_t pf_am_changes, pf_slips, pf_fills;                                   // pair frames seen; cycles a pair; single antenna because the pairs are not simultaneous; the grid's native phase (bins)
+    uint64_t pf_am_changes, pf_slips, pf_fills, pf_kind_units;   // (kind units: one antenna on both channels)                                   // pair frames seen; cycles a pair; single antenna because the pairs are not simultaneous; the grid's native phase (bins)
     double pf_wa, pf_rho, pf_rho_lag, pf_lag_ev, pf_snr_a, pf_snr_b, pf_ns_fuse, pf_ns_dem, pf_psi, pf_drop_share;   // (alternating: B's turn onto A, degrees; the share of blocks with one chain left out)
       // A's share of the weights (|wA|^2 / |w|^2); |rho| at lag 0 and the larger of lags +-1 pair (smoothed); per chain C/N (dB) from the pairs; with aaf_set_prof: ns in the combining and in the pair grid's slots
 } aaf_stats_t;

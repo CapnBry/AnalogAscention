@@ -78,7 +78,7 @@ typedef struct pf {
     uint8_t cmode[PF_MAXN / PF_CH]; int16_t psc[PF_MAXN / PF_CH]; int acb;
     // (the radio's stream, alt 2) B's place: tau7 bins after A's read am pairs on; the per-unit test's scores; the
     // timeline (t0 made 64-bit, A's stamp against it); the slips found; a gap to fill; the last slot's value
-    int am, tau7, c0, pend_fill, phr, lock; double ec;
+    int am, tau7, c0, pend_fill, phr, lock, kind; double ec;
     int64_t ganc; int ganc_ok;           // (alt 2, locked) a read's place on the 20-cycle grid the units' starts are put on
 double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4 * PF_CH] AL16;   // (alternating) per chunk: 0 both, 1 A alone, 2 B alone; B's turn (65536 a turn); chunks into the block
     int16_t ring[8192]; int64_t rn, rn0;  // (alt 2) the slots handed on, the last 8192 (slot rn - 1 the newest; rn0 the first since the slots' start)
@@ -233,7 +233,7 @@ static void pf_alt_sums_neon(const int8_t *z, int64_t *sum) {
 // B's turn off B's phases (every second one), chunk by chunk, each chunk's turn its own; chunks with one chain left
 // out lose the other's samples (in place: the samples only move towards the start). The samples' places with them.
 PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
-    const int32_t G7 = 7 * f->G, H7 = f->alt == 2 ? f->tau7 : G7 / 2; const int m = f->alt == 2 ? f->am : 0, N = f->N; int n = 0;
+    const int32_t G7 = 7 * f->G, H7 = f->alt == 2 ? f->tau7 : G7 / 2; const int m = f->alt == 2 && !f->kind ? f->am : 0, N = f->N; int n = 0;
     if (m) {                                                    // (B a pair or two on: the samples merged in time order; B's from a copy)
         int16_t *PB = f->A;                                      // (A is free until the steps)
         for (int i = 0; i < N; i++) PB[i] = (int16_t)(P[2 * i + 1] - f->psc[i / PF_CH]);
@@ -487,8 +487,19 @@ static void pf_alt_place(aaf_t *d, pf_t *f, const uint8_t *s) {
 PF_NI static void pf_alt_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
     int64_t dt[4] = {0, 0, 0, 0}; f->ua = f->ub = 0;
     int8_t dz[4]; for (int k = 0; k < 4; k++) dz[k] = (int8_t)((f->dc[k] + 8) >> 4);
-    if (f->alt == 2) pf_alt_place(d, f, s);
-    const int m = f->alt == 2 ? f->am : 0;
+    if (f->alt == 2 && !f->kind) pf_alt_place(d, f, s);
+    const int m = f->alt == 2 && !f->kind ? f->am : 0;
+    if (f->kind) {                                              // (one antenna on both channels: its samples in turn, as they are - no turn, no sums, no place)
+        for (int c = 0; c < f->nch; c++) {
+#ifdef AAF_NEON
+            if (!d->ref) pf_alt_dc_neon(s + 4 * PF_CH * c, dz, f->z + 4 * PF_CH * c); else
+#endif
+            pf_alt_dc_c(s + 4 * PF_CH * c, dz, f->z + 4 * PF_CH * c);
+            f->psc[c] = 0; f->cmode[c] = 0;
+        }
+        d->st.pf_kind_units++;
+        return;
+    }
     for (int c = 0; c < f->nch; c++, s += 4 * PF_CH) {
         int8_t *z = f->z + 4 * PF_CH * c;
 #ifdef AAF_NEON
@@ -974,13 +985,14 @@ int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *
     }
     d->anc_mc = f->m64; d->anc_m32 = u->t0; d->anc_bin = 7 * (int64_t)f->m64; d->anc_ok = 1;
     f->started = 1;
+    f->kind = u->kind & 3; if (f->kind == 3) f->kind = 0;
     pf_unit(d, f, pairs, 7 * first, gap);
     f->pos = 7 * first + 7 * (int64_t)G * N; f->seq = u->seq;
     return 0;
 }
 static int pf_frame_aap1(aaf_t *d, const uint8_t *p, size_t len) {
     aaf_pair_unit_t u; uint32_t k;
-    memcpy(&u.seq, p + 4, 4); memcpy(&k, p + 8, 4); memcpy(&u.t0, p + 20, 4); memcpy(&u.p256, p + 28, 4); memcpy(&u.rate_word, p + 36, 4); memcpy(&u.e90_a, p + 40, 2); memcpy(&u.e90_b, p + 44, 4); u.flags = p[25];
+    memcpy(&u.seq, p + 4, 4); memcpy(&k, p + 8, 4); memcpy(&u.t0, p + 20, 4); memcpy(&u.p256, p + 28, 4); memcpy(&u.rate_word, p + 36, 4); memcpy(&u.e90_a, p + 40, 2); memcpy(&u.e90_b, p + 44, 4); u.flags = p[25]; u.kind = p[76] & 3;
     if (u.flags & 4) return 0;
     if (p[27] != 16 || k > PF_MAXN || len < 78 + (size_t)k * 4) return -1;
     return aaf_pair_unit(d, p + 78, (int)k, &u);
