@@ -3110,6 +3110,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (sample_dma && classic) fprintf(stderr, "aa: decoder: classic (ardsp; AA_DECODER=%s)\n", dec);
     if (sample_dma && !classic) {
         const int core = getenv("AA_FAST_CORE") ? atoi(getenv("AA_FAST_CORE")) : 0, prio = getenv("AA_FAST_PRIO") ? atoi(getenv("AA_FAST_PRIO")) : 9;
+        aa_fast_want_thread(fusion_on);                               // (the pair stream: 39 MB/s to read - the reader only queues, the decoder has a core of its own)
         if (!aa_fast_start(aa_eng_field, (aa_fast_line_fn)sink.line, sink.user, pin, core, rt_prio, prio)) fast_dec = 1;
         if (fast_dec) { extern double ardsp_rdiv_off; extern unsigned long ardsp_rdiv_offn; extern int ardsp_rdiv_offj; ardsp_rdiv_off = 0; ardsp_rdiv_offn = 1000; ardsp_rdiv_offj = 0; }   // (its line timing is on the radio's clock already)
         fprintf(stderr, "aa: decoder: %s\n", fast_dec ? "FAST (aaf: mode 59 frames, decoded as they are read)" : "classic (ardsp: the fast one is not in this build or did not start)");

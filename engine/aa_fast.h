@@ -26,6 +26,7 @@ typedef struct {
 // Start the decoding thread (core, real-time priority as the engine's own pin / priority calls take them). 0 = running.
 int  aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void (*pin)(int), int core, void (*rt)(int), int prio);
 void aa_fast_stop(void);
+void aa_fast_want_thread(int on);                     // before aa_fast_start: decode on a thread of its own behind a queue (the pair stream: the reader must only read)
 int  aa_fast_on(void);
 int  aa_fast_here(void);                              // 1 on the decoding thread (inside its row and field calls)
 // The reader thread: one stream frame as read (copied here). fresh: the stream started again. 0 = queued,
@@ -57,6 +58,7 @@ void aa_fast_info(aa_fast_info_t *i);
 // (a build without the lean decoder, as the engine's own tests are: nothing starts, every frame goes the usual way)
 static inline int  aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void (*pin)(int), int core, void (*rt)(int), int prio) { (void)field; (void)line; (void)user; (void)pin; (void)core; (void)rt; (void)prio; return -1; }
 static inline void aa_fast_stop(void) {}
+static inline void aa_fast_want_thread(int on) { (void)on; }
 static inline int  aa_fast_on(void) { return 0; }
 static inline int  aa_fast_here(void) { return 0; }
 static inline int  aa_fast_push(const uint8_t *p, size_t len, int64_t t_rd, int fresh) { (void)p; (void)len; (void)t_rd; (void)fresh; return -2; }

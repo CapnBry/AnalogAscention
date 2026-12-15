@@ -27,7 +27,8 @@
 // The queue from the reader: the decoder keeps a frame's memory until the frame after it is done (aaf.h), so of FQ
 // slots the reader may fill FQ - 2 ahead of the one being decoded (1.6 ms of stream; more waiting means the decoder
 // has stalled: the frame is dropped and counted).
-#define FQ 8
+#define FQ 32                                         // (mode 59: 8 as before (FQ_59); the pair stream all 32, 6.5 ms)
+#define FQ_59 8
 typedef struct { size_t len; int fresh; int64_t t_rd, t_q; uint8_t buf[FRAME_MAX + 2]; } __attribute__((aligned(64))) fq_t;
 static fq_t *fq;
 static uint64_t fq_head, fq_tail;                     // (atomics: the reader writes head, the decoder tail)
@@ -244,7 +245,8 @@ static void take_settings(int *gen) {
       aaf_set_colour_gates(fd, g[0], g[1], g[2], g[3]); } aaf_set_standard(fd, w_std); aaf_set_nosignal(fd, w_nosig); aaf_set_weak(fd, w_weak); aaf_set_click_repair(fd, w_cr); aaf_set_fade_hold(fd, w_hold);
     nr_now = getenv("AA_FAST_NR") ? atoi(getenv("AA_FAST_NR")) != 0 : w_nr;   // (AA_FAST_NR: a test's value holds)
 }
-static int f_inline, in_gen; static unsigned in_k; static uint64_t nf_; static struct timespec c0_; static double wall_ns;
+static int f_inline, f_want_thread, in_gen;
+void aa_fast_want_thread(int on) { f_want_thread = on; } static unsigned in_k; static uint64_t nf_; static struct timespec c0_; static double wall_ns;
 // (the engine's lock watchdog: aa_fast_retune, any thread; the decoder's thread does it before its next frame.
 // AA_FAST_LWTEST=S (test): from S s after the start the status says "no lock" until the decoder was told to start
 // afresh once - what the watchdog sees when a lock does not come back.)
@@ -325,7 +327,7 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     fq_head = fq_tail = 0; fq_word = 0; n_frames = n_dropped = 0; cpu_us = lat_us = lat_max = 0;
     // On the reader thread, frame by frame as read (the default: no hand-over, no second thread to wake), or on a
     // thread of its own behind a queue (AA_FAST_THREAD=1)
-    f_inline = !(getenv("AA_FAST_THREAD") && atoi(getenv("AA_FAST_THREAD"))); in_gen = 0; in_k = 0; nf_ = 0; wall_ns = 0;
+    f_inline = !f_want_thread && !(getenv("AA_FAST_THREAD") && atoi(getenv("AA_FAST_THREAD"))); in_gen = 0; in_k = 0; nf_ = 0; wall_ns = 0;
     if (f_inline) { f_on = 1; return 0; }
     f_run = 1;
     if (pthread_create(&f_th, NULL, fast_main, NULL)) { f_run = 0; aaf_free(fd); fd = NULL; free(fq); free(y720); free(c720); fq = NULL; y720 = c720 = NULL; return -1; }
@@ -362,7 +364,7 @@ int aa_fast_push(const uint8_t *p, size_t len, int64_t t_rd, int fresh) {
         return 0;
     }
     const uint64_t h = fq_head;
-    if (h - __atomic_load_n(&fq_tail, __ATOMIC_SEQ_CST) >= FQ - 2) { n_dropped++; return -1; }
+    if (h - __atomic_load_n(&fq_tail, __ATOMIC_SEQ_CST) >= (f_want_thread ? FQ : FQ_59) - 2) { n_dropped++; return -1; }
     fq_t *f = &fq[h % FQ];
     f->len = len; f->fresh = fresh; f->t_rd = t_rd ? t_rd : aa_lat_ns(); memcpy(f->buf, p, len); f->t_q = aa_lat_on ? aa_lat_ns() : 0;
     __atomic_store_n(&fq_head, h + 1, __ATOMIC_SEQ_CST);
@@ -392,7 +394,7 @@ void aa_fast_stats(ardsp_stats_t *st) {
     if (!f_on || !fd) return;
     aaf_stats_t a; aaf_stats(fd, &a);
     const double sb = a.share_b < 0 ? 0 : a.share_b > 1 ? 1 : a.share_b;       // (the antennas as the radio reads them now, not since the start: aaf_stats)
-    st->samples = a.units * 1134; st->lines = a.lines; st->hsyncs = a.hsyncs; st->coasted = a.lines - a.hsyncs; st->fields = a.fields;
+    st->samples = (a.units - a.pf_units) * 1134 + a.pf_nslots / 2;   // (the pair stream's units: their slots, 2 to a sample of the 8.40 MS/s grid) st->lines = a.lines; st->hsyncs = a.hsyncs; st->coasted = a.lines - a.hsyncs; st->fields = a.fields;
     st->hlost = a.lock_losses; st->locked = a.locked && a.vlock; st->pal = a.pal; st->last_field_lines = a.pal ? 312 : 262; st->lev_ok = a.lev_ok; st->weak_active = a.weak_stage > 0;
     st->solid = st->locked && a.lev_ok; st->line_us = a.line_us; st->sync_mhz = a.sync_mhz; st->gap_mhz = a.sync_mhz - a.blank_mhz;
     st->wrap_mhz = 11.2; st->burst_mhz = a.burst_gain * 0.5 * (a.sync_mhz - a.blank_mhz); st->cn_db = a.cn_db;
