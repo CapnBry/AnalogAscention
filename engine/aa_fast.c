@@ -203,7 +203,8 @@ static inline void rows_720(int row, const uint8_t *luma, const uint8_t *chroma,
 }
 
 // ---------------------------------------------------------------- the decoder's rows and fields
-static void on_line(void *u, int row, const uint8_t *luma, const uint8_t *chroma, int pal) {
+static int f_stg;   // (AA_PAIR_STAGES: the callbacks' time as their own stage)
+static void on_line_(void *u, int row, const uint8_t *luma, const uint8_t *chroma, int pal) {
     (void)u;
     if (row < 0 || row >= ROWS) return;
     pal = pal != 0;
@@ -227,12 +228,34 @@ static void on_line(void *u, int row, const uint8_t *luma, const uint8_t *chroma
     }
     f_line(f_user, row, y720[row], pal);
 }
+static void on_line(void *u, int row, const uint8_t *luma, const uint8_t *chroma, int pal) {
+    if (!f_stg) { on_line_(u, row, luma, chroma, pal); return; }
+    const int st_ = aaf_stage_mark(fd, 11); on_line_(u, row, luma, chroma, pal); aaf_stage_mark(fd, st_);
+}
 static void on_field(void *u, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) {
     n_fields_++;
+    const int st_ = f_stg ? aaf_stage_mark(fd, 11) : 0;              // (the application's field call: its own stage)
     (void)u; (void)luma; (void)chroma;
     const int64_t a = prof_on ? aa_lat_ns() : 0;
     if (f_field) f_field(f_user, &y720[0][0], lines, pal, line_us, parity, no);
     if (prof_on) pr_field += aa_lat_ns() - a;
+    if (f_stg) aaf_stage_mark(fd, st_);
+}
+// AA_PAIR_STAGES=1: the decoder's time per stage over the last call's interval, us a frame (the engine's 5 s line)
+int aa_fast_stage_line(char *buf, size_t n) {
+    if (!f_on || !fd) return 0;
+    static double prev[AAF_STAGES]; static uint64_t pf; double us[AAF_STAGES]; uint64_t fr;
+    aaf_stage_get(fd, us, &fr); if (fr == pf) return 0;
+    static const char *nm[AAF_STAGES] = {"entry", "m59 phase", "m59 timeline", "m59 demod", "m59 order", "line end", "m59 special", "groups", "tracker", "luma", "chroma", "field/app", "fusion", "phases", "steps", "slots"};
+    const double k = 1.0 / (double)(fr - pf); double tot = 0; size_t o = 0;
+    for (int i = 0; i < AAF_STAGES; i++) tot += us[i] - prev[i];
+    o += (size_t)snprintf(buf + o, n - o, "%.1f us a frame:", tot * k);
+    for (int i = 0; i < AAF_STAGES && o < n; i++) if (us[i] - prev[i] > 0) o += (size_t)snprintf(buf + o, n - o, " %s %.1f", nm[i], (us[i] - prev[i]) * k);
+    memcpy(prev, us, sizeof prev); pf = fr;
+    aaf_stats_t a; aaf_stats(fd, &a);                             // (and whether it makes fields: all, without a lock, locks)
+    if (o < n) o += (size_t)snprintf(buf + o, n - o, "; fields %llu (no lock %llu), locked %d, lock losses %llu, restarts %llu, retunes %llu, slot restarts %llu, gaps filled %llu",
+                                     (unsigned long long)a.fields, (unsigned long long)a.nosig_fields, a.locked, (unsigned long long)a.lock_losses, (unsigned long long)a.restarts, (unsigned long long)a.retunes, (unsigned long long)a.pf_gaps, (unsigned long long)a.pf_fills);
+    return 1;
 }
 static void take_settings(int *gen) {
     const int g = w_gen; if (g == *gen) return;
@@ -313,7 +336,8 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     zva_init();
     fq = aligned_alloc(64, FQ * sizeof *fq); y720 = aligned_alloc(64, (size_t)ROWS * COLS); c720 = aligned_alloc(64, (size_t)ROWS * COLS);
     fd = aaf_new(on_field, NULL);
-    if (fd && f_want_thread) aaf_pair_prepare(fd);              // (the pair stream: its tables before the first frame)
+    if (fd && f_want_thread) aaf_pair_prepare(fd);
+    if (fd && getenv("AA_PAIR_STAGES") && atoi(getenv("AA_PAIR_STAGES"))) { aaf_stages(fd, 1); f_stg = 1; }   // (the decoder's time per stage: aa_fast_stage_line)              // (the pair stream: its tables before the first frame)
     nr_step = aaf_nr_table(0); nr_rest = aaf_nr_table(1); nr_step_s = aaf_nr_table(2); nr_rest_s = aaf_nr_table(3);
     nr_weak = getenv("AA_FAST_NRWEAK") ? atoi(getenv("AA_FAST_NRWEAK")) != 0 : 1; nr_weakc = getenv("AA_FAST_NRWEAKC") ? atoi(getenv("AA_FAST_NRWEAKC")) != 0 : 0; nr_chk = getenv("AA_FAST_NRCHK") != NULL; nr_rows = nr_bad = 0; nr_now = 0;
     if (!fq || !y720 || !c720 || !fd) { free(fq); free(y720); free(c720); if (fd) aaf_free(fd); fq = NULL; y720 = c720 = NULL; fd = NULL; return -1; }
@@ -395,7 +419,8 @@ void aa_fast_stats(ardsp_stats_t *st) {
     if (!f_on || !fd) return;
     aaf_stats_t a; aaf_stats(fd, &a);
     const double sb = a.share_b < 0 ? 0 : a.share_b > 1 ? 1 : a.share_b;       // (the antennas as the radio reads them now, not since the start: aaf_stats)
-    st->samples = (a.units - a.pf_units) * 1134 + a.pf_nslots / 2;   // (the pair stream's units: their slots, 2 to a sample of the 8.40 MS/s grid) st->lines = a.lines; st->hsyncs = a.hsyncs; st->coasted = a.lines - a.hsyncs; st->fields = a.fields;
+    st->samples = (a.units - a.pf_units) * 1134 + a.pf_nslots / 2;   // (the pair stream's units: their slots, 2 to a sample of the 8.40 MS/s grid)
+    st->lines = a.lines; st->hsyncs = a.hsyncs; st->coasted = a.lines - a.hsyncs; st->fields = a.fields;
     st->hlost = a.lock_losses; st->locked = a.locked && a.vlock; st->pal = a.pal; st->last_field_lines = a.pal ? 312 : 262; st->lev_ok = a.lev_ok; st->weak_active = a.weak_stage > 0;
     st->solid = st->locked && a.lev_ok; st->line_us = a.line_us; st->sync_mhz = a.sync_mhz; st->gap_mhz = a.sync_mhz - a.blank_mhz;
     st->wrap_mhz = 11.2; st->burst_mhz = a.burst_gain * 0.5 * (a.sync_mhz - a.blank_mhz); st->cn_db = a.cn_db;

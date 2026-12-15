@@ -127,7 +127,7 @@ struct aaf {
     int locked, pal, std_mode, fast; double ls, L, Lnom, ls_prev; float S, B, Bv, g; int miss, age, lsp_ok, found_prev;
     float tipn2; int64_t trk_at;        // (no line can start before this slot is there)
     int acq_fail, acq_skip;             // line searches without a find in a row; stretches passed over since
-    struct { int act, clip, c0, nmax, gap; int32_t s; int64_t n0, next; acq_f_t F[2]; } acq;   // a line search in pieces (the pair stream, no signal: trk_run)
+    struct { int act, clip, c0, nmax, gap; int32_t s; int64_t n0, next; acq_f_t F[2]; float fold[2][1100]; int16_t cb[21 * 1100 + 96]; } acq;   // a line search in pieces (the pair stream, no signal: trk_run)
     int tl_stale, tl_carry;                       // units went by without a line lock: the reads' phase was not followed
     int iset, imode;                    // the boundary weights in use (0 straight line, 1 NTSC, 2 PAL); imode 0: always the straight line
     int field_line, toggle, vlock, mp_quiet, mp_prevclear, mp_mis; uint64_t s_lines, last_first, fields; double avg_line_us;
@@ -169,6 +169,7 @@ struct aaf {
     int cgate, cg_wkf, ln_gw, ce_ok[2]; float cg_l[2], cg_h[2], cg_rlo, cg_kg, cg_nb, cg_kt, cg_n0, cg_n1; int32_t ce[2][NC / 2 + CM + 40] AL16; int16_t cg_tu[NC + 40] AL16, cg_tv[NC + 40] AL16;   // (the bursts' band energy along the line, a cell each: sample x's at CEO + (x >> 1))              // the colour gate: on, the noise's share of the band's energy on the bursts, the strength on this line (Q15)
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
+    int stg_on, stg_cur; uint64_t stg_last, stg_acc[AAF_STAGES], stg_frames;   // aaf_stages: the time per stage (the bench's PM sections), timer ticks
     struct pf *pf; int pf_mode, pf_live;  // the pair stream (aaf_pairs.inc): its state, made with its first frame; aaf_set_fusion; pair frames are coming
 };
 
@@ -177,8 +178,26 @@ struct aaf {
 void aaf_pmu(int section);
 #define PM(i) aaf_pmu(i)
 #else
-#define PM(i) ((void)0)
+#define PM(i) do { if (__builtin_expect(d->stg_on, 0)) aaf_stage_mark(d, (i)); } while (0)   // (aaf_stages: the time per stage, live)
 #endif
+static inline uint64_t stg_now(void) {
+#if defined(__aarch64__)
+    uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v;
+#else
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+#endif
+}
+int aaf_stage_mark(aaf_t *d, int s) { const uint64_t t = stg_now(); const int c = d->stg_cur; d->stg_acc[c] += t - d->stg_last; d->stg_last = t; d->stg_cur = s; return c; }
+void aaf_stages(aaf_t *d, int on) { d->stg_on = on != 0; }
+void aaf_stage_get(const aaf_t *d, double us[AAF_STAGES], uint64_t *frames) {
+#if defined(__aarch64__)
+    uint64_t hz; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+#else
+    const uint64_t hz = 1000000000u;
+#endif
+    for (int i = 0; i < AAF_STAGES; i++) us[i] = (double)d->stg_acc[i] * 1e6 / (double)hz;
+    *frames = d->stg_frames;
+}
 static inline double now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e9 + t.tv_nsec; }
 
 // ---------------------------------------------------------------- tables
@@ -1906,7 +1925,7 @@ HOT static void line_end(aaf_t *d) {
 }
 // Finds the lines in the slots from n0 on (20 lines): the stream folded at the line length, the sync its highest part.
 enum { ACQ_BW = 70, ACQ_NL = 20, ACQ_CH = 1024 };
-static float acq_fold[2][1100]; static int acq_cnt[2][1100], acq_cnt_ok[2]; static int32_t acq_sb[ACQ_CH + 8]; static int16_t acq_cb[21 * 1100 + 96];
+static int acq_cnt[2][1100], acq_cnt_ok[2]; static int32_t acq_sb[ACQ_CH + 8];   // (the folds and the clipped copy are the decoder's own, d->acq: a search in pieces spans units, and decoders run side by side)
 // (begin: the weak signal's clipped copy, the two standards' folds emptied, the box's first sum)
 static void acq_begin(aaf_t *d, int64_t n0) {
     enum { BW = ACQ_BW, NL = ACQ_NL, CH = ACQ_CH };
@@ -1914,17 +1933,17 @@ static void acq_begin(aaf_t *d, int64_t n0) {
     // signal the search runs all the time and took 300 us a frame, more than there is. The same sums in the same
     // order: the running box in pieces of CH places that stay in the first cache, each folded into both standards'
     // lines, whose places are consecutive bins.)
-    float (*fold)[1100] = acq_fold; int (*cnt)[1100] = acq_cnt; int *cnt_ok = acq_cnt_ok;   // (cnt: how many places fall in a bin, the same every time)
+    float (*fold)[1100] = d->acq.fold; int (*cnt)[1100] = acq_cnt; int *cnt_ok = acq_cnt_ok;   // (cnt: how many places fall in a bin, the same every time)
     acq_f_t *F = d->acq.F; int nmax = 0;
     const int16_t *p = slot(d, n0);
     {
         // A weak signal (under 12 dB C/N by the envelope, which is also what an empty channel reads): the search on
         // the slots held between the 3rd and the 85th of their hundred parts, sync side first - the clicks, which
         // otherwise pull the folded line's levels together until no sync stands out, count as those edges.
-        int16_t *cb = acq_cb; static uint16_t hist[256]; d->acq.clip = 0;
+        int16_t *cb = d->acq.cb; static uint16_t hist[256]; d->acq.clip = 0;
         d->weak = weak_now(d);
         const int nn = (int)(NL * 64.0 * US) + BW + 8;
-        if (d->weak && nn <= (int)(sizeof acq_cb / sizeof acq_cb[0])) {
+        if (d->weak && nn <= (int)(sizeof d->acq.cb / sizeof d->acq.cb[0])) {
             memset(hist, 0, sizeof hist); int tot = 0;
             for (int i = 0; i < nn; i += 4) { int b = (p[i] + 16384) >> 7; b = b < 0 ? 0 : b > 255 ? 255 : b; hist[b]++; tot++; }
             int lo = 0, hi = 255, acc = 0;
@@ -1957,8 +1976,8 @@ static void acq_begin(aaf_t *d, int64_t n0) {
 // (a chunk: CH places of the box folded into both standards' lines, from where the one before ended)
 static void acq_chunk(aaf_t *d) {
     enum { BW = ACQ_BW, CH = ACQ_CH };
-    float (*fold)[1100] = acq_fold; int32_t *sb = acq_sb; acq_f_t *F = d->acq.F;
-    const int16_t *p = d->acq.clip ? acq_cb : slot(d, d->acq.n0); int32_t s = d->acq.s; const int nmax = d->acq.nmax;
+    float (*fold)[1100] = d->acq.fold; int32_t *sb = acq_sb; acq_f_t *F = d->acq.F;
+    const int16_t *p = d->acq.clip ? d->acq.cb : slot(d, d->acq.n0); int32_t s = d->acq.s; const int nmax = d->acq.nmax;
     {   const int c0 = d->acq.c0;
         const int c1 = c0 + CH < nmax ? c0 + CH : nmax;
         for (int i = c0; i < c1; i++) { sb[i - c0] = s; s += p[i + BW] - p[i]; }
@@ -1998,7 +2017,7 @@ static void acq_chunk(aaf_t *d) {
 // (end: the folds' best line start; 1 = found, the lock taken)
 static int acq_end(aaf_t *d) {
     enum { BW = ACQ_BW };
-    float (*fold)[1100] = acq_fold; int (*cnt)[1100] = acq_cnt; acq_f_t *F = d->acq.F; const int64_t n0 = d->acq.n0;
+    float (*fold)[1100] = d->acq.fold; int (*cnt)[1100] = acq_cnt; acq_f_t *F = d->acq.F; const int64_t n0 = d->acq.n0;
     double bestq = 0; int bestpal = 0, bestpos = 0; float bS = 0, bB = 0;
     for (int pal = 0; pal < 2; pal++) {
         if (!F[pal].on) continue;
@@ -2429,6 +2448,7 @@ HOT static void trk_run(aaf_t *d) {
 // the window's top moves: the slots kept follow it
 static void retune(aaf_t *d) {
     const int old = d->foffi;
+    d->acq.act = 0;                                               // (a line search in pieces under way: its slots and levels move now - it starts again on the stretch to come)
     d->T1 = d->T1w; t1_tables(d);
     const int16_t dl = (int16_t)(d->foffi - old);
     for (int i = 0; i < d->fb_n; i++) d->fb[i] = (int16_t)(d->fb[i] + dl);
@@ -3196,7 +3216,15 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
 static void rs_resume(aaf_t *d, uint32_t fmc);
 static int pf_frame(aaf_t *d, const uint8_t *p, size_t len);
 static int pf_frame_aap1(aaf_t *d, const uint8_t *p, size_t len);
+static int aaf_frame_(aaf_t *d, const uint8_t *p, size_t len);
 int aaf_frame(aaf_t *d, const uint8_t *p, size_t len) {
+    if (!d->stg_on) return aaf_frame_(d, p, len);
+    d->stg_last = stg_now(); d->stg_cur = 0;
+    const int r = aaf_frame_(d, p, len);
+    aaf_stage_mark(d, 0); d->stg_frames++;
+    return r;
+}
+static int aaf_frame_(aaf_t *d, const uint8_t *p, size_t len) {
     if (len >= 78 && p[24] == AAF_PAIR_MODE && !memcmp(p, "AAD1", 4)) return pf_frame(d, p, len);   // (the pair stream: aaf_pairs.inc)
     if (len >= 78 && !memcmp(p, "AAP1", 4)) return pf_frame_aap1(d, p, len);   // (the radio's pair stream, mr2: aaf_pairs.inc)
     if (len < 78 + 2 * 2 * U || memcmp(p, "AAD1", 4) || p[24] != 59 || p[27] < 5) return -1;

@@ -1101,6 +1101,21 @@ static int pf_phase_fit(const aaf_t *d, pf_t *f, int j0, int n, const int *cand,
 }
 
 // ---------------------------------------------------------------- a unit
+// the slots made so far, 72 at a time, handed on (the ring of the gaps' fill, the groups)
+static void pf_groups(aaf_t *d, pf_t *f) {
+    PM(7); fb_room(d, f->nsl + 2 * 72 + 64);
+    int done = 0;
+    while (f->nsl - done >= 72) {
+        if (f->alt == 2) {                                       // (the ring of the gaps' fill: 72 slots in one or two pieces)
+            const int at = (int)(f->rn & 8191), m = 8192 - at < 72 ? 8192 - at : 72;
+            memcpy(f->ring + at, f->sl + done, sizeof(int16_t) * (size_t)m); if (m < 72) memcpy(f->ring, f->sl + done + m, sizeof(int16_t) * (size_t)(72 - m));
+            f->rn += 72;
+        }
+        if (d->fb_n + 72 > 2 * FB_N + 20000) fb_room(d, 72 + 64);
+        pf_group(d, f->sl + done); done += 72;
+    }
+    if (done) { f->nsl -= done; memmove(f->sl, f->sl + done, sizeof(int16_t) * (size_t)f->nsl); }
+}
 static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped) {
     double tp = d->prof ? now_ns() : 0;
     f->neon_ok = !d->ref;
@@ -1178,7 +1193,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     pf_nats(f, f->alt == 2 && !f->lock ? (nw2 < 4 ? nw2 : 4) : nw2);        // (alt 2: the rest with the slips, pf_track)
     if (f->pend_fill && d->dm_init) {                           // (alt 2: the slots of the gap)
         const int64_t nbn = PF_TI(f, 1) / 168 + 1, nf = nbn - f->nb + 1;
-        if (nf >= 0 && nf <= 2000 && nh2 == 0) {
+        if (nf >= 0 && nf <= 14000 && nh2 == 0) {   // (the gap between units, ~50 slots, or units dropped at the queue: up to 4 of 3360)
             // Locked: what the slots were 2 lines before (NTSC; 4 PAL: the subcarrier's phase the same), at the line's
             // exact length - a VCR's dropout compensation: the gap's 2 - 3 us of a line as the line before it but one;
             // else the last slot's value held
@@ -1193,8 +1208,10 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
                     }
                 }
                 f->sl[f->nsl++] = v;
+                if (f->nsl >= (int)(sizeof f->sl / sizeof f->sl[0]) - 8) pf_groups(d, f);   // (a long fill: handed on as it goes)
             }
             f->nb = nbn; f->jb = 0; f->e_ok = 0; d->st.pf_fills++;
+            if (f->nsl > 1024) pf_groups(d, f);                  // (units dropped at the queue: the fill handed on, the unit's own slots to have room)
         } else { d->dm_init = 0; d->st.pf_gaps++; }
     }
     f->pend_fill = 0;
@@ -1221,18 +1238,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     PM(15); pf_slots(d, f, nw2, jfin);
     if (d->prof) { const double tn = now_ns(); d->st.pf_ns_dem += tn - tp; tp = tn; }
     // the groups
-    PM(7); fb_room(d, f->nsl + 2 * 72 + 64);
-    int done = 0;
-    while (f->nsl - done >= 72) {
-        if (f->alt == 2) {                                       // (the ring of the gaps' fill: 72 slots in one or two pieces)
-            const int at = (int)(f->rn & 8191), m = 8192 - at < 72 ? 8192 - at : 72;
-            memcpy(f->ring + at, f->sl + done, sizeof(int16_t) * (size_t)m); if (m < 72) memcpy(f->ring, f->sl + done + m, sizeof(int16_t) * (size_t)(72 - m));
-            f->rn += 72;
-        }
-        if (d->fb_n + 72 > 2 * FB_N + 20000) fb_room(d, 72 + 64);
-        pf_group(d, f->sl + done); done += 72;
-    }
-    if (done) { f->nsl -= done; memmove(f->sl, f->sl + done, sizeof(int16_t) * (size_t)f->nsl); }
+    pf_groups(d, f);
     // carried: from two samples before the last boundary's sample on
     int h0 = f->jb - 2; if (h0 < 0) h0 = 0;
     int keep = nw2 - h0; if (keep > PF_HMAX) { h0 = nw2 - PF_HMAX; keep = PF_HMAX; }
