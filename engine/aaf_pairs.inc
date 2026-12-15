@@ -233,8 +233,27 @@ static void pf_alt_sums_neon(const int8_t *z, int64_t *sum) {
 #endif
 // B's turn off B's phases (every second one), chunk by chunk, each chunk's turn its own; chunks with one chain left
 // out lose the other's samples (in place: the samples only move towards the start). The samples' places with them.
+// A unit's output written whole (the samples less their zeros, the phases, the places, the steps): the cache lines wholly in it are claimed
+// without being read from memory first (DC ZVA, 64-byte blocks; AA_PAIR_ZVA=0: not). Live, the phases took 1.8 times
+// the bench's time - their 8 KB stored into lines gone from the caches, read in first, 2026-12-15.
+static int pf_zva = -1;                                          // (the block's size in bytes, 0: none; 64 on the A55)
+static inline void pf_claim(void *p, size_t n) {
+#ifdef __aarch64__
+    if (pf_zva < 0) { uint64_t v; __asm__("mrs %0, dczid_el0" : "=r"(v)); pf_zva = !(v & 16) && (v & 15) <= 9 && !(getenv("AA_PAIR_ZVA") && !atoi(getenv("AA_PAIR_ZVA"))) ? 4 << (v & 15) : 0; }
+    if (!pf_zva) return;
+    const uintptr_t B = (uintptr_t)pf_zva; uintptr_t a = ((uintptr_t)p + B - 1) & ~(B - 1); const uintptr_t e = ((uintptr_t)p + n) & ~(B - 1);
+    for (; a < e; a += B) __asm__ volatile("dc zva, %0" : : "r"(a) : "memory");
+#elif defined(PF_CLAIM_TEST)
+    // (test: the claimed lines filled with garbage, not zeros - nothing may read them before they are written)
+    uintptr_t a = ((uintptr_t)p + 63) & ~(uintptr_t)63; const uintptr_t e = ((uintptr_t)p + n) & ~(uintptr_t)63;
+    if (e > a) memset((void *)a, 0x5a, e - a);
+#else
+    (void)p; (void)n;
+#endif
+}
 PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
     const int32_t G7 = 7 * f->G, H7 = f->alt == 2 ? f->tau7 : G7 / 2; const int m = f->alt == 2 && !f->kind ? f->am : 0, N = f->N; int n = 0;
+    pf_claim(f->so, sizeof(int32_t) * (size_t)(2 * N));          // (the places: up to 2N written below, none read past the unit's count)
     if (m) {                                                    // (B a pair or two on: the samples merged in time order; B's from a copy)
         f->uni = 0;
         int16_t *PB = f->A;                                      // (A is free until the steps)
@@ -523,20 +542,6 @@ static void pf_alt_place(aaf_t *d, pf_t *f, const uint8_t *s) {
     }
     d->st.pf_fallback = f->fb_on; d->st.pf_am = f->am; d->st.pf_am_changes = f->am_changes; d->st.pf_rho = sc[b] / W; d->st.pf_rho_lag = f->am_ref / W;
 }
-// A unit's output written whole (the samples less their zeros, the phases): the cache lines wholly in it are claimed
-// without being read from memory first (DC ZVA, 64-byte blocks; AA_PAIR_ZVA=0: not). Live, the phases took 1.8 times
-// the bench's time - their 8 KB stored into lines gone from the caches, read in first, 2026-12-15.
-static int pf_zva = -1;                                          // (the block's size in bytes, 0: none; 64 on the A55)
-static inline void pf_claim(void *p, size_t n) {
-#ifdef __aarch64__
-    if (pf_zva < 0) { uint64_t v; __asm__("mrs %0, dczid_el0" : "=r"(v)); pf_zva = !(v & 16) && (v & 15) <= 9 && !(getenv("AA_PAIR_ZVA") && !atoi(getenv("AA_PAIR_ZVA"))) ? 4 << (v & 15) : 0; }
-    if (!pf_zva) return;
-    const uintptr_t B = (uintptr_t)pf_zva; uintptr_t a = ((uintptr_t)p + B - 1) & ~(B - 1); const uintptr_t e = ((uintptr_t)p + n) & ~(B - 1);
-    for (; a < e; a += B) __asm__ volatile("dc zva, %0" : : "r"(a) : "memory");
-#else
-    (void)p; (void)n;
-#endif
-}
 PF_NI static void pf_alt_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
     int64_t dt[4] = {0, 0, 0, 0}; f->ua = f->ub = 0;
     int8_t dz[4]; for (int k = 0; k < 4; k++) dz[k] = (int8_t)((f->dc[k] + 8) >> 4);
@@ -740,6 +745,7 @@ static inline int pf_dq8(const int16_t *dq, int j) {          // (dq[j .. j + 7]
 #define PF_DT_NEON(dt) ((dt) >= 126 && (dt) <= 375)              // (the NEON steps' / turns' lengths: RQ in int16, the turn's scale q + Q16 part)
 #endif
 PF_NI static void pf_steps(const aaf_t *d, pf_t *f, int nw, int j0) {
+    if (nw - 1 > j0) { const size_t b = sizeof(int16_t) * (size_t)(nw - 1 - j0); pf_claim(f->dq + j0, b); pf_claim(f->A + j0, b); pf_claim(f->r0 + j0, b); }   // (every step from j0 written below)
 #if defined(AAF_NEON)
     if (!d->ref && f->lock) {
         int j = j0;
