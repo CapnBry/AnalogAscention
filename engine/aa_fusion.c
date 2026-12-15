@@ -28,6 +28,20 @@ static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static void wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 
 /* ---- the frames ---- */
+#define AA_FUSION_E90_PERIOD 1703937   /* e90 wraps here (a 100 MHz counter) */
+/* the channels' order from the end stamps (aa_fusion.h: order, order_conf) */
+static void aa_fusion_order(aa_fusion_frame_t *f)
+{
+    f->order = 0; f->order_conf = 0;
+    if (!f->chain && !f->e90_a_end && !f->e90_b_end) return;                     /* (an image without end stamps) */
+    if (f->e90_a_end >= AA_FUSION_E90_PERIOD || f->e90_b_end >= AA_FUSION_E90_PERIOD || (f->chain & 8)) return;
+    int d = (int)f->e90_b_end - (int)f->e90_a_end;
+    if (d > AA_FUSION_E90_PERIOD / 2) d -= AA_FUSION_E90_PERIOD; else if (d < -AA_FUSION_E90_PERIOD / 2) d += AA_FUSION_E90_PERIOD;
+    const int o = d >= 0 ? d / 10 : -((-d + 9) / 10), m = d - 10 * o;            /* floor(d / 10), m = d mod 10 */
+    f->order = o;
+    if ((f->chain & 1) && (o > 8 || o < -8)) { f->order_conf = 0; return; }
+    f->order_conf = (f->chain & 1) || m == 0 || m == 9 ? 1 : 2;
+}
 int aa_fusion_parse(const uint8_t *p, size_t len, aa_fusion_frame_t *f)
 {
     memset(f, 0, sizeof *f);
@@ -42,6 +56,7 @@ int aa_fusion_parse(const uint8_t *p, size_t len, aa_fusion_frame_t *f)
     if (f->flags & 4) { f->error = (int)f->cyc; return f->k == 0 ? 1 : -3; }
     if ((f->kind == 3 && !(f->chain & 4)) || f->k < 64 || f->k > 4096 || (f->k & 31) || len < 78 + 4 * (size_t)f->k) return -3;
     f->pairs = p + 78;
+    aa_fusion_order(f);
     return 0;
 }
 static aa_fusion_hook_fn hook; static void *hook_user;
@@ -62,7 +77,7 @@ void aa_fusion_frame(const uint8_t *p, size_t len, int64_t t_rd)
     else {
         if (have_unit && f.unit > last_unit + 1) st.unit_gaps += f.unit - last_unit - 1;
         last_unit = f.unit; have_unit = 1;
-        st.pairs += f.k; st.broken += (f.flags & 2) != 0; st.kind[f.kind]++; st.tails += f.tail; st.chained += f.chain & 1;
+        st.pairs += f.k; st.broken += (f.flags & 2) != 0; st.kind[f.kind]++; st.tails += f.tail; st.chained += f.chain & 1; st.order_conf[f.order_conf]++;
         st.p256 = f.p256; st.rate_word = f.rate_word; st.policy = f.policy;
         if (f.level_a || f.level_b) { st.level_a = f.level_a; st.level_b = f.level_b; }
     }

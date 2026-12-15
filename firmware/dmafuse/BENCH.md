@@ -15,21 +15,45 @@ Not yet run: F6 (engine end to end with AA_FUSION_STREAM=1) and anything with a 
   frames/s, 0 seq/unit gaps, restarts, broken, bad or error frames over 25 s; whole receiver 9.8 % CPU of 400
   (reader thread 7.0 %; no decoder hooked, so no picture). `analogascention-ctl stop` returned the unit to HD.
 
-# Image 271f0342... (chained units, the order stamps, HCLK op 10): to run (2026-12-16, offline-built, not yet on the box)
+# Image 271f0342... (chained units, the order stamps, HCLK op 10): bench 2026-12-16
 
-Stages `g1`-`g7` of `bandwidth/fusionradio/bench/run/fuse2.sh` (same layout as `fuse.sh`; the request files of
-`bench/req` now also hold `opt_*.req`); `bench/order.py` and `bench/kinds.py` on the `r_g*.bin` records.
-- g1: op 10 a 32 refused (-22), the defaults taken (0); clock words unchanged.
-- g2 (taps, chained, hclk 300 + 20 MS/s + w20a, 120 s): 0 error frames; header 64 bit 0 set in every unit but the
-  first (order.py "chained in" ~100 %); more pairs/s than fad0062e's 9.836 (its units every ~81985 cycles: 80640 of
-  reads + ~1345 of CPU arm; chained: one end-stamp read and two LLI fetches a channel, ~200 cycles: about 9.97 M
-  pairs/s, inferred); the clock at stock after the stop.
-- g3 (counter source, chained, 20 s): order.py: o per unit and "o not constant over the unit" (lab n6: 1.5 %); the
-  time between units per channel (expected ~150-250 cycles); "o change from a unit to the chained one after it":
-  mostly 0 is good; a spread (a random walk of o) means chains should be cut (op 10 a [15:8]); the start / end
-  stamp differences per o (whether they tell o apart).
-- g4 (counter source, not chained): o after a fresh start each unit (lab n6: 0 71 %, 1 29 %).
-- g5 (counter source with n1 2 / 3, n0 2, priority 0 / 1): looking for an option where every unit has the same o.
-- g6 (policy 1, chained, taps): kinds.py "single units whose two halves are all equal: 0"; units after a probe-tail
-  unit as aligned as others (the tail now on both channels).
-- g7 (dead man while chained): error frame 85 at ~2 s; the clock back at stock.
+Session g2run (`bandwidth/fusionradio/bench/run/fuse2.sh` stages g1-g7, records in `bench/run/rec/g2run`; the unit back
+in HD after it). Analysis: `bench/order.py`, `bench/order2.py` (stamps against the counter source), `replay/replay.c`
+(the engine's parser on the records). [measured] unless marked.
+- g1: op 10 with a bad option refused (-22), the defaults taken; clock words unchanged.
+- g2 (taps, chained, hclk 300 + 20 MS/s + w20a, 120 s): 9.968 M pairs/s (fad0062e: 9.836), 40.26 MB/s, 0 error,
+  seq or unit gaps; every unit but the first chained in; the clock at stock after the stop.
+- Between units, chained, per channel: 150-200 cycles (mostly 152-160 and 192-200), against ~1345 for a CPU arm.
+- g4 (counter source, not chained, every unit armed by the CPU): o = 0 / 1 / 2 in 633 / 474 / 3 of 1110 units; one
+  o over the whole unit in 1106. Start stamps B - A = 5 ticks whatever o (useless for o: channel 1's stamp -> data
+  delay is 21 ticks for o = 0 and 28 for o = 1, and only the data show it). End stamps B - A: 6 (o = 0) vs 12
+  (o = 1), with outliers.
+- g3 / g5 (counter source, chained): o does NOT stay bounded. With n0 = n1 (defaults, priority 0 or 1) it does a
+  random walk from unit to unit (82 % of steps 0, the rest +-1 .. 5): after 1225 units |o| reached 42-74, by the
+  default over 20 s up to 503. With n0 != n1 it drifts by n1 - n0 a unit (n1 2: +1, n1 3: +2, n0 2: -1) up to
+  ~880. The g5 runs "o = -1 in every unit" (n0 2, priority 1) were an artefact of the first order.py (its o stopped
+  at -1): channel 1 runs AHEAD by a growing amount, not a fixed order. No setting keeps o constant while chained.
+- o is constant inside a chained unit while |o| <= 8 (all such units but one: >= 99 % of their pairs at one o); with
+  larger |o| it shifts inside the unit (the other channel's unit border falls inside it), e.g. default g3: one o
+  in only 191 of 1110 units.
+- g6 (policy 1, chained, taps): 798 dual / 423 A+tail / 4 B+tail, no single unit read a native sample twice,
+  9.97 M pairs/s.
+- g7 (dead man while chained): error frame 85, the clock back at stock.
+
+## The order estimate (engine/aa_fusion.c: order, order_conf)
+
+order = floor(dE / 10), dE = end stamp B - end stamp A (header 60 - 16, e90 ticks). Against the counter-source truth
+(the unit's majority o), through the engine's own parser:
+- CPU-armed units (g4): right in 1081 of 1110 (97.4 %); flagged sure (order_conf 2: dE mod 10 in 1 .. 8) 1095, right
+  1073 (98.0 %); the other 15 (dE mod 10 = 9 / 0) right 8.
+- Chained units with |o| <= 8 (order_conf 1): right 89.6 % (g3), 92.8 % (priority 0), 88.5 % (priority 1).
+- Chained units with |o| > 8: order_conf 0 (the order moves inside the unit).
+- The start stamps tell nothing at a CPU arm; for chained units they are the unit before's end stamps (o moves at
+  the border: start rule 84-92 %).
+- Fitted alternatives (round((dE - 6) / 9.5): 97.7 % on g4) are no better and fail for large o.
+
+For a decoder that needs the pairing, the measured choice is no chaining (op 10 a 1, AA_FUSION_OPT=1): o in
+{0, 1} (99.7 %), constant in 99.6 % of units, known from the end stamps in 98 % of them, for a ~1.6 % time gap.
+A chain length of 3-4 (op 10 a [15:8]) would keep |o| <= 8 in > 99.9 % of units [inferred from the measured steps]
+with ~0.6 % gap, but its chained units are only ~90 % right. Not yet run: chain lengths, policies with the counter
+source, the end-stamp rule for probe-tail units (order_conf 0 for them).

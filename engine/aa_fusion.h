@@ -35,7 +35,15 @@ typedef struct {
     uint32_t e90_a_end, e90_b_end;        /* each channel's end stamp: e90 at its read just after its last (channel 1: after the probe tail) */
     uint16_t items0, items1, level_a, level_b, pack16;
     uint8_t flags, sources, misa;
-    uint8_t chain;                        /* [0] chained in (no CPU arm before it), [1] chained out, [2] counter source, [3] channel 1's end stamp after the tail, [5:4] n1 - 1, [7:6] n0 - 1 */
+    uint8_t chain;                        /* [0] chained in (no CPU arm before it), [1] chained out, [2] counter source, [3] the end stamps after the probe tails, [5:4] n1 - 1, [7:6] n0 - 1 */
+    /* the order of the two channels in this unit, estimated from the end stamps: channel 1's read i follows channel
+       0's read i + order (0: B 20 cycles after A in every pair; 1: B after the next A; < 0: B ahead). Rule (bench
+       2026-12-16, counter source against the stamps): order = floor(dE / 10), dE = end stamp B - end stamp A in e90
+       ticks (4 cycles). order_conf: 2 = sure (a CPU-armed unit, dE mod 10 in 1 .. 8; measured right in 98.0 % of
+       such units), 1 = likely (a chained unit with |order| <= 8, or dE mod 10 in 9 / 0; measured ~90 %), 0 = no
+       estimate (error frame, an image without end stamps, the end stamps after probe tails (not measured), or a
+       chained |order| > 8, where the order also changes inside the unit). */
+    int order; uint8_t order_conf;
     int error;                            /* an error frame (flags 4): its code (in cycles) */
     int kind;                             /* sources [1:0]: 0 A | B, 1 A on both channels, 2 B on both, 3 the counter source (a test) */
     int tail, policy;                     /* sources [2], [5:4] */
@@ -45,7 +53,7 @@ typedef struct {
    quickly (copy or queue; the frame's memory is the reader's and is reused for the next one) */
 typedef void (*aa_fusion_hook_fn)(void *user, const uint8_t *p, size_t len, const aa_fusion_frame_t *f, int64_t t_rd);
 typedef struct {
-    uint64_t frames, pairs, bad, errors, seq_gaps, restarts, unit_gaps, broken, hooked, kind[4], tails, chained;
+    uint64_t frames, pairs, bad, errors, seq_gaps, restarts, unit_gaps, broken, hooked, kind[4], tails, chained, order_conf[3];
     uint32_t last_error, p256, rate_word, level_a, level_b; int policy;
 } aa_fusion_stats_t;
 

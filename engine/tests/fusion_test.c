@@ -178,6 +178,21 @@ int main(void)
     n = mkframe(8, 4, 2016, 0x40, 0x03, 0, 0); CHECK(aa_fusion_parse(fb, n, &f) == -3, "kind 3 without the counter-source bit is not a kind");
     fb[64] = 0x07; wr32(fb + 16, 0x5678); wr32(fb + 60, 0x15678);
     CHECK(aa_fusion_parse(fb, n, &f) == 0 && f.kind == 3 && f.chain == 7 && f.e90_a_end == 0x5678 && f.e90_b_end == 0x15678, "the counter source (a test), chained, end stamps");
+    {   /* the order from the end stamps: floor((B - A) / 10) e90 ticks; sure only for a CPU-armed unit off a boundary */
+        struct { uint8_t ch; uint32_t ea, eb; int o, conf; const char *what; } T[] = {
+            {0x00, 1000, 1006, 0, 2, "armed, B 6 ticks after A: 0, sure"}, {0x00, 1000, 1012, 1, 2, "armed, 12: 1, sure"},
+            {0x00, 1000, 1010, 1, 1, "armed, 10 (a boundary): 1, likely"}, {0x00, 1000, 1009, 0, 1, "armed, 9: 0, likely"},
+            {0x03, 1000, 1023, 2, 1, "chained, 23: 2, likely"}, {0x01, 1000, 988, -2, 1, "chained, -12: -2, likely"},
+            {0x01, 1000, 1095, 9, 0, "chained, 95: 9, no estimate (the order moves inside such units)"},
+            {0x01, 1703930u, 2, 0, 1, "chained, across e90's wrap (B 9 ticks after A): 0"}, {0x08, 1000, 1006, 0, 0, "end stamps after probe tails: none"},
+            {0x00, 0, 0, 0, 0, "no end stamps (an image before them): none"}, {0x00, 1703937u, 5, 0, 0, "a stamp out of e90's range: none"}};
+        for (unsigned i = 0; i < sizeof T / sizeof T[0]; i++) {
+            n = mkframe(20 + i, 5, 2016, 0x40, 0, 0, 0); fb[64] = T[i].ch; wr32(fb + 16, T[i].ea); wr32(fb + 60, T[i].eb);
+            CHECK(aa_fusion_parse(fb, n, &f) == 0 && f.order == T[i].o && f.order_conf == T[i].conf, "order: %s (got %d conf %d)", T[i].what, f.order, f.order_conf);
+        }
+        n = mkframe(9, 0, 0, 0x44, 0x10, 0, 0); wr32(fb + 16, 1000); wr32(fb + 60, 1012);
+        CHECK(aa_fusion_parse(fb, n, &f) == 1 && f.order_conf == 0, "order: an error frame has none");
+    }
     n = mkframe(8, 4, 100, 0x40, 0, 0, 0); CHECK(aa_fusion_parse(fb, n, &f) == -3, "k not a multiple of 32");
     n = mkframe(9, 0, 0, 0x44, 0x10, 0, 0); CHECK(aa_fusion_parse(fb, n, &f) == 1 && f.error == 85, "an error frame");
     n = mkframe(9, 0, 2016, 0, 0, 0, 0); memcpy(fb, "AAD1", 4); CHECK(aa_fusion_parse(fb, n, &f) == -1, "AAD1 is not ours");
@@ -197,6 +212,6 @@ int main(void)
     CHECK(hook_n == 11 && s.hooked == 11 && hook_seq == 0 && hook_p == fb, "hook: %d calls", hook_n);
     aa_fusion_set_hook(NULL, NULL); n = mkframe(1, 1, 2016, 0x40, 0, 0, 0); aa_fusion_frame(fb, n, 0);
     CHECK(hook_n == 11, "no hook: counted only");
-    printf(fails ? "%d FAILURES\n" : "PASS (pair stream host side: start / renew / restart / stop / refusals undone / options; AAP1 parser, counters, hook)\n", fails);
+    printf(fails ? "%d FAILURES\n" : "PASS (pair stream host side: start / renew / restart / stop / refusals undone / options; AAP1 parser, the order estimate, counters, hook)\n", fails);
     return fails ? 1 : 0;
 }

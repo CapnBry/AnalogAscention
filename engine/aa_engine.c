@@ -400,9 +400,9 @@ static void *fusionctl(void *arg) {
         if (now - t_log >= 5.0) {
             aa_fusion_stats_t s; aa_fusion_stats(&s); const double dt = now - t_log; t_log = now;
             const uint64_t df = s.frames - s0.frames, dp = s.pairs - s0.pairs;
-            fprintf(stderr, "aa: pair stream: %.0f frames/s, %.3f M pairs/s, %.2f MB/s, P %.3f cycles, rate word 0x%08x; units dual %llu / A %llu / B %llu / counter %llu (%llu probe tails, %llu chained in), levels A %u B %u; seq gaps %llu, unit gaps %llu, restarts %llu, broken %llu, bad %llu, error frames %llu (last code %u); %s\n",
+            fprintf(stderr, "aa: pair stream: %.0f frames/s, %.3f M pairs/s, %.2f MB/s, P %.3f cycles, rate word 0x%08x; units dual %llu / A %llu / B %llu / counter %llu (%llu probe tails, %llu chained in; channel order sure / likely / none %llu / %llu / %llu), levels A %u B %u; seq gaps %llu, unit gaps %llu, restarts %llu, broken %llu, bad %llu, error frames %llu (last code %u); %s\n",
                     df / dt, dp / dt / 1e6, (double)dp * 4.0 / dt / 1e6, s.p256 / 256.0, s.rate_word,
-                    (unsigned long long)(s.kind[0] - s0.kind[0]), (unsigned long long)(s.kind[1] - s0.kind[1]), (unsigned long long)(s.kind[2] - s0.kind[2]), (unsigned long long)(s.kind[3] - s0.kind[3]), (unsigned long long)(s.tails - s0.tails), (unsigned long long)(s.chained - s0.chained), s.level_a, s.level_b,
+                    (unsigned long long)(s.kind[0] - s0.kind[0]), (unsigned long long)(s.kind[1] - s0.kind[1]), (unsigned long long)(s.kind[2] - s0.kind[2]), (unsigned long long)(s.kind[3] - s0.kind[3]), (unsigned long long)(s.tails - s0.tails), (unsigned long long)(s.chained - s0.chained), (unsigned long long)(s.order_conf[2] - s0.order_conf[2]), (unsigned long long)(s.order_conf[1] - s0.order_conf[1]), (unsigned long long)(s.order_conf[0] - s0.order_conf[0]), s.level_a, s.level_b,
                     (unsigned long long)s.seq_gaps, (unsigned long long)s.unit_gaps, (unsigned long long)s.restarts, (unsigned long long)s.broken, (unsigned long long)s.bad, (unsigned long long)s.errors, s.last_error,
                     s.hooked ? "frames to the pair decoder" : "no pair decoder hooked: no picture (counted only)");
             s0 = s;
