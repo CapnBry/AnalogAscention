@@ -265,13 +265,25 @@ PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
             for (int c = 0; c < f->nch; c++) { const int16x8_t pv = vdupq_n_s16(f->psc[c]);
                 for (int k = 0; k < 2; k++) vst1q_s16(PB + 16 * c + 8 * k, vsubq_s16(vld2q_s16(P + 32 * c + 16 * k).val[1], pv)); }
             for (int j = 0; j < N;) {
-                if (j >= m && j + 8 <= N && !f->cmode[j / PF_CH] && !f->cmode[(j + 7) / PF_CH] && !f->cmode[(j - m) / PF_CH] && !f->cmode[(j - m + 7) / PF_CH]) {
-                    int16x8x2_t o; o.val[0] = vld2q_s16(P + 2 * j).val[0]; o.val[1] = vld1q_s16(PB + j - m);   // (A's read before the store: n <= 2 j - m)
-                    vst2q_s16(P + n, o);
+                int ca, cb;
+                if (j >= m && j + 8 <= N && (ca = f->cmode[j / PF_CH]) == f->cmode[(j + 7) / PF_CH] && (cb = f->cmode[(j - m) / PF_CH]) == f->cmode[(j - m + 7) / PF_CH]) {
+                    // (8 j's whose A's are of one chunk and B's of one: A's if their chunk has them (mode not 2), B's if
+                    // theirs has (mode not 1) - both interleaved, as the scalar loop puts them)
                     static const int32_t io[4] = {0, 1, 2, 3};
                     int32x4_t a4 = vmlaq_n_s32(vdupq_n_s32(G7 * j), vld1q_s32(io), G7); const int32x4_t h = vdupq_n_s32(H7), st = vdupq_n_s32(4 * G7);
-                    for (int k = 0; k < 2; k++) { const int32x4_t b4 = vaddq_s32(a4, h); vst1q_s32(f->so + n + 8 * k, vzip1q_s32(a4, b4)); vst1q_s32(f->so + n + 8 * k + 4, vzip2q_s32(a4, b4)); a4 = vaddq_s32(a4, st); }
-                    n += 16; j += 8; continue;
+                    if (ca != 2 && cb != 1) {
+                        int16x8x2_t o; o.val[0] = vld2q_s16(P + 2 * j).val[0]; o.val[1] = vld1q_s16(PB + j - m);   // (A's read before the store: n <= 2 j - m)
+                        vst2q_s16(P + n, o);
+                        for (int k = 0; k < 2; k++) { const int32x4_t b4 = vaddq_s32(a4, h); vst1q_s32(f->so + n + 8 * k, vzip1q_s32(a4, b4)); vst1q_s32(f->so + n + 8 * k + 4, vzip2q_s32(a4, b4)); a4 = vaddq_s32(a4, st); }
+                        n += 16;
+                    } else if (ca != 2 || cb != 1) {
+                        const int16x8_t v = ca != 2 ? vld2q_s16(P + 2 * j).val[0] : vld1q_s16(PB + j - m);
+                        vst1q_s16(P + n, v);
+                        if (ca == 2) a4 = vaddq_s32(a4, h);
+                        for (int k = 0; k < 2; k++) { vst1q_s32(f->so + n + 4 * k, a4); a4 = vaddq_s32(a4, st); }
+                        n += 8;
+                    }
+                    j += 8; continue;
                 }
                 if (f->cmode[j / PF_CH] != 2) { P[n] = P[2 * j]; f->so[n++] = G7 * j; }
                 if (j >= m && f->cmode[(j - m) / PF_CH] != 1) { P[n] = PB[j - m]; f->so[n++] = G7 * j + H7; }
@@ -766,6 +778,12 @@ static inline int pf_runend(const int16_t *dq, int j, int lim) {
     for (; k < lim; k++) if (dq[k] != dq[j]) return k;
     return lim;
 }
+// (pf_runend through a cache of the last run found: [rs, re) all one length, rt: re is where it changes - the slots
+// ask again at every boundary near a run's end)
+static inline int pf_runend_c(const int16_t *dq, int js, int lim, int *rs, int *re, int *rt) {
+    if (js >= *rs && js < *re && (*rt || lim <= *re)) return lim < *re ? lim : *re;
+    const int e = pf_runend(dq, js, lim); *rs = js; *re = e; *rt = e < lim; return e;
+}
 static inline int pf_dq8(const int16_t *dq, int j) {          // (dq[j .. j + 7] all dq[j]: that, else 0)
     const int16x8_t v = vld1q_s16(dq + j);
     return vminvq_u16(vceqq_s16(v, vdupq_n_s16(dq[j]))) ? dq[j] : 0;
@@ -1046,6 +1064,7 @@ PF_NI static void pf_slots(aaf_t *d, pf_t *f, int nw, int jmax) {
 #if defined(AAF_NEON)
     const int16_t *Tu = f->neon_ok && f->lock ? pf_wget(f, set, 140, 140, 140) : NULL;   // (the uniform grids' weights: 20 slots at once)
     const int16_t *Tu2 = Tu ? pf_wget(f, set, 280, 280, 280) : NULL;
+    int crs = 0, cre = 0, crt = 0;                               // (pf_runend_c's cache)
 #endif
     for (; nsl < cap; b += 168, nb++) {
         if (j + 1 < nw) j += PF_TI(f, j + 1) <= b;                     // (a sample a boundary at most, but for steps under a slot)
@@ -1057,9 +1076,9 @@ PF_NI static void pf_slots(aaf_t *d, pf_t *f, int nw, int jmax) {
             const int dt = dq[j], x0 = (int)(b - PF_TI(f, j));
             const int dm = dt == 140 ? (x0 < 28 ? -2 : -1) : (x0 < 168 ? -1 : 0);
             if ((dt == 140 || dt == 280) && x0 >= 0 && x0 < dt && jb == j + dm && dq[j - 1] == dt &&   // (the cheap tests first; then the run's length)
-                (dt == 140 ? j + 24 <= jmax && (f->uni || pf_runend(dq, j - 1, j + 25) == j + 25) : Tu2 && j + 14 <= jmax && pf_runend(dq, j - 1, j + 14) == j + 14)) {   // (the run: every batch's steps the same and inside)
+                (dt == 140 ? j + 24 <= jmax && (f->uni || pf_runend_c(dq, j - 1, j + 25, &crs, &cre, &crt) == j + 25) : Tu2 && j + 14 <= jmax && pf_runend_c(dq, j - 1, j + 14, &crs, &cre, &crt) == j + 14)) {   // (the run: every batch's steps the same and inside)
                 const int s4 = dt == 140 ? 24 : 12; int nbat = 1;
-                const int rend = (dt == 140 && f->uni) ? nw - 1 : pf_runend(dq, j - 1, nw - 1);   // (batch q needs dq[jq - 1 .. jq + 24] (140) / [.. jq + 13] (280) in the run)
+                const int rend = (dt == 140 && f->uni) ? nw - 1 : pf_runend_c(dq, j - 1, nw - 1, &crs, &cre, &crt);   // (batch q needs dq[jq - 1 .. jq + 24] (140) / [.. jq + 13] (280) in the run)
                 while (nsl + 20 * (nbat + 1) <= cap && j + s4 * nbat + 27 <= nw && j + s4 * nbat + (dt == 140 ? 24 : 14) <= jmax && j + s4 * nbat + (dt == 140 ? 25 : 14) <= rend) nbat++;
                 const int jl = pf_slots_batches(f, A, dt == 140 ? Tu : Tu2, j, x0, nbat, &eb, out + nsl, dt);
                 if (jl >= 0) { nsl += 20 * nbat; f->lastv = out[nsl - 1]; j = jb = jl; b += 168 * (20 * (int64_t)nbat - 1); nb += 20 * (int64_t)nbat - 1; d->st.pf_vslots += 20 * (uint64_t)nbat; continue; }
@@ -1329,6 +1348,7 @@ void aaf_pair_prepare(aaf_t *d) {                              // (some 100 ms o
     pf_t *f = pf_get(d); if (!f) return;
     static const int L[2] = {140, 280};
     for (int set = 1; set <= 2; set++) for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) for (int c = 0; c < 2; c++) (void)pf_wget(f, set, L[a], L[b], L[c]);
+    acq_cnt_prep();
 }
 int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *u) {
     PM(0);

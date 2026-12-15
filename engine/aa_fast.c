@@ -219,22 +219,23 @@ static inline void rows_720(int row, const uint8_t *luma, const uint8_t *chroma,
 // ---------------------------------------------------------------- the decoder's rows and fields
 static int f_stg;   // (AA_PAIR_STAGES: the callbacks' time as their own stage)
 // The pair stream: the rows (to 720 columns, the application's row call: NV12 into the screen's buffer) and the
-// fields' calls on a thread of their own, core AA_PAIR_ROWS_CORE (1: no USB interrupts there; -1: on the decoder's
-// thread as before), in order behind a ring. Live they took 23 us of the decoder's 213 a frame, 2026-12-15. The rows
+// fields' calls on a thread of their own, core AA_PAIR_ROWS_CORE (2: the decoder is on 1, the USB interrupts on 0 and
+// 3; -1: on the decoder's thread as before), in order behind a ring. Live they took 23 us of the decoder's 213 a frame, 2026-12-15. The rows
 // are read from the decoder's field (it writes a row again a field later); a row waits for the thread to wake (tens of
 // us) - the decoder's thread only puts it in the ring and, if the thread sleeps, wakes it.
 typedef struct { int kind, row, pal, lines, parity; const uint8_t *l, *c; double line_us; uint64_t no; } rmsg_t;
 #define RQ 1024
 static rmsg_t *rq; static uint64_t rq_head, rq_tail; static int rq_word, rq_sleep, r_on; static volatile int r_run; static pthread_t r_th;
-static int r_core = 1; static volatile uint64_t r_dropped, r_wakes;
+static int r_core = 2; static volatile uint64_t r_dropped, r_fdropped, r_wakes;
 static void on_line_(void *u, int row, const uint8_t *luma, const uint8_t *chroma, int pal);
 static void field_call(int lines, int pal, double line_us, int parity, uint64_t no);
 static int rq_put(const rmsg_t *m) {
     const uint64_t h = rq_head;
     if (h - __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE) >= RQ) {
-        if (m->kind == 0) { r_dropped++; return -1; }            // (a row: dropped, the screen keeps the one before)
-        const int64_t t0 = aa_lat_ns();                          // (a field's call: waited for, up to 5 ms)
-        while (h - __atomic_load_n(&rq_tail, __ATOMIC_ACQUIRE) >= RQ) { if (aa_lat_ns() - t0 > 5000000) { r_dropped++; return -1; } sched_yield(); }
+        // (a row: dropped, the screen keeps the one before; a field's call too - the application's thread is held up
+        // (a display being set up, a lock): the decoder must not wait for it, or the stream's frames are lost instead)
+        if (m->kind == 0) r_dropped++; else r_fdropped++;
+        return -1;
     }
     rq[h % RQ] = *m;
     __atomic_store_n(&rq_head, h + 1, __ATOMIC_SEQ_CST);
@@ -332,7 +333,7 @@ int aa_fast_stage_line(char *buf, size_t n) {
                               sw_dur, nm[i1], sw_st[i1], nm[i2], sw_st[i2], (unsigned long long)sw_n1ms, sw_depth, sw_wait, (unsigned long long)sw_n5ms);
         sw_dur = sw_wait = 0; sw_depth = 0; sw_n1ms = sw_n5ms = 0; memset(sw_st, 0, sizeof sw_st);
     }
-    if (r_on && o < n) o += (size_t)snprintf(buf + o, n - o, "; rows thread: core %d, %llu wakes, %llu dropped", r_core, (unsigned long long)r_wakes, (unsigned long long)r_dropped);
+    if (r_on && o < n) o += (size_t)snprintf(buf + o, n - o, "; rows thread: core %d, %llu wakes, %llu rows and %llu field calls dropped (ring full)", r_core, (unsigned long long)r_wakes, (unsigned long long)r_dropped, (unsigned long long)r_fdropped);
     if (o < n) o += (size_t)snprintf(buf + o, n - o, "; fields %llu (no lock %llu), locked %d, lock losses %llu, restarts %llu, retunes %llu, slot restarts %llu, gaps filled %llu",
                                      (unsigned long long)a.fields, (unsigned long long)a.nosig_fields, a.locked, (unsigned long long)a.lock_losses, (unsigned long long)a.restarts, (unsigned long long)a.retunes, (unsigned long long)a.pf_gaps, (unsigned long long)a.pf_fills);
     return 1;
@@ -450,7 +451,7 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     // thread of its own behind a queue (AA_FAST_THREAD=1)
     f_inline = !f_want_thread && !(getenv("AA_FAST_THREAD") && atoi(getenv("AA_FAST_THREAD"))); in_gen = 0; in_k = 0; nf_ = 0; wall_ns = 0;
     if (f_inline) { f_on = 1; return 0; }
-    r_core = getenv("AA_PAIR_ROWS_CORE") ? atoi(getenv("AA_PAIR_ROWS_CORE")) : 1; r_on = 0; rq_head = rq_tail = 0; rq_word = rq_sleep = 0; r_dropped = r_wakes = 0;
+    r_core = getenv("AA_PAIR_ROWS_CORE") ? atoi(getenv("AA_PAIR_ROWS_CORE")) : 2; r_on = 0; rq_head = rq_tail = 0; rq_word = rq_sleep = 0; r_dropped = r_fdropped = r_wakes = 0;
     if (f_want_thread && r_core >= 0 && (rq = calloc(RQ, sizeof *rq))) {   // (the pair stream: the rows' thread)
         r_run = 1;
         if (pthread_create(&r_th, NULL, rows_main, NULL)) { r_run = 0; free(rq); rq = NULL; } else r_on = 1;

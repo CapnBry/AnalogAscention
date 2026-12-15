@@ -3110,7 +3110,10 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     const char *dec = getenv("AA_DECODER"); const int classic = dec && (!strcmp(dec, "classic") || !strcmp(dec, "ardsp"));
     if (sample_dma && classic) fprintf(stderr, "aa: decoder: classic (ardsp; AA_DECODER=%s)\n", dec);
     if (sample_dma && !classic) {
-        const int core = getenv("AA_FAST_CORE") ? atoi(getenv("AA_FAST_CORE")) : 0, prio = getenv("AA_FAST_PRIO") ? atoi(getenv("AA_FAST_PRIO")) : 9;
+        // (the pair stream: core 1 - core 0 takes the USB interrupts, and with the decoder there frames stalled for 2.5 ms
+        // (bench) and up to 57 ms live; on core 1, with the rows on 2 (aa_fast), none over 0.7 ms and no drops after the
+        // start, 2026-12-15. Mode 59: core 0 as before.)
+        const int core = getenv("AA_FAST_CORE") ? atoi(getenv("AA_FAST_CORE")) : fusion_on ? 1 : 0, prio = getenv("AA_FAST_PRIO") ? atoi(getenv("AA_FAST_PRIO")) : 9;
         aa_fast_want_thread(fusion_on);                               // (the pair stream: 39 MB/s to read - the reader only queues, the decoder has a core of its own)
         if (!aa_fast_start(aa_eng_field, (aa_fast_line_fn)sink.line, sink.user, pin, core, rt_prio, prio)) fast_dec = 1;
         if (fast_dec) { extern double ardsp_rdiv_off; extern unsigned long ardsp_rdiv_offn; extern int ardsp_rdiv_offj; ardsp_rdiv_off = 0; ardsp_rdiv_offn = 1000; ardsp_rdiv_offj = 0; }   // (its line timing is on the radio's clock already)

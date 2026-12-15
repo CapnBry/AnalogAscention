@@ -1973,6 +1973,16 @@ static void acq_begin(aaf_t *d, int64_t n0) {
     for (int i = 0; i < BW; i++) s0 += p[i];
     d->acq.s = s0; d->acq.c0 = 0; d->acq.nmax = nmax; d->acq.n0 = n0;
 }
+// (the bins' counts, made before the stream (aaf_pair_prepare) rather than at the first search: 2 x 22000 divisions)
+static void acq_cnt_prep(void) {
+    for (int pal = 0; pal < 2; pal++) {
+        if (acq_cnt_ok[pal]) continue;
+        const double L = (pal ? 64.0 : 63.5555556) * US; const int nb = (int)L, n = (int)(ACQ_NL * L);
+        memset(acq_cnt[pal], 0, sizeof acq_cnt[pal]);
+        for (int i = 0; i < n; i++) { const int line = (int)(i / L); int bin = (int)(i - line * L); if (bin >= nb) bin = nb - 1; acq_cnt[pal][bin]++; }
+        acq_cnt_ok[pal] = 1;
+    }
+}
 // (a chunk: CH places of the box folded into both standards' lines, from where the one before ended)
 static void acq_chunk(aaf_t *d) {
     enum { BW = ACQ_BW, CH = ACQ_CH };
