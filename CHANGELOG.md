@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fast decoder: no more bursts of white sparkles twice a second (the read phase's drift is followed between checks).
+
 ## 0.1.0-beta8 (2026-12-12)
 
 A new decoder for the DMA stream, the fast decoder, is the default. It decodes the radio's frames as they are read,
