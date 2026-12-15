@@ -55,13 +55,21 @@ typedef struct {
     uint32_t end_mc;                     // the last frame's end on the radio's cycle counter (32 bits, as the stamps)
     double hist[HN];                     // the carrier's phase at the last HN signal steps (step k at k % HN)
     // the pair stream (frame_pairs): both antennas read at once, each with its own channel, noise and gain
-    int pairs, G, NP;                    // on; radio cycles a pair; pairs a unit
-    int phi, lagB;                       // the native grid against the stamps (bins); B's native sample this many later (pairs not simultaneous)
+    int pairs, G, NP, alt;               // on; radio cycles a pair; pairs a unit; A and B on alternate native samples (the native rate = the read rate, 2 x 400 / G MS/s)
+    int phi, lagB;                       // the native grid against the stamps (bins); B's native sample this many later (pairs not simultaneous; alternating: B this many reads off its place)
     double cn2[2];                       // C/N per antenna at its mean power, dB (99: no noise): the same receiver noise in both chains (the better antenna's C/N sets it), the other antenna's signal that much weaker
     int fade; double v_ms, K;            // 0 static, 1 Rayleigh, 2 Rician (K); speed, m/s
     double e_us[2], e_db[2], e_hz[2];    // per antenna an echo: delay (0: none), level, its phase's drift (Hz)
     double agc;                          // the rms each chain's reads are held at (the gain from the unit before, in the header)
     double fw[2][NSIN + 1], fp[2][NSIN + 1], e_ph[2], gl[2]; int ch_init;
+    // the radio's pair stream as measured (frame_aap1; bandwidth/lab2, mr2 HW variant): A and B alternate on the 22.4
+    // MS/s stream, A every G cycles, B tau after A's read (tau2 instead in a share p_tau2 of the units; B a pair
+    // later - after A's next read - in a share p_m1 of the units), one unit a frame, units apart by gap_lo .. gap_hi
+    // cycles, a read slipping 4 cycles later (8 in one in 16) with p_slip a pair (the rest of the unit with it), the
+    // stamps (e90 = cycles / 4, reset every 1703937) 17 .. 21 ticks before the first read
+    int tau, tau2; double p_tau2, p_m1, p_slip; int gap_lo, gap_hi, stamp_jit;
+    int64_t tcyc;                        // (frame_aap1) the next unit's first read, radio cycles
+    int lock;                            // (frame_aap1) the target: native rate 20.0 MS/s locked to the reads (rate word 0x30000000), every read its own native sample
 } gen_t;
 
 static double urand(gen_t *g) { g->rng ^= g->rng << 13; g->rng ^= g->rng >> 7; g->rng ^= g->rng << 17; return (double)(g->rng >> 11) / 9007199254740992.0; }
@@ -177,6 +185,9 @@ static gen_t gen_new(int pal) {
 // optionally an echo (delayed copy, its phase drifting), its own receiver noise (C/N at its mean power), its own gain
 // control (each unit's gain from the unit before's power, in the header) and zero. A pair holds native sample
 // floor((place + phi) / 125) of both chains (B lagB later: pairs not simultaneous), the pairs G cycles apart, N a unit.
+// Alternating (g->alt): the native rate the read rate (a read every G / 2 cycles), A read at the pair's place and B
+// half a pair later (lagB more reads off: B not where the decoder takes it), each a native sample of its own with its
+// own receiver noise.
 // the carrier's phase (turns) at native sample nf (a fraction: echoes), from the steps kept
 static double ph_at(gen_t *g, double nf) {
     const double K = nf * FINE; const int64_t k0 = (int64_t)floor(K);
@@ -206,7 +217,8 @@ static void frame_pairs(gen_t *g, uint8_t *p) {
     if (!g->started) { g->started = 1; g->pos = 7 * 1000; if (!g->rng) g->rng = 88172645463325252ull; }
     if (!g->ch_init) chan_init(g);
     const int N = g->NP; const int64_t G7 = 7 * (int64_t)g->G;
-    memset(p, 0, PLEN(N)); memcpy(p, "AAD1", 4); put32(p + 4, g->seq++); put32(p + 8, 2 * (uint32_t)N); p[24] = 61; p[26] = (uint8_t)g->G; p[27] = 8;
+    memset(p, 0, PLEN(N)); memcpy(p, "AAD1", 4); put32(p + 4, g->seq++); put32(p + 8, 2 * (uint32_t)N); p[24] = 61; p[26] = (uint8_t)g->G; p[27] = g->alt ? 9 : 8;
+    const int64_t H7 = G7 / 2;
     put32(p + 16, (uint32_t)(g->pos / 7));
     double sg[2], sa[2]; const double cr = g->cn2[0] > g->cn2[1] ? g->cn2[0] : g->cn2[1];
     for (int a = 0; a < 2; a++) { sg[a] = cr >= 99 ? 0 : pow(10.0, -cr / 20.0) * M_SQRT1_2; sa[a] = cr >= 99 ? 1 : pow(10.0, (g->cn2[a] - cr) / 20.0); }
@@ -226,14 +238,15 @@ static void frame_pairs(gen_t *g, uint8_t *p) {
             const double fr = (double)(at - t0) / (32.0 * G7);
             const int64_t nA = (at + g->phi) / 125;
             for (int a = 0; a < 2; a++) {
-                const int64_t n = nA + (a ? g->lagB : 0);
+                int64_t n = nA + (a ? g->lagB : 0); double nf = (double)n;   // (the native sample: its noise; its place in 22.4 MS/s samples: the signal)
+                if (g->alt) { const int64_t x = at + (a ? H7 * (1 + g->lagB) : 0); n = x / H7; nf = (double)x / 125.0; }
                 const double hr = sa[a] * (h0[a][0] + fr * (h1[a][0] - h0[a][0])), hi = sa[a] * (h0[a][1] + fr * (h1[a][1] - h0[a][1]));
                 double I = 0, Q = 0;
                 if (g->signal) {
-                    const double ph = 2 * M_PI * ph_at(g, (double)n), c = cos(ph), s_ = sin(ph);
+                    const double ph = 2 * M_PI * ph_at(g, nf), c = cos(ph), s_ = sin(ph);
                     I = hr * c - hi * s_; Q = hr * s_ + hi * c;
                     if (g->e_us[a] > 0) {
-                        const double ge = sa[a] * pow(10.0, g->e_db[a] / 20.0), pe = 2 * M_PI * ph_at(g, (double)n - g->e_us[a] * 22.4) + g->e_ph[a] + 2 * M_PI * g->e_hz[a] * (at / 2.8e9);
+                        const double ge = sa[a] * pow(10.0, g->e_db[a] / 20.0), pe = 2 * M_PI * ph_at(g, nf - g->e_us[a] * 22.4) + g->e_ph[a] + 2 * M_PI * g->e_hz[a] * (at / 2.8e9);
                         I += ge * cos(pe); Q += ge * sin(pe);
                     }
                 }
@@ -249,6 +262,54 @@ static void frame_pairs(gen_t *g, uint8_t *p) {
         g->end_mc = (uint32_t)(g->pos / 7);
         if (urand(g) < g->p_change) g->pos += 14 * (1 + (int)(urand(g) * 3));   // (a unit change stretched by 2 .. 6 cycles)
     }
+}
+
+#define ALEN(n) (78 + 4 * (n))
+static void frame_aap1(gen_t *g, uint8_t *p) {
+    if (!g->started) { g->started = 1; g->tcyc = 1000; if (!g->rng) g->rng = 88172645463325252ull; }
+    if (!g->ch_init) chan_init(g);
+    const int N = g->NP, G = g->G;
+    memset(p, 0, ALEN(N)); memcpy(p, "AAP1", 4); put32(p + 4, g->seq); put32(p + 8, (uint32_t)N); put32(p + 12, g->seq); g->seq++;
+    p[24] = 61; p[25] = 0x40; p[27] = 16; put32(p + 28, (uint32_t)(256 * G)); put32(p + 36, g->lock ? 0x30000000u : 0x276db6dcu); p[65] = 3; p[77] = 255;
+    if (g->lock) g->tcyc -= g->tcyc % (G / 2);                  // (the reads on the native samples' grid)
+    const int64_t t0 = g->tcyc, e90 = (t0 / 4) % 1703937; const int dA = 17 + (int)(urand(g) * (g->stamp_jit ? 5 : 1)) + (g->stamp_jit ? 0 : 2), dB = dA - 5 + (int)(urand(g) * (g->stamp_jit ? 3 : 1));
+    put16(p + 40, (int)((e90 - dA + 1703937) % 1703937) & 0xffff); put32(p + 44, (uint32_t)((e90 - dB + 1703937) % 1703937));
+    put32(p + 20, (uint32_t)(t0 - 4 * dA - (getenv("AAF_TEST_T0EXACT") ? 0 : (int)(urand(g) * 4))));
+    const int tau = urand(g) < g->p_tau2 ? g->tau2 : g->tau, m = urand(g) < g->p_m1 ? 1 : 0;
+    double sg[2], sa[2]; const double cr = g->cn2[0] > g->cn2[1] ? g->cn2[0] : g->cn2[1];
+    for (int a = 0; a < 2; a++) { sg[a] = cr >= 99 ? 0 : pow(10.0, -cr / 20.0) * M_SQRT1_2; sa[a] = cr >= 99 ? 1 : pow(10.0, (g->cn2[a] - cr) / 20.0); }
+    static int64_t tA[4100]; int64_t sl = 0;                     // (each A read's time, slips in)
+    for (int i = 0; i < N + 2; i++) { if (i && !g->lock && urand(g) < g->p_slip) sl += urand(g) < 0.0625 ? 8 : 4; tA[i] = g->tcyc + (int64_t)G * i + sl; }
+    double pw[2] = {0, 0}; int gq[2];
+    for (int a = 0; a < 2; a++) { gq[a] = (int)lrint(320.0 * log10(g->gl[a])); g->gl[a] = pow(10.0, gq[a] / 320.0); }
+    uint8_t *q = p + 78; double h0[2][2], h1[2][2]; int64_t c0 = -1;
+    for (int i = 0; i < N; i++) {
+        if (!(i & 31)) { c0 = tA[i]; for (int a = 0; a < 2; a++) { chan_gain(g, a, c0 / 4e8, &h0[a][0], &h0[a][1]); chan_gain(g, a, (c0 + 32 * G) / 4e8, &h1[a][0], &h1[a][1]); } }
+        for (int a = 0; a < 2; a++) {
+            const int64_t t = a ? tA[i + m] + tau + (g->lagB ? (int64_t)g->lagB * G / 2 : 0) : tA[i];   // (lagB: B half a pair off its place more)
+            const int64_t n = g->lock ? t / (G / 2) : (7 * t + g->phi) / 125;   // (the native sample the read holds)
+            const double nf = g->lock ? 7.0 * (double)t / 125.0 : (double)n;   // (its instant, in 22.4 MS/s samples)
+            const double fr = (double)(t - c0) / (32.0 * G);
+            const double hr = sa[a] * (h0[a][0] + fr * (h1[a][0] - h0[a][0])), hi = sa[a] * (h0[a][1] + fr * (h1[a][1] - h0[a][1]));
+            double I = 0, Q = 0;
+            if (g->signal) {
+                const double ph = 2 * M_PI * ph_at(g, nf), c = cos(ph), s_ = sin(ph);
+                I = hr * c - hi * s_; Q = hr * s_ + hi * c;
+                if (g->e_us[a] > 0) {
+                    const double ge = sa[a] * pow(10.0, g->e_db[a] / 20.0), pe = 2 * M_PI * ph_at(g, nf - g->e_us[a] * 22.4) + g->e_ph[a] + 2 * M_PI * g->e_hz[a] * (t / 4e8);
+                    I += ge * cos(pe); Q += ge * sin(pe);
+                }
+            }
+            if (sg[a] > 0) { I += sg[a] * noise(n + (a ? (1ll << 40) : 0), 0); Q += sg[a] * noise(n + (a ? (1ll << 40) : 0), 1); }
+            pw[a] += I * I + Q * Q;
+            const long li = lrint(g->gl[a] * I + (a ? -1 : 2)), lq = lrint(g->gl[a] * Q + (a ? 3 : -2));
+            q[4 * i + 2 * a] = (uint8_t)(int8_t)(li < -128 ? -128 : li > 127 ? 127 : li); q[4 * i + 2 * a + 1] = (uint8_t)(int8_t)(lq < -128 ? -128 : lq > 127 ? 127 : lq);
+        }
+    }
+    if (g->agc > 0) for (int a = 0; a < 2; a++) { const double rms = sqrt(pw[a] / N); g->gl[a] = rms > 1e-3 ? g->agc / rms : 1000; if (g->gl[a] > 1000) g->gl[a] = 1000; }
+    put32(p + 32, (uint32_t)(tA[N - 1] + G - t0));
+    g->end_mc = (uint32_t)(tA[N - 1] + G);
+    g->tcyc = tA[N - 1] + G + g->gap_lo + (int64_t)(urand(g) * (g->gap_hi - g->gap_lo + 1));
 }
 
 // ---- the decoder's fields, measured ------------------------------------------------------------------------------
@@ -403,7 +464,7 @@ static int check(int ok, const char *fmt, ...) {
 }
 // (-q: these four, which between them run every NEON kernel - under an emulator a case takes a minute or two)
 static int in_quick(const char *name) {
-    static const char *const q[] = {"ntsc bars", "two antennas, stretches, units without a stamp, pal", "weak signal, 10 dB", "sound subcarrier 6.5 MHz", "pairs: static, C/N 14", "pairs: Rayleigh 20 m/s, C/N 14, against selection"};
+    static const char *const q[] = {"ntsc bars", "two antennas, stretches, units without a stamp, pal", "weak signal, 10 dB", "sound subcarrier 6.5 MHz", "pairs: static, C/N 14", "alternating: static, C/N 14", "radio stream: static, C/N 14", "radio stream: Rayleigh 20 m/s, C/N 14, against selection", "radio stream 22.4: static, C/N 14"};
     for (unsigned i = 0; i < sizeof q / sizeof *q; i++) if (!strcmp(name, q[i])) return 1;
     return 0;
 }
@@ -607,16 +668,19 @@ static void case_sound(int khz) {
 // its rows out as soon as the mode 59 cases ask, and its white bar's noise must be gain_min dB under the other's.
 typedef struct {
     const char *name; int pal, G; double cnA, cnB; int fade; double v, K; double eA_us, eA_db, eB_us, eB_db, e_hz; int lagB, cmp;
-    double tol_y, tol_hue, tol_sat, gain_min, lock_ms; int expect_fb; double p_change; int nostamp;
+    double tol_y, tol_hue, tol_sat, gain_min, lock_ms; int expect_fb; double p_change; int nostamp; int alt;
+    double p_m1, p_slip; int tau2; double p_tau2; int jit;   // (alt 2: B a pair later in this share of units; slips a pair; B's other place; jittered stamps)
 } pcase_t;
 static cap_t c2;
 static void on_field2(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) { on_field(user, luma, chroma, lines, pal, line_us, parity, no); }
 static void prun_for(run_t *r, aaf_t *d2, double seconds) {
-    const int n = (int)(seconds / (2.0 * r->g.NP * r->g.G / 400e6));
+    const int ap = r->g.alt >= 2;
+    const int n = (int)(seconds / (ap ? (r->g.NP * r->g.G + 0.5 * (r->g.gap_lo + r->g.gap_hi)) / 400e6 : 2.0 * r->g.NP * r->g.G / 400e6));
     for (int i = 0; i < n; i++) {
-        uint8_t *b = fbuf[r->nf++ & 1]; frame_pairs(&r->g, b);
+        uint8_t *b = fbuf[r->nf++ & 1]; size_t L;
+        if (ap) { frame_aap1(&r->g, b); L = ALEN(r->g.NP); } else { frame_pairs(&r->g, b); L = PLEN(r->g.NP); }
         const uint64_t m64 = aaf_mc64(r->d, r->g.end_mc); r->c.fend = m64 ? (double)m64 : 0;
-        if (aaf_frame(r->d, b, PLEN(r->g.NP)) || (d2 && aaf_frame(d2, b, PLEN(r->g.NP)))) { printf("    frame refused\n"); fails++; return; }
+        if (aaf_frame(r->d, b, L) || (d2 && aaf_frame(d2, b, L))) { printf("    frame refused\n"); fails++; return; }
     }
     r->t += seconds;
 }
@@ -627,9 +691,12 @@ static double prun_until_locked(run_t *r, aaf_t *d2, double max) {
 static void case_pairs(const pcase_t *k) {
     run_t r; if (!begin(k->name)) return;
     run_open(&r, k->pal);
-    r.g.pairs = 1; r.g.G = k->G; r.g.NP = 1008; r.g.phi = 37; r.g.agc = 60; r.g.cn2[0] = k->cnA; r.g.cn2[1] = k->cnB;
+    r.g.pairs = 1; r.g.G = k->G; r.g.NP = k->alt >= 2 ? 2016 : 1008;
+    r.g.tau = k->tau2 ? k->G - k->tau2 : k->G / 2;   // (stock: 28 or 24)
+    r.g.tau2 = k->tau2; r.g.p_tau2 = k->p_tau2; r.g.p_m1 = k->p_m1; r.g.p_slip = k->p_slip; r.g.stamp_jit = k->jit; r.g.gap_lo = 1030; r.g.gap_hi = 1240; r.g.phi = 37; r.g.agc = 60; r.g.cn2[0] = k->cnA; r.g.cn2[1] = k->cnB;
     r.g.fade = k->fade; r.g.v_ms = k->v; r.g.K = k->K; r.g.e_us[0] = k->eA_us; r.g.e_db[0] = k->eA_db; r.g.e_us[1] = k->eB_us; r.g.e_db[1] = k->eB_db; r.g.e_hz[0] = k->e_hz; r.g.e_hz[1] = -0.7 * k->e_hz;
-    r.g.lagB = k->lagB; r.g.p_change = k->p_change; r.g.nostamp_every = k->nostamp;
+    if (getenv("AAF_TEST_GAP")) r.g.gap_lo = r.g.gap_hi = atoi(getenv("AAF_TEST_GAP"));   // (DEBUG)
+    r.g.lagB = k->lagB; r.g.p_change = k->p_change; r.g.nostamp_every = k->nostamp; r.g.alt = k->alt; r.g.lock = k->alt == 3;
     memset(&c2, 0, sizeof c2); c2.last_parity = -1;
     aaf_t *d2 = aaf_new(on_field2, &c2); c2.d = d2;
     aaf_set_weak(r.d, 0); aaf_set_weak(d2, 0);                  // (the combining's gain alone: no weak-signal row filters, which one decoder would switch on and the other not)
@@ -638,7 +705,8 @@ static void case_pairs(const pcase_t *k) {
     check(tl >= 0 && tl * 1e3 <= k->lock_ms, "line and vertical lock %.0f ms after the stream's start (limit %.0f)", tl * 1e3, k->lock_ms);
     prun_for(&r, d2, 0.3); cap_reset(&r.c); cap_reset(&c2); prun_for(&r, d2, 0.4);
     aaf_stats_t s, s2; aaf_stats(r.d, &s); aaf_stats(d2, &s2);
-    check(s.pf_on && s.pf_g == k->G && s.pf_units > 1000, "pair frames decoded: G %d, %llu units", s.pf_g, (unsigned long long)s.pf_units);
+    static const char *const gn[4] = {"simultaneous", "alternating at the read rate", "alternating on 22.4 MS/s", "alternating, 20.0 MS/s locked"};
+    check(s.pf_on && s.pf_g == k->G && s.pf_alt == k->alt && s.pf_units > 1000, "pair frames decoded: G %d, %s, %llu units", s.pf_g, gn[s.pf_alt & 3], (unsigned long long)s.pf_units);
     // (tol_sat 1 and more: the stock bus's 7.7 M pairs/s, where the simulation has the colour lost and the decoder's steps
     // of 3 native samples a window of 7.5 MHz for a band of 6.6: only that it decodes and finds the lock is asked)
     const int bw = k->tol_sat >= 1.0;
@@ -654,7 +722,9 @@ static void case_pairs(const pcase_t *k) {
     const double n1 = white_noise(&r.c, k->pal), n2 = white_noise(&c2, k->pal), gain = n1 > 0 && n2 > 0 ? 20 * log10(n2 / n1) : -99;
     static const char *const cn[4] = {"combined", "chain A alone", "chain B alone", "the better chain per block"};
     if (!bw) check(gain >= k->gain_min, "the white bar's noise %.2f levels combined, %.2f with %s: %+.1f dB (limit %+.1f)", n1, n2, cn[k->cmp], gain, k->gain_min);
-    if (!bw) check(k->expect_fb ? s.pf_fallbacks > 0 && s.pf_fallback : s.pf_fallbacks == 0, "pairs %ssimultaneous: |rho| %.2f, at +-1 pair %.2f (evidence %+.3f), C/N A %.1f B %.1f dB, %s (fallbacks %llu)", k->expect_fb ? "not " : "", s.pf_rho, s.pf_rho_lag, s.pf_lag_ev, s.pf_snr_a, s.pf_snr_b, s.pf_fallback ? "one chain" : "combined", (unsigned long long)s.pf_fallbacks);
+    if (!bw && !k->alt) check(k->expect_fb ? s.pf_fallbacks > 0 && s.pf_fallback : s.pf_fallbacks == 0, "pairs %ssimultaneous: |rho| %.2f, at +-1 pair %.2f (evidence %+.3f), C/N A %.1f B %.1f dB, %s (fallbacks %llu)", k->expect_fb ? "not " : "", s.pf_rho, s.pf_rho_lag, s.pf_lag_ev, s.pf_snr_a, s.pf_snr_b, s.pf_fallback ? "one chain" : "combined", (unsigned long long)s.pf_fallbacks);
+    if (verbose && k->alt >= 2) printf("      B's place: %llu changes (now %d pairs on), slips found %llu, gaps filled %llu, unit restarts %llu\n", (unsigned long long)s.pf_am_changes, s.pf_am, (unsigned long long)s.pf_slips, (unsigned long long)s.pf_fills, (unsigned long long)s.pf_gaps);
+    if (!bw && k->alt) check(k->expect_fb ? s.pf_fallbacks > 0 && s.pf_fallback : s.pf_fallbacks == 0, "B %sone native sample after A: midpoint evidence %+.3f, B turned %.0f deg onto A, C/N A %.1f B %.1f dB, %s (fallbacks %llu; blocks with one chain left out %.0f %%)", k->expect_fb ? "not " : "", s.pf_lag_ev, s.pf_psi, s.pf_snr_a, s.pf_snr_b, s.pf_fallback ? "one chain" : "both", (unsigned long long)s.pf_fallbacks, 100 * s.pf_drop_share);
     if (verbose) printf("      A's share of the weights %.2f, grid phase %d bins (made: %d; %llu searches), C/N read %.1f dB (other decoder %.1f), dots %llu of %llu (other %llu of %llu), lock losses of the other %llu\n",
                         s.pf_wa, s.pf_phi, r.g.phi, (unsigned long long)s.pf_acq, s.cn_db, s2.cn_db, (unsigned long long)r.c.dots, (unsigned long long)r.c.dot_px, (unsigned long long)c2.dots, (unsigned long long)c2.dot_px, (unsigned long long)s2.lock_losses);
     if (verbose) {
@@ -669,20 +739,36 @@ static void case_pairs(const pcase_t *k) {
 static void pairs_all(void) {
     //                name                                                   pal G   C/N A  B   fade v   K  echo A      echo B       Hz  lagB cmp  luma hue  sat   gain  lock fb  stretch nostamp
     static const pcase_t P[] = {
-        {"pairs: static, C/N 30",                                            0, 36, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  1.5, 2.0, 0.04, 1.5,  100, 0, 0.1, 0},
-        {"pairs: static, C/N 14",                                            0, 36, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.06, 2.0,  100, 0, 0,   0},
-        {"pairs: static, C/N 10",                                            0, 36, 10, 10,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 6.0, 0.15, 2.5,  300, 0, 0,   0},
-        {"pairs: static, C/N 14, pal",                                       1, 36, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.08, 2.0,  100, 0, 0,   0},
-        {"pairs: one antenna faded (A 14, B -3 dB)",                         0, 36, 14, -3,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.08, -0.3, 100, 0, 0,   0},
-        {"pairs: Rayleigh 20 m/s, C/N 14",                                   0, 36, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   1,  4.0, 6.0, 0.15, 6.0,  300, 0, 0,   0},
-        {"pairs: Rayleigh 20 m/s, C/N 14, against selection",                0, 36, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 6.0, 0.15, 2.0,  300, 0, 0,   0},
-        {"pairs: Rician K=3 20 m/s, C/N 14",                                 0, 36, 14, 14,  2, 20, 3, 0, 0,     0, 0,      0,   0,   1,  4.0, 6.0, 0.15, 5.0,  300, 0, 0,   0},
-        {"pairs: Rayleigh 1 m/s, C/N 14",                                    0, 36, 14, 14,  1, 1,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 6.0, 0.15, 5.0,  300, 0, 0,   0},
-        {"pairs: echoes (A 0.5 us -6 dB, B 1 us -10 dB), C/N 30",            0, 36, 30, 30,  0, 0,  0, 0.5, -6,  1.0, -10,  400, 0,   1,  3.0, 10., 0.15, 1.5,  100, 0, 0,   0},
-        {"pairs: echoes (A 0.1 us -6 dB, B 0.5 us -15 dB), C/N 14",          0, 36, 14, 14,  0, 0,  0, 0.1, -6,  0.5, -15,  400, 0,   1,  4.0, 10., 0.20, 2.0,  300, 0, 0,   0},
-        {"pairs: not simultaneous (B 3 native samples late)",                0, 36, 30, 20,  0, 0,  0, 0, 0,     0, 0,      0,   3,   1,  2.0, 3.0, 0.06, -1.0, 100, 1, 0,   0},
-        {"pairs: G 32 (12.5 M pairs/s), C/N 14",                             0, 32, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.06, 2.0,  100, 0, 0,   150},
-        {"pairs: G 52 (7.7 M pairs/s, stock bus), C/N 30",                   0, 52, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  8.0, 180, 1.0,  0.0,  100, 0, 0,   0},
+        // the target (bench 2026-12-15): 'AAP1', hclk 300, native rate 20.0 MS/s locked to the reads, A and B alternating
+        // on its samples (each antenna 10 MS/s, B one sample after A), units of 2016 pairs 1030 .. 1240 cycles apart
+        {"radio stream: static, C/N 30",                                     0, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  1.5, 2.5, 0.08, 0.0,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0},
+        {"radio stream: static, C/N 14",                                     0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0},
+        {"radio stream: static, C/N 10",                                     0, 40, 10, 10,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.18, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0},
+        {"radio stream: static, C/N 14, pal",                                1, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.18, 0.0,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0},
+        {"radio stream: one antenna faded (A 14, B -3 dB)",                  0, 40, 14, -3,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, -9,   100, 0, 0,   0,   3,  0,    0,       0,  0,   0},
+        {"radio stream: Rayleigh 20 m/s, C/N 14",                            0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.25, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0},
+        {"radio stream: Rayleigh 20 m/s, C/N 14, against selection",         0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 7.0, 0.25, -9,   300, 0, 0,   0,   3,  0,    0,       0,  0,   0},
+        {"radio stream: Rician K=3 20 m/s, C/N 14",                          0, 40, 14, 14,  2, 20, 3, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.20, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0},
+        {"radio stream: Rayleigh 1 m/s, C/N 14",                             0, 40, 14, 14,  1, 1,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.25, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0},
+        {"radio stream: echoes (A 0.5 us -6 dB, B 1 us -10 dB), C/N 30",     0, 40, 30, 30,  0, 0,  0, 0.5, -6,  1.0, -10,  400, 0,   1,  3.0, 15., 0.20, -0.5,  100, 0, 0,   0,   3,  0,    0,       0,  0,   0},
+        {"radio stream: echoes (A 0.1 us -6 dB, B 0.5 us -15 dB), C/N 14",   0, 40, 14, 14,  0, 0,  0, 0.1, -6,  0.5, -15,  400, 0,   1,  4.0, 12., 0.25, 0.0,  300, 0, 0,   0,   3,  0,    0,       0,  0,   0},
+        {"radio stream: B after A's next read in 27 % of units",             0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   3,  0.27, 0,       0,  0,   0},
+        {"radio stream: all of it (B's place per unit, stamps +-2 ticks), Rayleigh 20 m/s, C/N 14", 0, 40, 14, 14, 1, 20, 0, 0, 0, 0, 0, 0, 0, 1, 4.0, 8.0, 0.30, 0.0, 300, 0, 0, 0, 3, 0.27, 0, 0, 0, 1},
+        {"radio stream: B half a pair off its place",                        0, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   1,   1,  2.0, 3.0, 0.06, -9,   100, 1, 0,   0,   3,  0,    0,       0,  0,   0},
+        // the 22.4 MS/s stream read on the same grid (the night before's: the native grid found from the signal; its slips
+        // and the stock clock's 24 / 28-cycle B are not handled - bandwidth/fusiondec/radio1.txt - and not tested here)
+        {"radio stream 22.4: static, C/N 14",                                0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.0,  100, 0, 0,   0,   2,  0,    0,       0,  0,   0},
+        // A and B on alternate native samples of a stream at the read rate (the first correction's geometry; kept)
+        {"alternating: static, C/N 14",                                      0, 36, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.06, 0.0,  100, 0, 0,   0,   1, 0, 0, 0, 0, 0},
+        {"alternating: Rayleigh 20 m/s, C/N 14, against selection",          0, 36, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 6.0, 0.20, -9,   300, 0, 0,   0,   1, 0, 0, 0, 0, 0},
+        {"alternating: B a read late",                                       0, 36, 30, 20,  0, 0,  0, 0, 0,     0, 0,      0,   1,   1,  2.0, 3.0, 0.06, -9,   100, 1, 0,   0,   1, 0, 0, 0, 0, 0},
+        // simultaneous pairs (the first prototype; the wide stream cannot give them: kept for an exact-pair mode)
+        {"pairs: static, C/N 30",                                            0, 36, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  1.5, 2.0, 0.04, 1.5,  100, 0, 0.1, 0, 0, 0, 0, 0, 0, 0},
+        {"pairs: static, C/N 14",                                            0, 36, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 3.0, 0.06, 2.0,  100, 0, 0,   0, 0, 0, 0, 0, 0, 0},
+        {"pairs: static, C/N 10",                                            0, 36, 10, 10,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 6.0, 0.15, 2.5,  300, 0, 0,   0, 0, 0, 0, 0, 0, 0},
+        {"pairs: Rayleigh 20 m/s, C/N 14, against selection",                0, 36, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 6.0, 0.15, 2.0,  300, 0, 0,   0, 0, 0, 0, 0, 0, 0},
+        {"pairs: echoes (A 0.5 us -6 dB, B 1 us -10 dB), C/N 30",            0, 36, 30, 30,  0, 0,  0, 0.5, -6,  1.0, -10,  400, 0,   1,  3.0, 10., 0.15, 1.5,  100, 0, 0,   0, 0, 0, 0, 0, 0, 0},
+        {"pairs: not simultaneous (B 3 native samples late)",                0, 36, 30, 20,  0, 0,  0, 0, 0,     0, 0,      0,   3,   1,  2.0, 3.0, 0.06, -1.0, 100, 1, 0,   0, 0, 0, 0, 0, 0, 0},
     };
     for (unsigned i = 0; i < sizeof P / sizeof *P; i++) case_pairs(&P[i]);
 }

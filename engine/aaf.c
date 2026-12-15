@@ -3156,8 +3156,10 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
 }
 static void rs_resume(aaf_t *d, uint32_t fmc);
 static int pf_frame(aaf_t *d, const uint8_t *p, size_t len);
+static int pf_frame_aap1(aaf_t *d, const uint8_t *p, size_t len);
 int aaf_frame(aaf_t *d, const uint8_t *p, size_t len) {
     if (len >= 78 && p[24] == AAF_PAIR_MODE && !memcmp(p, "AAD1", 4)) return pf_frame(d, p, len);   // (the pair stream: aaf_pairs.inc)
+    if (len >= 78 && !memcmp(p, "AAP1", 4)) return pf_frame_aap1(d, p, len);   // (the radio's pair stream, mr2: aaf_pairs.inc)
     if (len < 78 + 2 * 2 * U || memcmp(p, "AAD1", 4) || p[24] != 59 || p[27] < 5) return -1;
     uint32_t seq, k, lost; memcpy(&seq, p + 4, 4); memcpy(&k, p + 8, 4); memcpy(&lost, p + 28, 4);
     if (k != 2 * U) return -1;

@@ -1,52 +1,88 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Part of AnalogAscention. Included at the end of aaf.c (its statics are used here).
 //
-// The pair stream: both antennas read at once (a prototype; the radio's side is being built, the frame format is the
-// one aaf.h describes). Each pair is A's sample and B's of the same native instant, on a uniform grid of G radio
-// cycles (36: 11.1 M pairs/s; 32: 12.5; 52: 7.7, the stock bus). The two are combined into one sample a pair and the
-// decoder's own stages run on that stream:
+// The pair stream: both antennas read in one stream (a prototype: the radio's side is being built, the frame
+// format is the one aaf.h describes). Two geometries, both on a uniform grid of G radio cycles a pair:
 //
-//   pairs (int8 A I Q, B I Q) --combine--> one sample (int8 I Q) --phase--> P (65536 a turn)
-//     --steps--> A (each step's video level, its turn chosen next to the median of the rates around it)
-//     --slots--> the 24-cycle slot rows the rest of the decoder takes (tracker, luma, colour, sound): unchanged.
+//   ALTERNATING (level 9, the one the radio can give for colour; bandwidth/reports/11_lab_image_mr2.md): the
+//   native rate matched to the read rate (a read every g = G / 2 cycles, 20 - 25 MS/s, the filter about code 4's),
+//   A on the even native samples, B on the odd ones: each antenna sampled at half the read rate, B one native sample
+//   after A. Each antenna's slowly varying complex gain is taken off (B turned onto A, both to the same size) and
+//   the two make ONE stream at the full read rate, from which the FM is read as from one antenna (the simulation's
+//   S5 family). The turn between the antennas, psi = arg(hB / hA), from X = sum b_i a_i* (B against the A before
+//   it, one native sample earlier) and Y = sum a_i+1 b_i* (the A after it against B): X = e^(j psi) S, Y =
+//   e^(-j psi) S' with S, S' the signal's own one-sample turns, alike on average, so arg(X Y*) = 2 psi whatever
+//   the picture does - the one-sample phase advance cancels. Of psi and psi + pi the one whose X e^(-j psi) is a
+//   turn the signal's band can make. A chain more than 6 dB under the other (each chain's C/N by M2M4) is left out
+//   (the stream is then the other chain alone, at half the rate) until it is back within 4 dB.
+//   B not where it should be (the reads drifting): |Y| and |X| differ (the shorter turn is the more coherent);
+//   then the better chain alone.
 //
-// Combining (bandwidth/reports/9_fusion_schemes_simulation.md, scheme S2): per block of about 8 us the 2 x 2
+//   SIMULTANEOUS (level 8, the first prototype; the lab says the wide stream cannot give it): A and B of the same
+//   native sample (22.4 MS/s, held 250 / 14 cycles), combined into one sample a pair (MRC; below).
+//
+// Either way the decoder's own stages then run on the one stream:
+//   samples (int8 I Q) --phase--> P (65536 a turn) --steps--> A (each step's video level, its turn chosen next to
+//   the median of the rates around it; a step is as long as its two samples are apart: 1, 2, 3 native samples, or
+//   1.008 of them at 22.2 MS/s) --slots--> the 24-cycle slot rows the rest of the decoder takes (tracker, luma,
+//   colour, sound): unchanged.
+//
+// Combining in the simultaneous geometry (bandwidth/reports/9_fusion_schemes_simulation.md, scheme S2): per block of about 8 us the 2 x 2
 // covariance of the pairs (each chain divided by its gain, so both have the same noise), smoothed over 32 us, its
 // principal eigenvector the weights (MRC when the noise is equal), turned from block to block so that the output's
 // phase does not step (the turn that makes the old weights and the new agree through the covariance), scaled so that
-// the output is 90 counts rms. Causal: the pairs of block k + 1 take weights that go in a straight line from those
-// of block k - 1 to those of block k (16 pairs a step), so nothing waits for data still to come.
+// the output is 90 counts rms. Causal (both geometries): the pairs of block k + 1 take weights that go in a straight
+// line from those of block k - 1 to those of block k (16 pairs a step), so nothing waits for data still to come.
 // Integer: the kernel works on the pairs as they are (4 bytes: one dot-product group of the A55's SDOT), weights Q11
 // in 16-bit, the products in 32-bit; the covariance sums are exact integers. The estimator itself is a few dozen
 // floating point operations a block (125 000 blocks a second), in plain C shared by both builds.
 //
-// The pairs must be simultaneous. A pair stream whose B reads lag A's (seen in the narrow fusion of 2026-12-06:
-// 1 - 8 reads) decorrelates the two: the coherence |rho| falls below what the two chains' own C/N (each from its
-// envelope, M2M4) says it must be. Then the combining is not used: the decoder takes the chain with the better C/N
-// alone (pf_fallbacks counts it), and goes back when the coherence is there again.
+// Simultaneous pairs that are not (B reads lagging A's, as in the narrow fusion of 2026-12-06: 1 - 8 reads): the
+// coherence at lag +-1 pair beats lag 0's. Then the decoder takes the chain with the better C/N alone (pf_fallbacks
+// counts it), and goes back when lag 0 is the best again.
 //
-// The grid against the receiver's native samples (22.4 MS/s, 125 bins of 1/7 cycle each): a pair holds native sample
-// floor((pos + phi) / 125), pos its place from the stamps. phi is not in the stamps; it is found from the signal
+// The simultaneous grid against the receiver's native samples (22.4 MS/s, 125 bins of 1/7 cycle each): a pair holds
+// native sample floor((pos + phi) / 125), pos its place from the stamps. phi is not in the stamps; it is found from the signal
 // (as the mode 59 timeline's tl_acquire): the steps of k_hi native samples (G = 36: every 62nd step is 3 long, the
-// others 2) fit the signal's rate only at the right phi.
+// others 2) fit the signal's rate only at the right phi. (Alternating: every read its own native sample, no phi.)
 
-#define PF_LEVEL 8
+#define PF_LEVEL 8                       // simultaneous pairs; 9: alternating
 #define PF_CH 16                         // pairs a chunk: one set of weights (and one SDOT group of 4 pairs x 4)
 #define PF_MAXN 4096                     // pairs a unit at most
 #define PF_HMAX 24                       // samples carried from unit to unit (the steps and slots still open)
-#define PF_W (PF_MAXN + PF_HMAX + 16)
+#define PF_W (2 * PF_MAXN + PF_HMAX + 32)   // samples: two a pair (alternating)
 #define PF_QW 11                         // the weights' fraction bits
 #define PF_WMAX 8159                     // |weight| at most (the SDOT split: 7-bit high part)
 #define PF_AMP 90.0                      // the combined sample's rms (counts), as the radio's gain control holds a read
 #define PF_TAU 32e-6                     // the estimator's memory
+#ifndef PF_PLACE_IN
+#define PF_PLACE_IN 0.97                 // (alt 2) the second best place's score against the best's, smoothed: over this, B is not where any puts it
+#define PF_PLACE_OUT 0.94             // (bars, aligned: 0.73 - 0.90; B half a pair off: 0.99 - bandwidth/fusiondec/dbg4.sh)
+#endif
+#define PF_MID_IN 0.04                   // (alternating) the midpoint test's evidence to leave B out, and to take it back
+#define PF_MID_OUT 0.0
+#ifndef PF_ALT_EVERY
+#define PF_ALT_EVERY 8                   // (alternating) every this many blocks the midpoint test
+#endif
 #define PF_KMAX 5                        // longer steps are holes: the rate before them held
+#ifndef PF_NI
+#define PF_NI                            // (-DPF_NI='__attribute__((noinline))': each stage its own function, for a profile)
+#endif
 
 typedef struct pf {
-    int G, N, nch, bch;                  // cycles a pair; pairs a unit; chunks a unit; chunks a block
+    int G, N, nch, bch, alt;             // cycles a pair; pairs a unit; chunks a unit; chunks a block; the alternating geometry
     double alpha;                        // smoothing per block
     // the estimator
-    int64_t bs[4]; int bcn;              // the block's raw sums so far (this unit's gains): Saa, Sbb, 2 Re, 2 Im of a b*
-    double ba[4]; int bn;                // the block's sums, each chain divided by its gain; pairs in it
+    int64_t bs[8]; int bcn;              // the block's raw sums so far (this unit's gains): Saa, Sbb, 2 Re, 2 Im of a b*; (alternating) Re, Im of a_i+1 b_i*, |a|^4, |b|^4
+    double Xs[2], Ys[2], Ra, Rb, psi; int x_ok, amode, amode_n, ab_n; double e_ev;   // (alternating) X, Y, each chain's power, smoothed; B's turn onto A; both / A / B alone; misalignment evidence
+    uint8_t cmode[PF_MAXN / PF_CH]; int16_t psc[PF_MAXN / PF_CH]; int acb;
+    // (the radio's stream, alt 2) B's place: tau7 bins after A's read am pairs on; the per-unit test's scores; the
+    // timeline (t0 made 64-bit, A's stamp against it); the slips found; a gap to fill; the last slot's value
+    int am, tau7, c0, pend_fill, phr, lock; double ec;
+    int64_t ganc; int ganc_ok;           // (alt 2, locked) a read's place on the 20-cycle grid the units' starts are put on
+double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4 * PF_CH] AL16;   // (alternating) per chunk: 0 both, 1 A alone, 2 B alone; B's turn (65536 a turn); chunks into the block
+    int16_t ring[8192]; int64_t rn, rn0;  // (alt 2) the slots handed on, the last 8192 (slot rn - 1 the newest; rn0 the first since the slots' start)
+    double ba[8]; int bn;                // the block's sums, each chain divided by its gain (alternating: as they are); pairs in it
     double R[4]; int r_ok;               // smoothed covariance a pair (equalised): Raa, Rbb, Re Rab, Im Rab
     double vp[4]; int v_ok;              // the weights' direction last block (vA re, im, vB re, im)
     int32_t T0[4], T1[4];                // the integer weights (Q11, as the kernel takes them: z = conj(wA) a + conj(wB) b) at the block's start and end
@@ -61,26 +97,28 @@ typedef struct pf {
     int phi, phi_ok, stale, dr_n; int64_t dr_c[5];
     // samples: those carried from the unit before, then the unit's
     int nh;
-    int16_t P[PF_W] AL16; int64_t sp[PF_W];     // phase, place (bins)
-    int16_t A[PF_W] AL16, r0[PF_W] AL16; uint8_t kq[PF_W];   // per step (sample j -> j + 1): video level, its rate (first pass), native samples
-    int8_t z[2 * PF_W] AL16;             // the unit's combined samples
+    int16_t P[PF_W] AL16; int64_t sp[PF_W], ti[PF_W];   // phase, place (bins), where its native sample starts (bins)
+    int16_t A[PF_W] AL16, r0[PF_W] AL16, dq[PF_W];   // per step (sample j -> j + 1): video level, its rate a native sample (first pass), its length (bins)
+    int8_t z[2 * PF_W + 64] AL16; int32_t so[PF_W]; int nz;   // the unit's samples, their places after its first pair's (bins), how many
     // the slots
     int64_t nb; int jb, e_ok; int32_t eb;  // the next slot boundary (slot count) and the sample at or before the last one, its interpolation part
     int16_t sl[72 * 64 + 72]; int nsl;
-    int16_t *wt[3][PF_KMAX + 1][PF_KMAX + 1][PF_KMAX + 1];  // boundary weights per (set, step before, step, step after): Q14 x 3 per bin of the step
+    struct { int set, dp, d, dn; int16_t *t; } wc[64]; int nwc, lwc;   // boundary weights per (set, step before, step, step after (bins)): Q14 x 3 per bin of the step
     int16_t *atab;                       // the reference's phase table (the combined stream has no zero and no I / Q balance to take off)
     int8_t env[2 * U]; int nenv;         // combined samples for the envelope figures (dc_take's unit of 2016)
 } pf_t;
 
 static void pf_free(aaf_t *d) {
     pf_t *f = d->pf; if (!f) return;
-    for (int s = 0; s < 3; s++) for (int a = 0; a <= PF_KMAX; a++) for (int b = 0; b <= PF_KMAX; b++) for (int c = 0; c <= PF_KMAX; c++) free(f->wt[s][a][b][c]);
+    for (int i = 0; i < f->nwc; i++) free(f->wc[i].t);
     free(f->atab); free(f); d->pf = NULL;
 }
 // a new stream: the grid's phase and the combining afresh (the tables stay)
 static void pf_reset(aaf_t *d) {
     pf_t *f = d->pf; if (!f) return;
     f->started = 0; f->phi_ok = 0; f->r_ok = 0; f->v_ok = 0; f->bcn = 0; f->bn = 0; f->nh = 0; f->e_ok = 0; f->nsl = 0; f->nenv = 0; f->fb_on = 0; f->fb_cnt = 0; f->e_n = 0;
+    f->x_ok = 0; f->amode = 0; f->amode_n = 0; f->ab_n = 0; f->e_ev = 0; f->psi = 0; f->acb = 0;
+    if (f->alt) f->T0[0] = f->T1[0] = 0;
     memset(f->bs, 0, sizeof f->bs); memset(f->ba, 0, sizeof f->ba);
     for (int k = 0; k < 4; k++) f->T0[k] = f->T1[k] = k ? 0 : 1 << PF_QW;   // (until the first block: chain A as it is)
     d->pf_live = 0;
@@ -144,7 +182,82 @@ static void pf_fuse_neon(const uint8_t *s, const int32_t *W, const int16_t *dc, 
     sum[0] += vaddvq_s32(ca); sum[1] += vaddvq_s32(cb); sum[2] += vaddvq_s32(cr); sum[3] += vaddvq_s32(ci);
 }
 #endif
-
+// Alternating: the decoder takes only each sample's phase, so no weights: the samples go to it as they are, less
+// each chain's zero (rounded to a count; held to -127 .. 127), and B's turn onto A (psi) is taken off B's phases
+// after the phase kernel (pf_alt_turn: a 16-bit subtraction). The estimator's sums come from every 4th chunk (as
+// the zeros): |a|^2, |b|^2, 2 Re, 2 Im (a b*), and Re, Im of a_i+1 b_i* over the chunk's first 15 pairs.
+static void pf_alt_dc_c(const uint8_t *s, const int8_t *dz, int8_t *z) {
+    for (int i = 0; i < 4 * PF_CH; i++) { const int v = pf_c8((int8_t)s[i]) - dz[i & 3]; z[i] = (int8_t)(v > 127 ? 127 : v < -127 ? -127 : v); }
+}
+static void pf_alt_sums_c(const int8_t *z, int64_t *sum) {
+    int64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0;
+    for (int i = 0; i < PF_CH; i++) {
+        const int aI = z[4 * i], aQ = z[4 * i + 1], bI = z[4 * i + 2], bQ = z[4 * i + 3], ea = aI * aI + aQ * aQ, eb = bI * bI + bQ * bQ;
+        s0 += ea; s1 += eb; s6 += (int64_t)ea * ea; s7 += (int64_t)eb * eb; s2 += 2 * (aI * bI + aQ * bQ); s3 += 2 * (aQ * bI - aI * bQ);
+        if (i < PF_CH - 1) { const int nI = z[4 * i + 4], nQ = z[4 * i + 5]; s4 += nI * bI + nQ * bQ; s5 += nQ * bI - nI * bQ; }
+    }
+    sum[0] += s0; sum[1] += s1; sum[2] += s2; sum[3] += s3; sum[4] += s4; sum[5] += s5; sum[6] += s6; sum[7] += s7;
+}
+#ifdef AAF_NEON
+static void pf_alt_dc_neon(const uint8_t *s, const int8_t *dz, int8_t *z) {
+    const int8x16_t m127 = vdupq_n_s8(-127), dv = vreinterpretq_s8_u32(vdupq_n_u32(pf_pk(dz[0], dz[1], dz[2], dz[3])));
+#pragma GCC unroll 4
+    for (int k = 0; k < 4; k++) vst1q_s8(z + 16 * k, vmaxq_s8(vqsubq_s8(vmaxq_s8(vld1q_s8((const int8_t *)s + 16 * k), m127), dv), m127));
+}
+#endif
+#ifdef PF_SDOT
+// the sums with SDOT on a pair's 4 bytes: |a|^2 against the pair masked to A's bytes, |b|^2 to B's, 2 Re(a b*) against
+// the pair with its halves swapped, 2 Im(a b*) against (-bQ, bI, aQ, -aI); a_i+1 b_i*: the pairs moved on by one
+// (EXT; the last one's next taken as 0) against (bI, bQ, 0, 0) and (-bQ, bI, 0, 0) (TBL)
+static void pf_alt_sums_neon(const int8_t *z, int64_t *sum) {
+    const int32x4_t z0 = vdupq_n_s32(0); const int8x16_t zb = vdupq_n_s8(0);
+    const int8x16_t mA = vreinterpretq_s8_u32(vdupq_n_u32(0x0000ffffu)), mB = vreinterpretq_s8_u32(vdupq_n_u32(0xffff0000u)), sg = vreinterpretq_s8_u32(vdupq_n_u32(pf_pk(-1, 1, 1, -1))), sy = vreinterpretq_s8_u32(vdupq_n_u32(pf_pk(-1, 1, 1, 1)));
+    static const uint8_t ix[16] = {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12}, iy[16] = {2, 3, 255, 255, 6, 7, 255, 255, 10, 11, 255, 255, 14, 15, 255, 255}, iz[16] = {3, 2, 255, 255, 7, 6, 255, 255, 11, 10, 255, 255, 15, 14, 255, 255};
+    const uint8x16_t vix = vld1q_u8(ix), viy = vld1q_u8(iy), viz = vld1q_u8(iz);
+    int32x4_t ca = z0, cb = z0, cr = z0, ci = z0, yr = z0, yi = z0; int64x2_t qa = vdupq_n_s64(0), qb = qa;
+    int8x16_t v = vld1q_s8(z);
+#pragma GCC unroll 4
+    for (int k = 0; k < 4; k++) {
+        const int8x16_t vnx = k < 3 ? vld1q_s8(z + 16 * (k + 1)) : zb, vn = vextq_s8(v, vnx, 4);
+        const int32x4_t ea = vdotq_s32(z0, v, vandq_s8(v, mA)), eb = vdotq_s32(z0, v, vandq_s8(v, mB));   // (each pair's |a|^2, |b|^2)
+        ca = vaddq_s32(ca, ea); cb = vaddq_s32(cb, eb);
+        qa = vmlal_high_s32(vmlal_s32(qa, vget_low_s32(ea), vget_low_s32(ea)), ea, ea); qb = vmlal_high_s32(vmlal_s32(qb, vget_low_s32(eb), vget_low_s32(eb)), eb, eb);
+        cr = vdotq_s32(cr, v, vreinterpretq_s8_u16(vrev32q_u16(vreinterpretq_u16_s8(v))));
+        ci = vdotq_s32(ci, v, vmulq_s8(vqtbl1q_s8(v, vix), sg));
+        yr = vdotq_s32(yr, vn, vqtbl1q_s8(v, viy)); yi = vdotq_s32(yi, vn, vmulq_s8(vqtbl1q_s8(v, viz), sy));
+        v = vnx;
+    }
+    sum[0] += vaddvq_s32(ca); sum[1] += vaddvq_s32(cb); sum[2] += vaddvq_s32(cr); sum[3] += vaddvq_s32(ci); sum[4] += vaddvq_s32(yr); sum[5] += vaddvq_s32(yi); sum[6] += vaddvq_s64(qa); sum[7] += vaddvq_s64(qb);
+}
+#endif
+// B's turn off B's phases (every second one), chunk by chunk, each chunk's turn its own; chunks with one chain left
+// out lose the other's samples (in place: the samples only move towards the start). The samples' places with them.
+PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
+    const int32_t G7 = 7 * f->G, H7 = f->alt == 2 ? f->tau7 : G7 / 2; const int m = f->alt == 2 ? f->am : 0, N = f->N; int n = 0;
+    if (m) {                                                    // (B a pair or two on: the samples merged in time order; B's from a copy)
+        int16_t *PB = f->A;                                      // (A is free until the steps)
+        for (int i = 0; i < N; i++) PB[i] = (int16_t)(P[2 * i + 1] - f->psc[i / PF_CH]);
+        for (int j = 0; j < N; j++) {                            // (A_j's output place is never past 2 j: in place)
+            if (f->cmode[j / PF_CH] != 2) { P[n] = P[2 * j]; f->so[n++] = G7 * j; }
+            if (j >= m && f->cmode[(j - m) / PF_CH] != 1) { P[n] = PB[j - m]; f->so[n++] = G7 * j + H7; }
+        }
+        for (int i = N - m; i < N; i++) if (f->cmode[i / PF_CH] != 1) { P[n] = PB[i]; f->so[n++] = G7 * (i + m) + H7; }
+        f->nz = n; return;
+    }
+    for (int c = 0; c < f->nch; c++) {
+        const int md = f->cmode[c], i0 = c * PF_CH; const int16_t ps = f->psc[c];
+        if (!md && n == 2 * i0) {                                // (both, in place: the common case)
+            int16_t *q = P + n;
+            for (int i = 0; i < PF_CH; i++) { q[2 * i + 1] = (int16_t)(q[2 * i + 1] - ps); f->so[n + 2 * i] = G7 * (i0 + i); f->so[n + 2 * i + 1] = G7 * (i0 + i) + H7; }
+            n += 2 * PF_CH; continue;
+        }
+        for (int i = i0; i < i0 + PF_CH; i++) {
+            if (md != 2) { P[n] = P[2 * i]; f->so[n++] = G7 * i; }
+            if (md != 1) { P[n] = (int16_t)(P[2 * i + 1] - ps); f->so[n++] = G7 * i + H7; }
+        }
+    }
+    f->nz = n;
+}
 // complex helpers for the estimator (double: a block's few dozen operations)
 static void pf_target(pf_t *f, int mode, int32_t *T) {
     double vr[4];
@@ -183,9 +296,53 @@ static void pf_target(pf_t *f, int mode, int32_t *T) {
     const double w[4] = {vr[0] * ka, vr[1] * ka, vr[2] * kb, vr[3] * kb};
     for (int k = 0; k < 4; k++) { long q = lrint(w[k]); T[k] = (int32_t)(q > PF_WMAX ? PF_WMAX : q < -PF_WMAX ? -PF_WMAX : q); }
 }
+// Alternating, a block complete: each chain's power, X and Y smoothed; B's turn psi; which chains make the stream;
+// the weights for the next block: A sized, B turned onto A and sized
+static void pf_block_alt(aaf_t *d, pf_t *f) {
+    const double n = f->bn, a = f->alpha;
+    const double ra = f->ba[0] / n, rb = f->ba[1] / n, xr = 0.5 * f->ba[2] / n, xi = -0.5 * f->ba[3] / n, yr = f->ba[4] / n, yi = f->ba[5] / n;   // (X = sum b a* = conj(sum a b*))
+    {   // each chain's C/N by M2M4 (signal power sqrt(2 m2^2 - m4) for a constant envelope in Gaussian noise), smoothed over 4 blocks
+        static double KA = -1; if (KA < 0) KA = getenv("AAF_PFK") ? atof(getenv("AAF_PFK")) : 0.25;
+        const double m4a = f->ba[6] / n, m4b = f->ba[7] / n, sa2 = 2 * ra * ra - m4a, sb2 = 2 * rb * rb - m4b;
+        const double Sa = sa2 > 0 ? sqrt(sa2) : 0, Sb = sb2 > 0 ? sqrt(sb2) : 0, ca = fmin(Sa / fmax(ra - Sa, 1e-3 * ra), 1e4), cb = fmin(Sb / fmax(rb - Sb, 1e-3 * rb), 1e4);
+        const double k = f->x_ok ? KA : 1.0;
+        f->e_sa += k * (ca - f->e_sa); f->e_sb += k * (cb - f->e_sb);
+        d->st.pf_snr_a = 10 * log10(fmax(f->e_sa, 1e-3)); d->st.pf_snr_b = 10 * log10(fmax(f->e_sb, 1e-3));
+    }
+    if (!f->x_ok) { f->Ra = ra; f->Rb = rb; f->Xs[0] = xr; f->Xs[1] = xi; f->Ys[0] = yr; f->Ys[1] = yi; f->x_ok = 1; }
+    else { f->Ra = a * f->Ra + (1 - a) * ra; f->Rb = a * f->Rb + (1 - a) * rb; f->Xs[0] = a * f->Xs[0] + (1 - a) * xr; f->Xs[1] = a * f->Xs[1] + (1 - a) * xi; f->Ys[0] = a * f->Ys[0] + (1 - a) * yr; f->Ys[1] = a * f->Ys[1] + (1 - a) * yi; }
+    // psi: arg(X Y*) / 2, and of psi, psi + pi the one that leaves X a one-sample turn of the band's middle (T1 less 5.6 MHz)
+    const double X0 = f->Xs[0], X1 = f->Xs[1], Y0 = f->Ys[0], Y1 = f->Ys[1], cr = X0 * Y0 + X1 * Y1, ci = X1 * Y0 - X0 * Y1;
+    if (cr != 0 || ci != 0) {
+        const double p0 = 0.5 * atan2(ci, cr), wm = 2 * M_PI * ((double)d->T1 / 65536.0 * 22.4e6 - 5.6e6) * (0.5 * f->G / 400e6), ax = atan2(X1, X0);
+        double best = 1e9;
+        for (int c = 0; c < 2; c++) { const double ps = p0 + c * M_PI; double e = ax - ps - wm; e -= 2 * M_PI * floor(e / (2 * M_PI) + 0.5); if (fabs(e) < best) { best = fabs(e); f->psi = ps; } }
+    }
+    d->st.pf_fallback = f->fb_on;                              // (B where it should be? pf_lagtest)
+    // which chains: both; one alone when asked (modes 1, 2), the better one per block (3), when B is not where it should be,
+    // and (getenv AAF_PFDROP=0: never) a chain more than 3 dB under the other (bandwidth/reports/12: U4's rule, there per
+    // 136 us unit; here per block, which sweep_est.txt found the better under fast fading), back within 2 dB
+    static int drop = -1; static double DR = 2.0, UR_ = 1.25, CAP = 1e9, CUP = 1e9;
+    if (drop < 0) { drop = getenv("AAF_PFDROP") ? atoi(getenv("AAF_PFDROP")) : 1; if (getenv("AAF_PFD")) { DR = atof(getenv("AAF_PFD")); UR_ = DR / 1.6; } if (getenv("AAF_PFC")) { CAP = atof(getenv("AAF_PFC")); CUP = CAP * 1.26; } }
+    int m = f->amode;
+    if (d->pf_mode == 1 || d->pf_mode == 2) m = d->pf_mode;
+    else if (d->pf_mode == 3 || f->fb_on) { if (f->sel == 0 && f->e_sb > 1.585 * f->e_sa) f->sel = 1; else if (f->sel == 1 && f->e_sa > 1.585 * f->e_sb) f->sel = 0; m = 1 + f->sel; }
+    else if (!drop) m = 0;
+    else if (m == 0) { if (DR * f->e_sb < f->e_sa && f->e_sb < CAP) m = 1; else if (DR * f->e_sa < f->e_sb && f->e_sa < CAP) m = 2; }
+    else if (m == 1) { if (UR_ * f->e_sb > f->e_sa || f->e_sb > CUP) m = 0; }
+    else if (m == 2) { if (UR_ * f->e_sa > f->e_sb || f->e_sa > CUP) m = 0; }
+    if (m != f->amode) f->amode_n++;
+    f->amode = m; if (m) f->ab_n++;
+    f->T0[0] = f->T1[0]; f->T1[0] = (int16_t)lrint(f->psi * (32768.0 / M_PI));   // (B's turn, 65536 a turn: taken off B's phases)
+    if (!f->r_ok) f->T0[0] = f->T1[0];
+    f->r_ok = 1; f->blocks++;
+    memset(f->ba, 0, sizeof f->ba); f->bn = 0;
+    d->st.pf_wa += 0.05 * ((m == 1 ? 1.0 : m == 2 ? 0.0 : 0.5) - d->st.pf_wa); d->st.pf_blocks = f->blocks; d->st.pf_psi = f->psi * 180 / M_PI; d->st.pf_drop_share = (double)f->ab_n / (double)f->blocks;
+}
 // a block is complete: its covariance into the smoothed one, new weights
 static void pf_block(aaf_t *d, pf_t *f) {
     if (f->bn <= 0) return;
+    if (f->alt) { pf_block_alt(d, f); return; }
     const double n = f->bn;
     for (int k = 0; k < 4; k++) { const double v = f->ba[k] / n * (k >= 2 ? 0.5 : 1.0); f->R[k] = f->r_ok ? f->alpha * f->R[k] + (1 - f->alpha) * v : v; }
     f->r_ok = 1; f->blocks++;
@@ -198,9 +355,42 @@ static void pf_block(aaf_t *d, pf_t *f) {
 static inline void pf_bflush(pf_t *f) {
     if (!f->bcn) return;
     f->ua += f->bs[0]; f->ub += f->bs[1];
+    if (f->alt) { for (int k = 0; k < 8; k++) f->ba[k] += (double)f->bs[k]; f->bn += f->bcn * PF_CH; f->bcn = 0; memset(f->bs, 0, sizeof f->bs); return; }   // (each chain is sized by its own power: no gains)
     f->ba[0] += (double)f->bs[0] / (f->ga * f->ga); f->ba[1] += (double)f->bs[1] / (f->gb * f->gb);
     f->ba[2] += (double)f->bs[2] / (f->ga * f->gb); f->ba[3] += (double)f->bs[3] / (f->ga * f->gb);
     f->bn += f->bcn * PF_CH; f->bcn = 0; memset(f->bs, 0, sizeof f->bs);
+}
+// Alternating: B one native sample after A, half way between A's? Turned onto A (psi), B's phase is the mean of the
+// two A's around it where the frequency changes as where it does not: u0 = b^2 conj(a_i a_i+1) keeps its turn over
+// the 32 pairs (|sum u0| / sum |u0| near 1, but for the noise). B a read late (with a_i+1) makes u+ = b^2 conj(a_i+1^2)
+// the steady one and u0 turn with every change of frequency; a read early (with a_i), u- = b^2 conj(a_i^2). (Where
+// the frequency holds, all three are steady: no evidence either way. |X| against |Y| was tried first: each
+// antenna's own echo makes them differ as much as a read off does.)
+static void pf_midtest(aaf_t *d, pf_t *f, const uint8_t *s) {
+    const double c = cos(f->psi), sn = sin(f->psi);
+    double s0r = 0, s0i = 0, spr = 0, spi = 0, smr = 0, smi = 0, m0 = 0, mp = 0, mm = 0;
+    for (int i = 0; i < 31; i++) {
+        const double ar = (int8_t)s[4 * i], ai = (int8_t)s[4 * i + 1], br0 = (int8_t)s[4 * i + 2], bi0 = (int8_t)s[4 * i + 3], nr = (int8_t)s[4 * i + 4], ni = (int8_t)s[4 * i + 5];
+        const double br = br0 * c + bi0 * sn, bi = bi0 * c - br0 * sn;          // b e^(-j psi)
+        const double qr = br * br - bi * bi, qi = 2 * br * bi;                   // its square
+        const double pr = ar * nr - ai * ni, pi = ar * ni + ai * nr;             // a_i a_i+1
+        const double nr2 = nr * nr - ni * ni, ni2 = 2 * nr * ni, ar2 = ar * ar - ai * ai, ai2 = 2 * ar * ai;
+        const double u0r = qr * pr + qi * pi, u0i = qi * pr - qr * pi, upr = qr * nr2 + qi * ni2, upi = qi * nr2 - qr * ni2, umr = qr * ar2 + qi * ai2, umi = qi * ar2 - qr * ai2;
+        s0r += u0r; s0i += u0i; spr += upr; spi += upi; smr += umr; smi += umi;
+        m0 += u0r * u0r + u0i * u0i; mp += upr * upr + upi * upi; mm += umr * umr + umi * umi;
+    }
+    if (m0 <= 0 || mp <= 0 || mm <= 0) return;                 // (coherence |sum u|^2 / (31 sum |u|^2): 1 when u keeps its turn)
+    const double c0 = (s0r * s0r + s0i * s0i) / (31 * m0), cp = (spr * spr + spi * spi) / (31 * mp), cm = (smr * smr + smi * smi) / (31 * mm);
+    f->e_dl += 0.03125 * ((fmax(cp, cm) - c0) - f->e_dl); f->e_sm += 0.03125 * (c0 - f->e_sm); f->e_rl += 0.03125 * (fmax(cp, cm) - f->e_rl);
+    f->e_n++;
+    if (f->e_n >= 32 && d->pf_mode == 0 && fmin(f->e_sa, f->e_sb) > 2.0) {   // (a chain under 3 dB C/N: its noise alone, no evidence; it is left out anyway)
+        const double ev = f->e_dl;
+        if (!f->fb_on && ev > PF_MID_IN) { if (++f->fb_cnt >= 8) { f->fb_on = 1; f->fb_cnt = 0; d->st.pf_fallbacks++; f->sel = f->e_sb > f->e_sa; } }
+        else if (f->fb_on && ev < PF_MID_OUT) { if (++f->fb_cnt >= 16) { f->fb_on = 0; f->fb_cnt = 0; } }
+        else f->fb_cnt = 0;
+        d->st.pf_lag_ev = ev;
+    }
+    d->st.pf_rho = f->e_sm; d->st.pf_rho_lag = f->e_rl;
 }
 // The pairs simultaneous? On the first 32 pairs of every 4th block: the coherence at lag 0 and at +-1 pair, and each
 // chain's C/N by M2M4 (signal power sqrt(2 m2^2 - m4) for a constant envelope in Gaussian noise). With equal C/N per
@@ -216,11 +406,13 @@ static void pf_lagtest(aaf_t *d, pf_t *f, const uint8_t *s) {
         }
     }
     if (pa <= 0 || pb <= 0) return;
+    if (f->alt) { pf_midtest(d, f, s); return; }               // (alternating: the chains' C/N come from the block's sums)
     const double r0 = (c0r * c0r + c0i * c0i) / (pa * pb), rl = fmax(cpr * cpr + cpi * cpi, cmr * cmr + cmi * cmi) / (pa * pb) * (32.0 / 31.0) * (32.0 / 31.0);
     const double ma = pa / 32, mb = pb / 32, sa2 = 2 * ma * ma - qa / 32, sb2 = 2 * mb * mb - qb / 32;
     const double Sa = sa2 > 0 ? sqrt(sa2) : 0, Sb = sb2 > 0 ? sqrt(sb2) : 0, ca = Sa / fmax(ma - Sa, 1e-3 * ma), cb = Sb / fmax(mb - Sb, 1e-3 * mb);
     const double k = f->e_n < 8 ? 1.0 / (f->e_n + 1) : 0.125, ca_ = fmin(ca, 1e4), cb_ = fmin(cb, 1e4);
-    f->e_r0 += k * (r0 - f->e_r0); f->e_rl += k * (rl - f->e_rl); f->e_sa += k * (ca_ - f->e_sa); f->e_sb += k * (cb_ - f->e_sb); f->e_n++;
+    f->e_sa += k * (ca_ - f->e_sa); f->e_sb += k * (cb_ - f->e_sb);
+    f->e_r0 += k * (r0 - f->e_r0); f->e_rl += k * (rl - f->e_rl); f->e_n++;
     // The evidence: the neighbour lag's coherence less lag 0's, over their sum, each test weighted by how coherent it is.
     // Simultaneous pairs: lag 0 is the best wherever the picture changes within the 32 pairs (under 0), on a flat
     // picture the lags are alike (0: no evidence either way, and there a lag does no harm: the weights take the turn);
@@ -228,23 +420,119 @@ static void pf_lagtest(aaf_t *d, pf_t *f, const uint8_t *s) {
     // C/N predict was tried first: its M2M4 figures from 32 pairs went wrong under slow fading - false alarms.)
     // (smoothed over 32 tests, 1.1 ms at G = 36: one chain weak, a test's figures are noisy, and 8 gave false alarms)
     f->e_dl += 0.03125 * ((rl - r0) - f->e_dl); f->e_sm += 0.03125 * ((rl + r0) - f->e_sm);
-    if (f->e_n >= 32 && d->pf_mode == 0 && f->e_sm > 0.05) {
+    if (!f->alt && f->e_n >= 32 && d->pf_mode == 0 && f->e_sm > 0.05) {
         const double ev = f->e_dl / f->e_sm;
         if (!f->fb_on && ev > 0.04) { if (++f->fb_cnt >= 8) { f->fb_on = 1; f->fb_cnt = 0; d->st.pf_fallbacks++; f->sel = f->e_sb > f->e_sa; } }
         else if (f->fb_on && ev < -0.03) { if (++f->fb_cnt >= 16) { f->fb_on = 0; f->fb_cnt = 0; } }
         else f->fb_cnt = 0;
         d->st.pf_lag_ev = ev;
     }
-    d->st.pf_rho = sqrt(fmax(f->e_r0, 0)); d->st.pf_rho_lag = sqrt(fmax(f->e_rl, 0)); d->st.pf_fallback = f->fb_on;
+    d->st.pf_rho = sqrt(fmax(f->e_r0, 0)); d->st.pf_rho_lag = sqrt(fmax(f->e_rl, 0)); if (!f->alt) d->st.pf_fallback = f->fb_on;
     d->st.pf_snr_a = 10 * log10(fmax(f->e_sa, 1e-3)); d->st.pf_snr_b = 10 * log10(fmax(f->e_sb, 1e-3));
 }
+// a unit's pairs, alternating: the samples less the zeros into f->z (all 2N), the sums every 4th chunk, each chunk's
+// turn (straight from block k - 1's to block k's over block k + 1, as the weights of the simultaneous pairs) and chains
+// (alt 2) Which A's B sits between: the radio's two channels start a unit in either order, so B_i comes after A_i
+// or after A_i+1 (or, rarely, A_i+2; bandwidth/fusiondec/lab_lead.py: 70 / 27 / 0.5 % of the units at hclk 300), and
+// the stamps do not tell. Turned onto A, B is half way between its two A's in phase: u_m = b_i^2 conj(a_i+m a_i+m+1)
+// keeps its turn for the right m wherever the frequency changes (the wrong ones turn with it). On 8 windows of 16
+// pairs spread over the unit, the coherence |sum u|^2 / (16 sum |u|^2) of each m summed; the best taken when it
+// leads the second by 0.6 (of 8), else the unit before's kept. The same test of A against its own neighbours
+// (a_j+1 between a_j and a_j+2) says what the right m should score: none near it (both chains with a signal) = B
+// not where any m puts it - the better chain alone (fallback).
+static void pf_alt_place(aaf_t *d, pf_t *f, const uint8_t *s) {
+    const int N = f->N, W = 8, L = 16; double sc[3] = {0, 0, 0}, sA = 0; const double zc[4] = {f->dc[0] / 16.0, f->dc[1] / 16.0, f->dc[2] / 16.0, f->dc[3] / 16.0};
+    for (int w = 0; w < W; w++) {
+        const int i0 = (int)((int64_t)(N - L - 4) * w / (W - 1));
+        double ar[L + 3], ai[L + 3], qr[L], qi[L];
+        for (int i = 0; i < L + 3; i++) { ar[i] = (int8_t)s[4 * (i0 + i)] - zc[0]; ai[i] = (int8_t)s[4 * (i0 + i) + 1] - zc[1]; }
+        for (int i = 0; i < L; i++) { const double br = (int8_t)s[4 * (i0 + i) + 2] - zc[2], bi = (int8_t)s[4 * (i0 + i) + 3] - zc[3]; qr[i] = br * br - bi * bi; qi[i] = 2 * br * bi; }
+        for (int m = 0; m < 3; m++) {
+            double ur = 0, ui = 0, uu = 0;
+            for (int i = 0; i < L; i++) {
+                const double pr = ar[i + m] * ar[i + m + 1] - ai[i + m] * ai[i + m + 1], pi = ar[i + m] * ai[i + m + 1] + ai[i + m] * ar[i + m + 1];
+                const double xr = qr[i] * pr + qi[i] * pi, xi = qi[i] * pr - qr[i] * pi;
+                ur += xr; ui += xi; uu += xr * xr + xi * xi;
+            }
+            if (uu > 0) sc[m] += (ur * ur + ui * ui) / (L * uu);
+        }
+        double ur = 0, ui = 0, uu = 0;                              // (A's own: a_j+1 between a_j and a_j+2)
+        for (int i = 0; i < L; i++) {
+            const double cr = ar[i + 1] * ar[i + 1] - ai[i + 1] * ai[i + 1], ci = 2 * ar[i + 1] * ai[i + 1];
+            const double pr = ar[i] * ar[i + 2] - ai[i] * ai[i + 2], pi = ar[i] * ai[i + 2] + ai[i] * ar[i + 2];
+            const double xr = cr * pr + ci * pi, xi = ci * pr - cr * pi; ur += xr; ui += xi; uu += xr * xr + xi * xi;
+        }
+        if (uu > 0) sA += (ur * ur + ui * ui) / (L * uu);
+    }
+    int b = 0; for (int m = 1; m < 3; m++) if (sc[m] > sc[b]) b = m;
+    double sec = -1; for (int m = 0; m < 3; m++) if (m != b && sc[m] > sec) sec = sc[m];
+    if (sc[b] - sec > 0.6 && b != f->am) { f->am = b; f->am_changes++; }
+    memcpy(f->am_sc, sc, sizeof sc); f->am_ref = sA;
+    // B where none of the places puts it: no m wins (all turn with the picture alike), unit after unit, both chains
+    // with a signal (6 dB): the share of such units over the last 16 or so. (A's test against its own neighbours,
+    // 80 cycles apart, was tried as the yardstick first: the colour subcarrier bends the phase over that span, and
+    // one weak chain made it say "misplaced".) A picture without change in the windows decides nothing either: a
+    // flat scene can take the stream to one chain until the picture moves (bandwidth/fusiondec: the cost is the
+    // combining's 3 dB there, no worse).
+    if (d->pf_mode == 0 && fmin(f->e_sa, f->e_sb) > 4.0 && f->blocks > 64) {
+        f->e_rl += 0.0625 * (sc[b] - f->e_rl); f->e_sm += 0.0625 * (sec - f->e_sm);   // (the best m's score and the second's, smoothed over some 16 units)
+        f->e_dl = f->e_rl > 0 ? f->e_sm / f->e_rl : 0;
+        if (++f->e_n < 32) return;                             // (the smoothing filled first)
+        if (!f->fb_on && f->e_dl > PF_PLACE_IN) { f->fb_on = 1; f->fb_cnt = 0; d->st.pf_fallbacks++; f->sel = f->e_sb > f->e_sa; }
+        else if (f->fb_on && f->e_dl < PF_PLACE_OUT) f->fb_on = 0;
+        d->st.pf_lag_ev = f->e_dl;
+    }
+    d->st.pf_fallback = f->fb_on; d->st.pf_am = f->am; d->st.pf_am_changes = f->am_changes; d->st.pf_rho = sc[b] / W; d->st.pf_rho_lag = sA / W;
+}
+PF_NI static void pf_alt_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
+    int64_t dt[4] = {0, 0, 0, 0}; f->ua = f->ub = 0;
+    int8_t dz[4]; for (int k = 0; k < 4; k++) dz[k] = (int8_t)((f->dc[k] + 8) >> 4);
+    if (f->alt == 2) pf_alt_place(d, f, s);
+    const int m = f->alt == 2 ? f->am : 0;
+    for (int c = 0; c < f->nch; c++, s += 4 * PF_CH) {
+        int8_t *z = f->z + 4 * PF_CH * c;
+#ifdef AAF_NEON
+        if (!d->ref) pf_alt_dc_neon(s, dz, z); else
+#endif
+        pf_alt_dc_c(s, dz, z);
+        if (!(c & 3) && (c + 1) * PF_CH + m <= f->N) {
+            for (int i = 0; i < PF_CH; i++) for (int k = 0; k < 4; k++) dt[k] += pf_c8((int8_t)s[4 * i + k]);
+            const int8_t *za = z;
+            if (m) {                                              // (B with the A before it, m pairs on: the next chunk's zero taken off now - again in its turn)
+#ifdef AAF_NEON
+                if (!d->ref) pf_alt_dc_neon(s + 4 * PF_CH, dz, z + 4 * PF_CH); else
+#endif
+                pf_alt_dc_c(s + 4 * PF_CH, dz, z + 4 * PF_CH);
+                for (int i = 0; i < PF_CH; i++) { memcpy(f->zal + 4 * i, z + 4 * (i + m), 2); memcpy(f->zal + 4 * i + 2, z + 4 * i + 2, 2); }
+                za = f->zal;
+            }
+#ifdef PF_SDOT
+            if (!d->ref) pf_alt_sums_neon(za, f->bs); else
+#endif
+            pf_alt_sums_c(za, f->bs);
+            f->bcn++;
+            if (f->alt == 1 && f->acb == 0 && (f->blocks & (PF_ALT_EVERY - 1)) == 0 && c + 2 <= f->nch) pf_lagtest(d, f, s);
+        }
+        f->psc[c] = (int16_t)(f->T0[0] + (int32_t)((int64_t)(int16_t)(f->T1[0] - f->T0[0]) * (2 * f->acb + 1) / (2 * f->bch)));
+        f->cmode[c] = (uint8_t)(f->x_ok ? f->amode : 1);       // (until the first block: A alone)
+        if (++f->acb == f->bch) { pf_bflush(f); if (f->bn > 0) pf_block(d, f); f->acb = 0; }
+    }
+    pf_bflush(f);
+    const int64_t np = (int64_t)((f->nch + 3) / 4) * PF_CH;
+    for (int k = 0; k < 4; k++) { if (f->dn >= 256 * np) f->dsum[k] -= f->dsum[k] / 256; f->dsum[k] += dt[k]; }
+    if (f->dn < 256 * np) f->dn += np;
+    for (int k = 0; k < 4; k++) { const int64_t den = f->dn, q = (f->dsum[k] * 16 + (f->dsum[k] >= 0 ? den / 2 : -den / 2)) / den; f->dc[k] = (int16_t)(q > 2047 ? 2047 : q < -2047 ? -2047 : q); }
+    f->ua *= 4; f->ub *= 4;                                      // (the power from a quarter of the pairs)
+}
+
 // a unit's pairs, chunk by chunk, block by block: combined samples into f->z
-static void pf_fuse_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
+PF_NI static void pf_fuse_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
+    if (f->alt) { pf_alt_unit(d, f, s); return; }
     int64_t dt[4] = {0, 0, 0, 0}; f->ua = f->ub = 0;
     for (int c = 0; c < f->nch; c++, s += 4 * PF_CH) {
         const int cb = f->bcn + f->bn / PF_CH;                  // (the chunk's place in its block)
         if (!(c & 3)) for (int i = 0; i < PF_CH; i++) for (int k = 0; k < 4; k++) dt[k] += pf_c8((int8_t)s[4 * i + k]);
-        if (cb == 0 && (f->blocks & 3) == 0 && c + 2 <= f->nch) pf_lagtest(d, f, s);   // (a block's first chunk, one block in 4: are the pairs simultaneous)
+        if (cb == 0 && (f->blocks & (f->alt ? PF_ALT_EVERY - 1 : 3)) == 0 && c + 2 <= f->nch) pf_lagtest(d, f, s);   // (a block's first chunk, one block in 4: are the pairs simultaneous)
         int32_t W[4];
         for (int k = 0; k < 4; k++) W[k] = f->T0[k] + (int32_t)(((int64_t)(f->T1[k] - f->T0[k]) * (2 * cb + 1)) / (2 * f->bch));
 #ifdef PF_SDOT
@@ -255,6 +543,8 @@ static void pf_fuse_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
         if (cb == f->bch - 1) { pf_bflush(f); pf_block(d, f); }
     }
     pf_bflush(f);                                               // (the gains may change with the next unit)
+    for (int i = 0; i < f->N; i++) f->so[i] = 7 * f->G * i;
+    f->nz = f->N;
     // the chains' zero for the next unit: means over the pairs looked at (a quarter), the last 256 units' worth
     const int64_t np = (int64_t)((f->nch + 3) / 4) * PF_CH;
     for (int k = 0; k < 4; k++) { if (f->dn >= 256 * np) f->dsum[k] -= f->dsum[k] / 256; f->dsum[k] += dt[k]; }
@@ -292,7 +582,7 @@ static void pf_phases_neon(const int8_t *z, int n, int16_t *P) {
     }
 }
 #endif
-static void pf_phases(const aaf_t *d, pf_t *f, const int8_t *z, int n, int16_t *P) {
+PF_NI static void pf_phases(const aaf_t *d, pf_t *f, const int8_t *z, int n, int16_t *P) {
 #if defined(AAF_NEON) && defined(AAF_FP16)
     if (!d->ref) { pf_phases_neon(z, n, P); return; }
 #endif
@@ -301,79 +591,166 @@ static void pf_phases(const aaf_t *d, pf_t *f, const int8_t *z, int n, int16_t *
 }
 
 // ---------------------------------------------------------------- steps and slots
-static inline int64_t pf_nat(const pf_t *f, int j) { return (f->sp[j] + f->phi) / 125; }   // (places are not negative)
-static inline int pf_rate(int A, int k) {                       // a step's level over its native samples (single-step units)
+// where each sample's native sample starts (bins): simultaneous, the 22.4 MS/s sample its place falls in; alternating,
+// every read its own native sample (its place)
+static void pf_nats(pf_t *f, int nw) {
+    if (f->alt == 1 || f->lock) { memcpy(f->ti, f->sp, sizeof(int64_t) * (size_t)nw); return; }
+    for (int j = 0; j < nw; j++) f->ti[j] = 125 * ((f->sp[j] + f->phi) / 125) - f->phi;
+}
+static inline int pf_rate(int A, int k) {                       // (the simultaneous grid's phase search) a step's level over its native samples
     switch (k) { case 1: return A; case 2: return A >> 1; case 3: return (A * 10923 + 16384) >> 15; case 4: return A >> 2; default: return (A * 6554 + 16384) >> 15; }
 }
-// The steps j -> j + 1 for j in [j0, j1): first each in the window of its length around the band's middle (T1 less
-// 5.6 MHz: +-11.2 / k MHz), then its turn the one nearest k times the median of the four rates around it (the two
-// before and the two after; their mean of the middle two, as the click repair's cr_med4). A step that long (k > 5)
-// is a hole: the rate before it held.
-static void pf_steps(const aaf_t *d, pf_t *f, int nw, int j0) {
-    const int T1 = d->T1;
-    for (int j = j0; j < nw - 1; j++) {
-        const int k = (int)(pf_nat(f, j + 1) - pf_nat(f, j)); f->kq[j] = (uint8_t)(k < 0 ? 0 : k > 255 ? 255 : k);
-        if (k < 1 || k > PF_KMAX) { f->r0[j] = j ? f->r0[j - 1] : 0; f->A[j] = (int16_t)(k > 0 ? k * f->r0[j] : 0); continue; }   // (not reached: a gap that long starts the slots afresh)
-        const int16_t y = (int16_t)(f->P[j] - f->P[j + 1]);
-        const int a0 = k * 4096 + ((int16_t)(uint16_t)(y + k * T1 - k * 16384) >> 2);
-        f->A[j] = (int16_t)a0; f->r0[j] = (int16_t)pf_rate(a0, k);
-    }
+static int32_t PF_RQ[126 * PF_KMAX];                            // 125 x 32768 / dt: a step's level to a rate a native sample (22.4 MS/s)
+static inline int pf_ok(int dt) { return dt >= 100 && dt <= 125 * PF_KMAX; }
+static inline int pf_sc(int v, int dt) { const int x = v * dt; return (x + (x >= 0 ? 62 : -62)) / 125; }   // v dt / 125, rounded
+// The steps j -> j + 1 for j in [j0, nw - 1): each first in the window of its length around the band's middle (T1
+// less 5.6 MHz: +-11.2 MHz over its length in native samples of 22.4 MS/s), its rate a native sample from that;
+// then (pf_unwrap) its turn the one nearest its length times the median of the four rates around it (the two
+// before and the two after; their mean of the middle two, as the click repair's cr_med4). A step under 100 bins or
+// over 5 native samples is a hole: the rate before it held.
+static inline void pf_step1(pf_t *f, int T1, int j) {
+    const int64_t dl = f->ti[j + 1] - f->ti[j]; const int dt = dl < 0 ? 0 : dl > 30000 ? 30000 : (int)dl; f->dq[j] = (int16_t)dt;
+    if (!pf_ok(dt)) { f->r0[j] = j ? f->r0[j - 1] : 0; f->A[j] = (int16_t)(dt <= 125 * PF_KMAX ? pf_sc(f->r0[j], dt) : 0); return; }   // (a gap that long starts the slots afresh: not reached)
+    const int16_t y = (int16_t)(f->P[j] - f->P[j + 1]);
+    const int kT = (T1 * dt + 62) / 125, cA = (4096 * dt + 62) / 125;
+    const int a0 = cA + ((int16_t)(uint16_t)(y + kT - 4 * cA) >> 2);
+    f->A[j] = (int16_t)a0; f->r0[j] = (int16_t)(((int64_t)a0 * PF_RQ[dt] + 16384) >> 15);
 }
-static void pf_unwrap(pf_t *f, int nw, int j0, int j1) {
+PF_NI static void pf_steps(const aaf_t *d, pf_t *f, int nw, int j0) {
+    for (int j = j0; j < nw - 1; j++) pf_step1(f, d->T1, j);
+}
+// (alt 2) a step of y over k native samples against the rate ref: how far off, the turn left free (16384 a turn)
+static inline int pf_kerr(int y, int k, int T1, int ref) {
+    const int a = 4096 * k + ((int16_t)(uint16_t)(y + k * T1 - 16384 * k) >> 2), e = a - k * ref, w = ((e + 8192) & 16383) - 8192;
+    return w < 0 ? -w : w;
+}
+// (alt 2) The unit's native grid against the places: the reads land on the 22.4 MS/s samples (125 bins) at a phase the
+// stamps give only to some 10 cycles (bandwidth/fusiondec/lab_lead.py), so it is found from the signal as the
+// simultaneous pairs' pf_phase_fit does, on the unit's first n samples: each step first at its usual length for
+// the median of the rates, then per candidate the steps that come out a native sample longer cost what that costs
+// against the median; the best candidate's index back. The reads come on whole cycles and the stamps are off by
+// whole cycles: the grid's phase within the cycle (any of the 125 bins) is found once on a whole unit (only the
+// reads that land on a sample's first bin tell a bin from the next), each unit then only its whole cycles off
+// (phi + 7 e, e within 8 of the units before's mean).
+static int pf_phase_fit2(const aaf_t *d, pf_t *f, int n, const int *cand, int nc) {
+    static int32_t Dc[PF_W]; static int16_t r[PF_W], Dd[PF_W]; static uint8_t kl[PF_W];
+    if (n > PF_W) n = PF_W;
+    const int T1 = d->T1;
+    for (int i = 0; i < n - 1; i++) {
+        const int64_t D = f->sp[i + 1] - f->sp[i]; Dd[i] = (int16_t)(D > 30000 ? 30000 : D < 0 ? 0 : D);
+        int km = (int)((D + 62) / 125); km = km < 1 ? 1 : km > PF_KMAX ? PF_KMAX : km; kl[i] = (uint8_t)(D / 125);
+        const int16_t y = (int16_t)(f->P[i] - f->P[i + 1]); const int a = 4096 * km + ((int16_t)(uint16_t)(y + km * T1 - 16384 * km) >> 2);
+        r[i] = (int16_t)(((int64_t)a * PF_RQ[125 * km] + 16384) >> 15);
+    }
+    for (int i = 0; i < n - 1; i++) {
+        int16_t w[7]; for (int t = 0; t < 7; t++) { int q = i - 3 + t; q = q < 0 ? 0 : q > n - 2 ? n - 2 : q; w[t] = r[q]; }
+        const int ref = med7(w), k = kl[i];
+        Dc[i] = k >= 1 && k + 1 <= PF_KMAX ? pf_kerr((int16_t)(f->P[i] - f->P[i + 1]), k + 1, T1, ref) - pf_kerr((int16_t)(f->P[i] - f->P[i + 1]), k, T1, ref) : 0;
+    }
+    int best = 0; int64_t bc = INT64_MAX;
+    for (int ci = 0; ci < nc; ci++) {
+        const int ph = (cand[ci] % 125 + 125) % 125; int rr = (int)((f->sp[0] + ph) % 125); int64_t sc = 0;
+        for (int i = 0; i < n - 1; i++) { rr += Dd[i]; int kk = 0; while (rr >= 125) { rr -= 125; kk++; } if (kk > kl[i]) sc += Dc[i]; }
+        if (sc < bc) { bc = sc; best = ci; }
+    }
+    return best;
+}
+// (alt 2) The steps, with the reads' slips found as they come: a read that came 4 cycles late (the bus; about 27 a
+// unit at hclk 300, bandwidth/fusiondec/lab_gap.py) and every read after it with it moves the native samples they
+// land on, and a step taken a native sample short or long is off by a quarter turn or so. Per step, where the read
+// grid 28 bins later would make it a sample longer or shorter, which of the two fits the median of the rates around
+// it the better; summed (CUSUM, less PF_SLIP_NU a step), past PF_SLIP_H the reads after the step where the sum last
+// stood at 0 are taken 28 bins later (sp), their native samples and the steps from there made again.
+#ifndef PF_SLIP_H
+#define PF_SLIP_NU 300
+#define PF_SLIP_H 9000
+#endif
+PF_NI static void pf_track(aaf_t *d, pf_t *f, int nw) {
+    const int T1 = d->T1, phi = f->phi; int64_t off = 0; int tf = 0, sd = 0, js = 0; int64_t S = 0;
+#define PF_NAT(i) (f->ti[i] = 125 * ((f->sp[i] + phi) / 125) - phi)
+    for (int j = 0; j < nw - 1; j++) {
+        for (; tf < nw && tf <= j + 3; tf++) { f->sp[tf] += off; PF_NAT(tf); }
+        for (; sd < nw - 1 && sd <= j + 2; sd++) pf_step1(f, T1, sd);
+        if (j < 2 || j + 2 >= nw - 1) continue;
+        const int dt = f->dq[j];
+        if (!pf_ok(dt)) { S = 0; js = j; continue; }
+        const int ref = cr_med4(f->r0[j - 2], f->r0[j - 1], f->r0[j + 1], f->r0[j + 2]);
+        const int q = (int)(f->sp[j] - f->ti[j]), D = (int)(f->sp[j + 1] - f->sp[j]), q1 = q + 28, k1 = (q1 + D) / 125 - q1 / 125, kc = dt / 125;
+        int x = 0;
+        if (k1 != kc && k1 >= 1 && k1 <= PF_KMAX) { const int y = (int16_t)(f->P[j] - f->P[j + 1]); x = pf_kerr(y, kc, T1, ref) - pf_kerr(y, k1, T1, ref); }
+        S += x - PF_SLIP_NU;
+        if (S <= 0) { S = 0; js = j; }
+        else if (S > PF_SLIP_H) {
+            for (int i = js + 1; i < tf; i++) { f->sp[i] += 28; PF_NAT(i); }
+            off += 28;
+            for (int k = js; k < sd; k++) pf_step1(f, T1, k);
+            S = 0; f->slips++; j = js;
+        }
+    }
+    for (; tf < nw; tf++) { f->sp[tf] += off; PF_NAT(tf); }
+    for (; sd < nw - 1; sd++) pf_step1(f, T1, sd);
+#undef PF_NAT
+    d->st.pf_slips = f->slips;
+}
+PF_NI static void pf_unwrap(pf_t *f, int nw, int j0, int j1) {
     for (int j = j0; j < j1; j++) {
-        const int k = f->kq[j];
-        if (k < 1 || k > PF_KMAX) continue;
+        const int dt = f->dq[j];
+        if (!pf_ok(dt)) continue;
         const int a = j >= 2 ? j - 2 : 0, b = j >= 1 ? j - 1 : 0, c = j + 1 < nw - 1 ? j + 1 : j, e = j + 2 < nw - 1 ? j + 2 : c;
-        const int pred = k * cr_med4(f->r0[a], f->r0[b], f->r0[c], f->r0[e]), a0 = f->A[j];
+        const int pred = pf_sc(cr_med4(f->r0[a], f->r0[b], f->r0[c], f->r0[e]), dt), a0 = f->A[j];
         f->A[j] = (int16_t)(pred + (((a0 - pred) + 8192) & 16383) - 8192);
     }
 }
-// boundary weights for a step of k native samples between steps kp and kn, per bin x of the step: the phase at
-// x / 125 native samples past the sample, from the 4 samples around (aaf.c gi_weights: exact for a constant
-// frequency, least squares over the band with the colour subcarrier weighted; set 0: the straight line), written as
-// weights on the three steps (before, this one, after): e = w0 A_before + w1 A + w2 A_after, Q14
-static const int16_t *pf_wtab(pf_t *f, int set, int kp, int k, int kn) {
-    int16_t **slot_ = &f->wt[set][kp][k][kn];
-    if (*slot_) return *slot_;
-    int16_t *T = malloc(sizeof(int16_t) * 3 * 125 * (size_t)k); if (!T) return NULL;
+// Boundary weights for a step of dd bins between steps of dp and dn, per bin x of the step: the phase at x bins past
+// the sample, from the 4 samples around (aaf.c gi_weights, on places in native samples of 22.4 MS/s: exact for a
+// constant frequency, least squares over the band with the colour subcarrier weighted; set 0: the straight line),
+// written as weights on the three steps (before, this one, after): e = w0 A_before + w1 A + w2 A_after, Q14. Made
+// when first needed (a grid has a few: alternating one, simultaneous G = 36 four), kept.
+static const int16_t *pf_wget(pf_t *f, int set, int dp, int dd, int dn) {
+    int i = f->lwc;
+    if (i < f->nwc && f->wc[i].set == set && f->wc[i].dp == dp && f->wc[i].d == dd && f->wc[i].dn == dn) return f->wc[i].t;
+    for (i = 0; i < f->nwc; i++) if (f->wc[i].set == set && f->wc[i].dp == dp && f->wc[i].d == dd && f->wc[i].dn == dn) { f->lwc = i; return f->wc[i].t; }
+    if (f->nwc == (int)(sizeof f->wc / sizeof f->wc[0])) return NULL;
+    int16_t *T = malloc(sizeof(int16_t) * 3 * (size_t)dd); if (!T) return NULL;
     static const double FSC[3] = {0, 3.579545, 4.43361875};
-    for (int x = 0; x < 125 * k; x++) {
-        const double b = x / 125.0; double w[3];
-        if (!set) { w[0] = 0; w[1] = b / k; w[2] = 0; }
+    for (int x = 0; x < dd; x++) {
+        double w[3];
+        if (!set) { w[0] = 0; w[1] = (double)x / dd; w[2] = 0; }
         else {
-            const double pos[4] = {-kp, 0, k, k + kn}; double c[4];
-            gi_weights(pos, 4, b, FSC[set], 0.01, c);
+            const double pos[4] = {-dp / 125.0, 0, dd / 125.0, (dd + dn) / 125.0}; double c[4];
+            gi_weights(pos, 4, x / 125.0, FSC[set], 0.01, c);
             w[0] = -c[0]; w[1] = c[2] + c[3]; w[2] = c[3];
         }
-        for (int i = 0; i < 3; i++) { const long q = lrint(w[i] * 16384.0); T[3 * x + i] = (int16_t)(q > 32767 ? 32767 : q < -32768 ? -32768 : q); }
+        for (int k = 0; k < 3; k++) { const long q = lrint(w[k] * 16384.0); T[3 * x + k] = (int16_t)(q > 32767 ? 32767 : q < -32768 ? -32768 : q); }
     }
-    *slot_ = T; return T;
+    i = f->nwc++; f->wc[i].set = set; f->wc[i].dp = dp; f->wc[i].d = dd; f->wc[i].dn = dn; f->wc[i].t = T; f->lwc = i;
+    return T;
 }
 // the boundaries whose four samples have their steps final (A up to j + 1 <= jmax); each closes a slot
-static void pf_slots(aaf_t *d, pf_t *f, int nw, int jmax) {
-    int j = f->jb;
-    for (;;) {
-        const int64_t b = 168 * f->nb;
-        while (j + 1 < nw && 125 * pf_nat(f, j + 1) - f->phi <= b) j++;
-        if (j + 1 > jmax || j < 1) { if (j < 1 && j + 1 <= jmax) { f->nb++; continue; } break; }
-        const int kp = f->kq[j - 1], k = f->kq[j], kn = f->kq[j + 1]; const int x = (int)(b - (125 * pf_nat(f, j) - f->phi));
-        int32_t e;
-        if (kp >= 1 && kp <= PF_KMAX && k >= 1 && k <= PF_KMAX && kn >= 1 && kn <= PF_KMAX && x >= 0 && x < 125 * k) {
-            const int16_t *w = pf_wtab(f, d->iset, kp, k, kn) + 3 * x;
-            e = (int32_t)(((int64_t)w[0] * f->A[j - 1] + (int64_t)w[1] * f->A[j] + (int64_t)w[2] * f->A[j + 1] + 8192) >> 14);
-        } else e = k > 0 ? (int32_t)((int64_t)x * f->A[j] / (125 * k)) : 0;   // (a hole: the straight line)
-        if (f->e_ok) {
-            int32_t v = e - f->eb;
-            for (int i = f->jb; i < j; i++) v += f->A[i];
-            f->sl[f->nsl++] = (int16_t)v;
-        }
-        f->eb = e; f->jb = j; f->e_ok = 1; f->nb++;
-        if (f->nsl >= (int)(sizeof f->sl / sizeof f->sl[0])) break;
+PF_NI static void pf_slots(aaf_t *d, pf_t *f, int nw, int jmax) {
+    const int16_t *A = f->A, *dq = f->dq; const int64_t *ti = f->ti; int16_t *out = f->sl; const int set = d->iset;
+    int64_t nb = f->nb, b = 168 * nb; int j = f->jb, jb = f->jb, nsl = f->nsl, ok = f->e_ok; int32_t eb = f->eb;
+    const int cap = (int)(sizeof f->sl / sizeof f->sl[0]);
+    for (; nsl < cap; b += 168, nb++) {
+        if (j + 1 < nw) j += ti[j + 1] <= b;                     // (a sample a boundary at most, but for steps under a slot)
+        while (j + 1 < nw && ti[j + 1] <= b) j++;
+        if (j + 1 > jmax) break;
+        if (j < 1) continue;
+        const int dp = dq[j - 1], dd = dq[j], dn = dq[j + 1], x = (int)(b - ti[j]);
+        int32_t e; const int16_t *T;
+        // (x outside the step: the two steps carried keep their lengths when the grid's phase moves a bin - the straight line there)
+        if (pf_ok(dp) && pf_ok(dd) && pf_ok(dn) && (unsigned)x < (unsigned)dd && (T = pf_wget(f, set, dp, dd, dn)) != NULL) {
+            const int16_t *w = T + 3 * x;
+            e = (int32_t)(((int64_t)w[0] * A[j - 1] + (int64_t)w[1] * A[j] + (int64_t)w[2] * A[j + 1] + 8192) >> 14);
+        } else e = dd > 0 ? (int32_t)((int64_t)x * A[j] / dd) : 0;   // (a hole: the straight line)
+        if (ok) { int32_t v = e - eb + (A[jb] & -(j > jb)); for (int i = jb + 1; i < j; i++) v += A[i]; out[nsl++] = (int16_t)v; f->lastv = (int16_t)v; }
+        eb = e; jb = j; ok = 1;
     }
+    f->nb = nb; f->jb = jb; f->nsl = nsl; f->e_ok = ok; f->eb = eb;
 }
 // 72 slots: a group of 8 "bursts" of 9 slots, as unit_run hands them on (the lanes before it, the line's pixels,
 // the colour, the sound, the tracker)
-static void pf_group(aaf_t *d, const int16_t *sl) {
+PF_NI static void pf_group(aaf_t *d, const int16_t *sl) {
     int16_t (*F)[8] = d->hrow[d->hcur], (*Fp)[8] = d->hrow[d->hcur ^ 1];
     for (int m = 0; m < 8; m++) for (int r = 0; r < 9; r++) F[r][m] = sl[9 * m + r];
     int16_t *fo = d->fb + d->fb_n; const int64_t tg = d->fb_n0 + d->fb_n;
@@ -427,7 +804,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     pf_fuse_unit(d, f, s);
     if (d->prof) { const double tn = now_ns(); d->st.pf_ns_fuse += tn - tp; tp = tn; }
     {   // the envelope figures (C/N, the weak-signal stages, the colour gate) as for a mode 59 unit, on the combined samples
-        const int N = f->N; int i = 0;
+        const int N = f->alt ? 2 * f->N : f->nz; int i = 0;   // (alternating: both chains' samples as they come)
         while (i < N) {
             const int m = N - i < U - f->nenv ? N - i : U - f->nenv;
             memcpy(f->env + 2 * f->nenv, f->z + 2 * i, (size_t)(2 * m)); f->nenv += m; i += m;
@@ -436,14 +813,39 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
         d->st.share_b = 0;
     }
     // samples: what was carried, then this unit's; a gap of more than 64 native samples starts the slots afresh
-    const int64_t G7 = 7 * (int64_t)f->G;
-    if (f->nh > 0 && (gapped || pos - f->sp[f->nh - 1] > 125 * PF_KMAX - 125 || pos - f->sp[f->nh - 1] < G7 / 2)) { f->nh = 0; d->dm_init = 0; d->st.pf_gaps++; }
-    const int nh = f->nh, N = f->N, nw = nh + N;
-    for (int i = 0; i < N; i++) f->sp[nh + i] = pos + G7 * i;
-    pf_phases(d, f, f->z, N, f->P + nh);
+    // (alt 2: the radio's units come with a gap between them, about 1000 cycles: the samples carried are finished,
+    // the slots in the gap filled with the last one's value, and the unit's steps start afresh - the slots' count
+    // and everything after them go on)
+    if (f->nh > 0) {
+        const int64_t gp = pos - f->sp[f->nh - 1];
+        if (f->alt == 2 && d->dm_init) {
+            const int nh = f->nh;
+            pf_nats(f, nh);
+            if (nh >= 4) { pf_unwrap(f, nh, nh - 3, nh - 1); pf_slots(d, f, nh, nh - 2); }
+            f->nh = 0; f->pend_fill = 1;
+        } else if (gapped || gp > 125 * PF_KMAX - 125 || gp < 100) { f->nh = 0; d->dm_init = 0; d->st.pf_gaps++; }
+    }
+    if (f->alt) {                                               // (the phases of all the samples, then B's turn off and the chains left out)
+        pf_phases(d, f, f->z, 2 * f->N, f->P + f->nh);
+        pf_alt_turn(f, f->P + f->nh);
+    }
+    const int N = f->nz;
+    const int nh = f->nh, nw = nh + N;
+    for (int i = 0; i < N; i++) f->sp[nh + i] = pos + f->so[i];
+    if (!f->alt) pf_phases(d, f, f->z, N, f->P + nh);   // (N: a multiple of 16, as the phase kernel takes them)
     // the grid's phase: at the start, again when a lock comes after a time without one; while locked, the two
     // phases on either side are compared every 16 units and taken when they fit better by far, three times running
-    if (!f->phi_ok || (f->stale && d->locked && !d->fast)) {
+    if (f->alt == 1 || f->lock) f->phi = 0;
+    else if (f->alt == 2) {                                     // (once the phase in the cycle on a whole unit; every unit its whole cycles off)
+        if (!f->phi_ok) {
+            int cand[125]; for (int i = 0; i < 125; i++) cand[i] = i;
+            f->phr = pf_phase_fit2(d, f, N, cand, 125); f->phi_ok = 1; f->ec = 0; d->st.pf_acq++;
+        }
+        const int e0 = (int)lrint(f->ec); int cand[17]; for (int i = 0; i < 17; i++) cand[i] = f->phr + 7 * (e0 + i - 8);
+        const int b = pf_phase_fit2(d, f, N < 512 ? N : 512, cand, 17); f->phi = ((cand[b] % 125) + 125) % 125;
+        f->ec += 0.0625 * ((e0 + b - 8) - f->ec);
+    }
+    else if (!f->phi_ok || (f->stale && d->locked && !d->fast)) {
         int cand[125]; for (int i = 0; i < 125; i++) cand[i] = i;
         f->phi = pf_phase_fit(d, f, nh, N, cand, 125, NULL); f->phi_ok = 1; f->stale = 0; d->st.pf_acq++; f->dr_n = 0; memset(f->dr_c, 0, sizeof f->dr_c);
     } else if (d->locked && !(d->ucount & 15)) {
@@ -461,10 +863,33 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     const int nh2 = f->nh;                                       // (0 when the slots start afresh)
     if (nh2 != nh) { memmove(f->P, f->P + nh, sizeof(int16_t) * (size_t)N); memmove(f->sp, f->sp + nh, sizeof(int64_t) * (size_t)N); }
     const int nw2 = nh2 + N; (void)nw;
+    pf_nats(f, f->alt == 2 && !f->lock ? (nw2 < 4 ? nw2 : 4) : nw2);        // (alt 2: the rest with the slips, pf_track)
+    if (f->pend_fill && d->dm_init) {                           // (alt 2: the slots of the gap)
+        const int64_t nbn = f->ti[1] / 168 + 1, nf = nbn - f->nb + 1;
+        if (nf >= 0 && nf <= 2000 && nh2 == 0) {
+            // Locked: what the slots were 2 lines before (NTSC; 4 PAL: the subcarrier's phase the same), at the line's
+            // exact length - a VCR's dropout compensation: the gap's 2 - 3 us of a line as the line before it but one;
+            // else the last slot's value held
+            const double D = d->locked && d->L > 0 ? (d->pal ? 4 : 2) * d->L : 0;
+            for (int64_t k = 0; k < nf; k++) {
+                const int64_t at = f->rn + f->nsl; int16_t v = f->lastv;
+                if (D > 0) {
+                    const double a = (double)at - D; const int64_t i0 = (int64_t)floor(a); const double fr = a - (double)i0;
+                    if (i0 >= f->rn0 && i0 >= f->rn - 8000 && i0 + 1 < at) {
+                        const int v0 = i0 < f->rn ? f->ring[i0 & 8191] : f->sl[i0 - f->rn], v1 = i0 + 1 < f->rn ? f->ring[(i0 + 1) & 8191] : f->sl[i0 + 1 - f->rn];
+                        v = (int16_t)lrint(v0 + fr * (v1 - v0));
+                    }
+                }
+                f->sl[f->nsl++] = v;
+            }
+            f->nb = nbn; f->jb = 0; f->e_ok = 0; d->st.pf_fills++;
+        } else { d->dm_init = 0; d->st.pf_gaps++; }
+    }
+    f->pend_fill = 0;
     if (!d->dm_init) {                                           // the slots' count starts at the boundary after the second sample
         if (d->T1w != d->T1) { d->T1 = d->T1w; t1_tables(d); }
-        const int64_t i1 = 125 * pf_nat(f, 1) - f->phi;
-        f->nb = i1 / 168 + 1; f->jb = 0; f->e_ok = 0; f->nsl = 0;
+        const int64_t i1 = f->ti[1];
+        f->nb = i1 / 168 + 1; f->jb = 0; f->e_ok = 0; f->nsl = 0; f->rn0 = f->rn;
         d->fb_n = 0; d->fb_n0 = f->nb; d->slip = 0; d->sph = 0; d->aph = 0; d->au_have = 0;
         memset(d->sl, 0, sizeof d->sl); memset(d->e8c, 0, sizeof d->e8c); memset(d->hrow, 0, sizeof d->hrow); memset(d->uh, 0, sizeof d->uh); memset(d->vh, 0, sizeof d->vh);
         d->dm_init = 1; d->locked = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->trk_at = 0;
@@ -477,7 +902,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     // the steps (those carried are taken again: the same values, their neighbours after them are here now), the
     // final turns up to the step whose fourth neighbour is in, the slots up to the boundary that needs it
     const int j0 = nh2 ? 2 : 0;                                  // (the first two carried keep their turns: their neighbours before are gone)
-    pf_steps(d, f, nw2, j0);
+    if (f->alt == 2 && !f->lock) pf_track(d, f, nw2); else pf_steps(d, f, nw2, j0);
     const int jfin = nw2 - 4;                                    // steps 0 .. jfin final
     pf_unwrap(f, nw2, j0, jfin + 1);
     pf_slots(d, f, nw2, jfin);
@@ -485,24 +910,29 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     // the groups
     fb_room(d, f->nsl + 2 * 72 + 64);
     int done = 0;
-    while (f->nsl - done >= 72) { if (d->fb_n + 72 > FB_N + 20000) fb_room(d, 72 + 64); pf_group(d, f->sl + done); done += 72; }
+    while (f->nsl - done >= 72) {
+        if (f->alt == 2) { for (int i = 0; i < 72; i++) f->ring[(f->rn + i) & 8191] = f->sl[done + i]; f->rn += 72; }
+        if (d->fb_n + 72 > FB_N + 20000) fb_room(d, 72 + 64);
+        pf_group(d, f->sl + done); done += 72;
+    }
     if (done) { f->nsl -= done; memmove(f->sl, f->sl + done, sizeof(int16_t) * (size_t)f->nsl); }
     // carried: from two samples before the last boundary's sample on
     int h0 = f->jb - 2; if (h0 < 0) h0 = 0;
     int keep = nw2 - h0; if (keep > PF_HMAX) { h0 = nw2 - PF_HMAX; keep = PF_HMAX; }
     if (f->jb < h0 + 1) { d->dm_init = 0; keep = 0; }            // (should not happen: the slots start afresh)
     memmove(f->P, f->P + h0, sizeof(int16_t) * (size_t)keep); memmove(f->sp, f->sp + h0, sizeof(int64_t) * (size_t)keep);
-    memmove(f->A, f->A + h0, sizeof(int16_t) * (size_t)keep); memmove(f->r0, f->r0 + h0, sizeof(int16_t) * (size_t)keep); memmove(f->kq, f->kq + h0, (size_t)keep);
+    memmove(f->A, f->A + h0, sizeof(int16_t) * (size_t)keep); memmove(f->r0, f->r0 + h0, sizeof(int16_t) * (size_t)keep); memmove(f->dq, f->dq + h0, sizeof(int16_t) * (size_t)keep);   // (ti is made afresh with the next unit)
     f->jb -= h0; f->nh = keep;
     if (d->au_qn) au_flush(d);
     d->st.amp_a += 0.05 * (sqrt((double)f->ua / N) - d->st.amp_a); d->st.amp_b += 0.05 * (sqrt((double)f->ub / N) - d->st.amp_b);
-    d->ucount++; d->st.units++; d->st.pf_units++; d->st.pf_pairs += (uint64_t)N;
+    d->ucount++; d->st.units++; d->st.pf_units++; d->st.pf_pairs += (uint64_t)f->N;
 }
 
 static pf_t *pf_get(aaf_t *d) {
     if (d->pf) return d->pf;
     pf_t *f = calloc(1, sizeof *f); if (!f) return NULL;
     pf_atab(f); if (!f->atab) { free(f); return NULL; }
+    for (int t = 1; t < 126 * PF_KMAX; t++) PF_RQ[t] = (int32_t)((125 * 32768 + t / 2) / t);
     d->pf = f; pf_reset(d);
     return f;
 }
@@ -511,15 +941,61 @@ static void pf_geometry(pf_t *f, int G, int N) {
     int bc = (int)lrint(8e-6 * 400e6 / G / PF_CH); if (bc < 2) bc = 2;
     f->bch = bc; f->alpha = exp(-(double)(bc * PF_CH * G) / 400e6 / PF_TAU);
 }
+// The radio's pair stream, 'AAP1' (mr2, bandwidth/lab2/tools/prana.py): one unit a frame - seq @4, pairs @8, unit
+// @12, t0 @20 (the radio's cycle count, 32 bits, at the unit's start), flags @25 (4: an error frame; 64: the HW
+// variant), format @27 (16: int8 I Q of A then B a pair; 12-bit packing not taken here), P x 256 @28 (cycles a pair),
+// the rate word BB+0x20c @36, the e90 stamps (cycles / 4) of A @40 (16 bits) and B @44.
+// The target (bench 2026-12-15): hclk 300, native rate 20.0 MS/s (rate word 0x30000000) locked to the reads: A and
+// B alternate on a 20-cycle grid, every native sample read once, A on one parity, B on the other - each read its own
+// native sample, B one sample (50 ns) after an A read (which one: the unit's own, pf_alt_place). The unit's first
+// read from t0 and A's stamp, put on the 20-cycle grid of the units before (the stamps are off by up to 8 cycles).
+// Any other rate word: the 22.4 MS/s stream read on the same grid (the night before's; kept): the native grid against
+// the reads from the signal (pf_phase_fit2) and the reads' slips (pf_track).
+int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *u) {
+    if (u->flags & 4) return 0;                                 // (an error frame: no pairs)
+    int G = (int)((u->p256 + 128) >> 8); if (G >= 38 && G <= 42) G = 40; else if (G >= 49 && G <= 55) G = 52;
+    const int N = n, nat = (u->rate_word & 0x03ffffffu) == 0 ? (int)(u->rate_word >> 26) + 8 : 0, lock = nat > 0 && 2 * nat == G;
+    if (G < 16 || G > 64 || (G & 1) || N < 2 * PF_CH || N > PF_MAXN || N % PF_CH) return -1;
+    pf_t *f = pf_get(d); if (!f) return -1;
+    if (!d->pf_live || (f->started && (G != f->G || N != f->N || f->alt != 2 || lock != f->lock || u->seq - f->seq - 1u > 2000u))) aaf_restart(d);
+    d->pf_live = 1;
+    if (!f->started || G != f->G || N != f->N || f->alt != 2 || lock != f->lock) { pf_geometry(f, G, N); f->alt = 2; f->lock = lock; f->tau7 = 7 * G / 2; f->T0[0] = f->T1[0] = 0; f->ganc_ok = 0; }
+    d->st.frames++; d->st.pf_on = 1; d->st.pf_g = G; d->st.pf_alt = lock ? 3 : 2;
+    const int gap = f->started && u->seq != f->seq + 1u;
+    if (!f->started) f->m64 = u->t0; else f->m64 += (uint32_t)(u->t0 - f->m32);
+    f->m32 = u->t0;
+    const int c = (int16_t)(uint16_t)(u->e90_a - (uint16_t)(u->t0 >> 2));   // (the stamp against t0: the same but for the radio's latency)
+    if (!f->started) f->c0 = c;
+    int64_t first = (int64_t)f->m64 + 4 * (int64_t)(int16_t)(c - f->c0);
+    if (lock) {                                                 // (on the grid of the reads: every read a native sample)
+        const int h = G / 2;
+        if (!f->ganc_ok) { f->ganc = first; f->ganc_ok = 1; }
+        const int64_t k = first - f->ganc; first = f->ganc + h * ((k >= 0 ? k + h / 2 : k - h / 2) / h);
+    }
+    d->anc_mc = f->m64; d->anc_m32 = u->t0; d->anc_bin = 7 * (int64_t)f->m64; d->anc_ok = 1;
+    f->started = 1;
+    pf_unit(d, f, pairs, 7 * first, gap);
+    f->pos = 7 * first + 7 * (int64_t)G * N; f->seq = u->seq;
+    return 0;
+}
+static int pf_frame_aap1(aaf_t *d, const uint8_t *p, size_t len) {
+    aaf_pair_unit_t u; uint32_t k;
+    memcpy(&u.seq, p + 4, 4); memcpy(&k, p + 8, 4); memcpy(&u.t0, p + 20, 4); memcpy(&u.p256, p + 28, 4); memcpy(&u.rate_word, p + 36, 4); memcpy(&u.e90_a, p + 40, 2); memcpy(&u.e90_b, p + 44, 4); u.flags = p[25];
+    if (u.flags & 4) return 0;
+    if (p[27] != 16 || k > PF_MAXN || len < 78 + (size_t)k * 4) return -1;
+    return aaf_pair_unit(d, p + 78, (int)k, &u);
+}
 // a pair frame: its two units in turn, each placed by its stamp (or after the one before, without one)
 static int pf_frame(aaf_t *d, const uint8_t *p, size_t len) {
     uint32_t seq, k; memcpy(&seq, p + 4, 4); memcpy(&k, p + 8, 4);
     const int G = p[26], N = (int)(k / 2);
-    if (p[27] < PF_LEVEL || G < 16 || G > 64 || k & 1 || N < PF_CH || N > PF_MAXN || N % PF_CH || len < 78 + (size_t)k * 4) return -1;
+    const int alt = p[27] == PF_LEVEL + 1;                       // (level 9: A and B on alternate native samples)
+    if (p[27] < PF_LEVEL || G < 16 || G > 64 || (alt && (G & 1)) || k & 1 || N < PF_CH || N > PF_MAXN || N % PF_CH || len < 78 + (size_t)k * 4) return -1;
     pf_t *f = pf_get(d); if (!f) return -1;
-    if (!d->pf_live || (f->started && (G != f->G || N != f->N || seq - f->seq - 1u > 2000u))) { aaf_restart(d); }   // (a new stream, or mode 59 before it)
+    if (!d->pf_live || (f->started && (G != f->G || N != f->N || alt != f->alt || seq - f->seq - 1u > 2000u))) { aaf_restart(d); }   // (a new stream, or mode 59 before it)
     d->pf_live = 1;
-    if (!f->started || G != f->G || N != f->N) pf_geometry(f, G, N);
+    if (!f->started || G != f->G || N != f->N || alt != f->alt) { pf_geometry(f, G, N); f->alt = alt; if (alt) f->T0[0] = f->T1[0] = 0; }
+    d->st.pf_alt = alt;
     d->st.frames++; d->st.pf_on = 1; d->st.pf_g = G;
     uint32_t lost; memcpy(&lost, p + 28, 4); d->st.lost = lost;
     const int gap = f->started && seq != f->seq + 1u;
