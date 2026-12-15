@@ -356,7 +356,7 @@ static int fusion_request(void) {
     pthread_mutex_lock(&fus_mu);
     const int r = aa_fusion_radio_start(&fus);
     fprintf(stderr, "aa: pair stream (STREAM mode 61, hclk %s, rate word %s, taps %s, policy %d) -> %d%s%s\n", fus.hclk ? "300" : "stock",
-            fus.rate ? "0x30000000" : "as it is", fus.taps ? "w20a" : "as they are", fus.policy, r, r ? " at " : "", r ? fus.last_step : "");
+            fus.rate ? "0x30000000" : "as it is", fus.taps ? "w20a" : "as they are", fus.policy, r, r ? " at " : "", r && fus.last_step ? fus.last_step : "");
     pthread_mutex_unlock(&fus_mu);
     if (!r) { dma_mode = AA_FUSION_MODE; dma_chain = 0; }
     return r;
