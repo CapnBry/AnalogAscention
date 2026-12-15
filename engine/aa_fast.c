@@ -313,6 +313,7 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     zva_init();
     fq = aligned_alloc(64, FQ * sizeof *fq); y720 = aligned_alloc(64, (size_t)ROWS * COLS); c720 = aligned_alloc(64, (size_t)ROWS * COLS);
     fd = aaf_new(on_field, NULL);
+    if (fd && f_want_thread) aaf_pair_prepare(fd);              // (the pair stream: its tables before the first frame)
     nr_step = aaf_nr_table(0); nr_rest = aaf_nr_table(1); nr_step_s = aaf_nr_table(2); nr_rest_s = aaf_nr_table(3);
     nr_weak = getenv("AA_FAST_NRWEAK") ? atoi(getenv("AA_FAST_NRWEAK")) != 0 : 1; nr_weakc = getenv("AA_FAST_NRWEAKC") ? atoi(getenv("AA_FAST_NRWEAKC")) != 0 : 0; nr_chk = getenv("AA_FAST_NRCHK") != NULL; nr_rows = nr_bad = 0; nr_now = 0;
     if (!fq || !y720 || !c720 || !fd) { free(fq); free(y720); free(c720); if (fd) aaf_free(fd); fq = NULL; y720 = c720 = NULL; fd = NULL; return -1; }

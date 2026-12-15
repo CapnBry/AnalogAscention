@@ -1209,6 +1209,11 @@ static void pf_geometry(pf_t *f, int G, int N) {
 // read from t0 and A's stamp, put on the 20-cycle grid of the units before (the stamps are off by up to 8 cycles).
 // Any other rate word: the 22.4 MS/s stream read on the same grid (the night before's; kept): the native grid against
 // the reads from the signal (pf_phase_fit2) and the reads' slips (pf_track).
+void aaf_pair_prepare(aaf_t *d) {                              // (some 100 ms of the A55 at the first units else: a stall, frames dropped)
+    pf_t *f = pf_get(d); if (!f) return;
+    static const int L[2] = {140, 280};
+    for (int set = 1; set <= 2; set++) for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++) for (int c = 0; c < 2; c++) (void)pf_wget(f, set, L[a], L[b], L[c]);
+}
 int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *u) {
     PM(0);
     if (u->flags & 4) return 0;                                 // (an error frame: no pairs)

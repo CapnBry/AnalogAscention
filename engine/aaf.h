@@ -60,6 +60,7 @@ typedef struct {
     uint8_t kind;          // header byte 76 [1:0] (fusion-radio): 0 A and B; 1 A on both channels, 2 B on both (each pair two consecutive native samples of one antenna)
 } aaf_pair_unit_t;
 int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *u);
+void aaf_pair_prepare(aaf_t *d);   // the pair branch's tables now (the phase table, the slots' weights of the 20 MS/s grids), not at the first frames
 void aaf_set_picture(aaf_t *d, const aaf_picture_t *p);
 void aaf_set_colour(aaf_t *d, int on);
 void aaf_set_sharpness(aaf_t *d, int level);          // 0 soft .. 7 (2)
