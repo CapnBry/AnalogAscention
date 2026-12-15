@@ -127,7 +127,7 @@ struct aaf {
     int locked, pal, std_mode, fast; double ls, L, Lnom, ls_prev; float S, B, Bv, g; int miss, age, lsp_ok, found_prev;
     float tipn2; int64_t trk_at;        // (no line can start before this slot is there)
     int acq_fail, acq_skip;             // line searches without a find in a row; stretches passed over since
-    struct { int act, clip, c0, nmax; int32_t s; int64_t n0, next; acq_f_t F[2]; } acq;   // a line search in pieces (the pair stream, no signal: trk_run)
+    struct { int act, clip, c0, nmax, gap; int32_t s; int64_t n0, next; acq_f_t F[2]; } acq;   // a line search in pieces (the pair stream, no signal: trk_run)
     int tl_stale, tl_carry;                       // units went by without a line lock: the reads' phase was not followed
     int iset, imode;                    // the boundary weights in use (0 straight line, 1 NTSC, 2 PAL); imode 0: always the straight line
     int field_line, toggle, vlock, mp_quiet, mp_prevclear, mp_mis; uint64_t s_lines, last_first, fields; double avg_line_us;
@@ -2399,14 +2399,14 @@ HOT static void trk_run(aaf_t *d) {
             if (d->acq.act) {                                     // (a search in pieces under way: its next chunk, or its end)
                 if (!d->acq.clip && d->acq.n0 < d->fb_n0) { d->acq.act = 0; d->acq.c0 = d->acq.nmax = 0; }   // (its slots gone: as a search without a find)
                 else if (have < d->acq.next) { d->trk_at = d->acq.next; return; }
-                if (d->acq.act && d->acq.c0 < d->acq.nmax) { acq_chunk(d); d->acq.next = have + ACQ_GAP; d->trk_at = d->acq.next; return; }
+                if (d->acq.act && d->acq.c0 < d->acq.nmax) { acq_chunk(d); d->acq.next = have + d->acq.gap; d->trk_at = d->acq.next; return; }
                 look = 1; found = d->acq.act ? acq_end(d) : 0; d->acq.act = 0;
             } else {
                 look = d->acq_fail < 8 || (d->acq_skip++ & 3) == 3;
                 // (the pair stream, no signal (8 searches without a find): a search's 21 chunks spread over some 8 units,
                 // one chunk every ACQ_GAP slots, so that no unit takes a whole search (300 us of the A55): the slots kept
                 // meanwhile (fb_room's room is twice mode 59's there). Mode 59 as before: at once.)
-                if (look && d->pf_live && d->acq_fail >= 8) { acq_begin(d, have - need); d->acq.act = 1; d->acq.next = have + ACQ_GAP; d->trk_at = d->acq.next; return; }
+                if (look && d->pf_live) { acq_begin(d, have - need); d->acq.act = 1; d->acq.gap = d->acq_fail >= 8 ? ACQ_GAP : ACQ_GAP / 4; d->acq.next = have + d->acq.gap; d->trk_at = d->acq.next; return; }
                 found = look && trk_acquire(d, have - need);
             }
             if (!found) {
