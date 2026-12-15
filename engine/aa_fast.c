@@ -267,7 +267,7 @@ static inline void decode_one(fq_t *f, int *gen) {
     if (prof_on) pr_frame += t1 - t0;
     if (f_inline) wall_ns += (double)(t1 - t0);
     lat_us += 0.01 * (us - lat_us); if (us > lat_max) lat_max = us;
-    if (aa_lat_on) {
+    if (aa_lat_on && !memcmp(f->buf, "AAD1", 4)) {                   // (mode 59's units and stamps: the pair stream's frames have none of these)
         aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FRAME);
         // (the frame's first and last read on the radio's clock, from its two units' stamps; a frame without them: no record)
         uint32_t seq, m0, m1; uint16_t r0, r1; memcpy(&seq, f->buf + 4, 4); memcpy(&r0, f->buf + 44, 2); memcpy(&m0, f->buf + 46, 4); memcpy(&m1, f->buf + 50, 4); memcpy(&r1, f->buf + 54, 2);
@@ -347,8 +347,14 @@ int aa_fast_on(void) { return f_on; }
 int aa_fast_here(void) { return f_here; }
 int aa_fast_push(const uint8_t *p, size_t len, int64_t t_rd, int fresh) {
     if (!f_on) return -2;
-    if (len < FRAME_MAX || memcmp(p, "AAD1", 4) || p[24] != 59 || p[27] < 5) return -2;
-    len = FRAME_MAX;
+    if (len >= 78 && !memcmp(p, "AAP1", 4)) {                        // (the pair stream, mode 61: the frame as it is, k pairs of 4 bytes)
+        uint32_t k; memcpy(&k, p + 8, 4);
+        if (k > (FRAME_MAX - 78) / 4 || len < 78 + 4 * (size_t)k) return -2;
+        len = 78 + 4 * (size_t)k;
+    } else {
+        if (len < FRAME_MAX || memcmp(p, "AAD1", 4) || p[24] != 59 || p[27] < 5) return -2;
+        len = FRAME_MAX;
+    }
     if (f_inline) {                                                  // (two frames' memory in turn: the decoder still reads the one before)
         fq_t *f = &fq[in_k++ & 1];
         f->len = len; f->fresh = fresh; f->t_rd = t_rd; f->t_q = 0; memcpy(f->buf, p, len);

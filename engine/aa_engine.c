@@ -345,6 +345,7 @@ static void dma_taps_init(void) {
 // second, restarts the stream when the radio has lowered the clock (its dead man, an error stop), sends the antenna
 // setting as the source policy (A / B held: one antenna on both channels; AUTO: AA_FUSION_POLICY, default dual) and
 // logs the stream. A start the radio refuses (another image, a clock not at stock): mode 59 as without the setting.
+static uint64_t fus_pushed, fus_dropped;   // (fusion_to_fast: frames into the fast decoder's queue, dropped there)
 static int fusion_on; static aa_fusion_ctl_t fus; static pthread_mutex_t fus_mu = PTHREAD_MUTEX_INITIALIZER;
 static int fus_req(void *u, uint32_t id, const void *in, uint32_t inlen, void *out, uint32_t cap, uint32_t *got) {
     (void)u; pthread_mutex_lock(&req_mu);
@@ -402,6 +403,11 @@ static void *fusionctl(void *arg) {
                     (unsigned long long)(s.kind[0] - s0.kind[0]), (unsigned long long)(s.kind[1] - s0.kind[1]), (unsigned long long)(s.kind[2] - s0.kind[2]), (unsigned long long)(s.tails - s0.tails), s.level_a, s.level_b,
                     (unsigned long long)s.seq_gaps, (unsigned long long)s.unit_gaps, (unsigned long long)s.restarts, (unsigned long long)s.broken, (unsigned long long)s.bad, (unsigned long long)s.errors, s.last_error,
                     s.hooked ? "frames to the pair decoder" : "no pair decoder hooked: no picture (counted only)");
+            if (s.hooked && fast_dec) {                                  // (the pair decoder: its CPU a frame - one unit, about 204 us of signal at hclk 300)
+                aa_fast_info_t fi; aa_fast_info(&fi); const double fus_us = df ? dt * 1e6 / (double)df : 0;
+                fprintf(stderr, "aa: pair decoder: %llu frames taken, %llu dropped at its queue (%llu all told); %.1f us CPU a frame of %.1f us (%.0f %% of a core); read -> decoded %.0f us (most %.0f); C/N %.1f dB\n",
+                        (unsigned long long)fus_pushed, (unsigned long long)fus_dropped, (unsigned long long)fi.dropped, fi.cpu_us, fus_us, fus_us > 0 ? 100.0 * fi.cpu_us / fus_us : 0.0, fi.lat_us, fi.lat_max_us, fi.cn_a);
+            }
             s0 = s;
             if (df) t_ok = now; else if (now - t_ok > 5) fprintf(stderr, "aa: pair stream: no frames for %.0f s\n", now - t_ok);
         }
@@ -1162,6 +1168,16 @@ static int stall_test_drop(int64_t now) {          // AA_STALLTEST=S:D: this fra
 }
 // (the pair stream, AA_FUSION_STREAM: counted and handed to the hook, aa_fusion.c; the "rec" hook records it as aaprec
 // does ('AADR' records), for the lab's prana.py)
+// The pair decoder: the fast decoder takes 'AAP1' frames as they are (aaf_frame, the pair branch: two antennas on
+// alternate native samples combined into one stream; units of one antenna on both channels as that antenna at
+// 20 MS/s). The hook runs on the reader thread: the frame is copied into the decoder's queue (aa_fast_push) and decoded
+// on its own thread, as mode 59's frames are.
+static void fusion_to_fast(void *user, const uint8_t *p, size_t len, const aa_fusion_frame_t *f, int64_t t_rd) {
+    (void)user; (void)f;
+    if (!fast_live()) return;                                         // (the classic decoder - sound on with AA_FAST_AUDIO=0 - has no pair branch)
+    const int r = aa_fast_push(p, len, t_rd, 0);
+    if (r == 0) fus_pushed++; else if (r == -1) { fus_dropped++; dma_drop(1); }
+}
 static void reader_fusion(const uint8_t *p, size_t len, int64_t t_rd) {
     aa_fusion_frame(p, len, t_rd);
     r_frames++; r_bytes += len;
@@ -2964,8 +2980,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     // (the pair stream, AA_FUSION_STREAM=1: mode 61 instead, see fusion_request; off by default)
     fusion_on = AA_FUSION_BUILT && sample_dma && getenv("AA_FUSION_STREAM") && atoi(getenv("AA_FUSION_STREAM")) == 1;
     if (fusion_on) { dma_base = AA_FUSION_MODE; dma_grid = 0; dma_try59 = 0; dma_fixed = 1; aa_fusion_ctl_init(&fus, fus_req, NULL); aa_fusion_reset();
-                     // (no pair decoder yet: no fields, and the application's engine watchdog ends a run after 5 s without one)
-                     if (!getenv("AA_FIELD_WD") || atof(getenv("AA_FIELD_WD")) > 0) fprintf(stderr, "aa: pair stream: set AA_FIELD_WD=0 too while no pair decoder is hooked (no fields come)\n"); }
+                   }
     dma_mode = dma_base; dma_b_narrow = 0; dma_b_fail = 0;
     dma_chain = dma_base == 29 && ant_want == 2; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;
     n_workers = cfg.workers < 1 ? 1 : cfg.workers > 4 ? 4 : cfg.workers; fixed_gain = cfg.fixed_gain; lo_off_khz = cfg.lo_offset_khz;
@@ -3099,6 +3114,10 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         if (fast_dec) { extern double ardsp_rdiv_off; extern unsigned long ardsp_rdiv_offn; extern int ardsp_rdiv_offj; ardsp_rdiv_off = 0; ardsp_rdiv_offn = 1000; ardsp_rdiv_offj = 0; }   // (its line timing is on the radio's clock already)
         fprintf(stderr, "aa: decoder: %s\n", fast_dec ? "FAST (aaf: mode 59 frames, decoded as they are read)" : "classic (ardsp: the fast one is not in this build or did not start)");
     }
+    if (fusion_on) {                                                  // (the pair stream's frames to the fast decoder: fusion_to_fast)
+        if (fast_dec) { aa_fusion_set_hook(fusion_to_fast, NULL); fprintf(stderr, "aa: pair stream: decoded by the fast decoder (aaf: AAP1, two antennas combined)\n"); }
+        else if (!getenv("AA_FIELD_WD") || atof(getenv("AA_FIELD_WD")) > 0) fprintf(stderr, "aa: pair stream: no fast decoder - no fields come; set AA_FIELD_WD=0 too\n");
+    }
     audio_route();                                                  // (sound set before the start: the decoder that makes it)
     if (weak_want) ardsp_set_weak_assist(dsp, 1);                    // (reception options set before the start: kept)
     if (hold_want) ardsp_set_fade_hold(dsp, hold_want);
@@ -3115,7 +3134,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         if (!r) r = dma_probe();
         if (r && fusion_on) {                                          // (the pair stream not started: mode 59, as without the setting)
             fprintf(stderr, "aa: sample path DMA: the pair stream (AA_FUSION_STREAM) did not start (%d): STREAM mode 59 instead\n", r);
-            stream(0); fusion_on = 0;
+            stream(0); fusion_on = 0; aa_fusion_set_hook(NULL, NULL);
             dma_base = dma_mode = 53; dma_grid = 59; dma_try59 = 1; dma_fixed = 0; dma_chain = 0;
             r = stream(1);
             if (!r) r = dma_probe();
