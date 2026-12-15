@@ -10,6 +10,8 @@
 #   make whooptest       a tester's whoops (no clamp, sync pre-shoot): lock, no fades, vertical, picture flag (skipped without them)
 #   make acqbench        time to picture after each kind of event (cold start, retune, fade, VTX on, channel away and back)
 #   make acqtest         the same against its regression limits (strong signal)
+#   make fusiontest      the two-antenna pair stream (test setting AA_FUSION_STREAM): the radio code of
+#                        firmware/dmafuse against a simulated DMA controller and clock, and the engine's side
 #   make BOARD=name      another board file from app/boards/
 CROSS   ?= aarch64-linux-gnu-
 CC      := $(CROSS)gcc
@@ -17,9 +19,9 @@ HOSTCC  ?= gcc
 BOARD   ?= ascent_vrx_pro
 VERSION := $(shell cat VERSION)
 CFLAGS  ?= -O3 -ffast-math -mcpu=cortex-a55 -Wall
-DEFS    := -DAA_VERSION=\"$(VERSION)\" -DAA_FAST
+DEFS    := -DAA_VERSION=\"$(VERSION)\" -DAA_FAST -DAA_FUSION
 
-ENGINE  := engine/aa_engine.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c engine/aa_fast.c
+ENGINE  := engine/aa_engine.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/arlink.c engine/aa_latdbg.c engine/aa_rxlog.c engine/aa_fast.c engine/aa_fusion.c
 # The lean decoder (engine/aaf.c, chosen with AA_DECODER=fast) is built on its own: its reference arithmetic models
 # the CPU's half-precision floats exactly and must not be compiled with -ffast-math.
 AAF_OBJ := build/aaf.o
@@ -42,7 +44,7 @@ endif
 
 all: build/analogascention
 
-build/analogascention: $(APP) $(ENGINE) $(AAF_OBJ) engine/aa_fast.h engine/aaf.h $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/edid.h app/vlock.h app/fieldout.h VERSION
+build/analogascention: $(APP) $(ENGINE) $(AAF_OBJ) engine/aa_fast.h engine/aa_fusion.h engine/aaf.h $(ENGINE_INC) $(UI) app/dvr.h app/audio.h app/usbvideo.h engine/aa_engine.h engine/ardsp.h engine/aa_latdbg.h engine/aa_rxlog.h ui/ui.h app/board.h app/drmout.h app/modepick.h app/edid.h app/vlock.h app/fieldout.h VERSION
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(DEFS) -pthread -o $@ $(APP) $(ENGINE) $(AAF_OBJ) $(UI) $(LINK) -lm
 
@@ -92,6 +94,17 @@ apptest:
 fasttest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_test engine/tests/aaf_test.c engine/aaf.c -lm && build/aaf_test
+
+# The two-antenna pair stream (AA_FUSION_STREAM=1, radio image analogascention-dmafuse.img): the radio's own code
+# (firmware/dmafuse/fuse.inc: STREAM mode 61, the guarded bus clock, the per-unit sources) against a simulated DMA
+# controller, clock block and USB queue, its frames read by the engine's parser too (and the patch checked to carry that
+# code: patchcheck.py); then the engine's side
+# (engine/aa_fusion.c: the requests of a run against a simulated radio, the parser, the counters, the hook)
+fusiontest:
+	@mkdir -p build
+	python3 -I firmware/dmafuse/patchcheck.py
+	$(HOSTCC) -O1 -Wall -Wextra -Iengine -o build/fuse_test firmware/dmafuse/fuse_test.c engine/aa_fusion.c && build/fuse_test
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -o build/fusion_test engine/tests/fusion_test.c engine/aa_fusion.c && build/fusion_test
 
 # The same built for the receiver's CPU: the NEON kernels must give the C reference's fields byte for byte. Runs
 # under qemu's user emulation (QEMU=; four cases, about 8 minutes); on the receiver itself: build/aaf_test_a64.

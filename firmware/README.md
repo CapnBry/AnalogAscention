@@ -296,6 +296,46 @@ cp analogascention-dmadiv.img.sha256 /tmp/dmv/analogascention.img.sha256
 bash /tmp/dmv/build.sh            # -> /tmp/dmv/analogascention.img; install it as analogascention-dmadiv.img
 ```
 
+## The pair-stream variant (test setting AA_FUSION_STREAM=1; not the default)
+
+`open8030-analog-dmafuse.patch` replaces `open8030-analog.patch` in the same way. It is the dmadiv patch above
+(mode 59 and everything else as there; only hooks added: `ar_aa_dms` hands mode 61 on, main's loop calls the mode-61
+gate and the dead man, STREAM lowers a raised clock for any other mode, the HCLK request) plus
+`dmafuse/fuse.inc`, appended to `src/rf_device.c` by `dmafuse/mkfuse.py` (`dmafuse/mkfuse.sh` makes the patch). Its
+image, installed by hand as `analogascention-dmafuse.img` (the package does not ship it):
+
+    fad0062e5002744db9c84cc70b72054fd6137a620c4723f431943d5084d37221  analogascention.img   (pair-stream variant)
+
+This is also in `analogascention-dmafuse.img.sha256`. Built by `build.sh` in two fresh workdirs on 2026-12-15 with
+the same toolchain that reproduced the dmadiv image `62af3c59...` byte for byte: the same bytes. The default
+image, its patch and its checksum are unchanged.
+
+- **STREAM mode 61, the two-antenna pair stream**: two DMA channels on the hardware handshake (the UART TX requests,
+  mux 0x0604, put back at the stop) read chain A (BB+0xe78) and chain B (BB+0xe74) in turn, units of 2016 pairs, a
+  stamp (BB+0xe90) per unit and channel, frames 'AAP1' (the lab image mr2's 78-byte header, so its tools and the
+  fast decoder's pair branch read them). Per unit the sources: both antennas, or one antenna on both channels (then
+  every native sample of that antenna is read), by the host's policy: always both, the radio's choice per unit from
+  the levels of the unit before (within 3 dB both, else the stronger; a 16-read probe of the other antenna after a
+  single unit), or A / B held. Only the lab's hardware-handshake variant: no software pacing, no probes of the lab.
+- **HCLK (request 0x0c5a004e, the lab's 'MRCK' layout)**: the bus clock hclk to 300 MHz for mode 61, refused unless
+  both clock words hold this image's boot values; a dead man (the host renews it; at its end the stream stops and
+  the clock goes back); the clock goes back at every stop of mode 61, at any other STREAM request and on error,
+  always after the DMA channels are off. The only clock words written: 0x14001101, 0x94001101, 0x12001101.
+- **The rate word and the filter taps stay host POKEs** (BB+0x20c = 0x30000000: native 20.0 MS/s; the taps w20a);
+  `engine/aa_fusion.c` writes them with the radio's read-back and puts the radio's own back at the end.
+- **Checked offline**: `make fusiontest` (the radio code against a simulated DMA controller, clock block and USB
+  queue; the host side against a simulated radio); `dmafuse/clkscan.py` on the image's disassembly (clock-block
+  stores only in `ar_fu_ck_up` / `ar_fu_ck_down` with the three words, and stock boot code; no BB store by the new
+  code; no BB+0xa20 store but the stock `configure_monitor`). Not yet run on a box.
+
+```sh
+dmafuse/mkfuse.sh                          # after a change to fuse.inc or mkfuse.py: the patch again
+mkdir -p /tmp/dmf && cp build.sh /tmp/dmf/
+cp open8030-analog-dmafuse.patch /tmp/dmf/open8030-analog.patch
+cp analogascention-dmafuse.img.sha256 /tmp/dmf/analogascention.img.sha256
+bash /tmp/dmf/build.sh            # -> /tmp/dmf/analogascention.img; install it as analogascention-dmafuse.img
+```
+
 ## The radio config is not here
 
 The radio driver uploads a JSON config together with the image (`BB_CFG`). That config's content is the radio
