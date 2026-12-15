@@ -237,7 +237,9 @@ static void pf_alt_sums_neon(const int8_t *z, int64_t *sum) {
 // without being read from memory first (DC ZVA, the CPU's block size; AA_PAIR_ZVA=1 - off by default: on the box the
 // phases' time moved into the next stage rather than going, the claims themselves cost 3 % of the decoder, and with the
 // caches walked through it was 5 us slower, v7 2026-12-15).
+#ifdef __aarch64__
 static int pf_zva = -1;                                          // (the block's size in bytes, 0: none; 64 on the A55)
+#endif
 static inline void pf_claim(void *p, size_t n) {
 #ifdef __aarch64__
     if (pf_zva < 0) { uint64_t v; __asm__("mrs %0, dczid_el0" : "=r"(v)); pf_zva = !(v & 16) && (v & 15) <= 9 && getenv("AA_PAIR_ZVA") && atoi(getenv("AA_PAIR_ZVA")) ? 4 << (v & 15) : 0; }
@@ -402,11 +404,18 @@ static void pf_block_alt(aaf_t *d, pf_t *f) {
     if (cr != 0 || ci != 0) {
         // (|wrap(ax - p0 - wm)| < pi / 2, ax = arg X: Re(X e^-i(p0 + wm)) > 0; e^i p0 = sqrt(C / |C|) with Re >= 0, as p0 in
         // (-pi/2, pi/2]; e^i wm kept while T1 and G stay)
-        const double p0 = 0.5 * atan2(ci, cr);
+        // (alternating 2: psi feeds only B's turn, lrint(psi 32768 / pi), and the figures - atan2f first, the double one only
+        // where the float's could round the other way (within 0.01 of a half: ~2 % of the blocks); the turns exact)
+        const int fast = f->alt == 2;
+        const double p0 = fast ? 0.5 * (double)atan2f((float)ci, (float)cr) : 0.5 * atan2(ci, cr);
         if (d->T1 != f->wm_t1 || f->G != f->wm_g) { const double wm = 2 * M_PI * ((double)d->T1 / 65536.0 * 22.4e6 - 5.6e6) * (0.5 * f->G / 400e6); f->wm_c = cos(wm); f->wm_s = sin(wm); f->wm_t1 = d->T1; f->wm_g = f->G; }
         const double cm = sqrt(cr * cr + ci * ci), hr = sqrt(fmax(0.5 * (1 + cr / cm), 0)), hi_ = (ci >= 0 ? 1 : -1) * sqrt(fmax(0.5 * (1 - cr / cm), 0));
         const double er = hr * f->wm_c - hi_ * f->wm_s, ei = hr * f->wm_s + hi_ * f->wm_c;   // (e^i (p0 + wm))
         f->psi = X0 * er + X1 * ei >= 0 ? p0 : p0 + M_PI;
+        if (fast) {
+            const double q = f->psi * (32768.0 / M_PI), fr = q - floor(q);
+            if (fabs(fr - 0.5) < 0.01) { const double pe = 0.5 * atan2(ci, cr); f->psi = X0 * er + X1 * ei >= 0 ? pe : pe + M_PI; d->st.pf_psi_exact++; }
+        }
     }
     d->st.pf_fallback = f->fb_on;                              // (B where it should be? pf_lagtest)
     // which chains: both; one alone when asked (modes 1, 2), the better one per block (3), when B is not where it should be,
