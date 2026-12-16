@@ -29,6 +29,7 @@ The Caddx Ascent VRX Pro has seven front keys: UP, DOWN, LEFT, RIGHT, OK, ESC an
 |---|---|---|
 | Live picture | OK | opens the channel panel (88 channels, AUTO SEARCH, FREQUENCY, MENU) |
 | Live picture | ESC | shows the channel banner |
+| Anywhere | ESC held for 10 s | **safe HDMI output**, for a screen that stays dark: Refresh Sync OFF, Display TEAR-FREE, and 1280x720 at 60 Hz (else 59.94 / 50 Hz, 720x480, 640x480, automatic: the first the screen lists). Kept in the settings; change them back in the menu. Needs no picture: hold the key and count to ten |
 | Live picture | REC | starts or stops a recording (also from the panel and the menu) |
 | Live picture | arrows | nothing, on purpose: a bumped key never changes the channel in flight |
 | Channel panel | arrows, OK | move, tune the channel under the cursor; ESC closes the panel |
