@@ -178,6 +178,7 @@ struct aaf {
     int stg2_cur; uint64_t stg2_last, stg2_acc[AAF_STAGES], stg2_slow[AAF_STAGES], stg2_nslow, stg2_slowf;   // (slow: the second stage's units over 200 us, their stages summed; how many; the fields they ended)   // (the same on the pipeline's second thread: aaf_set_pair_pipeline)
     struct pf_pipe *pp;                  // the default rate's second stage (aaf_set_pair_pipeline): NULL when off
     void (*pp_hook)(int);                // (called on its thread as it starts, pinned: aaf_set_pair_pipeline_hook)
+    int pp_spin;                         // (aaf_set_pair_spin: us, 0 none)
     struct pf *pf; int pf_mode, pf_live;  // the pair stream (aaf_pairs.inc): its state, made with its first frame; aaf_set_fusion; pair frames are coming
     int pf_iq;                           // the pair stream: each chain's I / Q balance taken off its samples (aaf_set_pair_iqbal)
     int pf_bd;                           // the default rate: B's own delay measured and taken off the steps (aaf_set_pair_bdelay)

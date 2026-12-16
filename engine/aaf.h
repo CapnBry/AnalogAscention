@@ -124,6 +124,9 @@ void aaf_set_pair_lowpass(aaf_t *d, int on);
 void aaf_set_pair_pipeline(aaf_t *d, int cpu);
 // a function the second stage's thread calls as it starts, on its core (its priority, say); set before the pipeline
 void aaf_set_pair_pipeline_hook(aaf_t *d, void (*start)(int cpu));
+// threaded: a stage that finds no unit waits for one up to us microseconds on its core (a bounded spin, no sleep) before
+// it sleeps: the unit's hand-on then takes no wake-up (no IPI, no idle exit). 0 (the default): it sleeps at once
+void aaf_set_pair_spin(aaf_t *d, int us);
 void aaf_pipe_sync(aaf_t *d);
 // the second stage's own stage times (aaf_stage_get gives both threads' sums)
 void aaf_stage_get_back(const aaf_t *d, double *us);
@@ -181,6 +184,7 @@ typedef struct {
     // (the default rate: the 22.4 MS/s samples read on the 20-cycle grid) units so decoded; blocks of 64 steps off the
     // unit's grid (reads come late); units whose rest was placed again block by block; the last unit's stamp error (bins)
     uint64_t pf_beat_units, pf_beat_flagged, pf_beat_refits, pf_beat_phase; int pf_beat_dl;   // (pf_beat_phase: the grid's phase moved by a bin)
+    uint64_t pf_pipe_spun, pf_pipe_slept;   // (aaf_set_pair_spin: the second stage's waits for a unit ended by the spin / those that slept)
     uint64_t pf_pipe_units, pf_pipe_waits; double pf_pipe_lat_us, pf_pipe_lat_max_us, pf_pipe_back_us, pf_pipe_lat_p99_us, pf_pipe_back_p99_us, pf_pipe_back_max_us;   // (the pipeline: units through the second stage, the first stage's waits for room; enqueued -> done, mean and largest; the second stage's time a unit)
     uint64_t pf_gap_bursts, pf_beat_split, pf_beat_quick, pf_beat_alias; double pf_bdel; int pf_beat_jump, pf_beat_e2;   // (quick: units the off-grid look passed without the full check)   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))   // (alias: second parts placed by the units before's shift, the header's a native sample off)
 } aaf_stats_t;

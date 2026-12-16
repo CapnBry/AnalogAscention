@@ -74,7 +74,7 @@ typedef struct {
     int kind_every;                      // (frame_aap1) every this many units one of kind 1 (A on both channels; header byte 76; fusion-radio's policy)
     int iqimb;                           // (frame_aap1: each chain's I / Q imbalance - the box's, as mode 59's built-in balance takes it off)
     double bdk;                          // (frame_aap1: antenna B's path holds its signal this many native samples later - p12: -0.08 .. -0.22)
-    double pol_db; int pol_lat, pol_k;   // (frame_aap1: the radio's policy auto (U4) - both antennas within pol_db of each other: both, else
+    double pol_db; int pol_lat, pol_k, pol_sel;   // (frame_aap1: the radio's policy auto (U4) - both antennas within pol_db of each other: both, else
                                          // both channels on the stronger (kind 1 A, 2 B); decided pol_lat units late; the last decision)
     int split;                           // (frame_aap1, not locked: each unit read in two parts - image 525537a6's USB window at about pair 845, the
                                          // reads after it 10 .. 40 cycles late; header 72 the window (cycles / 16, upper half set), header 32 the
@@ -292,10 +292,10 @@ static void frame_aap1(gen_t *g, uint8_t *p) {
     if (g->pol_db > 0) {                                         // (policy auto: from the antennas' gains as the unit before began - the radio's one unit late)
         kind = g->pol_k; double hr, hi, pa, pb; chan_gain(g, 0, g->tcyc / 4e8, &hr, &hi); pa = hr * hr + hi * hi; chan_gain(g, 1, g->tcyc / 4e8, &hr, &hi); pb = hr * hr + hi * hi;
         pa *= pow(10.0, g->cn2[0] / 10.0); pb *= pow(10.0, g->cn2[1] / 10.0);
-        const double r = 10 * log10((pa + 1e-12) / (pb + 1e-12)); g->pol_k = fabs(r) <= g->pol_db ? 0 : r > 0 ? 1 : 2;
+        const double r = 10 * log10((pa + 1e-12) / (pb + 1e-12)); g->pol_k = g->pol_sel ? (r > 0 ? 1 : 2) : fabs(r) <= g->pol_db ? 0 : r > 0 ? 1 : 2;
         if (!g->pol_lat) kind = g->pol_k;
     }
-    p[76] = (uint8_t)kind;
+    p[76] = (uint8_t)(kind | (g->pol_sel ? 0x4c : 0));             // (policy sel: the probe tail [2], chosen from the unit before [3], policy 4 [6:4])
     const int tau = urand(g) < g->p_tau2 ? g->tau2 : g->tau, m = kind && !g->kind_m ? 0 : urand(g) < g->p_m1 ? 1 : 0;
     if (g->end_stamps) {                                         // (only then: the other cases' random numbers as before)
         const int ms = urand(g) < g->p_stamp_bad ? 1 - m : m; const uint32_t ea = (uint32_t)((e90 + 1000 + (int64_t)N * G / 4) % 1703937), eb = (ea + 10 * (uint32_t)ms + 5) % 1703937;
@@ -757,7 +757,7 @@ static void case_pairs(const pcase_t *k) {
     r.g.tau = k->tau2 ? k->G - k->tau2 : k->G / 2;   // (stock: 28 or 24)
     r.g.tau2 = k->tau2; r.g.p_tau2 = k->p_tau2; r.g.p_m1 = k->p_m1; r.g.p_slip = k->p_slip; r.g.stamp_jit = k->jit; r.g.gap_lo = 1030; r.g.gap_hi = 1240; r.g.phi = 37; r.g.agc = 60; r.g.cn2[0] = k->cnA; r.g.cn2[1] = k->cnB;
     r.g.fade = k->fade; r.g.v_ms = k->v; r.g.K = k->K; r.g.e_us[0] = k->eA_us; r.g.e_db[0] = k->eA_db; r.g.e_us[1] = k->eB_us; r.g.e_db[1] = k->eB_db; r.g.e_hz[0] = k->e_hz; r.g.e_hz[1] = -0.7 * k->e_hz;
-    r.g.kind_every = k->kind_every; r.g.end_stamps = k->stamps; r.g.p_stamp_bad = k->p_stamp_bad; r.g.kind_m = pc_kind_m; r.g.split = pc_split; r.g.iqimb = pc_iq & 1; r.g.bdk = pc_bd / 1000.0; r.g.pol_db = pc_pol; r.g.pol_lat = 1; r.g.p_hdr = pc_hdr;
+    r.g.kind_every = k->kind_every; r.g.end_stamps = k->stamps; r.g.p_stamp_bad = k->p_stamp_bad; r.g.kind_m = pc_kind_m; r.g.split = pc_split; r.g.iqimb = pc_iq & 1; r.g.bdk = pc_bd / 1000.0; r.g.pol_db = pc_pol < 0 ? 1 : pc_pol; r.g.pol_sel = pc_pol < 0; r.g.pol_lat = 1; r.g.p_hdr = pc_hdr;
     if (pc_gap) r.g.gap_lo = r.g.gap_hi = pc_gap;
     if (k->snd_khz) { r.g.sound_khz = k->snd_khz; r.g.sound_dev = 25e3; r.g.sound_hz = 1000; r.g.sound_mhz = 0.4; }   // (as the mode 59 sound cases)
     if (getenv("AAF_TEST_GAP")) r.g.gap_lo = r.g.gap_hi = atoi(getenv("AAF_TEST_GAP"));   // (DEBUG)
@@ -928,6 +928,7 @@ static void pairs_all(void) {
         // decided a unit late. Against the better chain per block of the same stream; the switches without a glitch:
         // the lock and the rows as everywhere)
         {{"default rate: policy auto (3 dB, a unit late), Rayleigh 20 m/s, C/N 14",         0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 9.0, 0.25, -7.5,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0, 0, 1, 0, 3, 0, 0},
+        {{"default rate: policy sel (the stronger antenna on both, a unit late), Rayleigh 20 m/s, C/N 14", 0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 9.0, 0.25, -7.5,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0, 0, 1, 0, -1, 0, 0},
         {{"default rate: Rician K=3 20 m/s, C/N 14",                          0, 40, 14, 14,  2, 20, 3, 0, 0,     0, 0,      0,   0,   1,  4.0, 9.0, 0.20, -2.0,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0, 0, 0, 0, 0, 0, 0},
         {{"default rate: echoes (A 0.5 us -6 dB, B 1 us -10 dB), C/N 30",     0, 40, 30, 30,  0, 0,  0, 0.5, -6,  1.0, -10,  400, 0,   1,  3.0, 15., 0.20,  -4.0, 100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0, 0, 0, 0, 0, 0, 0},
         {{"default rate: kind 1 every 4th unit, B a read on in half of all",  0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 4, 0, 0, 0, 0, 0, 0}, 4492, 1, 0, 0, 0, 0, 0, 0, 0, 0},

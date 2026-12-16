@@ -2412,9 +2412,27 @@ struct pf_pipe {
     pthread_t th; int cpu, threaded, run, started; pthread_mutex_t mu; pthread_cond_t cv_in, cv_out;
     uint64_t head, tail, h0; pf_pkt_t *pk[PF_NPK]; pf_t *fb; int lag, pend;
     struct { int lk, T1w; float iq[2][2]; } snap[4];           // (the second stage's state after unit i: snap[i & 3])
-    double lat_sum, lat_max, back_sum, back_max; uint64_t n, waits; uint32_t h_back[1024], h_lat[1024];   // (2 us bins: p99 at the sync)
+    double lat_sum, lat_max, back_sum, back_max; uint64_t n, waits, spun, slept; uint32_t h_back[1024], h_lat[1024];   // (2 us bins: p99 at the sync)
 };
 static double pf_now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e6 + (double)t.tv_nsec * 1e-3; }
+static inline void pf_relax(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+// (aaf_set_pair_spin: up to us microseconds on the core, the mutex not held, until *w is no longer v; 1: it moved)
+static int pf_spin_ne(const uint64_t *w, uint64_t v, const int *run, int us) {
+    if (us <= 0) return 0;
+    const double end = pf_now_us() + us;
+    for (int i = 1;; i++) {
+        if (__atomic_load_n(w, __ATOMIC_ACQUIRE) != v) return 1;
+        if (!__atomic_load_n(run, __ATOMIC_RELAXED)) return 0;
+        if (!(i & 31) && pf_now_us() > end) return 0;
+        pf_relax();
+    }
+}
 // (the slots' state between the two pf_t: the ring of slots handed on, the count, the boundary, the last value, the
 // pending fill, the envelope's samples)
 static void pf_slotstate(pf_t *to, const pf_t *fr) {
@@ -2517,6 +2535,7 @@ static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
     pp->back_sum += t1 - t0; pp->n++; { const double l = t1 - k->t_enq; pp->lat_sum += l; if (l > pp->lat_max) pp->lat_max = l; if (t1 - t0 > pp->back_max) pp->back_max = t1 - t0;
         const int ib = (int)((t1 - t0) * 0.5), il = (int)(l * 0.5); pp->h_back[ib < 1023 ? ib : 1023]++; pp->h_lat[il < 1023 ? il : 1023]++; }
     { const int i = (int)(k->idx & 3); pp->snap[i].lk = d->locked; pp->snap[i].T1w = d->T1w; memcpy(pp->snap[i].iq, d->iq, sizeof pp->snap[i].iq); }
+    d->st.pf_pipe_spun = pp->spun; d->st.pf_pipe_slept = pp->slept;
     d->st.pf_pipe_units = pp->n; d->st.pf_pipe_lat_us = pp->lat_sum / (double)pp->n; d->st.pf_pipe_lat_max_us = pp->lat_max; d->st.pf_pipe_back_us = pp->back_sum / (double)pp->n;
 }
 static void *pf_pipe_main(void *arg) {
@@ -2527,13 +2546,14 @@ static void *pf_pipe_main(void *arg) {
     if (d->pp_hook) d->pp_hook(pp->cpu);
     pthread_mutex_lock(&pp->mu);
     for (;;) {
-        while (pp->tail == pp->head && pp->run) pthread_cond_wait(&pp->cv_in, &pp->mu);
+        if (pp->tail == pp->head && pp->run && d->pp_spin > 0) { const uint64_t t = pp->tail; pthread_mutex_unlock(&pp->mu); pp->spun += pf_spin_ne(&pp->head, t, &pp->run, d->pp_spin); pthread_mutex_lock(&pp->mu); }
+        while (pp->tail == pp->head && pp->run) { pp->slept++; pthread_cond_wait(&pp->cv_in, &pp->mu); }
         if (pp->tail == pp->head) break;
         const pf_pkt_t *k = pp->pk[pp->tail % PF_NPK];
         pthread_mutex_unlock(&pp->mu);
         pf_back_unit(d, pp->fb, k);
         pthread_mutex_lock(&pp->mu);
-        pp->tail++; pthread_cond_broadcast(&pp->cv_out);
+        __atomic_store_n(&pp->tail, pp->tail + 1, __ATOMIC_RELEASE); pthread_cond_broadcast(&pp->cv_out);
     }
     pthread_mutex_unlock(&pp->mu);
     return NULL;
@@ -2545,7 +2565,11 @@ static pf_pkt_t *pf_pipe_slot(aaf_t *d, pf_t *f) {
     struct pf_pipe *pp = d->pp;
     if (pp->threaded) {
         pthread_mutex_lock(&pp->mu);
-        if (pp->head - pp->tail > 1) { pp->waits++; while (pp->head - pp->tail > 1) pthread_cond_wait(&pp->cv_out, &pp->mu); }
+        if (pp->head - pp->tail > 1) {
+            pp->waits++;
+            if (d->pp_spin > 0) { const uint64_t t = pp->tail; pthread_mutex_unlock(&pp->mu); pf_spin_ne(&pp->tail, t, &pp->run, d->pp_spin); pthread_mutex_lock(&pp->mu); }
+            while (pp->head - pp->tail > 1) pthread_cond_wait(&pp->cv_out, &pp->mu);
+        }
         pthread_mutex_unlock(&pp->mu);
     }
     if (pp->lag) { const int i = (int)((pp->head - 2) & 3); f->sn_lk = pp->snap[i].lk; f->T1c = pp->snap[i].T1w; memcpy(f->sn_iq, pp->snap[i].iq, sizeof f->sn_iq); }   // (the two after a sync: the state at the sync, pf_pipe_snap0 - the second stage may be on the first of them already)
@@ -2561,7 +2585,7 @@ static void pf_pipe_push(aaf_t *d, pf_pkt_t *k) {
         if (!pp->lag) { pp->head++; aaf_tl_back = 1; pf_back_unit(d, pp->fb, k); aaf_tl_back = 0; pp->tail++; return; }
         pf_pipe_run_pend(d); pp->head++; pp->pend = 1; return;
     }
-    pthread_mutex_lock(&pp->mu); pp->head++; pthread_cond_signal(&pp->cv_in); pthread_mutex_unlock(&pp->mu);
+    pthread_mutex_lock(&pp->mu); __atomic_store_n(&pp->head, pp->head + 1, __ATOMIC_RELEASE); pthread_cond_signal(&pp->cv_in); pthread_mutex_unlock(&pp->mu);
 }
 static void pf_pipe_snap0(aaf_t *d) {                           // (the second stage idle: its state as after the two units before the next)
     struct pf_pipe *pp = d->pp;
@@ -2573,7 +2597,7 @@ static void pf_pipe_sync(aaf_t *d) {
     else pf_pipe_run_pend(d);
     pp->h0 = pp->head; pf_pipe_snap0(d);
     pf_t *f = d->pf; if (f && f->pp_own) { pf_slotstate(f, pp->fb); pf_wswap(f, pp->fb); f->pp_own = 0; }
-    d->st.pf_pipe_units = pp->n; d->st.pf_pipe_waits = pp->waits; d->st.pf_pipe_back_max_us = pp->back_max;
+    d->st.pf_pipe_units = pp->n; d->st.pf_pipe_waits = pp->waits; d->st.pf_pipe_back_max_us = pp->back_max; d->st.pf_pipe_spun = pp->spun; d->st.pf_pipe_slept = pp->slept;
     for (int h = 0; h < 2; h++) {                                // (the 99th percentiles, 2 us bins)
         const uint32_t *H = h ? pp->h_lat : pp->h_back; uint64_t c = 0; int i = 0;
         while (i < 1023 && (c += H[i]) * 100 < 99 * pp->n) i++;
@@ -2582,6 +2606,7 @@ static void pf_pipe_sync(aaf_t *d) {
 }
 void aaf_pipe_sync(aaf_t *d) { if (d) pf_pipe_sync(d); }
 void aaf_set_pair_pipeline_hook(aaf_t *d, void (*start)(int cpu)) { d->pp_hook = start; }
+void aaf_set_pair_spin(aaf_t *d, int us) { d->pp_spin = us < 0 ? 0 : us > 1000 ? 1000 : us; }
 static void pf_pipe_stop(aaf_t *d) {
     struct pf_pipe *pp = d->pp; if (!pp) return;
     pf_pipe_sync(d);

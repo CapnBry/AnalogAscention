@@ -68,6 +68,28 @@ static volatile int w_colour = 1, w_sharp = 2, w_std, w_nosig, w_nr = 1, w_detai
 static int detail_now(void) { return getenv("AA_FAST_DETAIL") ? atoi(getenv("AA_FAST_DETAIL")) : w_detail > 2 ? 2 : w_detail; }   // (AA_FAST_DETAIL: a test's value holds; the menu's modes past CRISP are the classic's tests)
 
 static long futex_(int *w, int op, int v) { return syscall(SYS_futex, w, op, v, NULL, NULL, 0); }
+// AA_FAST_SPIN_US (default 0: off): a thread that finds its queue empty (the decoder, the rows thread; the pair
+// pipeline's second stage through aaf_set_pair_spin) waits for the next item up to that long on its core before it
+// sleeps on its futex: the hand-on then takes no wake-up (no IPI, no idle exit on the woken core). Bounded: when the
+// stream stops, the threads sleep as before. No latency added (it only replaces a sleep).
+static int spin_us; static volatile uint64_t f_spun, f_slept, r_spun, r_slept;
+static inline void cpu_relax_(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+static int spin_ne(const uint64_t *w, uint64_t v, const volatile int *run) {   // (1: *w moved within spin_us)
+    if (spin_us <= 0) return 0;
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); const int64_t end = (int64_t)t.tv_sec * 1000000000 + t.tv_nsec + (int64_t)spin_us * 1000;
+    for (int i = 1;; i++) {
+        if (__atomic_load_n(w, __ATOMIC_ACQUIRE) != v) return 1;
+        if (!*run) return 0;
+        if (!(i & 31)) { clock_gettime(CLOCK_MONOTONIC, &t); if ((int64_t)t.tv_sec * 1000000000 + t.tv_nsec > end) return 0; }
+        cpu_relax_();
+    }
+}
 
 // ---------------------------------------------------------------- 780 -> 720 columns
 // aaf's rows are 780 pixels of 67.5 ns from 8.975 us (PAL 9.775 us) after the sync edge; ardsp's and the
@@ -251,6 +273,8 @@ static void *rows_main(void *arg) {
         const uint64_t t = rq_tail;
         if (t == __atomic_load_n(&rq_head, __ATOMIC_SEQ_CST)) {
             if (!r_run) break;
+            if (spin_ne(&rq_head, t, &r_run)) { r_spun++; continue; }
+            r_slept++;
             const int w = __atomic_load_n(&rq_word, __ATOMIC_SEQ_CST);
             __atomic_store_n(&rq_sleep, 1, __ATOMIC_SEQ_CST);
             if (t == __atomic_load_n(&rq_head, __ATOMIC_SEQ_CST) && r_run) futex_(&rq_word, FUTEX_WAIT_PRIVATE, w);
@@ -357,6 +381,8 @@ int aa_fast_stage_line(char *buf, size_t n) {
         }
     }
     if (r_on && o < n) o += (size_t)snprintf(buf + o, n - o, "; rows thread: core %d, %llu wakes, %llu rows and %llu field calls dropped (ring full)", r_core, (unsigned long long)r_wakes, (unsigned long long)r_dropped, (unsigned long long)r_fdropped);
+    if (spin_us > 0 && o < n) o += (size_t)snprintf(buf + o, n - o, "; spin %d us: decoder %llu spun / %llu slept, rows %llu / %llu, second stage %llu / %llu",
+                                                 spin_us, (unsigned long long)f_spun, (unsigned long long)f_slept, (unsigned long long)r_spun, (unsigned long long)r_slept, (unsigned long long)a.pf_pipe_spun, (unsigned long long)a.pf_pipe_slept);
     if (o < n) o += (size_t)snprintf(buf + o, n - o, "; fields %llu (no lock %llu), locked %d, lock losses %llu, restarts %llu, retunes %llu, slot restarts %llu, gaps filled %llu",
                                      (unsigned long long)a.fields, (unsigned long long)a.nosig_fields, a.locked, (unsigned long long)a.lock_losses, (unsigned long long)a.restarts, (unsigned long long)a.retunes, (unsigned long long)a.pf_gaps, (unsigned long long)a.pf_fills);
     return 1;
@@ -435,6 +461,8 @@ static void *fast_main(void *arg) {
     while (f_run) {
         const uint64_t t = fq_tail;
         if (t == __atomic_load_n(&fq_head, __ATOMIC_SEQ_CST)) {
+            if (spin_ne(&fq_head, t, &f_run)) { f_spun++; continue; }
+            f_slept++;
             const int w = __atomic_load_n(&fq_word, __ATOMIC_SEQ_CST);
             __atomic_store_n(&fq_sleep, 1, __ATOMIC_SEQ_CST);
             if (t == __atomic_load_n(&fq_head, __ATOMIC_SEQ_CST) && f_run) futex_(&fq_word, FUTEX_WAIT_PRIVATE, w);
@@ -505,6 +533,8 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     ev_n = 0; ev_shown = 0; ev_t0 = aa_lat_ns();
     lw_test_s = getenv("AA_FAST_LWTEST") ? atof(getenv("AA_FAST_LWTEST")) : -1; lw_test_done = 0; lw_test_t0 = (double)aa_lat_ns() * 1e-9;
     f_field = field; f_line = line; f_user = user; f_pin = pin; f_core = core; f_rt = rt; f_prio = prio;
+    spin_us = getenv("AA_FAST_SPIN_US") ? atoi(getenv("AA_FAST_SPIN_US")) : 0; if (spin_us < 0) spin_us = 0; if (spin_us > 1000) spin_us = 1000; f_spun = f_slept = r_spun = r_slept = 0;
+    aaf_set_pair_spin(fd, spin_us);
     aaf_set_pair_pipeline_hook(fd, pipe_start);                  // (the second stage's thread at the decoder's priority: on core 0 with the USB interrupts, read -> decoded 1.1 ms at most at the normal one, 2026-12-16)
     aaf_set_pair_pipeline(fd, getenv("AA_FAST_PIPE") ? atoi(getenv("AA_FAST_PIPE")) : 3);   // (the default rate in two stages, the second on core 3 alone: the engine puts the reader on core 0 then (aa_engine.c, reader_core) - on core 0 the interrupts stalled the second stage 2.5 ms, on 3 with the reader kind units dropped 1500 a second, 2026-12-16; AA_FAST_PIPE=-9 off, -2 / -3 in turn on one thread)
     fq_head = fq_tail = 0; fq_word = 0; for (int i = 0; i < FQ; i++) fq_bi[i] = (uint8_t)i; n_frames = n_dropped = 0; cpu_us = lat_us = lat_max = 0;
