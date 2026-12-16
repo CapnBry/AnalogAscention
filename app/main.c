@@ -837,7 +837,11 @@ static int low_field_end(uint64_t no) {
         const double ms = lw.fmin / 1e6; int b = ms <= 0 ? 0 : (int)(ms * 4) + 1; if (b > 39) b = 39;
         lw.hist[b]++; if (!lw.have_min || ms < lw.min_ms) { lw.min_ms = ms; lw.have_min = 1; }
     } else if (lw.started && lw.refs0) lw.flipped++;
-    if (lw.started && lw.refs0 && lw.n >= 5 && lw.fmin < 1e17 && lw.med - lw.fmin < 12e6) { low_env(); low_need(lw.med - lw.fmin); }
+    // (AA_LOW_FAST: only fields while the lock is in step. Pulling in, the phase moves by up to ms a field, so a field's
+    // rows against the median of the last five measure the lock's motion, not the rows' lateness: box 2026-12-16 (e2l
+    // L50, the default path), one such field at 1.3 s read 3.9 ms and held the margin at 4.4 ms for the 72 s of the
+    // window: 5.3 ms instead of 3.1 ms median)
+    if (lw.started && lw.refs0 && lw.n >= 5 && lw.fmin < 1e17 && lw.med - lw.fmin < 12e6) { low_env(); if (!low_fast || vk.state == VLK_IN_STEP) low_need(lw.med - lw.fmin); }
     if (aa_lat_on && lw.started && (lw.refs0 || lowlat)) {
         aa_lat_rec_t *lr = aa_lat_new(AA_LAT_RACE);
         if (lr) { lr->v[0] = aa_lat_ns(); lr->v[1] = (int64_t)no; lr->v[2] = was; lr->v[3] = (int64_t)lw.s0; lr->v[4] = lw.fmin < 1e17 ? (int64_t)lw.fmin : 0; lr->v[5] = lw.flate; lr->v[6] = (int64_t)lw.med; lr->v[7] = race_buf; }
