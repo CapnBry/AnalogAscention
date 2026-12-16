@@ -2328,13 +2328,28 @@ static void es_flt_tick(double now, double clip_pct) {
         es_filter(want ? es_flt_mode : 0); t_dn = t_up = -1;
     }
 }
+// (why the AFC did not act, counted per rx_tick (50 ms) and logged every 5 s while the pair stream or the endless step
+// runs: bench p11, mode 61 on the endless step, the tip on the LO's notch for minutes with 'AFC +0 kHz, 0 moves')
+enum { AW_TICK, AW_GAIN, AW_BUSY, AW_NARROW, AW_OFF, AW_LEV, AW_WEAK, AW_NOPIC, AW_SIDE, AW_HOLD, AW_N };
+static uint64_t afc_why[AW_N];
 static void rx_tick(const ardsp_stats_t *st) {
     static double t_pic, t_nopic; static int dn_n, up_n, hold_n;
     const double now = now_s();
+    {
+        static double t_aw; afc_why[AW_TICK]++;
+        if ((fusion_on || es_want) && now - t_aw >= 5.0) {
+            if (t_aw > 0)
+                fprintf(stderr, "aa: AFC: %llu ticks: no gain %llu, search / filter pending %llu, narrow change %llu, off %llu, no levels %llu, weak stage %llu, no picture %llu, side unknown %llu, hold %llu | tip %+.2f MHz, target side %d, error %+.2f, AFC %+d kHz, %d moves, %d jumps; levels %d, weak %d, locked %d\n",
+                        (unsigned long long)afc_why[AW_TICK], (unsigned long long)afc_why[AW_GAIN], (unsigned long long)afc_why[AW_BUSY], (unsigned long long)afc_why[AW_NARROW],
+                        (unsigned long long)afc_why[AW_OFF], (unsigned long long)afc_why[AW_LEV], (unsigned long long)afc_why[AW_WEAK], (unsigned long long)afc_why[AW_NOPIC],
+                        (unsigned long long)afc_why[AW_SIDE], (unsigned long long)afc_why[AW_HOLD], st->sync_mhz, afc_side, afc_err, afc_khz, afc_moves, afc_jumps, st->lev_ok, fast_live() ? st->weak_active : -1, st->locked);
+            t_aw = now; memset(afc_why, 0, sizeof afc_why);
+        }
+    }
     const int pic = picture_flag(st);
     if (pic) t_pic = now; else if (t_pic >= t_nopic && !pic) t_nopic = now;
     if (st->fade) t_nopic = now;                                      // (a fade the line loop coasts through: not a lost picture)
-    if (cur_gain < 0) return;
+    if (cur_gain < 0) { afc_why[AW_GAIN]++; return; }
     const double cn = rx_cn(st);
     narrow_cn += 0.3 * (cn - narrow_cn);
     rx_nref_tick(st, pic ? 0.0 : now - t_nopic);
@@ -2348,7 +2363,7 @@ static void rx_tick(const ardsp_stats_t *st) {
         if (c != hole_seen_n) { hole_seen_n = c; hole_seen_t = now; }
         else if (c > 0 && now - hole_seen_t > 1.0 && pic && narrow_cn > 20 && now > g1_quiet) { g1_check("no sweep hole for a second"); hole_seen_t = now; }
     }
-    if (scanning() || eng_rxfilter_pending()) return;           // (one change at a time; the search tunes wide)
+    if (scanning() || eng_rxfilter_pending()) { afc_why[AW_BUSY]++; return; }   // (one change at a time; the search tunes wide)
     // (mode 59, range: the radio's narrow filter is not used there (grid_wide_only), so the Narrow filter setting means
     // the host's own narrowing on the wide stream, the tracking filter (dma_wide.inc dmaw_track): OFF never, AUTO at low
     // C/N with the weak-signal decoder, ALWAYS at any level. No filter change in the radio, no retune, both antennas as
@@ -2360,8 +2375,8 @@ static void rx_tick(const ardsp_stats_t *st) {
     if (grid_wide_only() && es_want) es_flt_tick(now, st->clip_pct);
     // narrow filter
     const int mode = grid_wide_only() ? 0 : dma_narrow_only() ? 2 : narrow_env >= 0 ? (narrow_env == 1 ? 2 : narrow_env == 2 ? 1 : 0) : narrow_want;
-    if (mode == 0 && rx_narrow) { rx_set_narrow(0); hold_n = 20; return; }
-    if (mode == 2 && !rx_narrow) { rx_set_narrow(1); hold_n = 20; return; }
+    if (mode == 0 && rx_narrow) { rx_set_narrow(0); hold_n = 20; afc_why[AW_NARROW]++; return; }
+    if (mode == 2 && !rx_narrow) { rx_set_narrow(1); hold_n = 20; afc_why[AW_NARROW]++; return; }
     if (mode == 1 && !narrow_auto_old) {
         hold_n = 0;                                                   // (AUTO: rx_fast, every 10 ms)
     } else if (mode == 1) {                                          // (AA_NARROW_AUTO=1: the rule before 2026-12-04)
@@ -2387,6 +2402,7 @@ static void afc_tick(const ardsp_stats_t *st, int pic) {
     // demodulator's under the FM threshold, 1 to 2 MHz off the carrier's - not for the AFC. Live, 2026-12-10: after pit
     // mode the AFC had taken the tip for the other side of the LO and held it at -0.97 MHz for the strong signal.)
     if (!afc_on || !st->lev_ok || (fast_live() && st->weak_active)) {    // (no levels: the zone counts leak, at C/N 7 they come and go)
+        afc_why[!afc_on ? AW_OFF : !st->lev_ok ? AW_LEV : AW_WEAK]++;
         afc_n = 0; afc_err = 0; if (afc_hold > 0) afc_hold--;
         afc_tn -= afc_tn > 0; afc_tall -= afc_tall > 0; afc_bn -= afc_bn > 0;
         return;
@@ -2406,13 +2422,14 @@ static void afc_tick(const ardsp_stats_t *st, int pic) {
     if (pic && !inz && !inb) afc_cnref = afc_cnref < -90 ? st->cn_db : afc_cnref + 0.02 * (st->cn_db - afc_cnref);
     const int good = afc_fade_db <= 0 || afc_cnref < -90 || st->cn_db >= afc_cnref - afc_fade_db;
     if (!pic && !inz && !inb) {
+        afc_why[AW_NOPIC]++;
         afc_n = 0; afc_err = 0; if (afc_hold > 0) afc_hold--;
         afc_tn -= afc_tn > 0; afc_tall -= afc_tall > 0; afc_bn -= afc_bn > 0;
         return;
     }
     const double e = s - tgt;
     afc_err += 0.1 * (e - afc_err);
-    if (afc_hold > 0) { afc_hold--; afc_tn = afc_tall = afc_bn = zrn = 0; return; }
+    if (afc_hold > 0) { afc_hold--; afc_tn = afc_tall = afc_bn = zrn = 0; afc_why[AW_HOLD]++; return; }
     // (the tip, or the blanking level, on the notch: out at once. The counts leak rather than restart, and the error
     // filter runs on: bench 2026-12-07, Fine tune -1, tip -0.34 MHz: in the zone 65 % of the fields but never 5 ticks in
     // a row, and each tick in it had zeroed the step's filter, so neither rule moved the LO in 90 s)
@@ -2434,7 +2451,7 @@ static void afc_tick(const ardsp_stats_t *st, int pic) {
         return;
     }
     if (!pic) return;                                                 // (the steps below: only with the picture flag)
-    if (sided && !afc_side) return;                                   // (the side not known yet)
+    if (sided && !afc_side) { afc_why[AW_SIDE]++; return; }          // (the side not known yet)
     if (sided) {                                                      // (never across the LO: follow the VTX to that side)
         const double tf = tgt + afc_err;
         if ((tf >= 0 ? 1 : -1) != afc_side && fabs(tf) >= afc_zone) {
@@ -3272,7 +3289,12 @@ void aa_request_stop(void) { running = 0; }
 int  aa_tune(int khz) { rxl_options_changed(); return rx_tune(khz); }
 int  aa_tuned_khz(void) { return cur_khz; }
 void aa_set_narrow(int mode) { narrow_want = mode < 0 ? 0 : mode > 2 ? 2 : mode; rxl_options_changed(); }
-void aa_set_lo_offset(int khz) { if (khz != lo_off_khz) { lo_off_khz = khz; rx_tune(cur_khz); } }
+void aa_set_lo_offset(int khz) {
+    // (AA_LO_OFF in the environment holds for the run, as the other test switches over the menu: the application applies
+    // its Fine tune setting after aa_start, and that had put -3000 back over AA_LO_OFF=-2250 on bench p11)
+    if (getenv("AA_LO_OFF")) { if (khz != lo_off_khz) fprintf(stderr, "aa: Fine tune %d kHz asked; AA_LO_OFF=%s holds for this run\n", khz, getenv("AA_LO_OFF")); return; }
+    if (khz != lo_off_khz) { lo_off_khz = khz; rx_tune(cur_khz); }
+}
 void aa_set_gain(int gain) { fixed_gain = gain; if (scan.active) scan.old_gain = gain; }
 void aa_set_sharpness(int level) { ardsp_set_sharpness(dsp, level); aa_fast_set_sharpness(level); }
 void aa_set_dma_detail(int mode) { ardsp_set_dma_detail(dsp, mode); aa_fast_set_detail(mode); }
