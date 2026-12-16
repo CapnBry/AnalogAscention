@@ -68,7 +68,7 @@ void aaf_pair_prepare(aaf_t *d);
 // 7 groups, 8 tracker (sync, levels, the raster without a lock), 9 luma, 10 chroma, 11 field / the caller's callbacks
 // (aaf_stage_mark from them), 12 pair fusion (16 of it B's place, 17 the blocks), 13 phases, 14 steps / unwrap, 15 slots,
 // 18 B's turn / places / the grid's phase / weak-signal figures, 19 gap fill; mode 59: 1 - 4, 6
-#define AAF_STAGES 20
+#define AAF_STAGES 26
 void aaf_stages(aaf_t *d, int on);
 int  aaf_stage_mark(aaf_t *d, int stage);                   // from here on the time is the stage's; returns the one before
 void aaf_stage_get(const aaf_t *d, double us[AAF_STAGES], uint64_t *frames);   // since aaf_stages: us per stage, frames   // the pair branch's tables now (the phase table, the slots' weights of the 20 MS/s grids), not at the first frames
@@ -105,6 +105,9 @@ uint64_t aaf_mc64(const aaf_t *d, uint32_t mc);
 // The reads' I / Q balance, per antenna: 0 off, 1 the built-in numbers, 2 (default) they follow what a clean carrier
 // shows, slowly and near the built-in ones.
 void aaf_set_iqbal(aaf_t *d, int mode);
+// the pair stream (alternating): each chain's samples with its own I / Q balance taken off - mode 59's numbers (aaf_set_iqbal's,
+// built in and as measured), A's and B's per sample; 0 off (the default), 1 on (aa_fast: on, AA_FAST_PIQ=0 off)
+void aaf_set_pair_iqbal(aaf_t *d, int on);
 // What goes out while there is no picture (rows and fields at the standard's pace): 0 flat grey, 1 black, 2 the last
 // picture as it is.
 void aaf_set_colour_gates(aaf_t *d, int lo, int hi, int slo, int shi);   // ... the weak signal's (20, 35) and the strong one's (5, 15) apart

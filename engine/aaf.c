@@ -171,6 +171,7 @@ struct aaf {
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
     int stg_on, stg_cur; uint64_t stg_last, stg_acc[AAF_STAGES], stg_frames;   // aaf_stages: the time per stage (the bench's PM sections), timer ticks
     struct pf *pf; int pf_mode, pf_live;  // the pair stream (aaf_pairs.inc): its state, made with its first frame; aaf_set_fusion; pair frames are coming
+    int pf_iq;                           // the pair stream: each chain's I / Q balance taken off its samples (aaf_set_pair_iqbal)
 };
 
 // development: the CPU's counters per stage (the bench supplies aaf_pmu; -DAAF_PMU)
@@ -3334,6 +3335,7 @@ void aaf_set_half(aaf_t *d, int on) { d->half = on != 0; }
 void aaf_set_csmooth(aaf_t *d, int on) { d->csmooth = on != 0; }
 void aaf_set_line_cb(aaf_t *d, aaf_line_cb cb) { d->lcb = cb; }
 void aaf_set_iqbal(aaf_t *d, int mode) { d->iq_mode = mode < 0 || mode > 2 ? 2 : mode; iq_init(d); }
+void aaf_set_pair_iqbal(aaf_t *d, int on) { d->pf_iq = on != 0; }
 const uint8_t *aaf_nr_table(int rest) { if (!tabs_done) tabs_init(); return rest == 3 ? NRES : rest == 2 ? NR8S : rest ? NRE : NR8; }
 int aaf_nr_strong(const aaf_t *d) { return d->nr_str; }
 void aaf_set_noise_reduction(aaf_t *d, int on) { on = on != 0; if (on && !d->nr_on) memset(d->nr_ok, 0, sizeof d->nr_ok); d->nr_on = on; }

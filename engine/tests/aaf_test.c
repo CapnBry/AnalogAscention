@@ -72,6 +72,7 @@ typedef struct {
     int64_t tcyc;                        // (frame_aap1) the next unit's first read, radio cycles
     int lock;                            // (frame_aap1) the target: native rate 20.0 MS/s locked to the reads (rate word 0x30000000), every read its own native sample
     int kind_every;                      // (frame_aap1) every this many units one of kind 1 (A on both channels; header byte 76; fusion-radio's policy)
+    int iqimb;                           // (frame_aap1: each chain's I / Q imbalance - the box's, as mode 59's built-in balance takes it off)
     int split;                           // (frame_aap1, not locked: each unit read in two parts - image 525537a6's USB window at about pair 845, the
                                          // reads after it 10 .. 40 cycles late; header 72 the window (cycles / 16, upper half set), header 32 the
                                          // span with the box's own excess, 97 cycles)
@@ -316,6 +317,7 @@ static void frame_aap1(gen_t *g, uint8_t *p) {
                 }
             }
             if (sg[a] > 0) { I += sg[a] * noise(n + (a ? (1ll << 40) : 0), 0); Q += sg[a] * noise(n + (a ? (1ll << 40) : 0), 1); }
+            if (g->iqimb) { static const double QA[2] = {0.0395, -0.0055}, QB[2] = {-0.0740, -0.0602}; Q = (Q - QB[a] * I) / (1 + QA[a]); }   // (Q' = (1 + qa) Q + qb I gives the true Q back)
             pw[a0] += I * I + Q * Q;
             const long li = lrint(g->gl[a] * I + (a0 ? -1 : 2)), lq = lrint(g->gl[a] * Q + (a0 ? 3 : -2));   // (each channel's zero)
             q[4 * i + 2 * a0] = (uint8_t)(int8_t)(li < -128 ? -128 : li > 127 ? 127 : li); q[4 * i + 2 * a0 + 1] = (uint8_t)(int8_t)(lq < -128 ? -128 : lq > 127 ? 127 : lq);
@@ -715,8 +717,8 @@ typedef struct {
 } pcase_t;
 // (the default rate word's cases, pairs_all's second table: the units' gap, cycles - the box's 4492, 2026-12-16; the other
 // tables' 1030 .. 1240 - and kind units with B's place drawn as the others')
-typedef struct { pcase_t c; int gap, kind_m, split; } dcase_t;
-static int pc_gap, pc_kind_m, pc_split;
+typedef struct { pcase_t c; int gap, kind_m, split, iq; } dcase_t;
+static int pc_gap, pc_kind_m, pc_split, pc_iq;
 static cap_t c2;
 static void on_field2(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) { on_field(user, luma, chroma, lines, pal, line_us, parity, no); }
 static void prun_for(run_t *r, aaf_t *d2, double seconds) {
@@ -742,14 +744,15 @@ static void case_pairs(const pcase_t *k) {
     r.g.tau = k->tau2 ? k->G - k->tau2 : k->G / 2;   // (stock: 28 or 24)
     r.g.tau2 = k->tau2; r.g.p_tau2 = k->p_tau2; r.g.p_m1 = k->p_m1; r.g.p_slip = k->p_slip; r.g.stamp_jit = k->jit; r.g.gap_lo = 1030; r.g.gap_hi = 1240; r.g.phi = 37; r.g.agc = 60; r.g.cn2[0] = k->cnA; r.g.cn2[1] = k->cnB;
     r.g.fade = k->fade; r.g.v_ms = k->v; r.g.K = k->K; r.g.e_us[0] = k->eA_us; r.g.e_db[0] = k->eA_db; r.g.e_us[1] = k->eB_us; r.g.e_db[1] = k->eB_db; r.g.e_hz[0] = k->e_hz; r.g.e_hz[1] = -0.7 * k->e_hz;
-    r.g.kind_every = k->kind_every; r.g.end_stamps = k->stamps; r.g.p_stamp_bad = k->p_stamp_bad; r.g.kind_m = pc_kind_m; r.g.split = pc_split;
+    r.g.kind_every = k->kind_every; r.g.end_stamps = k->stamps; r.g.p_stamp_bad = k->p_stamp_bad; r.g.kind_m = pc_kind_m; r.g.split = pc_split; r.g.iqimb = pc_iq & 1;
     if (pc_gap) r.g.gap_lo = r.g.gap_hi = pc_gap;
     if (k->snd_khz) { r.g.sound_khz = k->snd_khz; r.g.sound_dev = 25e3; r.g.sound_hz = 1000; r.g.sound_mhz = 0.4; }   // (as the mode 59 sound cases)
     if (getenv("AAF_TEST_GAP")) r.g.gap_lo = r.g.gap_hi = atoi(getenv("AAF_TEST_GAP"));   // (DEBUG)
     r.g.lagB = k->lagB; r.g.p_change = k->p_change; r.g.nostamp_every = k->nostamp; r.g.alt = k->alt; r.g.lock = k->alt == 3;
     memset(&c2, 0, sizeof c2); c2.last_parity = -1;
     aaf_t *d2 = aaf_new(on_field2, &c2); c2.d = d2;
-    aaf_set_weak(r.d, 0); aaf_set_weak(d2, 0);                  // (the combining's gain alone: no weak-signal row filters, which one decoder would switch on and the other not)
+    aaf_set_weak(r.d, 0); aaf_set_weak(d2, 0);
+    if (pc_iq & 2) { aaf_set_pair_iqbal(r.d, 1); aaf_set_pair_iqbal(d2, 1); }   // (the pair stream's I / Q balance on)                  // (the combining's gain alone: no weak-signal row filters, which one decoder would switch on and the other not)
     { const aaf_picture_t pp = {0, -1, A.bri, A.con, A.sat, A.hue, 100, 1, 100, 0, 0, 0}; aaf_set_picture(d2, &pp); aaf_set_ref(d2, use_ref); aaf_set_fusion(d2, k->cmp); }
     if (k->m59_s > 0) prun_for(&r, d2, 0.002);                  // (mode 59's lock let go at the first pair frame: the lock's time from there)
     if (k->fresh_gap_s > 0) {                                    // (as aa_fast with a frame marked fresh: the stream asked for anew, the radio's count gone on meanwhile)
@@ -882,26 +885,32 @@ static void pairs_all(void) {
         // chain per block here (the 20.0 MS/s grid's: level with it); the stamps +-2 ticks (+-8 cycles) put some units a
         // native sample off (the fit's window: +-8 cycles), their colour turned; the units' 11 us gaps cost the sound
         // (the 20.0 MS/s grid's case with them: 11.8 dB, with 1 .. 1.2k cycles 18 and more). Against chain A alone the
-        // combining gains 1 .. 2.5 dB on static signals; under fading and with the chains' own echoes it loses (the
-        // combiner's weights do not yet take each chain's own distortion, 2026-12-16) - the limits say what it does
-        {{"default rate: static, C/N 30",                                     0, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  1.5, 2.5, 0.08, 1.0,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0},
-        {{"default rate: static, C/N 14",                                     0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 1.0,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0},
-        {{"default rate: static, C/N 10",                                     0, 40, 10, 10,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.18, 1.0,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0},
-        {{"default rate: static, C/N 14, pal",                                1, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.18, 0.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0},
-        {{"default rate: one antenna faded (A 14, B -3 dB)",                  0, 40, 14, -3,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, -1.0, 100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0},
-        {{"default rate: Rayleigh 20 m/s, C/N 14, against selection",         0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 9.0, 0.25, -4.0,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0},
-        {{"default rate: Rician K=3 20 m/s, C/N 14",                          0, 40, 14, 14,  2, 20, 3, 0, 0,     0, 0,      0,   0,   1,  4.0, 9.0, 0.20, -2.0,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0},
-        {{"default rate: echoes (A 0.5 us -6 dB, B 1 us -10 dB), C/N 30",     0, 40, 30, 30,  0, 0,  0, 0.5, -6,  1.0, -10,  400, 0,   1,  3.0, 15., 0.20,  -16, 100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0},
-        {{"default rate: kind 1 every 4th unit, B a read on in half of all",  0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 4, 0, 0, 0, 0, 0, 0}, 4492, 1, 0},
-        {{"default rate: stamps +-2 ticks, C/N 14",                           0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 7.0, 0.20, 0.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   1, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0},
-        {{"default rate: sound 6.5 MHz, pal, C/N 30",                         1, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.18, -1.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 6500, 8}, 4492, 0, 0},
+        // combining gains 1 .. 3 dB on static signals and under Rician fading; with the chains' own echoes it loses 3 dB,
+        // under Rayleigh fading 1.4 against the better chain per block (a chain left out only 6 dB under the other: half
+        // the instants; the weights do not yet take each chain's own distortion, 2026-12-16) - the limits say what it does
+        {{"default rate: static, C/N 30",                                     0, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  1.5, 2.5, 0.08, 1.0,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0},
+        {{"default rate: static, C/N 14",                                     0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 1.0,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0},
+        {{"default rate: static, C/N 10",                                     0, 40, 10, 10,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.18, 1.0,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0},
+        {{"default rate: static, C/N 14, pal",                                1, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.18, 0.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0},
+        {{"default rate: one antenna faded (A 14, B -3 dB)",                  0, 40, 14, -3,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, -1.0, 100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0},
+        {{"default rate: Rayleigh 20 m/s, C/N 14, against selection",         0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 9.0, 0.25, -4.0,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0},
+        {{"default rate: Rician K=3 20 m/s, C/N 14",                          0, 40, 14, 14,  2, 20, 3, 0, 0,     0, 0,      0,   0,   1,  4.0, 9.0, 0.20, -2.0,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0},
+        {{"default rate: echoes (A 0.5 us -6 dB, B 1 us -10 dB), C/N 30",     0, 40, 30, 30,  0, 0,  0, 0.5, -6,  1.0, -10,  400, 0,   1,  3.0, 15., 0.20,  -4.0, 100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0},
+        {{"default rate: kind 1 every 4th unit, B a read on in half of all",  0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 0.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 4, 0, 0, 0, 0, 0, 0}, 4492, 1, 0, 0},
+        {{"default rate: stamps +-2 ticks, C/N 14",                           0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 7.0, 0.20, 0.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   1, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0},
+        {{"default rate: sound 6.5 MHz, pal, C/N 30",                         1, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.18, -1.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 6500, 8}, 4492, 0, 0, 0},
         // (image 525537a6: each unit read in two parts, the reads after its USB window late by the header's span less
         // N G and the box's 97 cycles - an alias of it a native sample (17.86 cycles) off put the second part's colour
         // 0.2 turn off the first's; pal, where that shows most)
-        {{"default rate: units in two parts (USB window), pal, C/N 14",        1, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.18, 1.0,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 1},
+        {{"default rate: units in two parts (USB window), pal, C/N 14",        1, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.18, 1.0,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 1, 0},
+        // (the chains' I / Q imbalance - the box's, A 3.6 % in amplitude and 4.2 degrees, B -0.5 % and 3.5 degrees, as mode 59's
+        // built-in balance has it: an image 28 dB down turning at twice the carrier's rate - and the balance on. Without it
+        // (iq 1): saturation 5.7 % off, and each chain's C/N 2 - 3 dB under its own, so the drop rule leaves one out in 8 % of
+        // the blocks: the white bar's noise 3.65 levels against 0.79 with it, 2026-12-16)
+        {{"default rate: the chains' I / Q imbalance, the balance on, C/N 30",                                     0, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  1.5, 1.5, 0.03, 1.0,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 3},
     };
-    for (unsigned i = 0; i < sizeof D / sizeof *D; i++) { pc_gap = D[i].gap; pc_kind_m = D[i].kind_m; pc_split = D[i].split; case_pairs(&D[i].c); }
-    pc_gap = pc_kind_m = pc_split = 0;
+    for (unsigned i = 0; i < sizeof D / sizeof *D; i++) { pc_gap = D[i].gap; pc_kind_m = D[i].kind_m; pc_split = D[i].split; pc_iq = D[i].iq; case_pairs(&D[i].c); }
+    pc_gap = pc_kind_m = pc_split = pc_iq = 0;
 }
 
 static void all(void) {

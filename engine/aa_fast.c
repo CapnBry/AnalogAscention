@@ -328,7 +328,7 @@ int aa_fast_stage_line(char *buf, size_t n) {
     if (!f_on || !fd) return 0;
     static double prev[AAF_STAGES]; static uint64_t pf; double us[AAF_STAGES]; uint64_t fr;
     aaf_stage_get(fd, us, &fr); if (fr == pf) return 0;
-    static const char *nm[AAF_STAGES] = {"entry", "m59 phase", "m59 timeline", "m59 demod", "m59 order", "line end", "m59 special", "groups", "tracker", "luma", "chroma", "field/app", "fusion", "phases", "steps", "slots", "place", "blocks", "turn+places", "gap fill"};
+    static const char *nm[AAF_STAGES] = {"entry", "m59 phase", "m59 timeline", "m59 demod", "m59 order", "line end", "m59 special", "groups", "tracker", "luma", "chroma", "field/app", "fusion", "phases", "steps", "slots", "place", "blocks", "turn+places", "gap fill", "unwrap", "beat check", "fill", "natives", "phase fit", "refit"};
     const double k = 1.0 / (double)(fr - pf); double tot = 0; size_t o = 0;
     for (int i = 0; i < AAF_STAGES; i++) tot += us[i] - prev[i];
     o += (size_t)snprintf(buf + o, n - o, "%.1f us a frame:", tot * k);
@@ -495,7 +495,8 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     memset(fq, 0, FQ * sizeof *fq); memset(y720, 16, (size_t)ROWS * COLS); memset(c720, 128, (size_t)ROWS * COLS);
     aaf_set_line_cb(fd, on_line); f_audio = 0;
     aaf_prepare(w_colour, w_sharp, detail_now());                 // (the filter tables of the settings it will be given)
-    if (getenv("AA_FAST_IQ")) aaf_set_iqbal(fd, atoi(getenv("AA_FAST_IQ")));              // (test switches: 0 / 1 / 2; colour smoothing 0 / 1)
+    if (getenv("AA_FAST_IQ")) aaf_set_iqbal(fd, atoi(getenv("AA_FAST_IQ")));
+    aaf_set_pair_iqbal(fd, getenv("AA_FAST_PIQ") ? atoi(getenv("AA_FAST_PIQ")) : 1);   // (the pair stream: each chain's I / Q balance, on)              // (test switches: 0 / 1 / 2; colour smoothing 0 / 1)
     if (getenv("AA_FAST_CSMOOTH")) aaf_set_csmooth(fd, atoi(getenv("AA_FAST_CSMOOTH")));
     prof_on = getenv("AA_FAST_PROF") && atoi(getenv("AA_FAST_PROF"));
     ev_n = 0; ev_shown = 0; ev_t0 = aa_lat_ns();
