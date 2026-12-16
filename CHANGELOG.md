@@ -12,7 +12,7 @@
 - The reception log has three more columns for the fast decoder: `held_rows` (rows the fade hold had in the
   field), `sync_miss_run` (the field's longest run of lines without a sync pulse found) and `sync_miss_line` (where
   that run began); `tools/rxlog_stats.py` sums them up. Its `coasted` column no longer shows 2^64 values.
-- Fast decoder: no more bursts of white sparkles twice a second (the read phase's drift is followed between checks).
+- Fast decoder: no more bursts of white sparkles twice a second (the read phase's drift is followed between checks, while the picture has its vertical lock).
 
 ## 0.1.0-beta8 (2026-12-12)
 
