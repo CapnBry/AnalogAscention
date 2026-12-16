@@ -6,6 +6,9 @@
   more lines of each field has no sync pulse found: the bands of torn, shifted rows that came for up to 2 s at a time.
 - **Fade hold fill**: Do not drop entire lines where the signal fades, leaving the previous frame's line and a jagged appearance.
   Fades now need 8dB C/N instead of -6dB relative, and the sections of low signal are patched from adjacent lines to fill the gap.
+- The reception log has three more columns for the fast decoder: `held_rows` (rows the fade hold had in the
+  field), `sync_miss_run` (the field's longest run of lines without a sync pulse found) and `sync_miss_line` (where
+  that run began); `tools/rxlog_stats.py` sums them up. Its `coasted` column no longer shows 2^64 values.
 
 ## 0.1.0-beta8 (2026-12-12)
 
