@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The fast decoder takes the field parity right from the first field after a lock: the fields were swapped (a line of
+  vertical bob) for the first 60 ms after most locks, and after a gap in the stream or a lock taken again in the other
+  field for as long as the lock held. After a channel change a lock with wrong levels gets the right ones sooner.
 - The fast decoder no longer loses its lock in every field after one loss when, in flight, a stretch of 25 or
   more lines of each field has no sync pulse found: the bands of torn, shifted rows that came for up to 2 s at a time.
 - **Fade hold fill**: Do not drop entire lines where the signal fades, leaving the previous frame's line and a jagged appearance.
