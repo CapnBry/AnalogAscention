@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The fast decoder no longer loses its lock in every field after one loss when, in flight, a stretch of 25 or
+  more lines of each field has no sync pulse found: the bands of torn, shifted rows that came for up to 2 s at a time.
 - **Fade hold fill**: Do not drop entire lines where the signal fades, leaving the previous frame's line and a jagged appearance.
   Fades now need 8dB C/N instead of -6dB relative, and the sections of low signal are patched from adjacent lines to fill the gap.
 

@@ -3228,7 +3228,8 @@ static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, doubl
                               .held = st.held_frames, .hs_lines = st.lines, .hs_sync = st.hsyncs, .coasted = st.coasted, .hlost = st.hlost,
                               .disp_drop = rxlog_disp_drop, .disp_rep = rxlog_disp_rep, .locked = picture_flag(&st), .pal = pal,
                               .gain = cur_gain, .weak = st.weak_active, .cn_db = (float)st.cn_db, .amp = (float)st.amp,
-                              .sync_mhz = (float)st.sync_mhz, .afc_khz = afc_khz};
+                              .sync_mhz = (float)st.sync_mhz, .afc_khz = afc_khz,
+                              .held_rows = st.held_rows, .miss_run = st.miss_run, .miss_run_line = st.miss_run_line};
         rxl_field(&s_);
     }
     if (sink.field) sink.field(u, luma, lines, pal, line_us, parity, no);
@@ -3250,7 +3251,7 @@ static void rxlog_opts(char *b, size_t n) {
              ws_cr ? "AUTO" : "OFF", ws_lowsync ? "ALWAYS" : "NARROW ONLY", sp, cfg.bwcode, fw_level, cur_khz, lo_off_khz,
              fixed_gain < 0 ? "auto" : "fixed", rxlog_note[0] ? ", " : "", rxlog_note);
 }
-int  aa_rxlog_start(const char *path, const char *note) { snprintf(rxlog_note, sizeof rxlog_note, "%s", note ? note : ""); return rxl_start(path, NULL, AA_VER_, rxlog_opts); }
+int  aa_rxlog_start(const char *path, const char *note) { snprintf(rxlog_note, sizeof rxlog_note, "%s", note ? note : ""); return rxl_start2(path, NULL, AA_VER_, rxlog_opts, 1); }   // (with the fast decoder's three columns: they read -1 / 0 under the classic)
 void aa_rxlog_stop(void) { rxl_stop(); }
 int  aa_rxlog_active(void) { return rxl_active(); }
 void aa_rxlog_display(uint64_t dropped, uint64_t repeated) { rxlog_disp_drop = dropped; rxlog_disp_rep = repeated; }
