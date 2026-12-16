@@ -160,7 +160,7 @@ typedef struct {
     // (the default rate: the 22.4 MS/s samples read on the 20-cycle grid) units so decoded; blocks of 64 steps off the
     // unit's grid (reads come late); units whose rest was placed again block by block; the last unit's stamp error (bins)
     uint64_t pf_beat_units, pf_beat_flagged, pf_beat_refits, pf_beat_phase; int pf_beat_dl;   // (pf_beat_phase: the grid's phase moved by a bin)
-    uint64_t pf_beat_split; int pf_beat_jump, pf_beat_e2;   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))
+    uint64_t pf_beat_split, pf_beat_quick; int pf_beat_jump, pf_beat_e2;   // (quick: units the off-grid look passed without the full check)   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))
 } aaf_stats_t;
 void aaf_stats(const aaf_t *d, aaf_stats_t *st);
 
