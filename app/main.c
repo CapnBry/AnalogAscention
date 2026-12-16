@@ -251,6 +251,44 @@ static void low_need(double need) {
 }
 static int cmp_dbl(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 
+// ---- the Display by the screen, while nobody chose one (AA_DISPLAY_AUTO; 2026-12-16) -------------------------------
+// The menu's Display keeps its stored default (TEAR-FREE, 0: written to every settings file, the menu's tests and
+// pictures unchanged). While the user never chose a Display - the stored value is 0 and no marker file
+// "<settings file>.display" says it was picked in the menu (written when the Display row is changed, so a TEAR-FREE
+// picked by hand stays TEAR-FREE) - the receiver goes by the screen:
+//  - the screen's EDID read, the mode at the camera's own rate (one refresh a field) and Refresh Sync on there (its
+//    AUTO rule: a VRR / multisync screen, or a fixed-rate one with a detailed timing at the camera's rate; or ON):
+//    LOWEST DELAY with the lock (box 2026-12-16, 1080p50 PAL, fast decoder: 1.7 ms median, 2.1 ms p99 capture -> HDMI
+//    out, 0 of 598 captured frames with two fields), and whole fields while the lock is not in step (it pulls in, a
+//    channel change, a lost picture): out of step over 100 ms -> whole fields from the next field on, back after 1 s
+//    in step. The lock keeps following the top row's write meanwhile (as LOW DELAY's does), so the switch back costs
+//    no new pull-in.
+//  - else (no EDID, a fixed 100 / 120 Hz screen, Refresh Sync OFF or refused, the picture upside down - its rows would
+//    be written against the beam's direction): TEAR-FREE.
+// The automatic mode choice then prefers the camera's rate where Refresh Sync is allowed (as LOW DELAY's does), only
+// among the modes the screen's EDID lists. No new HDMI timing: the same modes and the same frame-length writes that
+// TEAR-FREE with Refresh Sync AUTO makes on that screen today; only which listed mode wins can differ (a multisync
+// screen listing 100 Hz: 50 + lock instead of 100 + lock). AA_DISPLAY_AUTO=0: as before (the stored value as it is);
+// =2: LOW DELAY instead of LOWEST DELAY.
+static const char *conf_path;                      // (the settings file: main)
+static int disp_auto_env = 1;                      // AA_DISPLAY_AUTO
+static volatile int disp_user = -1;                // the Display was chosen by the user: 1; 0 not; -1 not known yet (no menu yet)
+static volatile int auto_state;                    // 0 not by the screen, 1 LOWEST DELAY (lock in step), 2 whole fields meanwhile
+static volatile int lowlat_user, lowlat_hook, lowlat_want;   // the menu's / the debug hook's LOWEST DELAY; what lowlat is to be
+static volatile unsigned long auto_falls;          // (by the screen: falls back to whole fields)
+static int disp_marker(int wr) {                // the marker "<settings file>.display": exists? / write it
+    if (!conf_path || !*conf_path) return 0;
+    char p[600]; snprintf(p, sizeof p, "%s.display", conf_path);
+    if (!wr) return access(p, F_OK) == 0;
+    const int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { fprintf(stderr, "app: display: %s: %s\n", p, strerror(errno)); return 0; }
+    static const char m[] = "the Display was picked in the menu: kept as stored (no Display by the screen)\n";
+    const ssize_t w = write(fd, m, sizeof m - 1); (void)w; fsync(fd); close(fd);
+    return 1;
+}
+// by the settings: may the Display go by the screen now
+static int auto_allowed(void) { return disp_auto_env > 0 && disp_user != 1 && !lowlat_hook && hdmi_auto && scr_edid.valid; }
+
 // ---- display lock (Refresh Sync; AA_VSYNC_LOCK) -------------------------------------------------------------------
 // app/vlock.c: the display's refresh held in step with the camera through the board's frame_length hook (RK3568: VOP2
 // DSP_VTOTAL_VS_END, as fpvOS's kestrel-gnd Refresh Sync writes it). Each field gives a reference time: in the
@@ -402,7 +440,10 @@ static mp_ctx_t mode_ctx(unsigned char *fl) {
     if (have_out && cur_mhz > 0 && mp_in_class(cur_mhz, field_pal ? 50000 : 59940, 1) && abs(cur_mhz - cam) <= keep) cam = cur_mhz;
     const int use = hdmi_auto && scr_edid.valid && fl;
     if (use) mp_flags(out.modes, out.nmodes, &scr_edid, rs_setting(), fl);
-    const mp_ctx_t c = {cam, lowlat || menu_low, mode_by_std, max_clock_khz, auto_max_w, auto_max_h, use ? fl : NULL, use, lowlat}; return c;
+    // (the Display chosen, not what it is now: by the screen counts as LOW DELAY's choice - the camera's rate where
+    // Refresh Sync is allowed, among the listed modes - so that whole fields meanwhile do not move the mode)
+    const int ll = lowlat_user, lo = ll || menu_low || auto_allowed();
+    const mp_ctx_t c = {cam, lo, mode_by_std, max_clock_khz, auto_max_w, auto_max_h, use ? fl : NULL, use, ll}; return c;
 }
 static int pick_mode(const mp_sel_t *sel, struct drm_mode_modeinfo *m) {
     unsigned char fl[DRMOUT_MAXMODES];
@@ -853,13 +894,15 @@ static int low_field_end(uint64_t no) {
 // picture's left edge, its level the field's count modulo 4 (40 / 110 / 180 / 250), drawn into every row as it comes (so
 // into the recorder's rows too). A refresh that shows one whole field has one level from top to bottom, and the level
 // steps by one from refresh to refresh.
-static int fmark = -1; static unsigned fmark_k;
+static int fmark = -1; static volatile unsigned fmark_k;
+static volatile int ll_at_row = 1;                 // (the next row is a field's first: LOWEST DELAY on / off is taken there)
 static void on_line(void *u, int row, const uint8_t *px, int pal) {
     (void)u;
     if (!have_out || playing) return;
     int fa = pal ? first_active_pal : first_active_ntsc, vis = pal ? 286 : 240;
     int r = row - fa;
     if (r < 0 || r >= vis) return;
+    if (ll_at_row) { ll_at_row = 0; if (lowlat != lowlat_want) lowlat = lowlat_want; }   // (whole fields <-> LOWEST DELAY between two fields)
     if (fmark < 0) fmark = getenv("AA_FIELD_MARK") ? atoi(getenv("AA_FIELD_MARK")) : 0;
     if (fmark) memset((uint8_t *)(uintptr_t)px + 8, 40 + 70 * (int)(fmark_k & 3), 16);
     if (use_plane) {
@@ -867,7 +910,7 @@ static void on_line(void *u, int row, const uint8_t *px, int pal) {
         if (lo || racing || (lowlat && fo_ok && out.pfmt == 0)) low_row(lo, row, r, vis, pal, fo_ok ? field_mode : FO_SAME_ROWS);
         if (!lowlat && !racing && out.nbuf > 1) {            // flip mode: whole fields at their end, or STEADY's rows as they come
             if (flip_rows && finc_ok && fo_ok && out.pfmt == 0 && field_mode == FO_STEADY && !lo) flip_row(row, r, px, pal, vis);
-            if (lo && (pic_flip ? vis - 1 - r : r) == 0) vl_ref_push(0, now_ns());   // (LOW DELAY: the lock follows the top row, whole fields or raced)
+            if ((lo || auto_state == 2) && (pic_flip ? vis - 1 - r : r) == 0) vl_ref_push(0, now_ns());   // (LOW DELAY, and by the screen's whole fields: the lock follows the top row)
             return;
         }
         const int mode = fo_ok ? field_mode : FO_SAME_ROWS, pv = fo_rows(mode, vis);
@@ -899,7 +942,7 @@ static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_
         memcpy(diag_pic, l, (size_t)lines * AA_COLS); diag_pic_lines = lines; __atomic_store_n(&diag_pic_want, 0, __ATOMIC_RELEASE);
     }
     const int odd = (lines & 1) ^ parity_flip;
-    last_field_odd = odd; fmark_k++;
+    last_field_odd = odd; fmark_k++; ll_at_row = 1;  // (a change of LOWEST DELAY takes effect at the next field's first row: on_line)
     const int mode = fo_ok ? field_mode : FO_SAME_ROWS;
     if (mode != fo_mode_was) { fo.have = 0; fo_mode_was = mode; }      // (STEADY after another mode: afresh)
     // The recorder gets every field whatever the display does (also in the lowest-delay mode, and with no display),
@@ -938,7 +981,7 @@ static void on_field(void *u, const uint8_t *l, int lines, int pal, double line_
     const int64_t tf1 = aa_lat_on ? aa_lat_ns() : 0;
     const unsigned long dr0 = fields_dropped;
     buf_end(back, rows, 0);
-    if (!low_refs) vl_ref_push(1, now_ns());         // (LOW DELAY's lock follows the top row: on_line)
+    if (!low_refs && auto_state != 2) vl_ref_push(1, now_ns());   // (LOW DELAY's lock follows the top row: on_line; so does the Display by the screen's)
     if (aa_lat_on) {
         aa_lat_rec_t *lr = aa_lat_new(AA_LAT_FIELD);
         if (lr) { lr->v[0] = tf0; lr->v[1] = tf1; lr->v[2] = aa_lat_ns(); lr->v[3] = (int64_t)no; lr->v[4] = lines; lr->v[5] = 0; lr->v[6] = (int64_t)(fields_dropped - dr0); lr->v[7] = back; }
@@ -1363,7 +1406,13 @@ static void ops_setting(void *u, int id, int v) {
         case UI_SET_NEGATIVE:   menu_invert = v != 0; break;
         case UI_SET_GAIN:       aa_set_gain(v == UI_AUTO ? -1 : 16 + 4 * v); break;      // levels 1..10 = gain 20..56
         case UI_SET_NO_SIGNAL:  aa_set_no_signal(v); break;
-        case UI_SET_DISPLAY:    menu_lowlat = v == 1; menu_low = v == 2; if (have_out && !user_sel.mhz) repick_request(); break;   // (AUTO's rate suits the Display setting)
+        case UI_SET_DISPLAY:    menu_lowlat = v == 1; menu_low = v == 2;
+            // (the Display by the screen: the stored settings being taken (no menu yet): chosen if not the default or the
+            // marker says so; a change in the menu: chosen from now on, the marker written)
+            if (!g_ui) disp_user = v != 0 || disp_marker(0);
+            else if (disp_user != 1) { disp_user = 1; disp_marker(1); fprintf(stderr, "app: display: Display %d picked in the menu: kept from now on (no Display by the screen)\n", v); }
+            if (have_out && !user_sel.mhz) repick_request();   // (AUTO's rate suits the Display setting)
+            break;
         case UI_SET_VSYNC_LOCK:                       // (0 off, 1 on, 2 AUTO: by the screen; AA_VSYNC_LOCK wins for the run)
             if (rs_menu != v) { rs_menu = v; if (vl_ready) vl_auto(); if (have_out && !user_sel.mhz && hdmi_auto) repick_request(); }   // (the model counts the lock)
             break;
@@ -1549,6 +1598,9 @@ static const char *display_hint(void) {
     const int cam = field_pal ? 50000 : 59940, disp = cur_mhz;
     char rs[16], rc[16]; mp_rate_str(rs, sizeof rs, disp); mp_rate_str(rc, sizeof rc, cam);
     if (vl_mode && vk.note[0]) return vk.note;
+    if (auto_state == 1) return "AUTO: LOWEST DELAY with Refresh Sync. Change Display to keep one";
+    if (auto_state == 2) return "AUTO: whole frames until Refresh Sync is in step";
+    if (disp_auto_env == 1 && disp_user != 1 && !lowlat_hook && !menu_low && !menu_lowlat) return "AUTO: TEAR-FREE, no Refresh Sync at the camera's rate here";
     if (menu_low && !lowlat && !low_on) return pic_flip || out.dst_zoom ? "LOW DELAY shows whole frames: Flip / Zoom" : "LOW DELAY shows whole frames at this rate";
     if (lowlat && !mp_in_class(disp, cam, 1)) { snprintf(b, sizeof b, "Tears: screen %s Hz, camera %s Hz", rs, rc); return b; }
     if (!lowlat && !mp_in_class(disp, cam, 1) && !mp_in_class(disp, cam, 2) && !mp_in_class(disp, cam, 3) && !mp_in_class(disp, cam, 4)) {
@@ -1804,6 +1856,8 @@ static void display_report(const char *what) {
         if (low_on) fprintf(stderr, "; low delay margin %.2f ms (%s: a field's latest row p%g %.2f ms behind + %.2f)", low_margin_ns / 1e6, low_fix_ns > 0 ? "fixed" : lw.nnum < low_nmin ? "to start" : "following", low_q * 100, lw.need_q / 1e6, low_guard_ns / 1e6);
     }
     if (finc.fields) fprintf(stderr, "; rows as they come: %lu fields, %lu done whole at the end, %lu rows again", finc.fields, finc.full, finc.rows_redone);
+    if (disp_auto_env > 0) fprintf(stderr, "; Display by the screen: %s (%s), fell back to whole fields %lu times", auto_state == 1 ? "LOWEST DELAY" : auto_state == 2 ? "whole fields meanwhile" : "not in use",
+                                   disp_user == 1 ? "a Display was chosen" : disp_user == 0 ? "none chosen" : "settings not read yet", auto_falls);
     if (vl_mode) fprintf(stderr, "; lock %s (%s), error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes, %lu frame length changes"
                          "; margin %.2f ms (%s, fields late p%g %.2f ms)",
                          vlk_state_name(&vk), vk.style == 1 ? "gentle" : vk.style == 2 ? "smooth" : "classic", vk.e_med / 1e6, vk.d, vk.dmax, vk.dmin, vk.Fh / 1e3, vk.N, vk.N > 1 ? "es" : "", vk.p0 / 1e3, vk.writes, vk.changes,
@@ -1831,16 +1885,38 @@ static void app_poll(void *u) {
             if (++std_n >= 20) { std_n = 0; repick_request(); fprintf(stderr, "app: %s picture: display to %ux%u at %.3f Hz\n", field_pal ? "PAL" : "NTSC", m.hdisplay, m.vdisplay, drmout_mode_mhz(&m) / 1000.0); }
         } else std_n = 0;
     }
+    {   // the Display by the screen (every 50 ms): LOWEST DELAY while the lock is in step at the camera's rate
+        static int64_t good_since, bad_since; const int64_t t = now_ns();
+        const int elig = disp_auto_env == 1 && auto_allowed() && !menu_low && have_out && use_plane && out.nbuf > 1 && out.pfmt == 0 && !pic_flip &&
+                         vl_mode && mp_in_class(cur_mhz, field_pal ? 50000 : 59940, 1) && !playing;
+        int s = auto_state;
+        if (!elig) { s = 0; good_since = bad_since = 0; }
+        else {
+            if (vk.state == VLK_IN_STEP && vk.N == 1) { bad_since = 0; if (!good_since) good_since = t; }
+            else { good_since = 0; if (!bad_since) bad_since = t; }
+            if (s == 1 && bad_since && t - bad_since > 100000000) { s = 2; auto_falls++; }
+            else if (s != 1 && good_since && t - good_since >= 1000000000) s = 1;
+            else if (s == 0) s = 2;
+        }
+        if (s != auto_state) {
+            fprintf(stderr, "app: display: by the screen: %s\n", s == 1 ? "LOWEST DELAY (Refresh Sync in step)" : s == 2 ? "whole fields until Refresh Sync is in step" : "TEAR-FREE (no Refresh Sync at the camera's rate here, or a Display chosen)");
+            auto_state = s;
+        }
+        lowlat_user = lowlat_hook || menu_lowlat;
+        lowlat_want = lowlat_user || auto_state == 1;
+        static unsigned fk_seen;                       // (no fields coming: taken at once, not at a field's first row)
+        if (fmark_k == fk_seen && lowlat != lowlat_want) lowlat = lowlat_want;
+        fk_seen = fmark_k;
+    }
     if (++n < 20) return;
     n = 0;
     invert = cli_invert ^ (hooks && access(AA_HOOK "invert", F_OK) == 0) ^ menu_invert;
     parity_flip = hooks && access(AA_HOOK "parity", F_OK) == 0;
     field_mode = hooks && access(AA_HOOK "bob", F_OK) == 0 ? FO_BOB : cmd_fields >= 0 ? cmd_fields : menu_fields;   // (Field display; the hook, the command for a run)
-    const int ll = (hooks && access(AA_HOOK "lowlat", F_OK) == 0) || menu_lowlat;
-    if (ll != lowlat) lowlat = ll;                   // (the lowest-delay mode writes into the buffer on screen, whichever)
-    {   // LOW DELAY (the menu's, AA_LOW=1 for a run, the debug hook "low"): only where racing cannot tear by itself
+    lowlat_hook = hooks && access(AA_HOOK "lowlat", F_OK) == 0;   // (the lowest-delay mode writes into the buffer on screen: lowlat_want, above)
+    {   // LOW DELAY (the menu's, AA_LOW=1 for a run, the debug hook "low"; AA_DISPLAY_AUTO=2: by the screen): only where racing cannot tear by itself
         static int env = -1; if (env < 0) env = getenv("AA_LOW") ? atoi(getenv("AA_LOW")) > 0 : 0;
-        const int want = menu_low || env || (hooks && access(AA_HOOK "low", F_OK) == 0);
+        const int want = menu_low || env || (hooks && access(AA_HOOK "low", F_OK) == 0) || (disp_auto_env == 2 && auto_allowed() && !menu_lowlat);
         const int can = have_out && use_plane && out.nbuf > 2 && !pic_flip && !out.dst_zoom && mp_in_class(cur_mhz, field_pal ? 50000 : 59940, 1);
         const int on = want && can && !lowlat;
         if (on != low_on) { low_on = on; fprintf(stderr, "app: display: low delay %s\n", on ? "on (rows raced while the beam is clear of them, whole fields otherwise)" : want ? "asked, not possible here (whole fields)" : "off"); }
@@ -1899,6 +1975,8 @@ int main(int argc, char **argv) {
     int W = 0, H = 0, quiet = 0, headless = 0; double HZ = 0, secs = 0;     // 0: automatic
     aa_config_t cfg; aa_config_default(&cfg);
     conf_path = getenv("AA_CONF") ? getenv("AA_CONF") : aa_board.settings_path;
+    if (getenv("AA_DISPLAY_AUTO")) disp_auto_env = atoi(getenv("AA_DISPLAY_AUTO")) < 0 ? 0 : atoi(getenv("AA_DISPLAY_AUTO")) > 2 ? 2 : atoi(getenv("AA_DISPLAY_AUTO"));
+    if (disp_auto_env && disp_marker(0)) disp_user = 1;   // (a Display picked in the menu before: also without a menu this run)
     // Quiet unless asked: the mode switch keeps stderr in a log in RAM for the whole session. Verbose, without a
     // signal, is about 160 kB a minute (measured; mostly the demodulator's acquisition attempts), locked about 60 kB
     // (estimated: the status line and two statistics lines every 4000 lines); quiet, a few hundred bytes a session.
