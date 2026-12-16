@@ -2727,8 +2727,8 @@ static void *tracker(void *arg) {
             ardsp_colour_t ci_; ardsp_colour_info(dsp, &ci_);       // (subcarrier against our clock, burst against the sync)
             if (fast_live()) {                                      // (the lean decoder's own line)
                 aa_fast_info_t fi; aa_fast_info(&fi);
-                fprintf(stderr, "%6.1fs fast | decoder %.1f us a frame (%.1f %% of a core at the full rate), queue %d, dropped %llu, restarts %llu, holes %llu | read -> decoded %.0f us mean, %.0f us max | video SNR %.1f dB, C/N A %.1f B %.1f dB, burst noise %.3f, colour %d sc %+.0f Hz, weak stage %d, held rows %llu | I/Q A %+.4f %+.4f B %+.4f %+.4f\n",
-                        now - t0, fi.cpu_us, fi.cpu_us / 2.718, fi.queued, (unsigned long long)fi.dropped, (unsigned long long)fi.restarts, (unsigned long long)fi.holes, fi.lat_us, fi.lat_max_us, fi.video_snr_db, fi.cn_a, fi.cn_b, fi.burst_noise, fi.colour, fi.sc_hz, fi.weak_stage, (unsigned long long)fi.held_rows, fi.iq_a[0], fi.iq_b[0], fi.iq_a[1], fi.iq_b[1]);
+                fprintf(stderr, "%6.1fs fast | decoder %.1f us a frame (%.1f %% of a core at the full rate), queue %d, dropped %llu, restarts %llu, holes %llu | read -> decoded %.0f us mean, %.0f us max | video SNR %.1f dB, C/N A %.1f B %.1f dB, burst noise %.3f, colour %d sc %+.0f Hz, weak stage %d, held rows %llu (%llu filled) | I/Q A %+.4f %+.4f B %+.4f %+.4f\n",
+                        now - t0, fi.cpu_us, fi.cpu_us / 2.718, fi.queued, (unsigned long long)fi.dropped, (unsigned long long)fi.restarts, (unsigned long long)fi.holes, fi.lat_us, fi.lat_max_us, fi.video_snr_db, fi.cn_a, fi.cn_b, fi.burst_noise, fi.colour, fi.sc_hz, fi.weak_stage, (unsigned long long)fi.held_rows, (unsigned long long)fi.held_filled, fi.iq_a[0], fi.iq_b[0], fi.iq_a[1], fi.iq_b[1]);
                 if (fi.prof[0] > 0) fprintf(stderr, "%6.1fs fast prof | decode call %.1f us a frame: decoder %.1f, 720-column rows %.1f, the application's row call %.1f, its field call %.1f\n",
                                             now - t0, fi.prof[0], fi.prof[0] - fi.prof[1] - fi.prof[2] - fi.prof[3], fi.prof[1], fi.prof[2], fi.prof[3]);
             }
@@ -3228,7 +3228,8 @@ static void aa_eng_field(void *u, const uint8_t *luma, int lines, int pal, doubl
                               .held = st.held_frames, .hs_lines = st.lines, .hs_sync = st.hsyncs, .coasted = st.coasted, .hlost = st.hlost,
                               .disp_drop = rxlog_disp_drop, .disp_rep = rxlog_disp_rep, .locked = picture_flag(&st), .pal = pal,
                               .gain = cur_gain, .weak = st.weak_active, .cn_db = (float)st.cn_db, .amp = (float)st.amp,
-                              .sync_mhz = (float)st.sync_mhz, .afc_khz = afc_khz};
+                              .sync_mhz = (float)st.sync_mhz, .afc_khz = afc_khz,
+                              .held_rows = st.held_rows, .miss_run = st.miss_run, .miss_run_line = st.miss_run_line};
         rxl_field(&s_);
     }
     if (sink.field) sink.field(u, luma, lines, pal, line_us, parity, no);
@@ -3250,7 +3251,7 @@ static void rxlog_opts(char *b, size_t n) {
              ws_cr ? "AUTO" : "OFF", ws_lowsync ? "ALWAYS" : "NARROW ONLY", sp, cfg.bwcode, fw_level, cur_khz, lo_off_khz,
              fixed_gain < 0 ? "auto" : "fixed", rxlog_note[0] ? ", " : "", rxlog_note);
 }
-int  aa_rxlog_start(const char *path, const char *note) { snprintf(rxlog_note, sizeof rxlog_note, "%s", note ? note : ""); return rxl_start(path, NULL, AA_VER_, rxlog_opts); }
+int  aa_rxlog_start(const char *path, const char *note) { snprintf(rxlog_note, sizeof rxlog_note, "%s", note ? note : ""); return rxl_start2(path, NULL, AA_VER_, rxlog_opts, 1); }   // (with the fast decoder's three columns: they read -1 / 0 under the classic)
 void aa_rxlog_stop(void) { rxl_stop(); }
 int  aa_rxlog_active(void) { return rxl_active(); }
 void aa_rxlog_display(uint64_t dropped, uint64_t repeated) { rxlog_disp_drop = dropped; rxlog_disp_rep = repeated; }

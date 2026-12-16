@@ -15,7 +15,7 @@
 typedef void (*aa_fast_field_fn)(void *user, const uint8_t *luma, int lines, int pal, double line_us, int parity, uint64_t field_no);
 typedef void (*aa_fast_line_fn)(void *user, int row, const uint8_t *px, int pal);
 typedef struct {
-    uint64_t frames, dropped, restarts, holes, held_rows;    // frames decoded, dropped at the queue, stream restarts; rows kept by the fade hold
+    uint64_t frames, dropped, restarts, holes, held_rows, held_filled;    // frames decoded, dropped at the queue, stream restarts; rows kept by the fade hold, of them made again from the rows around them
     double cpu_us;                                    // the decoding thread's CPU time a frame (a frame is 271.8 us of signal), the last ~0.14 s
     double lat_us, lat_max_us;                        // read() returned -> frame decoded: running mean, largest since the last call
     int queued;                                       // frames waiting now
