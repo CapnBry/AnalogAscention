@@ -2405,7 +2405,7 @@ static void pf_groups(aaf_t *d, pf_t *f) {
 // pf_pipe_sync waits for the ring to empty and hands it back (settings, a restart, another kind of frame).
 enum { PF_NPK = 3 };
 typedef struct pf_pkt {
-    uint64_t idx; int nw2, N, lp, uni, bq_n, bq_bad, bqb[8], bqbn, T1, nzb; int64_t t0, t1, ua, ub; uint64_t anc_mc; uint32_t anc_m32; int64_t anc_bin; double t_enq;
+    uint64_t idx; int64_t twin; int nw2, N, lp, uni, bq_n, bq_bad, bqb[8], bqbn, T1, nzb; int64_t t0, t1, ua, ub; uint64_t anc_mc; uint32_t anc_m32; int64_t anc_bin; double t_enq;
     int16_t A[PF_W] AL16, dq[PF_W] AL16; int8_t z[4 * PF_MAXN + 64] AL16;
 } pf_pkt_t;
 struct pf_pipe {
@@ -2427,6 +2427,30 @@ static void pf_slotstate(pf_t *to, const pf_t *fr) {
 #define PF_SWP(x) do { __typeof__(a->x) t_; memcpy(&t_, &a->x, sizeof t_); memcpy(&a->x, &b->x, sizeof t_); memcpy(&b->x, &t_, sizeof t_); } while (0)
 static void pf_wswap(pf_t *a, pf_t *b) { PF_SWP(wc); PF_SWP(nwc); PF_SWP(lwc); PF_SWP(wh); PF_SWP(wp); PF_SWP(wbud); PF_SWP(wu); PF_SWP(nwb); PF_SWP(nwu); PF_SWP(t125); PF_SWP(t125_ok); PF_SWP(s125); }
 #undef PF_SWP
+// (the USB window's step in the slots - a burst across it takes half its samples from each part, the step's error in
+// its phase: 51 % of kind B's burst noise once the gap fills were out, p13 - as a gap fill, no burst from it)
+// (the gap fill's slot D back between two slots: a cubic through four (Lagrange, Q14 weights for the fraction t) where
+// the slots are there - the subcarrier kept at 0.86 at worst (t = 0.5, 4.43 MHz on 16.7 M slots), where a straight line
+// kept 0.67: the gap's colour 3 - 6 % of the bars' saturation low on the mean once its bursts were out, 2026-12-16)
+static inline int pf_gv(const pf_t *f, int64_t i) { return i < f->rn ? f->ring[i & 8191] : f->sl[i - f->rn]; }
+static inline void pf_cub_w(int32_t wq, int32_t *w) {
+    const double t = wq / 65536.0;
+    w[0] = (int32_t)lrint(-t * (t - 1) * (t - 2) / 6 * 16384); w[1] = (int32_t)lrint((t + 1) * (t - 1) * (t - 2) / 2 * 16384);
+    w[2] = (int32_t)lrint(-(t + 1) * t * (t - 2) / 2 * 16384); w[3] = (int32_t)lrint((t + 1) * t * (t - 1) / 6 * 16384);
+}
+static inline int16_t pf_fill_at(const pf_t *f, int64_t i0, int64_t at, int32_t wq, const int32_t *w) {
+    if (i0 - 1 >= f->rn0 && i0 - 1 >= f->rn - 8000 && i0 + 2 < at) {
+        const int32_t a = (w[0] * pf_gv(f, i0 - 1) + w[1] * pf_gv(f, i0) + w[2] * pf_gv(f, i0 + 1) + w[3] * pf_gv(f, i0 + 2) + 8192) >> 14;
+        return (int16_t)(a > 32767 ? 32767 : a < -32768 ? -32768 : a);
+    }
+    const int v0 = pf_gv(f, i0), v1 = pf_gv(f, i0 + 1);
+    return (int16_t)(v0 + (int)(((int64_t)(v1 - v0) * wq + 32768) >> 16));
+}
+static inline void pf_win_gate(aaf_t *d, const pf_t *f, int64_t tw) {
+    if (tw < 0) return;
+    const int64_t T = tw / 168, lo = T - f->nb + d->fb_n0 + d->fb_n + f->nsl - 2; const int g = d->gf_k++ & 3;
+    d->gf_lo[g] = lo; d->gf_hi[g] = lo + 5;
+}
 // the second stage on one unit (fb: its pf_t; k: the unit from the first)
 static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
     const double t0 = pf_now_us();
@@ -2447,15 +2471,12 @@ static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
         if (nf >= 0 && nf <= 14000) {
             { const int g = d->gf_k++ & 3; d->gf_lo[g] = d->fb_n0 + d->fb_n + fb->nsl; d->gf_hi[g] = d->gf_lo[g] + nf; }   // (in the decoder's slots: no burst from them)
             const double D = d->locked && d->L > 0 ? (d->pal ? 4 : 2) * d->L : 0;
-            const int64_t fD = (int64_t)floor(-D); const int32_t wq = (int32_t)lrint((-D - (double)fD) * 65536.0);
+            const int64_t fD = (int64_t)floor(-D); const int32_t wq = (int32_t)lrint((-D - (double)fD) * 65536.0); int32_t cw[4]; pf_cub_w(wq, cw);
             for (int64_t q = 0; q < nf; q++) {
                 const int64_t at = fb->rn + fb->nsl; int16_t v = fb->lastv;
                 if (D > 0) {
                     const int64_t i0 = at + fD;
-                    if (i0 >= fb->rn0 && i0 >= fb->rn - 8000 && i0 + 1 < at) {
-                        const int v0 = i0 < fb->rn ? fb->ring[i0 & 8191] : fb->sl[i0 - fb->rn], v1 = i0 + 1 < fb->rn ? fb->ring[(i0 + 1) & 8191] : fb->sl[i0 + 1 - fb->rn];
-                        v = (int16_t)(v0 + (int)(((int64_t)(v1 - v0) * wq + 32768) >> 16));
-                    }
+                    if (i0 >= fb->rn0 && i0 >= fb->rn - 8000 && i0 + 1 < at) v = pf_fill_at(fb, i0, at, wq, cw);
                 }
                 fb->sl[fb->nsl++] = v;
                 if (fb->nsl >= (int)(sizeof fb->sl / sizeof fb->sl[0]) - 8) pf_groups(d, fb);
@@ -2481,6 +2502,7 @@ static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
     memcpy(fb->A, k->A, sizeof(int16_t) * (size_t)nw2); memcpy(fb->dq, k->dq, sizeof(int16_t) * (size_t)nw2);
     fb->bq_n = k->bq_n; fb->bq_bad = k->bq_bad; memcpy(fb->bqb, k->bqb, sizeof fb->bqb); fb->bqbn = k->bqbn;
     fb->ti = fb->tib; fb->tib[0] = k->t0; fb->sov = 0; fb->lp = k->lp; fb->neon_ok = !d->ref; fb->uni = k->uni; fb->lock = 0; fb->wbud = PF_WBUD; fb->wu++;
+    pf_win_gate(d, fb, k->twin);
     PM(22); const int m = pf_fill(fb, nw2);
     PM(15);
     if (m > 0) { fb->u125 = 1; pf_slots(d, fb, m, m - 2); }
@@ -2733,15 +2755,12 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
             // else the last slot's value held
             const double D = d->locked && d->L > 0 ? (d->pal ? 4 : 2) * d->L : 0;
             // (the slot D back: i0 = at + floor(-D), the same fraction for every slot - Q16, the integers per slot)
-            const int64_t fD = (int64_t)floor(-D); const int32_t wq = (int32_t)lrint((-D - (double)fD) * 65536.0);
+            const int64_t fD = (int64_t)floor(-D); const int32_t wq = (int32_t)lrint((-D - (double)fD) * 65536.0); int32_t cw[4]; pf_cub_w(wq, cw);
             for (int64_t k = 0; k < nf; k++) {
                 const int64_t at = f->rn + f->nsl; int16_t v = f->lastv;
                 if (D > 0) {
                     const int64_t i0 = at + fD;
-                    if (i0 >= f->rn0 && i0 >= f->rn - 8000 && i0 + 1 < at) {
-                        const int v0 = i0 < f->rn ? f->ring[i0 & 8191] : f->sl[i0 - f->rn], v1 = i0 + 1 < f->rn ? f->ring[(i0 + 1) & 8191] : f->sl[i0 + 1 - f->rn];
-                        v = (int16_t)(v0 + (int)(((int64_t)(v1 - v0) * wq + 32768) >> 16));
-                    }
+                    if (i0 >= f->rn0 && i0 >= f->rn - 8000 && i0 + 1 < at) v = pf_fill_at(f, i0, at, wq, cw);
                 }
                 f->sl[f->nsl++] = v;
                 if (f->nsl >= (int)(sizeof f->sl / sizeof f->sl[0]) - 8) pf_groups(d, f);   // (a long fill: handed on as it goes)
@@ -2788,6 +2807,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
         if (d->pf_bd && !f->kind) pf_bdelay(d, f, nw2);
         f->lp = d->pf_lp;
         if (piped) {                                             // (the rest on the second stage)
+            pk->twin = f->bfast && f->bi2 < nw2 ? PF_TI(f, 0) + (f->so[f->bi2] - f->so[0]) + f->bj2 : -1;   // (the window's first read, bins: pf_win_gate - bfast: the places pos + so, the second part bj2 on)
             pk->nw2 = nw2; pk->N = N; pk->lp = f->lp; pk->uni = f->uni; pk->bq_n = f->bq_n; pk->bq_bad = f->bq_bad; memcpy(pk->bqb, f->bqb, sizeof pk->bqb); pk->bqbn = f->bqbn;
             pk->t0 = f->ti[0]; pk->ua = f->ua; pk->ub = f->ub; pk->anc_mc = f->pa_mc; pk->anc_m32 = f->pa_m32; pk->anc_bin = f->pa_bin;
             memcpy(pk->A, f->A, sizeof(int16_t) * (size_t)nw2); memcpy(pk->dq, f->dq, sizeof(int16_t) * (size_t)nw2);
@@ -2797,6 +2817,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
             d->ucount++; d->st.units++; d->st.pf_units++; d->st.pf_pairs += (uint64_t)f->N;
             return;
         }
+        pf_win_gate(d, f, f->bfast && f->bi2 < nw2 ? PF_TI(f, 0) + (f->so[f->bi2] - f->so[0]) + f->bj2 : -1);
         PM(22); const int m = pf_fill(f, nw2);
         PM(15);
         if (m > 0) { f->u125 = 1; pf_slots(d, f, m, m - 2); }
@@ -2838,7 +2859,12 @@ static pf_t *pf_get(aaf_t *d) {
     pf_t *f = calloc(1, sizeof *f); if (!f) return NULL;
     f->ti = f->tib;
     pf_atab(f); if (!f->atab) { free(f); return NULL; }
-    for (int t = 1; t < 126 * PF_KMAX; t++) { PF_RQ[t] = (int32_t)((125 * 32768 + t / 2) / t); PF_SC[t] = (int32_t)lrint(t * 65536.0 / 125.0); }
+    // (the shared tables made here, on the caller's thread, once: made at a first unit they raced another decoder's second
+    // stage reading them - the pipeline's test failed now and then under load, 2026-12-16)
+    static int tabs_pf; if (!tabs_pf) { for (int t = 1; t < 126 * PF_KMAX; t++) { PF_RQ[t] = (int32_t)((125 * 32768 + t / 2) / t); PF_SC[t] = (int32_t)lrint(t * 65536.0 / 125.0); } tabs_pf = 1; }
+#if defined(AAF_NEON) && !defined(PF_NO_NEON_FILL)
+    if (!pf_ft_ok) pf_ft_make();
+#endif
     d->pf = f; pf_reset(d);
     return f;
 }
