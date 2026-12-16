@@ -3166,7 +3166,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     // 0.53 -> 0.24). Looked at everywhere its price on the box was 86 -> 96 us a frame (every unit: 104 and no
     // better; every fourth: 92, but the worst field 12); where the next step is due (drift_due), 86 -> 87 (long1,
     // 6.5 s: 3144 tails looked at for 21 987, the same picture).
-    else if (live && d->vlock && known && C == 0 && !d->tl_carry && drift_due(d)) {   // (only with a vertical lock: without one the tail's evidence is noise's, and pit mode coming back took 1.8 s longer - pit1: 18 -> 50 locks lost)
+    else if (live && known && C == 0 && !d->tl_carry && drift_due(d)) {
         d->st.tl_drscr++;
         if (!have_ev) { if (!d->ph_done) phases_unit(d, raw, d->PBf, 27, NGRP, un->ant); tl_evidence_tail(d, d->PBf); }
         int32_t tc[3] = {0, 0, 0}, c1;
