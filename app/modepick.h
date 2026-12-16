@@ -74,6 +74,12 @@ int mp_list(const struct drm_mode_modeinfo *m, int n, const mp_ctx_t *c, mp_sel_
 // The automatic choice's candidates, best first (the HDMI test steps through them): one per size and rate, at most max.
 // With EDID flags: the listed modes and their twins (the twins a strict screen may not take: for the user to try).
 int mp_rank(const struct drm_mode_modeinfo *m, int n, const mp_ctx_t *c, int *idx, int max);
+// The Display by the screen (no Display picked in the menu; docs/LATENCY.md): 1 LOW DELAY, 0 whole fields (TEAR-FREE).
+// LOW DELAY only where Refresh Sync will run at the camera's rate: the screen's EDID read (edid_valid), the output rate
+// automatic (rate_auto: not a fixed rate such as 120 Hz), the mode in use flagged MP_SYNC by mp_flags (which folds in
+// the Refresh Sync setting: none with it OFF) and in the camera's rate class. A Display picked in the menu (chosen) is
+// never changed: 0, the menu's choice applies.
+int mp_by_screen(int edid_valid, int rate_auto, int chosen, unsigned char mode_flags, int disp_mhz, int cam_mhz);
 // "59.94", "60", "119.88"
 const char *mp_rate_str(char *b, size_t n, int mhz);
 #endif
