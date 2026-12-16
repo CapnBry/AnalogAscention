@@ -1544,7 +1544,7 @@ static void pa_tick(void) {
     }
 }
 // Each antenna's own gain (AA_PG; see es_pg_tick). es_delta[x]: counts above the automatic gain's hint.
-static int pg_mode = 0; static double pg_floor = 24.0; static int pg_max = 12;
+static int pg_mode = 0; static double pg_floor = 24.0; static int pg_max = 12; static double pg_band = 1.2589;   // (AA_PG_BAND: dB, as a ratio)
 static void es_set_common(int hint, int timed) {
     pthread_mutex_lock(&es_mu);
     es_common = hint;
@@ -1574,7 +1574,11 @@ static void es_pg_tick(void) {
         if (a < 0) continue;
         if (pa_n[x] >= 64 && pa_clip_pct[x] > 1.0) { nd[x] -= 6; over[x] = 0; }
         else if (pg_mode == 2) {
-            if (a < 22 || a > 100) nd[x] += (int)lrint(20.0 * log10(55.0 / (a > 1 ? a : 1)) / 1.05);
+            // (a dead band of 22 .. 100 around the target 55 (-8 / +5 dB) is wide enough for mode 59's measurements; the
+            // pair stream reads both antennas at once and B 6 dB under A stayed there (bench p10, B 24 / A 49): there
+            // +-AA_PG_BAND dB, default 2)
+            const double lo = fusion_on ? 55.0 / pg_band : 22.0, hi = fusion_on ? 55.0 * pg_band : 100.0;
+            if (a < lo || a > hi) nd[x] += (int)lrint(20.0 * log10(55.0 / (a > 1 ? a : 1)) / 1.05);
         } else {
             if (a < 0.8 * pg_floor) nd[x] += (int)ceil(20.0 * log10(pg_floor / (a > 1 ? a : 1)) / 1.05);
             else if (nd[x] > 0 && a > 1.8 * pg_floor) { if (++over[x] >= 4) { nd[x] -= (int)floor(20.0 * log10(a / (1.3 * pg_floor)) / 1.05); over[x] = 0; } }
@@ -3185,6 +3189,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     es_lo_on = getenv("AA_ES_LODIRECT") ? atoi(getenv("AA_ES_LODIRECT")) != 0 : 1;   // (0: an AFC move is a held restart, as before)
     if (getenv("AA_ES_LOSPAN")) es_lo_span = atoi(getenv("AA_ES_LOSPAN"));
     pg_mode = getenv("AA_PG") ? atoi(getenv("AA_PG")) : 0; if (getenv("AA_PG_FLOOR")) pg_floor = atof(getenv("AA_PG_FLOOR")); if (getenv("AA_PG_MAX")) pg_max = atoi(getenv("AA_PG_MAX"));
+    { const double bd = getenv("AA_PG_BAND") ? atof(getenv("AA_PG_BAND")) : 2.0; pg_band = pow(10.0, (bd < 0.5 ? 0.5 : bd > 8 ? 8 : bd) / 20.0); }
     if (!sample_dma) {
         if (stream(1)) { fprintf(stderr, "aa: stream start failed\n"); return start_failed(); }
         streaming = 1;
