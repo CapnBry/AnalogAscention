@@ -32,7 +32,7 @@
 
 /* ---- the frames ---- */
 typedef struct {
-    uint32_t seq, k, unit, t0, p256, cyc, rate_word, breaks, busy, full;
+    uint32_t seq, k, unit, t0, p256, cyc, rate_word, breaks, busy, full;   /* breaks: header 52, the quiet word in images with quiet units (fuse.inc; 0 otherwise) */
     uint32_t e90_a, e90_b;                /* each channel's start stamp: e90 at its read just before its first data read */
     uint32_t e90_a_end, e90_b_end;        /* each channel's end stamp: e90 at its read just after its last (channel 1: after the probe tail) */
     uint16_t items0, items1, level_a, level_b, pack16;
@@ -48,7 +48,7 @@ typedef struct {
     int order; uint8_t order_conf;
     int error;                            /* an error frame (flags 4): its code (in cycles) */
     int kind;                             /* sources [1:0]: 0 A | B, 1 A on both channels, 2 B on both, 3 the counter source (a test) */
-    int tail, policy;                     /* sources [2], [5:4] */
+    int tail, policy, near;               /* sources [2], [6:4] (0 dual, 1 the radio's choice, 2 A, 3 B, 4 sel), [3] the kind chosen from the unit just before */
     const uint8_t *pairs;                 /* k words: channel 0's read [15:0] | channel 1's read [31:16] */
 } aa_fusion_frame_t;
 /* the hook: every frame that parsed (data and error frames; f says which), on the engine's reader thread: return
@@ -56,6 +56,7 @@ typedef struct {
 typedef void (*aa_fusion_hook_fn)(void *user, const uint8_t *p, size_t len, const aa_fusion_frame_t *f, int64_t t_rd);
 typedef struct {
     uint64_t frames, pairs, bad, errors, seq_gaps, restarts, unit_gaps, broken, hooked, kind[4], tails, chained, order_conf[3];
+    uint64_t switches, near;              /* units whose antenna differs from the unit before (single A <-> single B), units chosen from the unit just before */
     uint32_t last_error, p256, rate_word, level_a, level_b; int policy;
 } aa_fusion_stats_t;
 
@@ -67,8 +68,9 @@ typedef struct {
     /* options (aa_fusion_ctl_init: from AA_FUSION_* in the environment) */
     int hclk, rate, taps;                 /* 1 = raise the clock / write the rate word / the taps (default all 1) */
     uint32_t dead_ms;                     /* the dead man (default 3000; renewed every second) */
-    int policy; uint32_t hy, floor;       /* HCLK op 9 (default 0 = dual; hy 0 / floor 0: the radio's defaults) */
-    int opt; uint32_t n0, n1;             /* HCLK op 10, always sent before STREAM 61 (the radio keeps it): AA_FUSION_OPT (fuse.inc's op 10 a, default 0: chained units, the taps), _N0, _N1 (stamp reads, 0 = the radio's 1) */
+    int policy; uint32_t hy, floor;       /* HCLK op 9 (AA_FUSION_POLICY dual / auto / a / b / sel = 0 .. 4, default dual; hy 0 / floor 0: the radio's defaults) */
+    uint32_t sel_hys, sel_dwell, avg;     /* op 9 for sel: AA_FUSION_SEL_HYS (0.1 dB, 0 = the radio's 15), AA_FUSION_SEL_DWELL (units); AA_FUSION_AVG (the radio's running mean of d: 0 .. 3, sent as 1 .. 4; unset: 0 = the radio's 1) */
+    int opt; uint32_t n0, n1, mloop;      /* HCLK op 10, always sent before STREAM 61 (the radio keeps it): AA_FUSION_OPT (fuse.inc's op 10 a, default 0: chained units, the taps; with AA_FUSION_POLICY auto / sel and no AA_FUSION_OPT: 1, quiet units, so the next unit's kind comes from the unit just before), _N0, _N1 (stamp reads, 0 = the radio's 1), _LOOP (quiet units: main's loop once in that many units, 1 .. 16; 0 = the radio's default: 4 from the image after f3fa98c0, every unit before) */
     /* state */
     int have_old, raised, rate_set, taps_set, streaming;
     uint32_t rate_old, taps_old[AA_FUSION_NTAPS];
@@ -95,6 +97,7 @@ uint32_t aa_fusion_amp(const uint8_t *p, size_t len, uint64_t s[2], uint64_t n[2
 void aa_fusion_reset(void);                                         /* counters to 0 (a new run) */
 void aa_fusion_stats(aa_fusion_stats_t *s);
 void aa_fusion_ctl_init(aa_fusion_ctl_t *c, aa_fusion_req_fn req, void *u);   /* options from the environment */
+int  aa_fusion_opt_ok(int a);                      /* AA_FUSION_OPT (HCLK op 10 a) as the radio takes it */
 int  aa_fusion_radio_start(aa_fusion_ctl_t *c);   /* 0: mode 61 runs; else the step's status, all undone */
 int  aa_fusion_radio_renew(aa_fusion_ctl_t *c);   /* 0; -1: the radio has lowered the clock (dead man, a stop) */
 int  aa_fusion_radio_policy(aa_fusion_ctl_t *c, int policy);   /* HCLK op 9 now (while streaming too) */

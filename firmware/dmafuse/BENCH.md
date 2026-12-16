@@ -196,3 +196,110 @@ beside aaprec], restore. `usb/quiet.py` prints the FIFO field; `usb/slipsk.py` f
 - Stages e0 / e1: mode 61 on the ordinary step (control) and on the endless step entered by hand (0x980 = 1 un-held,
   30-50 ms, 0x980 = 0x6538 un-held; a held 0x980 write ends it). The image needs nothing for it: STREAM 61's start does
   no held restart (no hold_engines / 0x980 in fuse.inc) and POKE is served between units [source].
+
+### Image f3c67b69: a shorter quiet gap (2026-12-16)
+
+The coordinator's u0 [measured]: mode 35 44.60 MB/s at stock and at hclk 300 (host, driver and URBs not the limit);
+mode 61 old timing 0x21 38.30 MB/s (9.484 M pairs/s); quiet split 35.64 MB/s (8.825 M). The gap (~9.3-9.6k cycles, of
+which main's loop ~4.6-4.9k) is the lever. Changes (quiet units only; chained units and the default dmadiv image as
+before):
+- the next unit's slot (its LLIs and stamp area, written back and rule-checked) prepared in the unit before, after the
+  window (RAM only, as the pack already is); the gap checks slot and kind (a policy change re-prepares). Not with
+  0x40 / 0x80 (no cache work in units) or policy 1 (the kind is decided at the unit's end);
+- the rate word (BB+0x20c, a BB read of ~400 cycles) read only after main's loop ran (a host POKE comes only there)
+  and at the first unit;
+- main's loop once in 4 units by default (op 10 b [15:8] 0 = 4; 1 = every unit as before);
+- the DTXFSTS1 read dropped; header 68 = the gap by phase (52 bit 7; usb/quiet.py prints it);
+- op 10 b bit 16 = the old gap (main's loop every unit with b 0x10100), for the A / B on one image.
+Simulator (USB register read 60, BB read 384, DMAC read 200, main's loop 3000 cycles, paced USB 8161 B in 68000
+cycles) [simulated]: old gap 4606 cycles (main's loop 2816, slot / LLIs / rate word 384, USB wait 0), new 3813
+(main's loop 704, slot 96, USB wait 1920): the time saved turns into USB wait once the host is the limit.
+Expected on the unit [predicted]: the host drains ~38 MB/s while active (old timing 38.3; piece 1 sent ~108 us
+after it starts), so a frame takes ~86k cycles of USB; P = 80.8k + gap; the gap can fall to ~5k before USB waits
+take over: about 9.2-9.35 M pairs/s (37.3-37.9 MB/s) against 8.83, with the USB-wait phase growing. Stages g0 (old gap)
+g1 (new default) g2 (new gap, main's loop every unit) g3 (new, U 992); usb/quiet.py and slips.py on g1.
+
+### Image fb31be88: policy 4 'sel', the gain-corrected comparison, the dual probe tail (2026-12-16)
+
+Starting point (the coordinator's p12 / p13 [measured]): fast single-antenna units are the primary mode (dual 31.1 dB,
+B-only kind units 41.8, mode 59 41.3); with AA_PG=2 the chains are regulated apart (gains A 34 / B 39), so raw
+levels no longer compare the antennas.
+
+THE PROBE TAIL BEFORE (f3c67b69) [source]: kinds 3 / 4 read, after the U data pairs, 16 more 32-bit items on BOTH
+channels, all of the OTHER antenna (T0 / T1, before the end stamps; 32 reads, ~1.6 us, no reads of the unit's own
+antenna then); the level (mean I^2 + Q^2) used channel 1's 16 only, the unit's own antenna its last 16 reads of
+channel 0; policy 1 compared the raw levels (hy 3 dB).
+IS IT GOOD ENOUGH AT C/N ~10 dB? (offline, sel/probevar*.py on dual-unit records; truth = the NEXT unit's whole-unit
+dB(B/A)) [measured]: rec_w_dual (p13 weak, M2M4 C/N A 5.6 / B 7.4 dB): the old geometry (32 reads of B against 64 of A
+just before them) sd 1.15 dB, 9.8 % of units off by more than 1.5 dB; longer contiguous probes hardly help (B 64 /
+128 / 256 reads: 0.93 / 0.81 / 0.74 dB); A over its whole unit 1.06 dB. Both antennas over the SAME 32 pairs:
+0.71 dB, 2.7 %; with a running mean over units (1/2 a step) 0.43 dB, 0.2 %. p10 PG2 (B 6 dB down): old 2.96 dB,
+same-instant 0.40 (0.23 with the mean); strong records: 0.37 -> 0.14. Reads spread over the unit (s32 / s64) are as
+good (0.68 / 0.50 weak), which is what a selection inside a unit could give (below). Why: the envelope moves with the
+video inside a unit (the FM through non-flat responses), the same way for both antennas at the same instant.
+
+CHANGES [source]:
+- the probe tail is a DUAL block of FU_TAIL = 32 pairs: T0 (channel 0) reads the unit's own antenna, T1 the other
+  (32-bit items; the bus pattern of dual units). Cost per unit: 32 pair times (3.2 us at 9.85 M pairs/s) instead of
+  16 (1.6 us); the unit's own antenna is read at half rate there instead of not at all (32 own-antenna reads missing
+  per unit as before; the unit 16 pair times longer: -0.8 % pairs/s) [inferred]. The tail is not in the payload.
+- the comparison (policies 1 / 4): per unit qA - qB from both antennas over the same 32 pairs (kind 0: its last 32
+  pairs), q = 10 log10(level) - gain + S/N loss (fu_gq16, KB REGISTERS.md 1.3: attenuation 1.00 dB a count; LNA mid
+  -15.5, low -39.8; S/N at the same input mid -3, low -22.5, state 1 -1.8 dB), dB x 16 by an integer log2 (within
+  0.1 dB [measured in the simulator]); d = running mean (1 / 2^avg of each new value, avg default 1).
+- the gain codes: BB+0x014 read at a STREAM 61 start (the DMA idle) and the read-back of every host POKE that writes it
+  (ar_aa_poke -> ar_fu_poked: the engine's gain writes, exact and immediate; no BB read while streaming).
+- policy 4 SEL (op 9 a 4, b hys 0.1 dB (default 15), c [15:0] dwell units, c [18:16] avg code): always kind 3 / 4;
+  the other antenna only when better by more than hys and no antenna change in the last dwell units (at most the slots
+  - 2); A while d is unknown. Policy 1 keeps hy (percent -> dB) and the floor on the raw level, now on d.
+- header 76 [3] = the kind was chosen from the unit just before; [6:4] the policy (3 bits: 4 = sel). op 12: the
+  gain codes as seen, their source, d, the last levels, POKEs seen.
+- policies 1 / 4 with quiet units: the next unit's slot prepared in the unit for every kind they may give (0 / 3 / 4),
+  so the gap does not grow.
+THE TIMELINE [source]: a unit's d is known when it is done (quiet: in the gap after its end stamps; chained: in main's
+loop). Quiet units (and every CPU arm): the next unit's kind is chosen after that -> unit n's levels apply to n + 1
+(bit 3 set); the lag from the tail to the next unit's first read is the gap (~10 us; the tail itself is the last
+3.2 us of unit n). Chained units: n + 1 is linked while n runs, at least FU_MARG items before n's end and so before
+n's tail -> n - 1's levels apply to n + 1 ("n + 2", bit 3 clear; lag ~1 unit, 205 us). The engine therefore runs auto
+and sel with quiet units unless AA_FUSION_OPT says otherwise (AA_FUSION_POLICY=auto / sel without AA_FUSION_OPT -> op
+10 a 1). Chained n + 1 needs the probe before the link point: the study below.
+ENGINE: AA_FUSION_POLICY=sel (4); AA_FUSION_SEL_HYS (0.1 dB), AA_FUSION_SEL_DWELL (units), AA_FUSION_AVG (0 .. 3);
+the parser reads bit 3 and the 3-bit policy; aa_fusion_amp gives the other antenna of a tail unit its level from the
+header (|I| + |Q| ~ 1.2 sqrt(level), 16 samples' weight) so AA_PG keeps regulating the antenna not on the channels;
+the 5 s log adds antenna switches and units chosen from the unit before.
+CHECKS [measured]: simulator PASS (sel chained and quiet, hysteresis against the gain codes, dwell, op 12, the rule
+checker on every frame with the levels in dB, bit 3 against chaining, the tail's levels against the payload's);
+mutations 54 of 54 (12 new); make test / apptest / fasttest; dmadiv control 62af3c59; fb31be88 twice; CLKSCAN OK;
+hdrcheck; patchcheck.
+
+### Study: selection inside a unit (no build) [inferred unless marked]
+
+Idea: a unit as several LLI blocks; the CPU patches the next blocks' SAR in RAM while the unit runs (decided from the
+reads already in RAM, timed by mcycle, no register reads), with sparse single-read probes of the other antenna.
+- What a block boundary costs: within a chain the DMAC fetches the next LLI between blocks: the KB's LLI boundary
+  ~96 cycles a block change, auto-reload 52-56 [measured, earlier lab]; mode 61's chained units show 184-217 cycles
+  between units a channel in the simulator with fetches of 50-70 [simulated], and on the unit the units' reads stay
+  on the 20-cycle grid within a unit [measured] while the gaps between blocks are not on it. Each channel fetches its
+  own LLI, so after a boundary the two channels can come back in either order: the step is NOT fixed by design; it
+  is fixed only if both channels hit their boundaries at the same item and the arbitration repeats (the unit start
+  shows this: o = 0 in 4902 of 4903 units with quiet arms [measured q2run], but that is a CPU-armed start, not an LLI
+  fetch). So a boundary should be treated as a hole of ~100-250 cycles (5-12 pair times) whose length the decoder must
+  be told: an e90 stamp read (one 32-bit item) by each channel at each boundary costs one more read and gives it.
+- A sparse probe: a 1-item block of the other antenna between two data blocks costs the same LLI fetches (~2 x 100
+  cycles) for one read: a probe of 32 reads spread over a unit costs ~32 x 200 cycles = 6400 cycles (~8 % of an 82k
+  cycle unit) [inferred] — expensive. Cheaper: 4 probe blocks of 8 dual pairs each (both channels, as the tail now):
+  ~4 x (8 x 40 + 200) = 2100 cycles (~2.5 %), and the offline numbers say spread reads are what make the estimate
+  good (s32 0.68 dB vs the tail's 0.71 at the same count, s64 0.50).
+- Decision lag: the CPU sees a block's data once the DAR is past it (the DMA writes RAM; the CPU polls mcycle against
+  the learnt grid, invalidates the lines, computes the level: ~200 reads x few cycles ~ 2-4 us), then patches the SAR
+  of a block at least one block + the LLI prefetch ahead (the DMAC reads the LLI at the boundary, so a block not yet
+  reached can be changed until its fetch) -> with blocks of 256 pairs (26 us) the lag is ~30-55 us, with 128 pairs
+  ~15-30 us; the patch itself is a RAM write + cache clean (no register access, so quiet units allow it). Against
+  today's 205 us (quiet n + 1) or ~410 us (chained n + 2).
+- What the header needs: per block the source (2 bits: dual / A / B, a 16-block unit fits in 32 bits), the probe
+  blocks' positions (or a fixed plan id), and per boundary the hole length (the stamps above; or 16 x 8-bit
+  "cycles / 4" in 16 bytes); the payload stays U pairs with probe pairs either dropped (as the tail now) or kept with
+  their source marked. The decoder must treat each boundary as a time gap and each source change as a phase /
+  level step (both antennas differ in phase; a short dual block at each change would let it align them).
+- Risk: the bench showed late reads at unit ends when main's loop ran (the reason for quiet units); every boundary is
+  such a point; and a SAR patched while the DMAC is fetching that LLI is a race — patch only blocks >= 2 ahead.

@@ -52,7 +52,7 @@ int aa_fusion_parse(const uint8_t *p, size_t len, aa_fusion_frame_t *f)
     f->e90_a_end = rd32(p + 16); f->e90_b_end = rd32(p + 60); f->chain = p[64];
     f->items0 = rd16(p + 48); f->items1 = rd16(p + 50); f->breaks = rd32(p + 52); f->level_a = rd16(p + 56); f->level_b = rd16(p + 58);
     f->misa = p[65]; f->pack16 = rd16(p + 66); f->busy = rd32(p + 68); f->full = rd32(p + 72); f->sources = p[76];
-    f->kind = p[76] & 3; f->tail = (p[76] >> 2) & 1; f->policy = (p[76] >> 4) & 3;
+    f->kind = p[76] & 3; f->tail = (p[76] >> 2) & 1; f->near = (p[76] >> 3) & 1; f->policy = (p[76] >> 4) & 7;
     if (f->flags & 4) { f->error = (int)f->cyc; return f->k == 0 ? 1 : -3; }
     if ((f->kind == 3 && !(f->chain & 4)) || f->k < 64 || f->k > 4096 || (f->k & 31) || len < 78 + 4 * (size_t)f->k) return -3;
     f->pairs = p + 78;
@@ -60,9 +60,9 @@ int aa_fusion_parse(const uint8_t *p, size_t len, aa_fusion_frame_t *f)
     return 0;
 }
 static aa_fusion_hook_fn hook; static void *hook_user;
-static aa_fusion_stats_t st; static uint32_t last_seq, last_unit; static int have_seq, have_unit;
+static aa_fusion_stats_t st; static uint32_t last_seq, last_unit; static int have_seq, have_unit, last_kind = -1;
 void aa_fusion_set_hook(aa_fusion_hook_fn fn, void *user) { hook_user = user; __atomic_store_n(&hook, fn, __ATOMIC_RELEASE); }
-void aa_fusion_reset(void) { memset(&st, 0, sizeof st); have_seq = have_unit = 0; }
+void aa_fusion_reset(void) { memset(&st, 0, sizeof st); have_seq = have_unit = 0; last_kind = -1; }
 void aa_fusion_stats(aa_fusion_stats_t *s) { *s = st; }
 void aa_fusion_frame(const uint8_t *p, size_t len, int64_t t_rd)
 {
@@ -76,6 +76,8 @@ void aa_fusion_frame(const uint8_t *p, size_t len, int64_t t_rd)
     if (r == 1) { st.errors++; st.last_error = (uint32_t)f.error; have_unit = 0; }
     else {
         if (have_unit && f.unit > last_unit + 1) st.unit_gaps += f.unit - last_unit - 1;
+        if (have_unit && f.unit == last_unit + 1 && (f.kind == 1 || f.kind == 2) && (last_kind == 1 || last_kind == 2) && f.kind != last_kind) st.switches++;
+        last_kind = f.kind; st.near += f.near;
         last_unit = f.unit; have_unit = 1;
         st.pairs += f.k; st.broken += (f.flags & 2) != 0; st.kind[f.kind]++; st.tails += f.tail; st.chained += f.chain & 1; st.order_conf[f.order_conf]++;
         st.p256 = f.p256; st.rate_word = f.rate_word; st.policy = f.policy;
@@ -90,6 +92,12 @@ uint32_t aa_fusion_amp(const uint8_t *p, size_t len, uint64_t s[2], uint64_t n[2
     if (aa_fusion_parse(p, len, &f) != 0 || f.kind == 3) return 0;
     const int lo = f.kind == 2 ? 1 : 0, hi = f.kind == 1 ? 0 : 1;
     uint32_t c = 0;
+    if (f.tail && (f.kind == 1 || f.kind == 2)) {   /* (the other antenna: only its probe tail's level, mean I^2 + Q^2 -> |I| + |Q| ~ 1.2 sqrt, 16 samples' weight) */
+        const uint32_t lv = f.kind == 1 ? f.level_b : f.level_a; uint32_t r = 0;
+        while ((r + 1) * (r + 1) <= lv) r++;
+        const int x = f.kind == 1 ? 1 : 0;
+        s[x] += 16u * (uint64_t)((r * 6u + 2u) / 5u); n[x] += 16; c += 16;
+    }
     for (uint32_t i = 8; i < f.k; i += 16) {
         const uint8_t *q = f.pairs + 4 * i;
         for (int h = 0; h < 2; h++) {
@@ -102,6 +110,15 @@ uint32_t aa_fusion_amp(const uint8_t *p, size_t len, uint64_t s[2], uint64_t n[2
 
 /* ---- the radio's side ---- */
 static int env_i(const char *n, int d) { const char *e = getenv(n); return e && *e ? atoi(e) : d; }
+// HCLK op 10's a as the radio takes it (fuse.inc): bits [15:0]; 0x20 / 0x40 / 0x80 (the units' old timing / quiet with
+// the pack in the gap / quiet with the write-back in the gap) one at most, and only with 1 (no chaining: quiet units);
+// quiet units: [13:8] channel 1's enable delay / 4 cycles (0: 4 cycles, 63: none), 0x4000 the first quiet image's USB
+// wait, 0x8000 a frame as one USB transfer (no planned window)
+int aa_fusion_opt_ok(int a) {
+    const int q = a & 0xe0;
+    return a >= 0 && !(a & ~0xffff) && (!q || ((a & 1) && !(q & (q - 1))));
+}
+
 void aa_fusion_ctl_init(aa_fusion_ctl_t *c, aa_fusion_req_fn req, void *u)
 {
     memset(c, 0, sizeof *c);
@@ -109,11 +126,14 @@ void aa_fusion_ctl_init(aa_fusion_ctl_t *c, aa_fusion_req_fn req, void *u)
     c->hclk = env_i("AA_FUSION_HCLK", 1) != 0; c->rate = env_i("AA_FUSION_RATE", 0) != 0; c->taps = env_i("AA_FUSION_TAPS", 0) != 0;
     const int dm = env_i("AA_FUSION_DEADMAN_MS", 3000); c->dead_ms = dm < 1000 ? 1000u : dm > 120000 ? 120000u : (uint32_t)dm;
     const char *p = getenv("AA_FUSION_POLICY");
-    c->policy = !p || !*p ? 0 : !strcmp(p, "dual") ? 0 : !strcmp(p, "auto") ? 1 : !strcmp(p, "a") || !strcmp(p, "A") ? 2 : !strcmp(p, "b") || !strcmp(p, "B") ? 3 : atoi(p) & 3;
+    c->policy = !p || !*p ? 0 : !strcmp(p, "dual") ? 0 : !strcmp(p, "auto") ? 1 : !strcmp(p, "a") || !strcmp(p, "A") ? 2 : !strcmp(p, "b") || !strcmp(p, "B") ? 3 : !strcmp(p, "sel") ? 4 : atoi(p) >= 0 && atoi(p) <= 4 ? atoi(p) : 0;
+    { const int h = env_i("AA_FUSION_SEL_HYS", 0), d = env_i("AA_FUSION_SEL_DWELL", 0), a = env_i("AA_FUSION_AVG", -1);
+      c->sel_hys = h >= 1 && h <= 300 ? (uint32_t)h : 0u; c->sel_dwell = d >= 1 && d <= 1000 ? (uint32_t)d : 0u; c->avg = a >= 0 && a <= 3 ? (uint32_t)a + 1u : 0u; }
     const int hy = env_i("AA_FUSION_HY", 0), fl = env_i("AA_FUSION_FLOOR", 0);
     c->hy = hy >= 101 && hy <= 1000 ? (uint32_t)hy : 0u; c->floor = fl >= 1 && fl <= 16384 ? (uint32_t)fl : 0u;
     const int op = env_i("AA_FUSION_OPT", -1), n0 = env_i("AA_FUSION_N0", 0), n1 = env_i("AA_FUSION_N1", 0);
-    c->opt = op >= 0 && !(op & ~0xff1f) ? op : 0; c->n0 = n0 >= 1 && n0 <= 3 ? (uint32_t)n0 : 0u; c->n1 = n1 >= 1 && n1 <= 3 ? (uint32_t)n1 : 0u;
+    c->opt = aa_fusion_opt_ok(op) ? op : op == -1 && (c->policy == 1 || c->policy == 4) ? 1 : 0;
+    { const int ml = env_i("AA_FUSION_LOOP", 0); c->mloop = ml >= 1 && ml <= 16 ? (uint32_t)ml : 0u; } c->n0 = n0 >= 1 && n0 <= 3 ? (uint32_t)n0 : 0u; c->n1 = n1 >= 1 && n1 <= 3 ? (uint32_t)n1 : 0u;
     c->last_step = "-";
 }
 static int stream_req(aa_fusion_ctl_t *c, uint32_t mode, uint32_t n)
@@ -157,6 +177,12 @@ static int poke(aa_fusion_ctl_t *c, uint32_t off, uint32_t n, const uint32_t *v)
     }
     return 0;
 }
+/* HCLK op 9 as the radio takes it: policies 0 .. 3 hy, floor; 4 (sel) hys, dwell; both the running mean in c [18:16] */
+static int policy_req(aa_fusion_ctl_t *c)
+{
+    const uint32_t a = (uint32_t)c->policy, b = a == 4 ? c->sel_hys : c->hy, cc = (a == 4 ? c->sel_dwell : c->floor) | c->avg << 16;
+    return hclk_req(c, 9, a, b, cc);
+}
 #define STEP(name, expr) do { c->last_step = name; const int r_ = (expr); if (r_) { c->last_status = r_; goto fail; } } while (0)
 int aa_fusion_radio_start(aa_fusion_ctl_t *c)
 {
@@ -171,8 +197,8 @@ int aa_fusion_radio_start(aa_fusion_ctl_t *c)
         c->have_old = 1;
     }
     if (c->hclk) { STEP("HCLK raise 300", hclk_req(c, 1, 300, c->dead_ms, 0)); c->raised = 1; }
-    STEP("HCLK policy", hclk_req(c, 9, (uint32_t)c->policy, c->hy, c->floor));
-    STEP("HCLK options", hclk_req(c, 10, (uint32_t)c->opt, c->n0, c->n1));
+    STEP("HCLK policy", policy_req(c));
+    STEP("HCLK options", hclk_req(c, 10, (uint32_t)c->opt, c->n0 | c->mloop << 8, c->n1));
     if (c->taps) { c->taps_set = 1; STEP("POKE taps w20a", poke(c, 0x210, AA_FUSION_NTAPS, aa_fusion_w20a)); }
     if (c->rate) { const uint32_t w = AA_FUSION_RATE; c->rate_set = 1; STEP("POKE 0x20c", poke(c, 0x20c, 1, &w)); }
     STEP("STREAM 61", stream_req(c, AA_FUSION_MODE, AA_FUSION_N));
@@ -193,8 +219,8 @@ int aa_fusion_radio_renew(aa_fusion_ctl_t *c)
 }
 int aa_fusion_radio_policy(aa_fusion_ctl_t *c, int policy)
 {
-    c->policy = policy & 3;
-    return hclk_req(c, 9, (uint32_t)c->policy, c->hy, c->floor);
+    c->policy = policy >= 0 && policy <= 4 ? policy : 0;
+    return policy_req(c);
 }
 void aa_fusion_radio_stop(aa_fusion_ctl_t *c)
 {

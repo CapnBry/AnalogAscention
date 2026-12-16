@@ -343,7 +343,8 @@ static void dma_taps_init(void) {
 // aa_fusion_radio_start and put back by aa_fusion_radio_stop. Its frames ('AAP1') go to aa_fusion_frame (counted, then the hook aa_fusion_set_hook: the
 // pair decoder's meeting point; without one nothing is shown). The fusion thread renews the clock's dead man every
 // second, restarts the stream when the radio has lowered the clock (its dead man, an error stop), sends the antenna
-// setting as the source policy (A / B held: one antenna on both channels; AUTO: AA_FUSION_POLICY, default dual) and
+// setting as the source policy (A / B held: one antenna on both channels; AUTO: AA_FUSION_POLICY, default dual; sel: the
+// radio puts the stronger antenna on both channels per unit, AA_FUSION_SEL_HYS / _DWELL / AA_FUSION_AVG) and
 // logs the stream. A start the radio refuses (another image, a clock not at stock): mode 59 as without the setting.
 static uint64_t fus_pushed, fus_dropped;   // (fusion_to_fast: frames into the fast decoder's queue, dropped there)
 // The radio's options (HCLK op 10, sent at every start): AA_FUSION_OPT (bits: 1 no chained units, 2 the counter
@@ -384,7 +385,7 @@ static void *fusionctl(void *arg) {
             const int aw = ant_want, pol = aw == 1 ? 2 : aw == 2 ? 3 : pol0;
             if (pol != pol_sent) {
                 pthread_mutex_lock(&fus_mu); const int r = aa_fusion_radio_policy(&fus, pol); pthread_mutex_unlock(&fus_mu);
-                fprintf(stderr, "aa: pair stream: source policy %d (%s) -> %d\n", pol, pol == 0 ? "both antennas" : pol == 1 ? "the radio's choice per unit" : pol == 2 ? "antenna A on both channels" : "antenna B on both channels", r);
+                fprintf(stderr, "aa: pair stream: source policy %d (%s) -> %d\n", pol, pol == 0 ? "both antennas" : pol == 1 ? "the radio's choice per unit" : pol == 2 ? "antenna A on both channels" : pol == 3 ? "antenna B on both channels" : "the stronger antenna per unit (sel)", r);
                 if (!r) pol_sent = pol;
             }
         }
@@ -401,9 +402,9 @@ static void *fusionctl(void *arg) {
         if (now - t_log >= 5.0) {
             aa_fusion_stats_t s; aa_fusion_stats(&s); const double dt = now - t_log; t_log = now;
             const uint64_t df = s.frames - s0.frames, dp = s.pairs - s0.pairs;
-            fprintf(stderr, "aa: pair stream: %.0f frames/s, %.3f M pairs/s, %.2f MB/s, P %.3f cycles, rate word 0x%08x; units dual %llu / A %llu / B %llu / counter %llu (%llu probe tails, %llu chained in; channel order sure / likely / none %llu / %llu / %llu), levels A %u B %u; seq gaps %llu, unit gaps %llu, restarts %llu, broken %llu, bad %llu, error frames %llu (last code %u); %s\n",
+            fprintf(stderr, "aa: pair stream: %.0f frames/s, %.3f M pairs/s, %.2f MB/s, P %.3f cycles, rate word 0x%08x; units dual %llu / A %llu / B %llu / counter %llu (%llu probe tails, %llu chained in; channel order sure / likely / none %llu / %llu / %llu), levels A %u B %u, antenna switches %llu, units chosen from the unit before %llu; seq gaps %llu, unit gaps %llu, restarts %llu, broken %llu, bad %llu, error frames %llu (last code %u); %s\n",
                     df / dt, dp / dt / 1e6, (double)dp * 4.0 / dt / 1e6, s.p256 / 256.0, s.rate_word,
-                    (unsigned long long)(s.kind[0] - s0.kind[0]), (unsigned long long)(s.kind[1] - s0.kind[1]), (unsigned long long)(s.kind[2] - s0.kind[2]), (unsigned long long)(s.kind[3] - s0.kind[3]), (unsigned long long)(s.tails - s0.tails), (unsigned long long)(s.chained - s0.chained), (unsigned long long)(s.order_conf[2] - s0.order_conf[2]), (unsigned long long)(s.order_conf[1] - s0.order_conf[1]), (unsigned long long)(s.order_conf[0] - s0.order_conf[0]), s.level_a, s.level_b,
+                    (unsigned long long)(s.kind[0] - s0.kind[0]), (unsigned long long)(s.kind[1] - s0.kind[1]), (unsigned long long)(s.kind[2] - s0.kind[2]), (unsigned long long)(s.kind[3] - s0.kind[3]), (unsigned long long)(s.tails - s0.tails), (unsigned long long)(s.chained - s0.chained), (unsigned long long)(s.order_conf[2] - s0.order_conf[2]), (unsigned long long)(s.order_conf[1] - s0.order_conf[1]), (unsigned long long)(s.order_conf[0] - s0.order_conf[0]), s.level_a, s.level_b, (unsigned long long)(s.switches - s0.switches), (unsigned long long)(s.near - s0.near),
                     (unsigned long long)s.seq_gaps, (unsigned long long)s.unit_gaps, (unsigned long long)s.restarts, (unsigned long long)s.broken, (unsigned long long)s.bad, (unsigned long long)s.errors, s.last_error,
                     s.hooked ? "frames to the pair decoder" : "no pair decoder hooked: no picture (counted only)");
             if (s.hooked && fast_dec) {                                  // (the pair decoder: its CPU a frame - one unit, about 204 us of signal at hclk 300)

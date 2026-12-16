@@ -2,10 +2,12 @@
 two-antenna pair stream, and the guarded bus clock: firmware/dmafuse/fuse.inc).
     python3 -I mkfuse.py TREE
 Edits (each anchor must match exactly once):
-  src/rf_device.c  ar_aa_dms hands ops 0 / 1 / 2 to ar_fu_dms first (mode 61); fuse.inc appended at the end.
+  src/rf_device.c  ar_aa_dms hands ops 0 / 1 / 2 to ar_fu_dms first (mode 61); ar_aa_poke tells ar_fu_poked every
+                   word it wrote, read back (the gain codes BB+0x014); fuse.inc appended at the end.
   src/main.c       STREAM accepts mode 61 (n up to 29 bits, as 51 .. 59); any STREAM request for another mode lowers a
                    raised clock first (ar_fu_stream_other); main's loop runs ar_fu_gate after ar_aa_zs_gate and the
                    dead man (ar_fu_tick, with the loop's own mtime read); request 0x0c5a004e (HCLK, ar_fu_hclk).
+  src/usb_device.c ar_usb_tx_cur() appended: the bulk-IN transfer in flight (buffer, length), for mode 61's USB wait.
 Then firmware/dmafuse/mkfuse.sh takes `git diff` of the tree as firmware/open8030-analog-dmafuse.patch."""
 import os
 import sys
@@ -25,6 +27,10 @@ s = rep(s, "\tstruct aa_dms *const s = AA_DMS;\n\tif (op == 0) { return s->on ? 
         "\tstruct aa_dms *const s = AA_DMS;\n"
         "\t{ extern int ar_fu_dms(uint32_t op, uint32_t a, uint32_t b, uint32_t c, int *hd); int hd = 0; const int r = ar_fu_dms(op, a, b, c, &hd); if (hd) { return r; } }   /* (dmafuse) STREAM mode 61 */\n"
         "\tif (op == 0) { return s->on ? AA_CALL(ar_aa_dms_stop)(0) : 0; }\n")
+s = rep(s, '\tfor (unsigned i = 0; i < n; i++) { out[i] = read32(BB + w[3 * i]); }\n\t*count = n;\n',
+        '\tfor (unsigned i = 0; i < n; i++) { out[i] = read32(BB + w[3 * i]); }\n'
+        '\t{ extern void ar_fu_poked(uint32_t off, uint32_t v); for (unsigned i = 0; i < n; i++) { ar_fu_poked(w[3 * i], out[i]); } }   /* (dmafuse) the gain codes as written */\n'
+        '\t*count = n;\n')
 s = s.rstrip('\n') + '\n' + open(os.path.join(here, 'fuse.inc')).read().replace('\r', '')
 open(p, 'w').write(s)
 
@@ -61,5 +67,20 @@ s = rep(s, '\t/* AscentAnalog PEEK (0x0c5a0040): u32 address, u32 count -> count
 	}
 	/* AscentAnalog PEEK (0x0c5a0040): u32 address, u32 count -> count raw 32-bit MMIO/memory words. */
 ''')
+open(p, 'w').write(s)
+
+p = tree + '/src/usb_device.c'
+s = open(p).read()
+assert 'ar_usb_tx_cur' not in s and s.count('int ar_usb_send_zc(const uint8_t *data, size_t length)') == 1
+s = s.rstrip('\n') + '''
+
+/* AscentAnalog dmafuse: the bulk-IN transfer in flight (NULL when none): its buffer and length */
+const uint8_t *ar_usb_tx_cur(size_t *length)
+{
+	if (!configured || !tx_pending || !tx_count) return NULL;
+	*length = transmit_lengths[tx_head];
+	return transmit_ext[tx_head] ? transmit_ext[tx_head] : transmit_buffers[tx_head];
+}
+'''
 open(p, 'w').write(s)
 print('mkfuse ok')

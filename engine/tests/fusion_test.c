@@ -19,7 +19,7 @@ static int fails;
 
 /* ---- the simulated radio ---- */
 static struct {
-    uint32_t hck, mode, rate, taps[33], armed, policy, opt;
+    uint32_t hck, mode, rate, taps[33], armed, policy, opt, b9, c9;
     int has61, hashclk, raise_status, poke_bad_at, stream61_status;   /* failure injection */
     char log[64][32]; int nlog; int pokes;
 } R;
@@ -66,8 +66,8 @@ static int sim_req(void *u, uint32_t id, const void *in_, uint32_t inlen, void *
         if (op == 1) { st = R.raise_status ? R.raise_status : R.mode ? -16 : R.hck != 0x12001101u ? -1 : 0; if (!st) { R.hck = 0x94001101u; R.armed = 1; } }
         else if (op == 2) st = R.armed ? 0 : -1;
         else if (op == 3) { R.hck = 0x12001101u; R.armed = 0; if (R.mode == 61) R.mode = 0; }
-        else if (op == 9) R.policy = a;
-        else if (op == 10) st = R.mode == 61 ? -16 : (a & ~0xff1fu) ? -22 : (R.opt = a, 0);
+        else if (op == 9) { R.policy = a; R.b9 = rd32(in + 12); R.c9 = rd32(in + 16); }
+        else if (op == 10) st = R.mode == 61 ? -16 : !aa_fusion_opt_ok((int)a) || (rd32(in + 12) & 0xffu) > 3u || (rd32(in + 12) >> 8) > 16u ? -22 : (R.opt = a, 0);
         memset(out, 0, 64); wr32(out, R.hck); *got = 64; return st;
     }
     return -2;
@@ -171,6 +171,32 @@ int main(void)
     }
     aa_fusion_radio_stop(&c); CHECK(stock(), "stop (no rate / taps)");
     unsetenv("AA_FUSION_POLICY"); unsetenv("AA_FUSION_RATE"); unsetenv("AA_FUSION_TAPS"); unsetenv("AA_FUSION_HY"); unsetenv("AA_FUSION_DEADMAN_MS");
+    /* AA_FUSION_OPT: the quiet bits as the radio takes them (0x20 / 0x40 / 0x80 one at most, only with 1) */
+    CHECK(aa_fusion_opt_ok(1) && aa_fusion_opt_ok(0x21) && aa_fusion_opt_ok(0x41) && aa_fusion_opt_ok(0x81) && aa_fusion_opt_ok(0x0300) && aa_fusion_opt_ok(0xff1e) && aa_fusion_opt_ok(0xff1f) &&
+          aa_fusion_opt_ok(0x4501) && aa_fusion_opt_ok(0x8021) && aa_fusion_opt_ok(0x8000) && aa_fusion_opt_ok(0xc001) && !aa_fusion_opt_ok(0x40) && !aa_fusion_opt_ok(0x61) && !aa_fusion_opt_ok(0xc1) && !aa_fusion_opt_ok(0x10001) && !aa_fusion_opt_ok(-1), "AA_FUSION_OPT rule");
+    setenv("AA_FUSION_OPT", "65", 1); radio_reset(); aa_fusion_ctl_init(&c, sim_req, NULL);
+    r = aa_fusion_radio_start(&c);
+    CHECK(c.opt == 0x41 && r == 0 && R.opt == 0x41u, "AA_FUSION_OPT=65 (0x41) sent (%d, opt %x)", r, R.opt);
+    aa_fusion_radio_stop(&c);
+    setenv("AA_FUSION_OPT", "64", 1); aa_fusion_ctl_init(&c, sim_req, NULL); CHECK(c.opt == 0, "AA_FUSION_OPT=64 (0x40, no 1): 0");
+    setenv("AA_FUSION_OPT", "1", 1); setenv("AA_FUSION_LOOP", "4", 1); radio_reset(); aa_fusion_ctl_init(&c, sim_req, NULL);
+    R.nlog = 0; r = aa_fusion_radio_start(&c);
+    CHECK(c.mloop == 4 && r == 0 && R.opt == 1u, "AA_FUSION_LOOP=4 sent (%d)", r);
+    aa_fusion_radio_stop(&c); unsetenv("AA_FUSION_LOOP");
+    unsetenv("AA_FUSION_OPT");
+    /* sel (policy 4): parsed, sent with its hys / dwell / running mean; quiet units unless AA_FUSION_OPT says otherwise */
+    setenv("AA_FUSION_POLICY", "sel", 1); setenv("AA_FUSION_SEL_HYS", "20", 1); setenv("AA_FUSION_SEL_DWELL", "3", 1); setenv("AA_FUSION_AVG", "0", 1);
+    radio_reset(); aa_fusion_ctl_init(&c, sim_req, NULL);
+    CHECK(c.policy == 4 && c.sel_hys == 20 && c.sel_dwell == 3 && c.avg == 1 && c.opt == 1, "AA_FUSION_POLICY=sel (policy %d hys %u dwell %u avg %u opt %d)", c.policy, c.sel_hys, c.sel_dwell, c.avg, c.opt);
+    r = aa_fusion_radio_start(&c);
+    CHECK(r == 0 && R.policy == 4 && R.b9 == 20 && R.c9 == (3u | 1u << 16) && R.opt == 1u, "sel sent: op 9 4 / 20 / 3 | 1 << 16, op 10 1 (%u %u %x %u)", R.policy, R.b9, R.c9, R.opt);
+    CHECK(aa_fusion_radio_policy(&c, 2) == 0 && R.policy == 2 && R.b9 == 0 && R.c9 == 1u << 16 && aa_fusion_radio_policy(&c, 4) == 0 && R.policy == 4 && R.b9 == 20, "policy while streaming: 2, then 4 again");
+    aa_fusion_radio_stop(&c);
+    setenv("AA_FUSION_OPT", "0", 1); aa_fusion_ctl_init(&c, sim_req, NULL); CHECK(c.opt == 0, "sel with AA_FUSION_OPT=0: chained");
+    unsetenv("AA_FUSION_OPT"); unsetenv("AA_FUSION_SEL_HYS"); unsetenv("AA_FUSION_SEL_DWELL"); unsetenv("AA_FUSION_AVG");
+    setenv("AA_FUSION_POLICY", "auto", 1); aa_fusion_ctl_init(&c, sim_req, NULL); CHECK(c.policy == 1 && c.opt == 1 && c.avg == 0, "auto: quiet units");
+    setenv("AA_FUSION_POLICY", "7", 1); aa_fusion_ctl_init(&c, sim_req, NULL); CHECK(c.policy == 0 && c.opt == 0, "a policy out of range: dual, chained");
+    unsetenv("AA_FUSION_POLICY"); aa_fusion_ctl_init(&c, sim_req, NULL); CHECK(c.policy == 0 && c.opt == 0, "defaults again: dual, chained");
     radio_reset(); aa_fusion_ctl_init(&c, sim_req, NULL);
     R.nlog = 0; r = aa_fusion_radio_start(&c);
     {
@@ -237,6 +263,17 @@ int main(void)
         CHECK(aa_fusion_amp(fb, n, sm, cn, kp) == 0 && cn[0] == 0 && cn[1] == 0, "levels: the counter source counts nothing");
         n = mkframe(9, 0, 0, 0x44, 0x10, 0, 0); CHECK(aa_fusion_amp(fb, n, sm, cn, kp) == 0, "levels: an error frame counts nothing");
         n = mkframe(9, 0, 2016, 0, 0, 0, 0); fb[24] = 59; CHECK(aa_fusion_amp(fb, n, sm, cn, kp) == 0 && cn[0] == 0, "levels: not ours");
+        /* sel / auto: a single unit with the probe tail: the other antenna from its level (900 -> 1.2 x 30 = 36, 16 samples' weight) */
+        n = mkframe(31, 2, 2016, 0x40, 0x4d, 400, 900); memset(sm, 0, sizeof sm); memset(cn, 0, sizeof cn); memset(kp, 0, sizeof kp);
+        { aa_fusion_frame_t g; CHECK(aa_fusion_parse(fb, n, &g) == 0 && g.kind == 1 && g.tail == 1 && g.near == 1 && g.policy == 4, "sel frame: kind 1, tail, bit 3, policy 4"); }
+        CHECK(aa_fusion_amp(fb, n, sm, cn, kp) == 252u + 16u && cn[0] == 252 && cn[1] == 16 && sm[1] == 16u * 36u, "levels, A + tail: B from the tail (%llu / %llu)", (unsigned long long)sm[1], (unsigned long long)cn[1]);
+        fb[76] = 0x4e; memset(sm, 0, sizeof sm); memset(cn, 0, sizeof cn);
+        CHECK(aa_fusion_amp(fb, n, sm, cn, kp) == 252u + 16u && cn[1] == 252 && cn[0] == 16 && sm[0] == 16u * 24u, "levels, B + tail: A from the tail (400 -> 24)");
+        /* the counters: antenna switches between single units in a row, units chosen from the unit before */
+        aa_fusion_reset(); const int kinds[6] = {0x4d, 0x4e, 0x4e, 0x45, 0x4d, 0x10};
+        for (int u = 0; u < 6; u++) { n = mkframe(40 + (uint32_t)u, 10 + (uint32_t)u, 2016, 0x40, (uint8_t)kinds[u], 100, 100); aa_fusion_frame(fb, n, 0); }
+        aa_fusion_stats_t z; aa_fusion_stats(&z);
+        CHECK(z.switches == 2 && z.near == 4 && z.policy == 1, "switches %llu (2), chosen from the unit before %llu (4)", (unsigned long long)z.switches, (unsigned long long)z.near);
     }
     printf(fails ? "%d FAILURES\n" : "PASS (pair stream host side: start / renew / restart / stop / refusals undone / options; AAP1 parser, the order estimate, counters, hook, each antenna's level)\n", fails);
     return fails ? 1 : 0;

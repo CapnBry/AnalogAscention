@@ -113,7 +113,7 @@ print('== dmafuse functions storing to the BB page: %s' % (', '.join(sorted(bb))
 bad += len(bb)
 print('== stores to BB+0xa20: %s' % (', '.join(sorted(a20)) if a20 else 'none'))
 bad += len([f for f in a20 if f != 'configure_monitor'])
-okc = ('ar_usb_tx_room', 'ar_usb_tx_poll', 'ar_usb_zc_busy', 'ar_usb_send_zc', 'ar_usb_zc_mark_cleaned', 'ar_aa_dms_dc',
+okc = ('ar_usb_tx_room', 'ar_usb_tx_poll', 'ar_usb_zc_busy', 'ar_usb_tx_cur', 'ar_usb_send_zc', 'ar_usb_zc_mark_cleaned', 'ar_aa_dms_dc',
        'memset', '__udivdi3', '__umoddi3')   # (the compiler's own helpers: zeroing, 64-bit division)
 for f, cs in sorted(calls.items()):
     other = sorted(c for c in cs if not ours(c) and c not in okc)

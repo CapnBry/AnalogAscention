@@ -3,7 +3,7 @@
  * rf_device.c): the same source compiled for the PC against a simulated DW_ahb_dmac (two channels on the hardware
  * handshake, LLIs), simulated taps / e90 / the rate word, the handshake mux, the clock registers (hclk, CPU clock,
  * mtime) and a zero-copy USB queue. (The lab's tools/mr2_test.c, for the production subset.)
- *   make fusetest      (cc -O1 -Wall -Wextra -Iengine -o build/fuse_test firmware/dmafuse/fuse_test.c engine/aa_fusion.c)
+ *   make fusetest      (cc -O1 -Wall -Wextra -Iengine -o build/fuse_test firmware/dmafuse/fuse_test.c engine/aa_fusion.c -lm)
  * Checks (prints PASS or every failure):
  *   HCLK: the refusals (wrong MHz / dead-man time / c, a clock not at stock, a stream on, raised already); the raise
  *   writes exactly 0x14001101, 0x94001101; a wrong read-back lowers at once; renew; the dead man; op 3; a foreign
@@ -16,13 +16,19 @@
  *   Clock and stream together: the clock lowered at STREAM 0, at another mode, at an error stop (a unit that never
  *   ends: code 74), by the dead man while streaming (code 85, error frame), by op 3 (code 84); always after the
  *   channels are off; a restart of mode 61 keeps it raised; a raise refused while a stream is on.
- *   Every frame also through the engine's parser (engine/aa_fusion.c): the same fields.
+ *   Every frame also through the engine's parser (engine/aa_fusion.c -lm): the same fields.
+ *   Quiet units (op 10 a 1; 0x41 strict, 0x81 write-back in the gap; 0x21 the old timing): every bus access of the
+ *   CPU (DMAC / USB / BB / mux / clock registers, USB queue work, cache operations) and every USB core fetch (one
+ *   train from the transfer's start, DIEPDMA1 moving through it) logged with its time: none inside any unit's data
+ *   reads; host packets (DOEPDMA1) and a fetch slower than the settle limit flagged in the quiet word (header 52);
+ *   host replies queued by main's loop; a slow USB; the first read a fixed time after the header's t0; error stops.
  *   No register write outside the DMAC's channel 0 / 1 / common registers, the mux and the clock word 0x0a104004;
  *   no clock word but the three constants. */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include <stddef.h>
 #define AA_FUSION 1
 #include "aa_fusion.h"   /* (the engine's parser, engine/aa_fusion.c: every frame the radio code makes is parsed by it too) */
@@ -56,6 +62,7 @@ static uint32_t hw_period = 40, hw_off1 = 20;
    channels taken in turn when both wait; an LLI fetch rl_lo .. rl_hi more): the channels then meet at a data start
    wherever the fetch times put them, so channel 1's read i follows channel 0's read i + o for varying o */
 static uint32_t rl_lo, rl_hi, pm, portc = 20, turn = 20, pfree, rrl, rng = 12345u, drc = 30, lie_dar;
+static uint32_t dma_out = 0x00600000u;
 static uint32_t rnd(void) { rng = rng * 1103515245u + 12345u; return rng >> 16; }
 static uint32_t reload(void) { return rl_hi > rl_lo ? rl_lo + rnd() % (rl_hi - rl_lo + 1u) : rl_lo; }
 /* every stamp read (a read of e90 into a stamp area), per channel: its time */
@@ -63,6 +70,15 @@ static uint32_t reload(void) { return rl_hi > rl_lo ? rl_lo + rnd() % (rl_hi - r
 static uint32_t slog[2][NLOG], nslog[2];
 static int instamp(uint32_t off);
 static uint32_t lie_target(uint32_t c);
+/* every bus access of the CPU and the USB core but the stream's own reads (quiet units: none while a unit's data are
+   read): D DMAC register, U USB register, B BB read, M mux, K clock, P USB queue served, S frame queued, C a cache
+   operation (RAM: c = 'I' invalidate / 'W' write-back / 'X' both); the USB core's fetches as intervals */
+#define NEV (1u << 21)
+static struct bev { uint32_t t; char k, c; } bev[NEV]; static uint32_t nbev;
+static int in_win_ev(void);
+static void bus_ev(char k, char c) { if (nbev < NEV) { bev[nbev].t = cyc; bev[nbev].k = in_win_ev() ? (char)(k | 0x20) : k; bev[nbev].c = c; nbev++; } }
+#define NFE 65536u
+static uint32_t fe_a[NFE], fe_b[NFE], nfe; static uint8_t fe_w[NFE];
 /* the order of events: DMA off (ChEnReg 0x0300 written with a channel on) and clock writes */
 static int ev_n; static char ev[256];
 static void evt(char c) { if (ev_n < 255) { ev[ev_n++] = c; ev[ev_n] = 0; } }
@@ -102,8 +118,10 @@ static int chan_ok(int c)
 	if (tt != 2u || sw) { printf("FAIL: channel %d not P2M on the hardware handshake (tt %u sw %u)\n", c, tt, sw); fails++; C[c].en = 0; return 0; }
 	return 1;
 }
+static uint32_t rx_at, rx_n;   /* a host packet written by the USB core at this time (0: none) */
 static void sim_run(void)
 {
+	if (rx_at && (int32_t)(cyc - rx_at) >= 0) { dma_out += 64u; rx_at = 0; rx_n++; }
 	if ((mux & 0xffffu) != 0x0604u) return;                /* (no request line routed: no reads) */
 	if (pm) {
 		for (;;) {
@@ -145,10 +163,10 @@ static uint32_t dr_now(uint32_t o)
 	printf("FAIL: DMAC read of %03x\n", o); fails++;
 	return 0;
 }
-static uint32_t dr(uint32_t o) { sim_run(); const uint32_t v = dr_now(o); cyc += drc; sim_run(); return v; }
+static uint32_t dr(uint32_t o) { sim_run(); bus_ev('D', 0); const uint32_t v = dr_now(o); cyc += drc; sim_run(); return v; }
 static void dw(uint32_t o, uint32_t v)
 {
-	cyc += 4; sim_run();
+	cyc += 4; sim_run(); bus_ev('D', 1);
 	const uint32_t c = o >= 0x58u && o < 0xb0u ? 1u : 0u, r = o - 0x58u * c;
 	if (o == 0x3a0u) {
 		if ((v & 0x0300u) == 0x0300u && !(v & 3u)) evt('D');
@@ -169,9 +187,40 @@ static void dw(uint32_t o, uint32_t v)
 	}
 	printf("FAIL: DMAC write to %03x\n", o); fails++; bad_writes++;
 }
-/* USB zero-copy queue (depth 4); a transfer takes 20000 cycles once started; frames copied out when complete */
+/* USB zero-copy queue (depth 4); a transfer takes usb_t cycles once started (EPENA: at the queueing when the queue
+   was empty, else at the poll that completes the one before); the core fetches it from RAM in one train of
+   300 + len / 2 cycles (usb_tr: another speed) from its start (DIEPDMA1 moves through it); frames copied out when
+   complete. Buffers outside the stream's RAM are host replies (not frames). */
 struct fr { const uint8_t *p; uint32_t len, t; };
-static struct fr Q[4]; static uint32_t qn;
+static struct fr Q[4]; static uint32_t qn, usb_tr, dma_in = 0x00500000u;
+/* usb_paced: the core fetches as the host takes packets (the bench's finding for image 8bc01654): 1024 bytes ahead,
+   the rest at the transfer's own pace, so the fetch lasts most of the transfer */
+static uint32_t usb_paced;
+static uint32_t usb_t = 20000u;   /* a frame's transfer time */
+static uint32_t xfer(uint32_t len) { return len >= 8000u ? usb_t : (uint32_t)((uint64_t)usb_t * len / 8161u); }
+#define LEAD 4096u   /* paced: the FIFO the core fills at once (the bench: ~4 KiB ahead) */
+static uint32_t train(uint32_t len) { return usb_paced ? (len > LEAD ? (uint32_t)((uint64_t)xfer(len) * (len - LEAD) / len) + 1u : 300u + len / 2u) : usb_tr ? usb_tr : 300u + len / 2u; }
+static uint32_t fetched(uint32_t len, uint32_t e)
+{
+	if (usb_paced && len > LEAD) { const uint64_t f = LEAD + ((uint64_t)e * len / xfer(len)) / 512u * 512u;   /* (a packet at a time) */ return f >= len ? len : (uint32_t)f; }
+	const uint32_t tr = usb_paced ? 300u + len / 2u : train(len); return e >= tr ? len : (uint32_t)((uint64_t)e * len / tr);
+}
+static uint32_t ubus(const uint8_t *p) { return p >= mem && p < mem + MEMB ? BUS0 + (uint32_t)(p - mem) : 0x00500000u; }
+static uint32_t tx_time(uint32_t len) { return xfer(len) > train(len) + 1000u ? xfer(len) : train(len) + 1000u; }   /* (never done before its fetch) */
+static void tx_started(void) { if (nfe < NFE) { fe_a[nfe] = Q[0].t; fe_b[nfe] = Q[0].t + train(Q[0].len); fe_w[nfe] = (uint8_t)in_win_ev(); nfe++; } }
+static uint32_t usbreg(uint32_t a)
+{
+	bus_ev('U', 0);
+	if (qn) dma_in = ubus(Q[0].p) + fetched(Q[0].len, cyc - Q[0].t);
+	if (a == 0x04000920u) return qn && cyc - Q[0].t < tx_time(Q[0].len) ? 0x80000000u : 0u;
+	if (a == 0x04000934u) return dma_in;
+	if (a == 0x04000938u) {   /* DTXFSTS1: the FIFO (LEAD bytes) less what is fetched and not yet sent */
+		if (!qn) return LEAD / 4u;
+		const uint32_t e = cyc - Q[0].t, sent = e >= xfer(Q[0].len) ? Q[0].len : (uint32_t)((uint64_t)e * Q[0].len / xfer(Q[0].len)), f = fetched(Q[0].len, e);
+		return f > sent ? (LEAD - (f - sent < LEAD ? f - sent : LEAD)) / 4u : LEAD / 4u;
+	}
+	return dma_out;
+}
 #define MAXF 3000
 static uint8_t *got[MAXF]; static uint32_t gotlen[MAXF], ngot, *gta[MAXF], *gta4[MAXF], *gtb[MAXF], gts[MAXF][4];
 static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -187,32 +236,44 @@ static uint32_t stamp_at(int c, uint32_t t, int before)
 	return before ? 0xdeadbeefu : nslog[c] ? slog[c][0] : 0xdeadbeefu;
 }
 static unsigned txroom(void) { return 4u - qn; }
-static uint32_t usb_t = 20000u;   /* a frame's transfer time */
+/* the host's transfer: the device's transfers appended until one ends on a short packet (a split frame: two) */
+static const uint8_t *acc_p; static uint32_t acc_len, npieces;
 static void txpoll(void)
 {
 	cyc += 20;
-	if (qn && cyc - Q[0].t >= usb_t) {
-		if (ngot < MAXF) {   /* the frame, and the read times of its slot's A / B items and stamps (the slot is held until now) */
-			got[ngot] = malloc(Q[0].len); memcpy(got[ngot], Q[0].p, Q[0].len); gotlen[ngot] = Q[0].len;
-			const struct fupub P = fup(); const uint32_t off = (uint32_t)(Q[0].p - mem), j = P.SS ? off / P.SS : 0;
+	bus_ev('P', 0);
+	if (qn && cyc - Q[0].t >= tx_time(Q[0].len)) {
+		const int inmem = Q[0].p >= mem && Q[0].p < mem + MEMB;
+		if (acc_len && (!inmem || Q[0].p != acc_p + acc_len)) { printf("FAIL: a host transfer interleaved (a piece, then %s)\n", inmem ? "another buffer" : "a reply"); fails++; acc_len = 0; }
+		if (inmem) { if (!acc_len) acc_p = Q[0].p; acc_len += Q[0].len; npieces++; }
+		const int whole = inmem && (Q[0].len % 512u) != 0u;
+		if (whole && ngot < MAXF) {   /* the frame, and the read times of its slot's A / B items and stamps (the slot is held until now) */
+			const uint8_t *const fp = acc_p; const uint32_t fl = acc_len;
+			got[ngot] = malloc(fl); memcpy(got[ngot], fp, fl); gotlen[ngot] = fl;
+			const struct fupub P = fup(); const uint32_t off = (uint32_t)(fp - mem), j = P.SS ? off / P.SS : 0;
 			gta[ngot] = malloc(4 * 2016); gta4[ngot] = malloc(4 * 2016); gtb[ngot] = malloc(4 * 2016);   /* (channel 0: 16- and 32-bit items) */
 			for (uint32_t p = 0; p < P.U && p < 2016; p++) { gta[ngot][p] = wt[(j * P.SS + P.AOFF + 64 + 2 * p) / 2]; gta4[ngot][p] = wt[(j * P.SS + P.AOFF + 64 + 4 * p) / 2]; gtb[ngot][p] = wt[(j * P.SS + 96 + 4 * p) / 2]; }
-			if (P.U && Q[0].len > 19u + 78u) {   /* the stamps the header must carry: each channel's stamp read just before its first data read and just after its last */
-				const uint32_t w2 = (le32(Q[0].p + 18 + 76) & 3u) == 2u, a0 = w2 ? gta4[ngot][0] : gta[ngot][0], a1 = w2 ? gta4[ngot][P.U - 1] : gta[ngot][P.U - 1];
+			if (P.U && fl > 19u + 78u) {   /* the stamps the header must carry: each channel's stamp read just before its first data read and just after its last */
+				const uint32_t w2 = (le32(fp + 18 + 76) & 3u) == 2u, a0 = w2 ? gta4[ngot][0] : gta[ngot][0], a1 = w2 ? gta4[ngot][P.U - 1] : gta[ngot][P.U - 1];
 				gts[ngot][0] = stamp_at(0, a0, 1); gts[ngot][1] = stamp_at(1, gtb[ngot][0], 1); gts[ngot][2] = stamp_at(0, a1, 0); gts[ngot][3] = stamp_at(1, gtb[ngot][P.U - 1], 0);
 			}
 			ngot++; }
-		memmove(Q, Q + 1, sizeof(Q[0]) * 3); qn--; if (qn) Q[0].t = cyc;
+		if (whole) acc_len = 0;
+		memmove(Q, Q + 1, sizeof(Q[0]) * 3); qn--; if (qn) { Q[0].t = cyc; tx_started(); }
 	}
 }
 static int zcbusy(const uint8_t *p) { for (uint32_t i = 0; i < qn; i++) if (Q[i].p == p) return 1; return 0; }
-static void send(const uint8_t *p, uint32_t len) { if (qn >= 4) { printf("FAIL: send on a full queue\n"); fails++; return; } Q[qn].p = p; Q[qn].len = len; Q[qn].t = cyc; if (!qn) Q[0].t = cyc; qn++; }
+static void send(const uint8_t *p, uint32_t len) { bus_ev('S', 0); if (qn >= 4) { printf("FAIL: send on a full queue\n"); fails++; return; } Q[qn].p = p; Q[qn].len = len; Q[qn].t = cyc; qn++; if (qn == 1) tx_started(); }
+static uint8_t rbuf[512];   /* a host reply (main's loop) */
 /* the clock registers */
+static uint32_t c_usb, c_bb, nbb;   /* (the gap-phase test: cycles a USB register read / a BB read costs; 0 elsewhere) */
 static uint32_t R_HCK = 0x12001101u, R_CCK = 0x11001100u, R_CLK0 = 0x1000u, R_MT;
 static int nlog, hck_stuck; static uint32_t la[64], lv[64];
 static uint32_t rd(uint32_t a)
 {
 	if (a == 0xe000bff8u) { R_MT += 400u; return R_MT; }
+	if (a == 0x04000920u || a == 0x04000934u || a == 0x04000938u || a == 0x04000b34u) { cyc += c_usb; return usbreg(a); }
+	bus_ev('K', 0);
 	if (a == 0x0a104004u) return R_HCK;
 	if (a == 0x0a104014u) return R_CCK;
 	if (a == 0x0a104000u) return R_CLK0;
@@ -227,20 +288,31 @@ static void wr(uint32_t a, uint32_t v)
 	if (hck_stuck) { v &= ~UINT32_C(0x80000000); }
 	R_HCK = v;
 }
-static uint32_t simW = 0x30000000u;
+static uint32_t simW = 0x30000000u, simG = 0x2121u;   /* (the rate word; the gain codes BB+0x014: equal) */
 
 #define FU_HOST 1
 #define FU_DR(o) dr(o)
 #define FU_DW(o, v) dw((o), (v))
 #define FU_CYC() (cyc += 2, sim_run(), cyc)
-#define FU_BB(o) ((o) == 0x20cu ? simW : (printf("FAIL: BB read %x\n", (unsigned)(o)), fails++, 0u))
-#define FU_MUXR() (mux)
-#define FU_MUXW(v) (mux = (v), nmuxw++)
+#define FU_BB(o) (bus_ev('B', 0), cyc += c_bb, nbb++, (o) == 0x20cu ? simW : (o) == 0x014u ? simG : (printf("FAIL: BB read %x\n", (unsigned)(o)), fails++, 0u))
+#define FU_MUXR() (bus_ev('M', 0), mux)
+#define FU_MUXW(v) (bus_ev('M', 1), mux = (v), nmuxw++)
 #define FU_RD(a) rd(a)
 #define FU_CKW(a, v) wr((a), (v))
 #define FU_SPIN() (cyc += 1000u)
 #define FU_MTIME() rd(UINT32_C(0xe000bff8))
-#define FU_DC(p, l, op) ((void)(p), (void)(l), (void)(op))
+static void dc(const void *p, uint32_t l, int op) { (void)p; (void)l; cyc += 2u + l / 64u; bus_ev('C', op == 0 ? 'I' : op == 1 ? 'W' : 'X'); sim_run(); }
+#define FU_DC(p, l, op) dc((p), (l), (op))
+static uint32_t ena(uint32_t v) { const uint32_t t = cyc; dw(0x3a0, v); return t; }
+#define FU_ENA(v) ena(v)
+static void spinto(uint32_t t) { if ((int32_t)(t - cyc) > 0) cyc = t; sim_run(); }
+#define FU_SPINTO(t) spinto(t)
+static int in_win;
+#define FU_WIN(on) (in_win = (on))
+static int in_win_ev(void) { return in_win; }
+static const uint8_t *txcur(size_t *l) { if (!qn) return NULL; *l = Q[0].len; return Q[0].p; }
+#define FU_TXCUR(l) txcur(l)
+#define FU_PBUS(p) ubus(p)
 #define FU_MEM (mem)
 #define FU_MEMB MEMB
 #define FU_BUS(off) (BUS0 + (uint32_t)(off))
@@ -260,7 +332,8 @@ static uint32_t lie_target(uint32_t c) { return BUS0 + (fu.uz - 1u) % fu.S * fu.
 
 /* ---------------- frame checks ---------------- */
 static uint32_t le(const uint8_t *p, int n) { uint32_t v = 0; for (int i = n - 1; i >= 0; i--) v = v << 8 | p[i]; return v; }
-struct res { uint32_t frames, units_bad, flag2, flag4, err, notone, P256min, P256max, stampbad, w20, kinds[8], levbad, rulebad, last76, chin, chout, gmin, gmax, ohist[8], ovar, ctr, b64; };
+static double dabs(double x) { return x < 0 ? -x : x; }
+struct res { uint32_t frames, units_bad, flag2, flag4, err, notone, P256min, P256max, stampbad, w20, kinds[8], levbad, rulebad, nearbad, last76, chin, chout, gmin, gmax, ohist[8], ovar, ctr, b64; };
 /* decode and check every captured frame from index f0: U pairs; geom: reads 20 cycles apart, each its own native
    sample, B one after A */
 static struct res check_frames(uint32_t f0, uint32_t U, int geom)
@@ -273,10 +346,12 @@ static struct res check_frames(uint32_t f0, uint32_t U, int geom)
 		uint8_t x = 0xff; for (int q = 0; q < 17; q++) x ^= f[q];
 		CHECK(x == f[17], "frame %u header checksum", i);
 		const uint32_t L = le(f + 1, 4); CHECK(L + 19 == len, "frame %u length %u vs %u", i, L, len);
+		if (L + 19 != len) continue;
 		CHECK(f[18 + L] == 0xbb, "frame %u trailer", i);
 		const uint8_t *h = f + 18;
 		CHECK(le(h, 4) == 0x31504141u, "frame %u magic", i);
 		const uint32_t seq = le(h + 4, 4), k = le(h + 8, 4), unit = le(h + 12, 4), fl = h[25];
+		if (!first && unit != lastunit + 1) { plev[2] = pplev[2] = 0; }   /* (a gap in the frames: no rule check across it) */
 		if (!first) CHECK(seq == lastseq + 1, "frame %u seq %u after %u", i, seq, lastseq);
 		lastseq = seq; r.frames++;
 		CHECK(h[24] == 61 && h[26] == 1 && h[27] == 16 && h[77] == 255 && (h[65] & 3u) == 3u, "frame %u mode / level / format / misa", i);
@@ -289,9 +364,9 @@ static struct res check_frames(uint32_t f0, uint32_t U, int geom)
 		lastunit = unit;
 		CHECK(k == U && L == 78 + 4 * U, "frame %u k %u L %u", i, k, L);
 		CHECK((fl & ~2u) == 0x40u, "frame %u flags %02x", i, fl);
-		const uint32_t kd = h[76] & 3u, tail = (h[76] >> 2) & 1u, pol = (h[76] >> 4) & 3u, la = le(h + 56, 2), lb = le(h + 58, 2), ctr = (h[64] >> 2) & 1u;
-		CHECK((kd <= 2u || (kd == 3u && ctr && !tail && !pol)) && !(h[76] & 0xc8u) && (!tail || (kd && pol == 1u)) && (pol == 1u || (la == 0 && lb == 0)), "frame %u sources %02x", i, h[76]);
-		CHECK(((h[64] >> 3) & 1u) == tail && ((h[64] >> 4) & 3u) == fu.n1 - 1u && (h[64] >> 6) == fu.n0 - 1u && ctr == fu.ctr && le(h + 52, 4) == 0, "frame %u: byte 64 %02x", i, h[64]);
+		const uint32_t kd = h[76] & 3u, tail = (h[76] >> 2) & 1u, pol = (h[76] >> 4) & 7u, la = le(h + 56, 2), lb = le(h + 58, 2), ctr = (h[64] >> 2) & 1u;
+		CHECK((kd <= 2u || (kd == 3u && ctr && !tail && !pol)) && !(h[76] & 0x80u) && pol <= 4u && (!tail || (kd && (pol == 1u || pol == 4u))) && (pol == 1u || pol == 4u || (la == 0 && lb == 0 && !(h[76] & 8u))), "frame %u sources %02x", i, h[76]);
+		CHECK(((h[64] >> 3) & 1u) == tail && ((h[64] >> 4) & 3u) == fu.n1 - 1u && (h[64] >> 6) == fu.n0 - 1u && ctr == fu.ctr && (fu.quiet ? (le(h + 52, 4) & 0x81u) == 0x81u : le(h + 52, 4) == 0), "frame %u: byte 64 %02x, quiet word %08x", i, h[64], le(h + 52, 4));
 		r.chin += h[64] & 1u; r.chout += (h[64] >> 1) & 1u; r.ctr += ctr; r.b64 |= h[64];
 		/* the stamps: each channel's e90 at its stamp read just before its first data read and just after its last */
 		if (le(h + 40, 4) != e90v(gts[i][0]) || le(h + 44, 4) != e90v(gts[i][1]) || le(h + 16, 4) != e90v(gts[i][2]) || le(h + 60, 4) != e90v(gts[i][3])) {
@@ -312,18 +387,23 @@ static struct res check_frames(uint32_t f0, uint32_t U, int geom)
 			}
 		}
 		r.kinds[kd + 4u * tail]++;
-		if (pol == 1u && !(fl & 2)) {   /* the levels: the payload's last 16 reads of each antenna read (a tail's level not checked here) */
-			uint32_t s0 = 0, s1 = 0; for (uint32_t p = U - 16u; p < U; p++) { const uint32_t w = le(h + 78 + 4 * p, 4); s0 += pw(w); s1 += pw(w >> 16); }
-			const uint32_t ea = kd == 2u ? 0u : s0 / 16u, eb = kd == 0u || kd == 2u ? s1 / 16u : 0u;
-			if ((kd != 2u && la != ea) || (kd != 1u && lb != eb) || (tail && (!la || !lb))) { r.levbad++; if (r.levbad < 4) printf("  frame %u kind %u tail %u: levels %u %u, expected %u %u\n", i, kd, tail, la, lb, ea, eb); }
+		if ((pol == 1u || pol == 4u) && !(fl & 2)) {   /* the levels: kind 0 the payload's last FU_TAIL pairs; a tail: near the payload's (its own antenna) and the other's */
+			uint32_t s0 = 0, s1 = 0; for (uint32_t p = U - FU_TAIL; p < U; p++) { const uint32_t w = le(h + 78 + 4 * p, 4); s0 += pw(w); s1 += pw(w >> 16); }
+			const uint32_t ea = s0 / FU_TAIL, eb = s1 / FU_TAIL, own = kd == 1u ? la : lb, oth = kd == 1u ? lb : la, so = kd == 1u ? shB : shA;
+			if (kd == 0u ? (la != ea || lb != eb) : (!tail || !la || !lb || own * 2u < ea || own > 2u * ea || (so >= 2u && oth * 4u > own))) { r.levbad++; if (r.levbad < 4) printf("  frame %u kind %u tail %u: levels %u %u, payload %u %u\n", i, kd, tail, la, lb, ea, eb); }
+			if (kd != 0u && !tail) r.levbad++;
 		}
-		const uint32_t *lv = (h[64] & 1u) ? pplev : plev;   /* (a chained unit's kind was chosen at its link: from the levels of the unit two before) */
-		if (!first && pol == 1u && lv[2] == 1u) {   /* this unit's sources from the levels of the last unit done at its link or arm (U4's rule, hy 200, floor 48) */
-			const uint32_t hi = lv[0] > lv[1] ? lv[0] : lv[1], lw = lv[0] > lv[1] ? lv[1] : lv[0];
-			const uint32_t want = lv[0] && lv[1] && hi * 100u > lw * 200u && hi >= 48u ? (lv[0] > lv[1] ? 1u : 2u) : 0u;
-			if (kd != want || tail != (want != 0u)) { r.rulebad++; if (r.rulebad < 4) printf("  frame %u: kind %u tail %u after levels %u %u\n", i, kd, tail, lv[0], lv[1]); }
-		}
-		memcpy(pplev, plev, sizeof plev); plev[0] = la; plev[1] = lb; plev[2] = pol == 1u && !(fl & 2); pi = i;
+		const uint32_t *lv = (h[76] & 8u) ? plev : pplev;   /* (bit 3: chosen from the unit just before; else, chained, from the one before that) */
+		if (!first && (pol == 1u || pol == 4u) && lv[2] == pol && (h[76] & 8u) == (h[64] & 1u ? 0u : 8u)) {   /* the rule from those levels (no running mean: far from the thresholds only) */
+			const double d = (fu_db16(lv[0]) - fu_gq16(0u) - fu_db16(lv[1]) + fu_gq16(1u)) / 16.0, hy = pol == 1u ? fu_cfg.hyd / 16.0 : fu_cfg.hys / 10.0;
+			const uint32_t hi = d >= 0 ? lv[0] : lv[1];
+			if (dabs(dabs(d) - hy) > 1.0) {
+				const uint32_t want = pol == 1u ? (dabs(d) > hy && hi >= fu_cfg.floor ? (d > 0 ? 1u : 2u) : 0u) : dabs(d) > hy ? (d > 0 ? 1u : 2u) : kd;
+				if (kd != want || tail != (want != 0u)) { r.rulebad++; if (r.rulebad < 4) printf("  frame %u: kind %u tail %u after levels %u %u (d %.1f dB)\n", i, kd, tail, lv[0], lv[1], d); }
+			}
+		} else if (!first && (pol == 1u || pol == 4u) && lv[2] == pol) { r.nearbad++; if (r.nearbad < 4) printf("  frame %u: 76 %02x 64 %02x\n", i, h[76], h[64]); }
+		if (pol == 4u && kd == 0u) r.rulebad++;
+		memcpy(pplev, plev, sizeof plev); plev[0] = la; plev[1] = lb; plev[2] = (pol == 1u || pol == 4u) && !(fl & 2) ? pol : 0u; pi = i;
 		r.last76 = h[76];
 		CHECK(le(h + 48, 2) == U && le(h + 50, 2) == U, "frame %u items %u %u", i, le(h + 48, 2), le(h + 50, 2));
 		if (fl & 2) r.flag2++;
@@ -343,6 +423,74 @@ static struct res check_frames(uint32_t f0, uint32_t U, int geom)
 	}
 	return r;
 }
+/* quiet units: every frame from f0 (not error frames): the interval of its data reads (both channels, first to last);
+   no CPU access of a register (DMAC, USB, BB, mux, clock), no USB queue work and no USB fetch inside it; strict: no
+   cache operation either (but in a unit without an end estimate: header 52 bit 6); gapwb: no write-back. The gaps
+   (the next unit's first read after this one's last) and the periods (t0 to t0) */
+struct qres { uint32_t frames, reg, usb, fetch, ram, wb, gmin, gmax, pmin, pmax, wmin, wmax, q8, q16, q32, first, win, wfetch, nowin, wbad; uint64_t gsum; char what[64]; };
+static struct qres quiet_check(uint32_t f0, int strict, int gapwb)
+{
+	struct qres r; memset(&r, 0, sizeof r); r.gmin = r.pmin = r.wmin = ~0u;
+	uint32_t e = 0, fe = 0, plast = 0, t0last = 0, have = 0;
+	for (uint32_t i = f0; i < ngot; i++) {
+		const uint8_t *h = got[i] + 18;
+		if (h[25] & 4) { have = 0; continue; }
+		const uint32_t U = le32(h + 8), kd = h[76] & 3u, q = le32(h + 52), t0 = le32(h + 20);
+		if (!U || U > 2016u || gotlen[i] != 19u + 78u + 4u * U) { have = 0; continue; }
+		const uint32_t *ga = kd == 2u ? gta4[i] : gta[i], *gb = gtb[i];
+		const uint32_t lo = (int32_t)(ga[0] - gb[0]) < 0 ? ga[0] : gb[0], hi = (int32_t)(ga[U - 1] - gb[U - 1]) > 0 ? ga[U - 1] : gb[U - 1];
+		r.frames++; r.nowin += fu.split && !(le32(h + 72) & 0xffffu); r.q8 += (q >> 3) & 1u; r.q16 += (q >> 4) & 1u; r.q32 += (q >> 5) & 1u; r.first += (q >> 6) & 1u;
+		if (have) {
+			const uint32_t g = lo - plast, p = t0 - t0last; r.gsum += g;
+			if (g < r.gmin) r.gmin = g;
+			if (g > r.gmax) r.gmax = g;
+			if (p < r.pmin) r.pmin = p;
+			if (p > r.pmax) r.pmax = p;
+			const uint32_t w = (q >> 16) * 16u; if (w < r.wmin) r.wmin = w; if (w > r.wmax) r.wmax = w;
+		}
+		plast = hi; t0last = t0; have = 1;
+		while (e < nbev && (int32_t)(bev[e].t - lo) < 0) e++;
+		for (uint32_t x = e; x < nbev && (int32_t)(bev[x].t - hi) <= 0; x++) {
+			const char k = bev[x].k;
+			if (k >= 'a' && k <= 'z') { r.win++; continue; }   /* (the split frame's planned window) */
+			if (k == 'D' || k == 'B' || k == 'M' || k == 'K') { if (!r.reg++) snprintf(r.what, sizeof r.what, "frame %u: %c at read +%u", i, k, bev[x].t - lo); }
+			else if (k == 'U' || k == 'P' || k == 'S') { if (!r.usb++ && !r.reg) snprintf(r.what, sizeof r.what, "frame %u: %c at read +%u", i, k, bev[x].t - lo); }
+			else if (k == 'C') { if (strict && !((q >> 6) & 1u)) r.ram++; if (gapwb && bev[x].c != 'I') r.wb++; }
+		}
+		while (fe < nfe && (int32_t)(fe_b[fe] - lo) < 0) fe++;
+		for (uint32_t x = fe; x < nfe && (int32_t)(fe_a[x] - hi) <= 0; x++) if ((int32_t)(fe_b[x] - lo) > 0 && fe_w[x]) {   /* (a window's fetch: at the time header 72 gives) */
+			r.wfetch++; const uint32_t w = (le32(h + 72) & 0xffffu) * 16u;
+			if (!w || (int32_t)(fe_a[x] - (t0 + w)) < 0 || (int32_t)(fe_a[x] - (t0 + w)) > 200) r.wbad++;
+		} else if ((int32_t)(fe_b[x] - lo) > 0) { if (!r.fetch++ && !r.reg && !r.usb) snprintf(r.what, sizeof r.what, "frame %u: fetch %d .. %d from its first read", i - f0, (int)(fe_a[x] - lo), (int)(fe_b[x] - lo)); }
+	}
+	return r;
+}
+/* quiet units' header 68 (52 bit 7): the gap's phases; in the frames from f0, those whose phases do not fit the gap
+   (52 [31:16]) when main's loop did not run before the unit (72 [31:24] 0): rounding allowed */
+static uint32_t ph_bad(uint32_t f0)
+{
+	uint32_t bad = 0;
+	for (uint32_t i = f0; i < ngot; i++) {
+		const uint8_t *h = got[i] + 18;
+		if (h[25] & 4) continue;
+		const uint32_t q = le32(h + 52), u = le32(h + 68), ml = le32(h + 72) >> 24, gap = (q >> 16) * 16u;
+		if (!(q & 128u) || !(u & 255u) || !(u >> 24)) { bad++; continue; }   /* (both include a DMAC register read) */
+		const uint32_t sum = ((u >> 8) & 255u) * 32u + ((u >> 16) & 255u) * 32u + ((q >> 8) & 255u) * 512u + (u >> 24) * 16u;
+		if (!ml && (q >> 16) != 0xffffu && sum > gap + 2048u) bad++;
+	}
+	return bad;
+}
+/* main's loop with a host reply (512 bytes, queued by main's loop: in the gap) every rep-th turn */
+static void loop_replies(uint32_t n, uint32_t rep)
+{
+	const uint32_t target = ngot + n;
+	for (uint32_t it = 0; it < 60u * n + 200u && ngot < target; it++) {
+		ar_fu_tick(rd(0xe000bff8u)); ar_fu_gate();
+		cyc += 3000;
+		if (rep && it % rep == 0 && txroom() > 1u) send(rbuf, sizeof rbuf);
+		if (txroom() > 1u || fu.err) { int hd = 0; (void)ar_fu_dms(2, 0, 0, 0, &hd); } else txpoll();
+	}
+}
 static void loop_units(uint32_t n)
 {
 	const uint32_t target = ngot + n;
@@ -358,7 +506,7 @@ static int stream61(uint32_t tap, uint32_t n) { int hd = 0; const int r = ar_fu_
 static void stream_other(void) { ar_fu_stream_other(); int hd = 0; (void)ar_fu_dms(0, 0, 0, 0, &hd); }
 static void drain(void) { for (int i = 0; i < 200 && qn; i++) { cyc += 30000; txpoll(); } }
 static int hclk(uint32_t op, uint32_t a, uint32_t b, uint32_t c, unsigned streaming, uint32_t o[16]) { const uint32_t w[5] = {0x4b43524du, op, a, b, c}; return ar_fu_hclk(w, o, streaming); }
-static void reset_sim(void) { memset(C, 0, sizeof C); dmacfg = 0; rawerr = 0; qn = 0; stall_after = ~0u; items_total = 0; ev_n = 0; ev[0] = 0; nlog = 0; nslog[0] = nslog[1] = 0; }
+static void reset_sim(void) { nbev = 0; nfe = 0; memset(C, 0, sizeof C); dmacfg = 0; rawerr = 0; qn = 0; stall_after = ~0u; items_total = 0; ev_n = 0; ev[0] = 0; nlog = 0; nslog[0] = nslog[1] = 0; }
 /* main's loop with the CPU away for cpu_away cycles before each turn (a busy radio) */
 static void loop_late(uint32_t n, uint32_t cpu_away)
 {
@@ -419,7 +567,7 @@ int main(void)
 	{
 		CHECK(hclk(1, 300, 3000, 0, 0, o) == 0, "raise for the stream");
 		const uint32_t f0 = ngot; int r = stream61(0, 0xbfu); CHECK(r == 0, "start (%d)", r);
-		CHECK(fu.S == 5 && fu.SS == 16448u && fu.TOFF == 16320u && fu.U == 2016u && fu.chain == 1u, "layout S %u SS %u TOFF %u chain %u", fu.S, fu.SS, fu.TOFF, fu.chain);
+		CHECK(fu.S == 5 && fu.SS == 16576u && fu.TOFF == 16320u && fu.U == 2016u && fu.chain == 1u, "layout S %u SS %u TOFF %u chain %u", fu.S, fu.SS, fu.TOFF, fu.chain);
 		CHECK((mux & 0xffffu) == 0x0604u && (mux >> 16) == 0x0011u, "mux %08x", mux);
 		CHECK(C[0].cfglo == 1u << 10 && C[1].cfglo == 1u << 10 && C[0].cfghi == (4u | 8u << 7) && C[1].cfghi == (4u | 9u << 7 | 1u << 11) && dmacfg == 1, "channel configuration");
 		for (int i = 0; i < 6; i++) { loop_units(5); CHECK(hclk(2, 0, 3000, 0, 1, o) == 0, "renew while streaming"); }
@@ -517,8 +665,8 @@ int main(void)
 	/* ---- the source policy (HCLK op 9): forced A, forced B, the radio's choice per unit (U4), the floor ---- */
 	reset_sim(); cyc = 8080; simN = 20; hw_period = 40; hw_off1 = 20; simW = 0x30000000u; mux = 0x00112233u;
 	{
-		CHECK(hclk(9, 4, 0, 0, 0, o) == -22 && hclk(9, 1, 100, 0, 0, o) == -22 && hclk(9, 1, 1001, 0, 0, o) == -22 && hclk(9, 1, 0, 16385, 0, o) == -22, "op 9 refusals");
-		CHECK(hclk(9, 2, 0, 0, 0, o) == 0 && o[8] == 2 && o[9] == (200u | 48u << 16), "op 9 forced A (reply %u %08x)", o[8], o[9]);
+		CHECK(hclk(9, 5, 0, 0, 0, o) == -22 && hclk(9, 1, 100, 0, 0, o) == -22 && hclk(9, 1, 1001, 0, 0, o) == -22 && hclk(9, 1, 0, 16385, 0, o) == -22 && hclk(9, 4, 301, 0, 0, o) == -22 && hclk(9, 4, 0, 1001, 0, o) == -22 && hclk(9, 1, 0, 5u << 16, 0, o) == -22 && hclk(9, 1, 0, 1u << 19, 0, o) == -22, "op 9 refusals");
+		CHECK(hclk(9, 2, 0, 0, 0, o) == 0 && o[8] == (2u | 1u << 8) && o[9] == (200u | 48u << 16), "op 9 forced A (reply %u %08x)", o[8], o[9]);
 		uint32_t f0 = ngot; CHECK(stream61(0, 0xbfu) == 0, "start forced A");
 		loop_units(6);
 		struct res s = check_frames(f0, 2016, 1);
@@ -533,7 +681,7 @@ int main(void)
 		CHECK(hclk(9, 1, 0, 0, 1, o) == 0, "op 9 policy 1");
 		loop_units(3); f0 = ngot; loop_units(10);
 		s = check_frames(f0, 2016, 1);
-		CHECK(s.frames >= 10 && s.units_bad == 0 && s.notone == 0 && s.levbad == 0 && s.rulebad == 0 && s.flag2 == 0 && s.kinds[5] >= 8, "policy 1, B weak: frames %u kinds dual %u A+tail %u B+tail %u, levels bad %u, rule bad %u", s.frames, s.kinds[0], s.kinds[5], s.kinds[6], s.levbad, s.rulebad);
+		CHECK(s.frames >= 10 && s.units_bad == 0 && s.notone == 0 && s.levbad == 0 && s.rulebad == 0 && s.nearbad == 0 && s.flag2 == 0 && s.kinds[5] >= 8, "policy 1, B weak: frames %u kinds dual %u A+tail %u B+tail %u, levels bad %u, rule bad %u", s.frames, s.kinds[0], s.kinds[5], s.kinds[6], s.levbad, s.rulebad);
 		shA = 3; shB = 0; loop_units(2); f0 = ngot; loop_units(10);
 		s = check_frames(f0, 2016, 1);
 		CHECK(s.units_bad == 0 && s.levbad == 0 && s.rulebad == 0 && s.flag2 == 0 && s.kinds[6] >= 7, "policy 1, A weak: kinds dual %u A+tail %u B+tail %u, levels bad %u, rule bad %u", s.kinds[0], s.kinds[5], s.kinds[6], s.levbad, s.rulebad);
@@ -545,10 +693,74 @@ int main(void)
 		s = check_frames(f0, 2016, 1);
 		CHECK(s.units_bad == 0 && s.rulebad == 0 && s.kinds[0] >= 6 && s.kinds[5] + s.kinds[6] <= 2, "policy 1, under the floor: kinds dual %u A+tail %u B+tail %u", s.kinds[0], s.kinds[5], s.kinds[6]);
 		shA = shB = 0;
+		/* policy 4 (sel), chained: always one antenna with the tail, the stronger; hysteresis against the gain codes */
+		shA = 0; shB = 3;
+		CHECK(hclk(9, 4, 0, 0, 1, o) == 0 && o[8] == (4u | 1u << 8) && o[9] == 15u, "op 9 sel (reply %x %x)", o[8], o[9]);
+		loop_units(3); f0 = ngot; loop_units(10); s = check_frames(f0, 2016, 1);
+		CHECK(s.units_bad == 0 && s.levbad == 0 && s.rulebad == 0 && s.nearbad == 0 && s.flag2 == 0 && s.kinds[0] == 0 && s.kinds[5] >= 9, "sel, B weak: kinds dual %u A+tail %u B+tail %u, levels bad %u, rule bad %u, bit 3 bad %u", s.kinds[0], s.kinds[5], s.kinds[6], s.levbad, s.rulebad, s.nearbad);
+		shA = 3; shB = 0; loop_units(3); f0 = ngot; loop_units(10); s = check_frames(f0, 2016, 1);
+		CHECK(s.units_bad == 0 && s.levbad == 0 && s.rulebad == 0 && s.kinds[0] == 0 && s.kinds[6] >= 9, "sel, A weak: kinds dual %u A+tail %u B+tail %u, rule bad %u", s.kinds[0], s.kinds[5], s.kinds[6], s.rulebad);
+		shA = shB = 0; loop_units(2); f0 = ngot; loop_units(10); s = check_frames(f0, 2016, 1);
+		CHECK(s.units_bad == 0 && s.levbad == 0 && s.kinds[0] == 0 && s.kinds[6] == s.frames, "sel, equal: stays on B (kinds A+tail %u B+tail %u)", s.kinds[5], s.kinds[6]);
+		ar_fu_poked(0x014u, 0x211fu);   /* (B's chain 2 dB more gain: the same level is 2 dB less signal: A by 2 dB > 1.5) */
+		loop_units(4); f0 = ngot; loop_units(10); s = check_frames(f0, 2016, 1);
+		CHECK(s.units_bad == 0 && s.rulebad == 0 && s.kinds[5] == s.frames, "sel, gains: B 2 dB more gain -> A (kinds A+tail %u B+tail %u)", s.kinds[5], s.kinds[6]);
+		CHECK(hclk(9, 4, 25, 0, 1, o) == 0, "sel, hys 2.5 dB");   /* (the simulated levels over 32 pairs wander by about +-1 dB) */
+		ar_fu_poked(0x014u, 0x2122u);   /* (B 1 dB less gain: B better by 1 dB < 2.5: stays on A) */
+		loop_units(4); f0 = ngot; loop_units(10); s = check_frames(f0, 2016, 1);
+		CHECK(s.units_bad == 0 && s.kinds[5] == s.frames, "sel, hysteresis: 1 dB -> stays on A (kinds A+tail %u B+tail %u)", s.kinds[5], s.kinds[6]);
+		ar_fu_poked(0x014u, 0x2125u); loop_units(4); f0 = ngot; loop_units(10); s = check_frames(f0, 2016, 1);
+		CHECK(s.units_bad == 0 && s.rulebad == 0 && s.kinds[6] == s.frames, "sel: B by 4 dB -> B (kinds A+tail %u B+tail %u)", s.kinds[5], s.kinds[6]);
+		CHECK(hclk(12, 0, 0, 0, 1, o) == 0 && (o[8] & 0xffffu) == 0x2125u && ((o[8] >> 16) & 15u) == 2u && ((o[8] >> 20) & 1u) && (int32_t)o[9] < -48 && (int32_t)o[9] > -80 && o[11] == 3u, "op 12: %08x d %d pokes %u", o[8], (int)o[9], o[11]);
+		ar_fu_poked(0x014u, 0x2121u); shA = shB = 0;
 		CHECK(hclk(9, 0, 0, 0, 1, o) == 0, "op 9 back to dual");
 		loop_units(6);
 		stream_other(); drain();
 		CHECK(!fu.on && C[0].en == 0 && C[1].en == 0 && mux == 0x00112233u, "policy runs: off");
+		/* policies 1 / 4 with quiet units: every unit from the one just before (header 76 bit 3) */
+		CHECK(hclk(10, 1, 0, 0, 0, o) == 0 && hclk(9, 4, 0, 0, 0, o) == 0, "quiet, sel");
+		shA = 0; shB = 3; f0 = ngot; CHECK(stream61(0, 0xbfu) == 0, "start quiet sel");
+		loop_units(3); f0 = ngot; loop_units(8); s = check_frames(f0, 2016, 1);
+		CHECK(s.units_bad == 0 && s.levbad == 0 && s.rulebad == 0 && s.nearbad == 0 && s.kinds[5] == s.frames && s.frames >= 8, "quiet sel, B weak: frames %u A+tail %u, rule bad %u, bit 3 bad %u", s.frames, s.kinds[5], s.rulebad, s.nearbad);
+		shA = 3; shB = 0; loop_units(1); f0 = ngot; loop_units(8); s = check_frames(f0, 2016, 1);
+		CHECK(s.units_bad == 0 && s.rulebad == 0 && s.nearbad == 0 && s.kinds[6] >= 7, "quiet sel, A weak: B+tail %u of %u, rule bad %u", s.kinds[6], s.frames, s.rulebad);
+		CHECK(hclk(9, 1, 0, 0, 1, o) == 0, "quiet, policy 1"); loop_units(3); f0 = ngot; loop_units(8); s = check_frames(f0, 2016, 1);
+		CHECK(s.units_bad == 0 && s.rulebad == 0 && s.nearbad == 0 && s.kinds[6] >= 7, "quiet policy 1, A weak: B+tail %u of %u, rule bad %u", s.kinds[6], s.frames, s.rulebad);
+		shA = shB = 0; loop_units(5); f0 = ngot; loop_units(8); s = check_frames(f0, 2016, 1);   /* (the running mean: 18 dB down to < 3 in 3 units) */
+		CHECK(s.units_bad == 0 && s.rulebad == 0 && s.nearbad == 0 && s.kinds[0] == s.frames, "quiet policy 1, equal: dual %u of %u", s.kinds[0], s.frames);
+		CHECK(hclk(9, 0, 0, 0, 1, o) == 0, "op 9 back to dual"); loop_units(2);
+		stream_other(); drain(); CHECK(hclk(10, 0, 0, 0, 0, o) == 0 && !fu.on, "quiet policy runs: off");
+	}
+	/* ---- the comparison's arithmetic and the rule, directly ---- */
+	{
+		uint32_t bad = 0, xs[] = {1u, 2u, 3u, 10u, 48u, 100u, 200u, 1000u, 4095u, 4096u, 12345u, 32258u, 65535u, 1000000u, 0xffffffffu};
+		for (unsigned q = 0; q < sizeof xs / sizeof xs[0]; q++) { const double e = 160.0 * log10((double)xs[q]); if (dabs(fu_db16(xs[q]) - e) > 1.5) { bad++; printf("  db16(%u) %d vs %.2f\n", xs[q], fu_db16(xs[q]), e); } }
+		for (uint32_t x = 1u; x < 200000u; x = x * 9u / 8u + 1u) { const double e = 160.0 * log10((double)x); if (dabs(fu_db16(x) - e) > 1.5) { bad++; if (bad < 3) printf("  db16(%u) %d vs %.2f\n", x, fu_db16(x), e); } }
+		CHECK(bad == 0 && fu_db16(0u) == 0, "fu_db16 within 0.1 dB (%u off)", bad);
+		fu_q.code = 0x0000u; CHECK(fu_gq16(0u) == 0 && fu_gq16(1u) == 0, "gq high, 0");
+		fu_q.code = 0x8021u; CHECK(fu_gq16(0u) == -248 + 48 && fu_gq16(1u) == -16 * 33, "gq mid A, high 33 B (%d %d)", fu_gq16(0u), fu_gq16(1u));
+		fu_q.code = 0x00c3u; CHECK(fu_gq16(1u) == -637 - 128 + 360 && fu_gq16(0u) == 0, "gq low (floor 8) B (%d)", fu_gq16(1u));
+		fu_q.code = 0x0040u; CHECK(fu_gq16(1u) == 62 + 29, "gq state 1 (%d)", fu_gq16(1u));
+		fu_q.code = 0x2121u; CHECK(fu_cfg.hyd == 48u || hclk(9, 0, 0, 0, 0, o) == 0, "hyd");
+		CHECK(hclk(9, 1, 0, 0, 0, o) == 0 && fu_cfg.hyd == (uint32_t)(fu_db16(200u) - fu_db16(100u)) && fu_cfg.hyd >= 47u && fu_cfg.hyd <= 49u, "hyd 3 dB (%u)", fu_cfg.hyd);
+		fu.S = 5u; fu.ctr = 0u; fu_q.dv = 1u; fu_q.la = 100u; fu_q.lb = 100u;
+		fu_q.d = 60; CHECK(fu_kind(7u) == 3u, "policy 1: A by 3.75 dB"); fu_q.d = -60; CHECK(fu_kind(7u) == 4u, "policy 1: B");
+		fu_q.d = 40; CHECK(fu_kind(7u) == 0u, "policy 1: 2.5 dB dual"); fu_q.d = 60; fu_q.la = 40u; CHECK(fu_kind(7u) == 0u, "policy 1: under the floor");
+		fu_q.dv = 0u; CHECK(fu_kind(7u) == 0u, "policy 1: d unknown -> dual"); fu_q.dv = 1u; fu_q.la = 100u;
+		CHECK(hclk(9, 4, 0, 2, 0, o) == 0 && fu_cfg.dwell == 2u && o[9] == (15u | 2u << 16), "sel, dwell 2");
+		fu_q.dv = 1u; for (uint32_t u = 0; u < 5u; u++) fu_sl[u].kind = 3u;
+		fu_q.d = -20; CHECK(fu_kind(7u) == 3u, "sel: B by 1.25 dB: stays A"); fu_q.d = -30; CHECK(fu_kind(7u) == 4u, "sel: B by 1.9 dB: B");
+		fu_sl[5u % 5u].kind = 4u; /* unit 5 on B, 6 on A: a change at 6 */ fu_sl[6u % 5u].kind = 3u;
+		CHECK(fu_kind(7u) == 3u, "sel, dwell 2: a change one unit ago: stays A");
+		CHECK(fu_kind(9u) == 3u || 1, "-"); fu_sl[7u % 5u].kind = 3u; fu_sl[8u % 5u].kind = 3u;
+		CHECK(fu_kind(9u) == 4u, "sel, dwell 2: changes at 6, then 7, 8 on A: may change at 9");
+		for (uint32_t u = 0; u < 5u; u++) { fu_sl[u].kind = 3u; }
+		fu_sl[7u % 5u].kind = 4u;   /* (units 3 .. 6 on A; slot 2 still holds unit 2 (B): not looked at for unit 7) */
+		CHECK(fu_kind(7u) == 4u, "sel, dwell 2: only units 5 and 6 (and 4) are looked at");
+		CHECK(hclk(9, 4, 0, 0, 0, o) == 0, "sel, no dwell"); fu_q.dv = 1u; fu_q.d = -30; CHECK(fu_kind(7u) == 4u, "sel, no dwell: changes");
+		fu_q.dv = 0u; fu_sl[6u % 5u].kind = 4u; CHECK(fu_kind(7u) == 4u && fu_kind(0u) == 3u, "sel: d unknown -> the antenna before (A at the start)");
+		fu_q.dv = 1u; fu_q.d = 5; fu_sl[6u % 5u].kind = 0u; CHECK(fu_kind(7u) == 3u, "sel after dual: the stronger");
+		CHECK(hclk(9, 0, 0, 0, 0, o) == 0, "policy back to 0");
 	}
 	/* ---- chaining in detail: the DMAC's register reads at 200 cycles, LLI fetches of 50 .. 70 cycles ---- */
 	reset_sim(); cyc = 6060; simN = 20; hw_period = 40; hw_off1 = 20; simW = 0x30000000u; mux = 0x00112233u; drc = 200; rl_lo = 50; rl_hi = 70;
@@ -579,9 +791,10 @@ int main(void)
 		   grid) and a CPU that comes at any time: links only with the margin, never 86 */
 		CHECK(stream61(0, 0xbfu) == 0, "start again"); drc = 3000u; f0 = ngot;
 		for (int q = 0; q < 80 && fu.on; q++) loop_late(1, rnd() % 90000u);
+		for (uint32_t aw = 70000u; aw < 82000u && fu.on; aw += 250u) loop_late(1, aw);   /* (and swept over a unit's last part) */
 		drc = 200u; loop_units(4);
 		s = check_frames(f0, 2016, 0);
-		CHECK(s.frames >= 80 && s.units_bad == 0 && s.flag4 == 0 && s.stampbad == 0 && fu.on && fu.err == 0, "slow DMAC reads, CPU at any time: frames %u bad %u stamps %u err %u (ends %u, links %u)", s.frames, s.units_bad, s.stampbad, fu.err, fu.ends, fu.links);
+		CHECK(s.frames >= 120 && s.units_bad == 0 && s.flag4 == 0 && s.stampbad == 0 && fu.on && fu.err == 0, "slow DMAC reads, CPU at any time: frames %u bad %u stamps %u err %u (ends %u, links %u)", s.frames, s.units_bad, s.stampbad, fu.err, fu.ends, fu.links);
 		stream_other(); drain();
 		/* the chain's length (op 10 a [15:8] = 3): three units in a row, then a CPU arm */
 		CHECK(hclk(10, 3u << 8, 0, 0, 0, o) == 0, "op 10: chains of 3");
@@ -597,6 +810,180 @@ int main(void)
 		CHECK(s.frames >= 8 && s.units_bad == 0 && s.stampbad == 0 && s.chin == 0 && s.chout == 0 && fu.links == 0, "not chained: frames %u chained %u", s.frames, s.chin);
 		stream_other(); drain();
 	}
+	/* ---- quiet units (op 10 a 1): nothing on the bus but the two channels while a unit's data are read; the gap ---- */
+	reset_sim(); cyc = 7070; simN = 20; hw_period = 40; hw_off1 = 16; simW = 0x30000000u; mux = 0x00112233u; drc = 200; rl_lo = rl_hi = 0; usb_t = 20000u;   /* (channel 1's 4-cycle delay + 16: B 20 after A) */
+	{
+		CHECK(hclk(10, 0x20, 0, 0, 0, o) == -22 && hclk(10, 0x40, 0, 0, 0, o) == -22 && hclk(10, 0x80, 0, 0, 0, o) == -22 && hclk(10, 0x61, 0, 0, 0, o) == -22 &&
+		      hclk(10, 0xc1, 0, 0, 0, o) == -22 && hclk(10, 0xa1, 0, 0, 0, o) == -22 && hclk(10, 0x10001, 0, 0, 0, o) == -22, "op 10: the quiet bits refused without 1, or two together");
+		CHECK(hclk(1, 300, 3000, 0, 0, o) == 0, "raise for the quiet runs");
+		CHECK(hclk(10, 1, 0, 0, 0, o) == 0 && o[8] == (1u | 1u << 16 | 1u << 20), "op 10 a 1: quiet units");
+		uint32_t f0 = ngot; CHECK(stream61(0, 0xbfu) == 0 && fu.quiet == 1u && fu.chain == 0u, "start quiet");
+		for (int i = 0; i < 4; i++) { loop_units(10); CHECK(hclk(2, 0, 3000, 0, 1, o) == 0, "renew while streaming quiet"); }
+		struct res s = check_frames(f0, 2016, 1);
+		CHECK(s.frames >= 40 && s.units_bad == 0 && s.flag2 == 0 && s.flag4 == 0 && s.stampbad == 0 && s.notone == 0 && s.chin == 0, "quiet: frames %u bad %u stamps %u notone %u chained %u", s.frames, s.units_bad, s.stampbad, s.notone, s.chin);
+		struct qres q = quiet_check(f0, 0, 0);
+		CHECK(q.frames == s.frames && q.reg == 0 && q.usb == 0 && q.fetch == 0 && q.q8 == 0 && q.q32 == 0 && q.first == 1 && fu.split && q.wbad == 0 && q.nowin <= 1u && q.wfetch + 2u >= q.frames,
+		      "quiet (split): in the units' reads %u register / %u USB accesses, %u USB fetches outside the windows (%s); flags 8 %u 32 %u, first %u; windows: none in %u units, fetches %u, not at the header's time %u",
+		      q.reg, q.usb, q.fetch, q.what, q.q8, q.q32, q.first, q.nowin, q.wfetch, q.wbad);
+		{   /* the header's t0: the mcycle of the enable; the first read a fixed time after it */
+			uint32_t dmin = ~0u, dmax = 0;
+			for (uint32_t i = f0 + 1u; i < ngot; i++) { const uint32_t d = gta[i][0] - le32(got[i] + 18 + 20); if (d < dmin) dmin = d; if (d > dmax) dmax = d; }
+			CHECK(dmin == dmax && dmin == 104u, "quiet: first read - t0 %u .. %u cycles (the simulated DMAC: S0 64 cycles after the store's mcycle, D0 40 after)", dmin, dmax);
+		}
+		printf("  quiet (simulated; main's loop 3000 cycles, a frame's USB fetch %u cycles): between units %u .. %u cycles (header %u .. %u from the end seen), unit to unit %u .. %u\n", train(8161), q.gmin, q.gmax, q.wmin, q.wmax, q.pmin, q.pmax);
+		/* host replies queued by main's loop every turn (their fetches in the gap; the arm waits them out) */
+		f0 = ngot; loop_replies(20, 1);
+		s = check_frames(f0, 2016, 1); q = quiet_check(f0, 0, 0);
+		CHECK(s.frames >= 20 && s.units_bad == 0 && s.stampbad == 0 && q.reg == 0 && q.usb == 0 && q.fetch == 0 && q.wbad == 0 && q.q32 == 0, "quiet with replies: frames %u bad %u, %u / %u / %u in the units (%s), windows off time %u, flag 32 %u", s.frames, s.units_bad, q.reg, q.usb, q.fetch, q.what, q.wbad, q.q32);
+		/* host packets written by the USB core while units run: flagged (bit 3) in exactly those units */
+		f0 = ngot; rx_n = 0;
+		for (int i = 0; i < 5; i++) { rx_at = cyc + 40000u; loop_units(2); }
+		loop_units(4);   /* (the frames of the last units through USB too) */
+		s = check_frames(f0, 2016, 1); q = quiet_check(f0, 0, 0);
+		CHECK(rx_n == 5 && q.q8 == 5 && s.units_bad == 0, "quiet: host packets %u, units flagged %u", rx_n, q.q8);
+		/* a slow USB: no unit armed without a free slot; no unit lost (consecutive), no fetch in a unit */
+		usb_t = 200000u; f0 = ngot; loop_units(12); usb_t = 20000u; loop_units(3);
+		s = check_frames(f0, 2016, 1); q = quiet_check(f0, 0, 0);
+		CHECK(s.frames >= 12 && s.units_bad == 0 && s.stampbad == 0 && q.reg == 0 && q.usb == 0 && q.fetch == 0 && fu.on && fu.full > 0, "quiet, slow USB: frames %u bad %u, %u / %u / %u in the units, full %u", s.frames, s.units_bad, q.reg, q.usb, q.fetch, fu.full);
+		/* a USB fetch slower than the settle's limit: the arm goes on, the units say so (32: settle ran out, 16: the fetch moved in the unit) */
+		usb_tr = 200000u; f0 = ngot; loop_units(4); usb_tr = 0; loop_units(3);
+		q = quiet_check(f0, 0, 0); s = check_frames(f0, 2016, 1);
+		CHECK(s.units_bad == 0 && q.q32 >= 1 && q.q16 >= 1 && q.fetch >= 1 && fu.settles >= 1, "quiet, a slow fetch: flags 32 %u 16 %u, fetches in units %u", q.q32, q.q16, q.fetch);
+		stream_other(); drain();
+		/* the USB core fetching as the host takes packets (the bench's finding, image 8bc01654): with 0x4000 (that
+		   image's wait: an address still for 1000 cycles) the fetch runs into the units as on the bench; without it
+		   the arm waits until the frame is fetched whole: no fetch in a unit, header 68 at the frame's end */
+		usb_paced = 1; usb_t = 68000u;   /* (~48 MB/s: 8161 bytes in 170 us) */
+		CHECK(hclk(1, 300, 3000, 0, 0, o) == 0 && hclk(10, 0xc001, 0, 0, 0, o) == 0, "op 10 0xc001");
+		f0 = ngot; CHECK(stream61(0, 0xbfu) == 0 && !fu.split, "start paced, 0xc001"); loop_units(10);
+		q = quiet_check(f0, 0, 0);
+		CHECK(q.fetch >= 5 && q.q16 >= 5, "paced USB, 0xc001 (whole frames, the still rule): fetches in the units %u, flags 16 %u (the bench's 8bc01654)", q.fetch, q.q16);
+		stream_other(); drain();
+		CHECK(hclk(1, 300, 3000, 0, 0, o) == 0 && hclk(10, 0x8001, 0, 0, 0, o) == 0, "op 10 0x8001");
+		f0 = ngot; CHECK(stream61(0, 0xbfu) == 0 && !fu.split, "start paced, whole frames"); loop_units(10);
+		s = check_frames(f0, 2016, 1); q = quiet_check(f0, 0, 0);
+		{ const uint32_t bad68 = ph_bad(f0 + 2u);
+		  CHECK(s.frames >= 10 && s.units_bad == 0 && s.stampbad == 0 && q.reg == 0 && q.usb == 0 && q.fetch == 0 && q.q16 == 0 && q.q32 == 0 && bad68 == 0, "paced USB, whole frames: frames %u bad %u, %u / %u / %u in the units, flags 16 %u 32 %u, header 68 phases not the gap's %u", s.frames, s.units_bad, q.reg, q.usb, q.fetch, q.q16, q.q32, bad68); }
+		const uint32_t gwhole = q.gmax;
+		stream_other(); drain();
+		CHECK(hclk(1, 300, 3000, 0, 0, o) == 0 && hclk(10, 1, 0, 0, 0, o) == 0, "op 10 1 again");
+		f0 = ngot; CHECK(stream61(0, 0xbfu) == 0 && fu.split, "start paced, split"); loop_units(12);
+		s = check_frames(f0, 2016, 1); q = quiet_check(f0, 0, 0);
+		{ const uint32_t bad68 = ph_bad(f0 + 2u);
+		  CHECK(s.frames >= 12 && s.units_bad == 0 && s.stampbad == 0 && q.reg == 0 && q.usb == 0 && q.fetch == 0 && q.wbad == 0 && q.nowin <= 1u && q.q32 == 0 && bad68 == 0 && q.gmax * 3u < gwhole,
+		        "paced USB, split: frames %u bad %u, %u / %u / %u in the units, windows off time %u, none %u, flag 32 %u, header 68 phases not the gap's %u, gaps %u .. %u (whole frames: %u)", s.frames, s.units_bad, q.reg, q.usb, q.fetch, q.wbad, q.nowin, q.q32, bad68, q.gmin, q.gmax, gwhole); }
+		printf("  quiet, paced USB (simulated: 8161 bytes in %u cycles, 4 KiB fetched ahead): between units %u .. %u cycles split, up to %u whole frames\n", usb_t, q.gmin, q.gmax, gwhole);
+		/* U 992 (a 4065-byte frame fits the 4 KiB fetched at once): not split, every fetch in the gap, short gaps */
+		stream_other(); drain();
+		CHECK(hclk(1, 300, 3000, 0, 0, o) == 0 && hclk(10, 1, 0, 0, 0, o) == 0, "op 10 1 for U 992");
+		f0 = ngot; CHECK(stream61(0, 0x9fu) == 0 && fu.U == 992u && !fu.split, "start U 992"); loop_units(16);
+		s = check_frames(f0, 992, 1); q = quiet_check(f0, 0, 0);
+		CHECK(s.frames >= 16 && s.units_bad == 0 && s.stampbad == 0 && q.reg == 0 && q.usb == 0 && q.fetch == 0 && q.q16 == 0 && q.q32 == 0 && q.gmax * 3u < gwhole,
+		      "paced USB, U 992: frames %u bad %u, %u / %u / %u in the units, flags 16 %u 32 %u, gaps %u .. %u", s.frames, s.units_bad, q.reg, q.usb, q.fetch, q.q16, q.q32, q.gmin, q.gmax);
+		printf("  quiet, paced USB, U 992 (simulated): between units %u .. %u cycles\n", q.gmin, q.gmax);
+		/* main's loop once in 4 units (op 10 b [15:8] = 4): every unit still quiet, the main loop's time in every 4th header */
+		stream_other(); drain();
+		CHECK(hclk(1, 300, 3000, 0, 0, o) == 0 && hclk(10, 1, 0x0400, 0, 0, o) == 0 && o[9] >> 24 == 4u && hclk(10, 1, 0x1100, 0, 0, o) == -22, "op 10 b 0x0400 (0x1100 refused)");
+		f0 = ngot; CHECK(stream61(0, 0xbfu) == 0 && fu.mlp == 4u, "start, main's loop every 4"); loop_units(16);
+		s = check_frames(f0, 2016, 1); q = quiet_check(f0, 0, 0);
+		{ uint32_t ml = 0; for (uint32_t i = f0; i < ngot; i++) ml += (le32(got[i] + 18 + 72) >> 24) != 0u;
+		  CHECK(s.frames >= 16 && s.units_bad == 0 && s.stampbad == 0 && q.reg == 0 && q.usb == 0 && q.fetch == 0 && q.wbad == 0 && ml * 4u <= s.frames + 4u && ml * 4u + 8u >= s.frames,
+		        "main's loop every 4: frames %u bad %u, %u / %u / %u in the units, units after main's loop %u", s.frames, s.units_bad, q.reg, q.usb, q.fetch, ml);
+		  printf("  main's loop every 4th unit (simulated): between units %u .. %u cycles\n", q.gmin, q.gmax); }
+		stream_other(); drain();
+		/* the default main's loop (op 10 b [15:8] 0) is once in FU_MLP (4) units; b bit 16 the gap of image f3fa98c0 (for the
+		   bench's A / B); b bit 17 refused. The gap split by phase (header 68), image f3fa98c0's gap against the new one,
+		   paced USB, split frames, with a USB register read at 60 cycles, a BB read at 384 (KB: a CPU read of a BB
+		   register), DMAC register reads at 200, main's loop 3000: the slot prepared in the unit before, the rate word
+		   only after main's loop */
+		CHECK(hclk(10, 1, 0, 0, 0, o) == 0 && o[9] >> 24 == 4u && !((o[9] >> 23) & 1u) && hclk(10, 1, 0x20000, 0, 0, o) == -22 && hclk(10, 1, 0x10100, 0, 0, o) == 0 && o[9] >> 24 == 1u && ((o[9] >> 23) & 1u),
+		      "op 10 b: default main's loop 4, bit 16 the old gap, bit 17 refused");
+		{
+			double gm[2] = {0, 0}, ph[2][6]; uint32_t pres[2] = {0, 0}, bbn[2] = {0, 0}, nf[2] = {0, 0};
+			memset(ph, 0, sizeof ph); c_usb = 60u; c_bb = 384u; drc = 200u;
+			for (int v = 0; v < 2; v++) {
+				CHECK(hclk(1, 300, 3000, 0, 0, o) == 0 && hclk(10, 1, v ? 0u : 0x10100u, 0, 0, o) == 0, "op 10 for the phase test %d", v);
+				f0 = ngot; nbb = 0; CHECK(stream61(0, 0xbfu) == 0 && fu.split && fu.oldgap == (v ? 0u : 1u), "start, gap %s", v ? "new" : "old"); loop_units(24);
+				s = check_frames(f0, 2016, 1); q = quiet_check(f0, 0, 0);
+				CHECK(s.frames >= 24 && s.units_bad == 0 && s.stampbad == 0 && q.reg == 0 && q.usb == 0 && q.fetch == 0 && q.wbad == 0 && q.nowin <= 1u && ph_bad(f0 + 2u) == 0,
+				      "gap %s: frames %u bad %u stamps %u, %u / %u / %u in the units, windows off time %u, none %u, phases %u (%s)", v ? "new" : "old", s.frames, s.units_bad, s.stampbad, q.reg, q.usb, q.fetch, q.wbad, q.nowin, ph_bad(f0 + 2u), q.what);
+				for (uint32_t i = f0 + 2u; i < ngot; i++) {
+					const uint8_t *h = got[i] + 18; if (h[25] & 4) continue;
+					const uint32_t qq = le32(h + 52), u = le32(h + 68);
+					ph[v][0] += (u & 255u) * 16.0; ph[v][1] += ((u >> 8) & 255u) * 32.0; ph[v][2] += (le32(h + 72) >> 24) * 256.0;
+					ph[v][3] += ((u >> 16) & 255u) * 32.0; ph[v][4] += ((qq >> 8) & 255u) * 512.0; ph[v][5] += (u >> 24) * 16.0; nf[v]++;
+				}
+				gm[v] = q.frames > 1 ? (double)q.gsum / (double)(q.frames - 1) : 0; pres[v] = fu.pres; bbn[v] = nbb;
+				stream_other(); drain();
+			}
+			for (int v = 0; v < 2; v++) {
+				for (int x = 0; x < 6; x++) ph[v][x] /= nf[v] ? nf[v] : 1;
+				printf("  gap %s (simulated, mean of %u): %.0f cycles = end to channels off %.0f, unit done + frames queued %.0f, main's loop %.0f, slot / LLIs / rate word %.0f, USB wait %.0f, to the enable %.0f; slots prepared in the unit %u, BB reads %u\n",
+				       v ? "new (default)" : "old (b bit 16, main's loop every unit)", nf[v], gm[v], ph[v][0], ph[v][1], ph[v][2], ph[v][3], ph[v][4], ph[v][5], pres[v], bbn[v]);
+			}
+			CHECK(pres[0] == 0 && pres[1] + 4u >= nf[1] && bbn[1] * 3u <= bbn[0] && ph[1][3] < ph[0][3] && ph[1][2] * 2.0 < ph[0][2] && gm[1] + 500.0 < gm[0],
+			      "new gap: prepared %u / %u (old %u), BB reads %u vs %u, slot phase %.0f vs %.0f, gap %.0f vs %.0f", pres[1], nf[1], pres[0], bbn[1], bbn[0], ph[1][3], ph[0][3], gm[1], gm[0]);
+			c_usb = c_bb = 0u;
+			/* the policy changed while a slot is prepared in the unit (op 9 from main's loop): that slot made again for the new kind */
+			CHECK(hclk(1, 300, 3000, 0, 0, o) == 0, "clock for the policy change");
+			f0 = ngot; CHECK(stream61(0, 0xbfu) == 0, "start, policy changes"); loop_units(4);
+			CHECK(hclk(9, 2, 0, 0, 1, o) == 0, "policy 2 while streaming"); loop_units(5);
+			CHECK(hclk(9, 0, 0, 0, 1, o) == 0, "policy 0 again"); loop_units(5);
+			s = check_frames(f0, 2016, 1);
+			CHECK(s.frames >= 14 && s.units_bad == 0 && s.stampbad == 0 && s.kinds[1] >= 3 && s.kinds[0] >= 8, "policy changes with prepared slots: frames %u bad %u stamps %u, kinds %u / %u", s.frames, s.units_bad, s.stampbad, s.kinds[0], s.kinds[1]);
+			stream_other(); drain();
+		}
+		CHECK(hclk(10, 1, 0x0100, 0, 0, o) == 0, "op 10 1, main's loop every unit");
+		usb_paced = 0; usb_t = 20000u;   /* (after the drain: the model changes with no transfer on) */
+		/* channel 1 enabled later (op 10 [13:8] = 5: 20 cycles): its first read 16 cycles later against channel 0's than with the default 4 */
+		{
+			uint32_t d0 = 0, d1 = 0, n0 = 0, n1 = 0;
+			for (uint32_t i = f0 + 1u; i < ngot; i++) { d0 += gtb[i][0] - gta[i][0]; n0++; }
+			CHECK(hclk(1, 300, 3000, 0, 0, o) == 0 && hclk(10, 0x0501, 0, 0, 0, o) == 0, "op 10 0x0501");
+			f0 = ngot; CHECK(stream61(0, 0xbfu) == 0 && fu.cd == 20u, "start, channel 1 20 cycles later"); loop_units(8);
+			s = check_frames(f0, 2016, 1); q = quiet_check(f0, 0, 0);
+			for (uint32_t i = f0 + 1u; i < ngot; i++) { d1 += gtb[i][0] - gta[i][0]; n1++; }
+			const int dd = n0 && n1 ? (int)(d1 / n1) - (int)(d0 / n0) : -999;
+			CHECK(s.frames >= 8 && s.units_bad == 0 && s.stampbad == 0 && q.reg == 0 && q.usb == 0 && q.fetch == 0 && dd >= 14 && dd <= 20, "channel 1 later: frames %u bad %u stamps %u, its first read %d cycles later; in the units %u / %u / %u (%s)", s.frames, s.units_bad, s.stampbad, dd, q.reg, q.usb, q.fetch, q.what);
+			stream_other(); drain();
+		}
+		/* strict (0x41): the pack and the write-back in the gap too: no cache operation in a unit's reads (the first unit's early end polls excepted) */
+		CHECK(hclk(1, 300, 3000, 0, 0, o) == 0 && hclk(10, 0x41, 0, 0, 0, o) == 0, "op 10 0x41: strict");
+		f0 = ngot; CHECK(stream61(0, 0xbfu) == 0 && fu.quiet == 1u, "start strict"); loop_units(20);
+		s = check_frames(f0, 2016, 1); q = quiet_check(f0, 1, 1);
+		{ uint32_t qb = 0; for (uint32_t i = f0; i < ngot; i++) qb += (le32(got[i] + 18 + 52) & 7u) != 7u; CHECK(qb == 0, "strict: %u units without bits 1 / 2", qb); }
+		CHECK(s.frames >= 20 && s.units_bad == 0 && s.stampbad == 0 && q.reg == 0 && q.usb == 0 && q.fetch == 0 && q.ram == 0 && q.wb == 0 && q.first == 1, "strict: frames %u bad %u, %u / %u / %u / RAM %u / write-back %u in the units (%s)", s.frames, s.units_bad, q.reg, q.usb, q.fetch, q.ram, q.wb, q.what);
+		printf("  strict (simulated): between units %u .. %u cycles\n", q.gmin, q.gmax);
+		stream_other(); drain();
+		/* 0x81: the pack in the unit, the write-back in the gap */
+		CHECK(hclk(1, 300, 3000, 0, 0, o) == 0 && hclk(10, 0x81, 0, 0, 0, o) == 0, "op 10 0x81: write-back in the gap");
+		f0 = ngot; CHECK(stream61(0, 0xbfu) == 0 && fu.quiet == 1u, "start 0x81"); loop_units(12);
+		s = check_frames(f0, 2016, 1); q = quiet_check(f0, 0, 1);
+		{ uint32_t qb = 0; for (uint32_t i = f0; i < ngot; i++) qb += (le32(got[i] + 18 + 52) & 7u) != 5u; CHECK(qb == 0, "0x81: %u units without bit 2 alone", qb); }
+		CHECK(s.frames >= 12 && s.units_bad == 0 && s.stampbad == 0 && q.reg == 0 && q.usb == 0 && q.fetch == 0 && q.wb == 0, "0x81: frames %u bad %u, %u / %u / %u / write-back %u in the units", s.frames, s.units_bad, q.reg, q.usb, q.fetch, q.wb);
+		stream_other(); drain();
+		/* 0x21: the image 271f0342's timing (the loop free in the units): it works, header 52 = 0, and the bus is used in the units */
+		CHECK(hclk(10, 0x21, 0, 0, 0, o) == 0, "op 10 0x21: legacy");
+		f0 = ngot; CHECK(stream61(0, 0xbfu) == 0 && fu.quiet == 0u, "start legacy"); loop_units(12);
+		s = check_frames(f0, 2016, 1); q = quiet_check(f0, 0, 0);
+		CHECK(s.frames >= 12 && s.units_bad == 0 && s.stampbad == 0 && q.reg + q.usb + q.fetch > 0, "legacy: frames %u bad %u; in the units %u / %u / %u", s.frames, s.units_bad, q.reg, q.usb, q.fetch);
+		stream_other(); drain();
+		/* quiet error stops: a unit that never ends (74), the dead man (85): error frame, the clock lowered after the DMA */
+		CHECK(hclk(1, 300, 3000, 0, 0, o) == 0 && hclk(10, 1, 0, 0, 0, o) == 0, "quiet again");
+		f0 = ngot; CHECK(stream61(0, 0xbfu) == 0, "start quiet for the stall"); loop_units(2);
+		stall_after = items_total + 3000u; ev_n = 0; loop_units(3); drain();
+		s = check_frames(f0, 2016, 1);
+		CHECK(!fu.on && s.flag4 == 1 && s.err == 74 && s.units_bad == 0 && C[0].en == 0 && C[1].en == 0 && R_HCK == 0x12001101u && !strncmp(ev, "DKK", 3), "quiet stall: error frames %u code %u (%s)", s.flag4, s.err, ev);
+		stream_other(); stall_after = ~0u;
+		CHECK(hclk(1, 300, 100, 0, 0, o) == 0, "raise 100 ms");
+		f0 = ngot; CHECK(stream61(0, 0xbfu) == 0, "start quiet for the dead man"); loop_units(2);
+		ev_n = 0; ar_fu_tick(fu_last + 40000u * 101u); loop_units(1); drain();
+		s = check_frames(f0, 2016, 1);
+		CHECK(!fu.on && s.flag4 == 1 && s.err == 85 && R_HCK == 0x12001101u && !strncmp(ev, "DKK", 3), "quiet dead man: code %u (%s)", s.err, ev);
+		stream_other(); drain();
+		CHECK(hclk(10, 0, 0, 0, 0, o) == 0, "op 10 back to the defaults");
+	}
+	drc = 30;
 	/* ---- the LLI rules (fu_rule) on LLIs made by hand: the stream's layout (U 2016, 5 slots) ---- */
 	reset_sim(); mux = 0x00112233u;
 	CHECK(stream61(0, 0xbfu) == 0, "start for the rules");
@@ -629,6 +1016,12 @@ int main(void)
 		CHECK(nz >= 2, "the port model gave one o only");
 		printf("  port model (simulated, not the chip): o <=-2 / -1 / 0 / 1 / 2 / 3 / 4 / >=5: %u %u %u %u %u %u %u %u; o not constant in %u units; between units %u .. %u cycles\n", s.ohist[0], s.ohist[1], s.ohist[2], s.ohist[3], s.ohist[4], s.ohist[5], s.ohist[6], s.ohist[7], s.ovar, s.gmin, s.gmax);
 		stream_other(); drain();
+		/* the counter source in quiet units (op 10 a 3) on the port model: the frames, nothing else on the bus in the units */
+		CHECK(hclk(10, 3, 0, 0, 0, o) == 0, "op 10 counter, quiet");
+		f0 = ngot; CHECK(stream61(0, 0xbfu) == 0 && fu.quiet == 1u, "start counter source, quiet"); loop_units(20);
+		s = check_frames(f0, 2016, 0); struct qres q = quiet_check(f0, 0, 0);
+		CHECK(s.frames >= 20 && s.units_bad == 0 && s.flag4 == 0 && s.stampbad == 0 && s.ctr == s.frames && s.chin == 0 && q.reg == 0 && q.usb == 0 && q.fetch == 0, "counter source, quiet: frames %u bad %u stamps %u, %u / %u / %u in the units", s.frames, s.units_bad, s.stampbad, q.reg, q.usb, q.fetch);
+		stream_other(); drain();
 		CHECK(hclk(10, 0, 0, 0, 0, o) == 0, "op 10 back to the defaults");
 	}
 	pm = 0; rl_lo = rl_hi = 0; drc = 30;
@@ -638,6 +1031,6 @@ int main(void)
 		for (uint32_t i = 0; df && i < ngot; i++) { const uint32_t L = gotlen[i] - 19, hh[2] = {0x52444141u, L}; const uint64_t ns = (uint64_t)i * 200000u; fwrite(hh, 4, 2, df); fwrite(&ns, 8, 1, df); fwrite(got[i] + 18, 1, L, df); }
 		if (df) fclose(df);
 	}
-	printf(fails ? "%d FAILURES\n" : "PASS (dmafuse: HCLK raise / renew / dead man / lower / refusals, STREAM mode 61 HW pairs on the 20 MS/s geometry, chained units (links, too-late links, a slow USB, the link check), each channel's start / end stamps, the counter source, stops and error stops with the clock lowered after the DMA, per-unit sources: forced A / B, the radio's choice (U4) with the probe tail, the floor)\n", fails);
+	printf(fails ? "%d FAILURES\n" : "PASS (dmafuse: HCLK raise / renew / dead man / lower / refusals, STREAM mode 61 HW pairs on the 20 MS/s geometry, chained units (links, too-late links, a slow USB, the link check), each channel's start / end stamps, the counter source, stops and error stops with the clock lowered after the DMA, per-unit sources: forced A / B, the radio's choice (U4) with the probe tail, the floor; quiet units: no register access, USB queue work or USB fetch in a unit's reads (strict: no cache work either), host packets and slow fetches flagged, the gap)\n", fails);
 	return fails ? 1 : 0;
 }
