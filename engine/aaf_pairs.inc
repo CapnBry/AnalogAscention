@@ -110,7 +110,7 @@ double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4
     uint64_t pa_mc; uint32_t pa_m32; int64_t pa_bin;   // (piped: the unit's anchor, for the second stage to set)
     double bk, bk_n, bk_d; int bk_u;     // (the default rate: B's delay K (native samples), the statistic's sums, units counted - pf_bdelay)                    // (the steps of other lengths than 125 / 250 (bq_bad of them): where, when found (-1 not))
     int64_t bgh[125], bgh2[125]; int bgn;           // (the default rate: the fit's step costs by their read's place in its native sample, over the units - pf_beat_phase)
-    int bjump, bwin;                     // (the default rate: the unit's reads after bwin (cycles after its start) bjump cycles later - aaf_pair_unit_t's win, span)
+    int bjump, bwin; int j2ref, j2n, j2mad, j2out;   // (j2: the second part's steady shift and its shifts' mean distance from it (1/16 cycle), how many near it, far ones running)                     // (the default rate: the unit's reads after bwin (cycles after its start) bjump cycles later - aaf_pair_unit_t's win, span)
     const int16_t *t125; int t125_ok;    // (u125's slots 4 at a time: per place x of the first boundary in its step, pf_s125_make)
     struct { uint8_t i01[16], i2a[16], ib[8]; int16_t w[3][4]; int8_t dj4; uint8_t nx; } s125[125];
     // samples: those carried from the unit before, then the unit's
@@ -1212,7 +1212,7 @@ static void pf_fit_dc8(const int16_t *PP, const int16_t *Dd, const int16_t *r, i
     }
 }
 #endif
-static __thread int64_t PF_MARG;
+static __thread int64_t PF_MARG, PF_BC;   // (the last fit's: the second best's cost less the best's; the best's)
 static __thread int64_t PF_H1[125], PF_H2[125]; static __thread int PF_HN;          // (the last easy fit's costs by place, from its first step's place 0; its samples)                                          // (pf_phase_fit2's last easy fit: the second best candidate's cost less the best's)
 static int pf_phase_fit2(const aaf_t *d, pf_t *f, const int64_t *SP, const int16_t *PP, int n, const int *cand, int nc) {
     (void)d;
@@ -1291,7 +1291,7 @@ static int pf_phase_fit2(const aaf_t *d, pf_t *f, const int64_t *SP, const int16
             const int64_t sc = (P1[q1 + 15] - P1[q1]) + (P2[q2 + 30] - P2[q2]);
             if (sc < bc) { b2c = bc; bc = sc; best = ci; } else if (sc < b2c) b2c = sc;
         }
-        PF_MARG = b2c - bc;
+        PF_MARG = b2c - bc; PF_BC = bc;
         return best;
     }
     PF_MARG = 0;
@@ -1300,7 +1300,7 @@ static int pf_phase_fit2(const aaf_t *d, pf_t *f, const int64_t *SP, const int16
         for (int i = 0; i < n - 1; i++) { rr += Dd[i]; int kk = 0; while (rr >= 125) { rr -= 125; kk++; } if (kk > kl[i]) sc += Dc[i]; }
         if (sc < bc) { bc = sc; best = ci; }
     }
-    return best;
+    PF_BC = bc; return best;
 }
 // (the default rate) The grid's phase to the bin. One unit's reads lie 15 bins apart mod 125 (140 bins a read): 25
 // places, 5 bins apart, so its fit leaves the phase anywhere in 5 bins (the first of them taken); the next unit's
@@ -2660,7 +2660,25 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
                     if (!f->bfast) for (int i = nh + i2; i < nh + N; i++) f->sp[i] += 7 * (int64_t)f->bjump;
                     int c2[17]; for (int i = 0; i < 17; i++) c2[i] = f->phi + 7 * (i - 8);
                     const int n2 = pf_a_only(f, nh, i2 + 16, N, PF_FITN, f->bdl + 7 * (int64_t)f->bjump);
-                    const int b2 = pf_phase_fit2(d, f, PF_SPA, PF_PA, n2, c2, 17);
+                    int b2 = pf_phase_fit2(d, f, PF_SPA, PF_PA, n2, c2, 17);
+                    // (the shift a native sample (18 cycles) off fits the samples' levels exactly as well - the steps are
+                    // whole native samples - and the box's header gives a wait that far off at times: p13 units said 39 -
+                    // 51 cycles where 28 was right, the fit took 46, the bursts after the window 0.09 turn off, burst noise
+                    // 2.5 times its own. Where the shift has been steady (within 3 cycles on the mean; p13 1 - 2) and this one is that
+                    // alias of it, the 17 cycles around the steady one are fitted too and taken unless they fit worse. A
+                    // shift that wanders - the synthetic stream's 10 .. 40 cycles, 4.5 from the mean - leaves it alone:
+                    // there the alias of the truth would lie near the mean)
+                    int sh = f->bjump + b2 - 8;
+                    const int rf = (f->j2ref + 8) >> 4;                  // (the steady shift, whole cycles)
+                    if (f->j2n >= 16 && f->j2mad < 48 && abs(abs(16 * sh - f->j2ref) - 16 * 18) <= 16 * 4) {
+                        const int64_t bc0 = PF_BC; int c3[17]; for (int i = 0; i < 17; i++) c3[i] = f->phi + 7 * (rf - f->bjump + i - 8);
+                        const int b3 = pf_phase_fit2(d, f, PF_SPA, PF_PA, n2, c3, 17);
+                        if (PF_BC <= bc0 && abs(b3 - 8) <= 3) { b2 = rf - f->bjump + b3; sh = f->bjump + b2 - 8; d->st.pf_beat_alias++; }
+                    }
+                    // (the steady shift from the shifts near it alone - the aliases left out; 16 far ones running: anew)
+                    if (!f->j2n) { f->j2ref = 16 * sh; f->j2mad = 0; f->j2out = 0; f->j2n = 1; }
+                    else if (abs(16 * sh - f->j2ref) < 16 * 9) { f->j2mad += (abs(16 * sh - f->j2ref) - f->j2mad) >> 3; f->j2ref += (16 * sh - f->j2ref) >> 3; f->j2out = 0; if (f->j2n < 1000) f->j2n++; }
+                    else if (++f->j2out >= 16) f->j2n = 0;
                     if (f->bfast) { f->bi2 = i2; f->bj2 = 7 * (f->bjump + b2 - 8); }
                     else if (b2 != 8) for (int i = nh + i2; i < nh + N; i++) f->sp[i] += 7 * (b2 - 8);
                     d->st.pf_beat_split++; d->st.pf_beat_jump = f->bjump; d->st.pf_beat_e2 = b2 - 8;
@@ -2845,7 +2863,7 @@ int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *
     if (!d->pf_live || (f->started && (G != f->G || N != f->N || f->alt != 2 || lock != f->lock || u->seq - f->seq - 1u > 2000u))) { pf_pipe_sync(d); aaf_restart(d); }
     d->pf_live = 1;
     if (!d->au_pairs) { d->au_pairs = 1; if (d->au_on) au_weights(d); }   // (the sound's weights for the uniform grid)
-    if (!f->started || G != f->G || N != f->N || f->alt != 2 || lock != f->lock) { pf_geometry(f, G, N); f->alt = 2; f->lock = lock; f->tau7 = 7 * G / 2; f->bk = f->bk_n = f->bk_d = 0; f->bk_u = 0; f->T0[0] = f->T1[0] = 0; f->ganc_ok = 0; }
+    if (!f->started || G != f->G || N != f->N || f->alt != 2 || lock != f->lock) { pf_geometry(f, G, N); f->alt = 2; f->lock = lock; f->tau7 = 7 * G / 2; f->bk = f->bk_n = f->bk_d = 0; f->bk_u = 0; f->T0[0] = f->T1[0] = 0; f->ganc_ok = 0; f->j2n = f->j2mad = f->j2out = 0; }
     f->beat = !lock && G == 40;                                  // (the default rate word: pf_beat_*)
     // (the reads' wait at the USB window: the header's span less the reads' own time and PF_SPAN0; the second part's
     // grid from the signal follows 7 (span - N G - c) to 1.5 bins over 4903 units (r_s1a / r_s2a) for c 115 - 17.86 k:

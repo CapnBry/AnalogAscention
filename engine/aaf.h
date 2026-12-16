@@ -182,7 +182,7 @@ typedef struct {
     // unit's grid (reads come late); units whose rest was placed again block by block; the last unit's stamp error (bins)
     uint64_t pf_beat_units, pf_beat_flagged, pf_beat_refits, pf_beat_phase; int pf_beat_dl;   // (pf_beat_phase: the grid's phase moved by a bin)
     uint64_t pf_pipe_units, pf_pipe_waits; double pf_pipe_lat_us, pf_pipe_lat_max_us, pf_pipe_back_us, pf_pipe_lat_p99_us, pf_pipe_back_p99_us, pf_pipe_back_max_us;   // (the pipeline: units through the second stage, the first stage's waits for room; enqueued -> done, mean and largest; the second stage's time a unit)
-    uint64_t pf_beat_split, pf_beat_quick; double pf_bdel; int pf_beat_jump, pf_beat_e2;   // (quick: units the off-grid look passed without the full check)   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))
+    uint64_t pf_beat_split, pf_beat_quick, pf_beat_alias; double pf_bdel; int pf_beat_jump, pf_beat_e2;   // (quick: units the off-grid look passed without the full check)   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))   // (alias: second parts placed by the units before's shift, the header's a native sample off)
 } aaf_stats_t;
 void aaf_stats(const aaf_t *d, aaf_stats_t *st);
 
