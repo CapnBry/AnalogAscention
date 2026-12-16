@@ -206,8 +206,9 @@ static double low_q = -1, low_guard_ns, low_max_ns, low_fix_ns;
 // The margin's floor, the start window's early edge, the margin to start from and the fields before it follows them
 // were sized for the classic decoder (its rows: capture -> row p50 1.5, p99 3.2 ms, with stalls). The fast decoder hands
 // rows out at 0.42 ms p50 / 0.55 ms p99 and, raced at 1080p50 (box, 2026-12-16, explore/display/e1), a field's latest
-// row fell at most 0.81 ms (p99.9 0.49) behind its first rows' usual place: the 2 ms floor left 1.2 ms unused. AA_LOW_FAST=1
-// sizes them from that lateness instead (off by default; each also on its own):
+// row fell at most 0.81 ms (p99.9 0.49) behind its first rows' usual place: the 2 ms floor left 1.2 ms unused.
+// The fast sizing takes them from that lateness instead (AA_LOW_FAST, on by default since 2026-12-16; AA_LOW_FAST=0:
+// the classic values below; each also on its own):
 //   AA_LOW_MIN_US    the floor (2000; FAST 1000)
 //   AA_LOW_START_US  the start window's early edge (1500; FAST: the margin less 0.4 ms, 0.6 .. 1.5 ms), so that a margin
 //                    under 1.5 ms can still start a race (with 1500 the first rows held at the margin never enter it)
@@ -219,7 +220,7 @@ static int low_fast; static double low_min_ns = 2000e3, low_start_ns = 1500e3; s
 static void low_env(void) {
     if (low_q >= 0) return;
     const char *q = getenv("AA_LOW_Q"), *g = getenv("AA_LOW_GUARD_US"), *mx = getenv("AA_LOW_MAX_US"), *fx = getenv("AA_LOW_MARGIN_US");
-    low_fast = getenv("AA_LOW_FAST") && atoi(getenv("AA_LOW_FAST")) > 0;
+    low_fast = !(getenv("AA_LOW_FAST") && atoi(getenv("AA_LOW_FAST")) <= 0);   // (on by default since the bench of 2026-12-16; AA_LOW_FAST=0: the classic sizing)
     const char *mn = getenv("AA_LOW_MIN_US"), *st = getenv("AA_LOW_START_US"), *in = getenv("AA_LOW_INIT_US"), *nm = getenv("AA_LOW_NMIN");
     low_min_ns = (mn ? atof(mn) : low_fast ? 1000.0 : 2000.0) * 1e3; if (low_min_ns < 300e3) low_min_ns = 300e3;
     low_start_ns = st ? atof(st) * 1e3 : low_fast ? -1 : 1500e3;          // (-1: from the margin, low_start())
@@ -269,9 +270,12 @@ static int cmp_dbl(const void *a, const void *b) { const double x = *(const doub
 // among the modes the screen's EDID lists. No new HDMI timing: the same modes and the same frame-length writes that
 // TEAR-FREE with Refresh Sync AUTO makes on that screen today; only which listed mode wins can differ (a multisync
 // screen listing 100 Hz: 50 + lock instead of 100 + lock). AA_DISPLAY_AUTO=0: as before (the stored value as it is);
-// =2: LOW DELAY instead of LOWEST DELAY.
+// =1: LOWEST DELAY as described above; =2 (the default): LOW DELAY instead - rows raced a margin ahead of the beam, whole
+// fields by itself when they cannot be (box 2026-12-16, PAL 1080p50, fast decoder, AA_LOW_FAST sizing: 2.2 ms median,
+// 2.5 ms p99, 0 late rows; LOWEST DELAY 1.7 ms but a thin strip of the field before in ~0.4 % of the captured
+// refreshes, none with LOW DELAY): 0.5 ms more for no strips.
 static const char *conf_path;                      // (the settings file: main)
-static int disp_auto_env = 1;                      // AA_DISPLAY_AUTO
+static int disp_auto_env = 2;                      // AA_DISPLAY_AUTO (2: LOW DELAY by the screen, the default; 1 LOWEST DELAY; 0 off)
 static volatile int disp_user = -1;                // the Display was chosen by the user: 1; 0 not; -1 not known yet (no menu yet)
 static volatile int auto_state;                    // 0 not by the screen, 1 LOWEST DELAY (lock in step), 2 whole fields meanwhile
 static volatile int lowlat_user, lowlat_hook, lowlat_want;   // the menu's / the debug hook's LOWEST DELAY; what lowlat is to be
@@ -882,7 +886,7 @@ static int low_field_end(uint64_t no) {
     // rows against the median of the last five measure the lock's motion, not the rows' lateness: box 2026-12-16 (e2l
     // L50, the default path), one such field at 1.3 s read 3.9 ms and held the margin at 4.4 ms for the 72 s of the
     // window: 5.3 ms instead of 3.1 ms median)
-    if (lw.started && lw.refs0 && lw.n >= 5 && lw.fmin < 1e17 && lw.med - lw.fmin < 12e6) { low_env(); if (!low_fast || vk.state == VLK_IN_STEP) low_need(lw.med - lw.fmin); }
+    if (lw.started && lw.refs0 && lw.n >= 5 && lw.fmin < 1e17 && lw.med - lw.fmin < 12e6) { low_env(); if (vk.state == VLK_IN_STEP || !vl_mode) low_need(lw.med - lw.fmin); }   // (also the classic sizing: the same artifact)
     if (aa_lat_on && lw.started && (lw.refs0 || lowlat)) {
         aa_lat_rec_t *lr = aa_lat_new(AA_LAT_RACE);
         if (lr) { lr->v[0] = aa_lat_ns(); lr->v[1] = (int64_t)no; lr->v[2] = was; lr->v[3] = (int64_t)lw.s0; lr->v[4] = lw.fmin < 1e17 ? (int64_t)lw.fmin : 0; lr->v[5] = lw.flate; lr->v[6] = (int64_t)lw.med; lr->v[7] = race_buf; }
@@ -1598,6 +1602,8 @@ static const char *display_hint(void) {
     const int cam = field_pal ? 50000 : 59940, disp = cur_mhz;
     char rs[16], rc[16]; mp_rate_str(rs, sizeof rs, disp); mp_rate_str(rc, sizeof rc, cam);
     if (vl_mode && vk.note[0]) return vk.note;
+    if (disp_auto_env == 2 && auto_allowed() && !menu_low && !menu_lowlat) return low_on ? (racing ? "AUTO: LOW DELAY, rows ahead of the beam. Change Display to keep one" : "AUTO: LOW DELAY, whole frames until the rows fit") : "AUTO: TEAR-FREE, no LOW DELAY at this rate";
+    if (disp_auto_env == 2 && disp_user != 1 && !lowlat_hook && !menu_low && !menu_lowlat) return "AUTO: TEAR-FREE, screen unknown (no EDID)";
     if (auto_state == 1) return "AUTO: LOWEST DELAY with Refresh Sync. Change Display to keep one";
     if (auto_state == 2) return "AUTO: whole frames until Refresh Sync is in step";
     if (disp_auto_env == 1 && disp_user != 1 && !lowlat_hook && !menu_low && !menu_lowlat) return "AUTO: TEAR-FREE, no Refresh Sync at the camera's rate here";
@@ -1856,7 +1862,7 @@ static void display_report(const char *what) {
         if (low_on) fprintf(stderr, "; low delay margin %.2f ms (%s: a field's latest row p%g %.2f ms behind + %.2f)", low_margin_ns / 1e6, low_fix_ns > 0 ? "fixed" : lw.nnum < low_nmin ? "to start" : "following", low_q * 100, lw.need_q / 1e6, low_guard_ns / 1e6);
     }
     if (finc.fields) fprintf(stderr, "; rows as they come: %lu fields, %lu done whole at the end, %lu rows again", finc.fields, finc.full, finc.rows_redone);
-    if (disp_auto_env > 0) fprintf(stderr, "; Display by the screen: %s (%s), fell back to whole fields %lu times", auto_state == 1 ? "LOWEST DELAY" : auto_state == 2 ? "whole fields meanwhile" : "not in use",
+    if (disp_auto_env > 0) fprintf(stderr, "; Display by the screen: %s (%s), fell back to whole fields %lu times", disp_auto_env == 2 ? (auto_allowed() && !menu_low && !menu_lowlat ? "LOW DELAY" : "not in use") : auto_state == 1 ? "LOWEST DELAY" : auto_state == 2 ? "whole fields meanwhile" : "not in use",
                                    disp_user == 1 ? "a Display was chosen" : disp_user == 0 ? "none chosen" : "settings not read yet", auto_falls);
     if (vl_mode) fprintf(stderr, "; lock %s (%s), error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes, %lu frame length changes"
                          "; margin %.2f ms (%s, fields late p%g %.2f ms)",
