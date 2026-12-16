@@ -5200,7 +5200,7 @@ void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st) {
     st->ct_mhz = d->Ct * (double)d->unit_mhz; st->cv_mhz = d->Cv * (double)d->unit_mhz;
     st->amp = d->amp; st->clip_pct = d->clip; st->burst_mhz = d->bur_amp;
     st->cn_db = d->ripple > 0.002f ? -20.0 * log10((double)d->ripple) - 3.0 : 0;
-    st->weak_active = d->weak_active; st->held_frames = d->held_frames;
+    st->weak_active = d->weak_active; st->held_frames = d->held_frames; st->held_rows = 0; st->miss_run = st->miss_run_line = -1;
     st->amp_ch[0] = d->amp_ch[0]; st->amp_ch[1] = d->amp_ch[1];
     st->narrow = d->narrow; st->rf_pending = ardsp_rxfilter_pending(d); st->rf_moves = d->rf_moves;
     st->stage = d->state; st->vlock = d->vlock; st->fade = d->fade; st->fades = d->s_fades;

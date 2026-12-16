@@ -382,7 +382,7 @@ void aa_fast_set_noise_reduction(int on) { w_nr = on != 0; w_gen++; }
 // The decoder's figures as the engine's loops read ardsp's. samples: reads decoded (the stream's watchdog compares
 // them with the reads that came; ardsp counts picture samples on its 8.40 MS/s grid, 9/16 of the reads); cn_db: the envelope's spread as ardsp takes it; amp: the mean read size.
 void aa_fast_stats(ardsp_stats_t *st) {
-    memset(st, 0, sizeof *st); st->lost_why = "";
+    memset(st, 0, sizeof *st); st->lost_why = ""; st->miss_run = st->miss_run_line = -1;
     if (!f_on || !fd) return;
     aaf_stats_t a; aaf_stats(fd, &a);
     const double sb = a.share_b < 0 ? 0 : a.share_b > 1 ? 1 : a.share_b;       // (the antennas as the radio reads them now, not since the start: aaf_stats)
@@ -393,6 +393,7 @@ void aa_fast_stats(ardsp_stats_t *st) {
     st->amp = (1.0 - sb) * a.env_a + sb * a.env_b; st->fade = a.fade; st->clip_pct = a.clip_pct; st->amp_ch[0] = a.env_a; st->amp_ch[1] = a.env_b;
     st->stage = a.locked ? 3 : 2; st->vlock = a.vlock; st->syncq = st->edgeq = a.lines ? (float)((double)a.hsyncs / (double)a.lines) : 0;
     st->sync32 = st->locked ? 32 : 0; st->syncq_n = a.lines; st->dma_restarts = a.restarts;
+    st->held_rows = a.held_rows; st->miss_run = a.miss_run; st->miss_run_line = a.miss_run_line;    // (the reception log's fast-decoder columns)
     if (lw_test_s > 0 && !lw_test_done && (double)aa_lat_ns() * 1e-9 - lw_test_t0 >= lw_test_s) { st->locked = 0; st->solid = 0; st->vlock = 0; }
 }
 // As ardsp_line_timing / ardsp_hole / ardsp_ring_head give them to the engine (the line's time is on the radio's own

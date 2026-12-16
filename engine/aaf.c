@@ -123,6 +123,7 @@ struct aaf {
     double slip; uint32_t sph; struct { int64_t at; double d; uint32_t ph; } sl[4]; int sl_i;   // time - slot count; the last steps of it
     // tracker (levels as frequencies: foff - slot value)
     int locked, pal, std_mode, fast; double ls, L, Lnom, ls_prev; float S, B, Bv, g; int miss, age, lsp_ok, found_prev;
+    int miss_at, fr_run, fr_at;                    // (the reception log: the field line the run of missed pulses began on; the field's longest run so far and its line)
     float tipn2; int64_t trk_at;        // (no line can start before this slot is there)
     int acq_fail, acq_skip;             // line searches without a find in a row; stretches passed over since
     int tl_stale, tl_carry;                       // units went by without a line lock: the reads' phase was not followed
@@ -1757,8 +1758,10 @@ static void finish_field(aaf_t *d) {
         d->fields++; d->st.fields = d->fields;
         if (lines > AAF_MAX_FIELD_LINES) lines = AAF_MAX_FIELD_LINES;
         PM(11);
+        d->st.miss_run = d->fr_run; d->st.miss_run_line = d->fr_run ? d->fr_at : -1;     // (for the field callback: the reception log)
         if (d->cb) d->cb(d->user, &d->field[0][0], &d->fieldc[0][0], lines, d->pal, d->avg_line_us, d->toggle, d->fields);
         PM(8);
+        d->fr_run = 0;
     }
     d->field_line = 0;
 }
@@ -2038,8 +2041,9 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         const float a = d->fast ? 0.5f : wl ? 0.03f : 0.15f, b = d->fast ? 0.02f : wl ? 0.0002f : 0.002f;
         d->ls += (double)(a * err); ls += (double)(a * err); d->L += (double)(b * err);
         if (d->L < d->Lnom * 0.997) d->L = d->Lnom * 0.997; else if (d->L > d->Lnom * 1.003) d->L = d->Lnom * 1.003;
-        d->miss = 0; if (d->fast) d->fast--; d->st.hsyncs++; d->hits++;
-    } else if (!infd) d->miss++;
+        d->miss = 0; if (d->fast) d->fast--; d->hits++;
+    } else if (!infd && ++d->miss == 1) d->miss_at = d->vlock ? d->field_line : -1;
+    if (d->miss > d->fr_run) { d->fr_run = d->miss; d->fr_at = d->miss_at; }      // (the reception log's figure: one comparison a line)
     if (!infd) d->hq += 0.005f * ((float)found - d->hq);                       // (the share of the last 200 lines or so with a pulse)
     // A lock on a weak signal that nothing bears out ends: no field start by the broad pulses in six fields, and a
     // pulse on fewer than 55 lines in a hundred (noise: 11 to 40; a picture at 2 dB of C/N: 60 to 70). Such a lock
@@ -2258,7 +2262,9 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     if (d->lsp_ok) { d->mp_quiet = midp ? 0 : d->mp_quiet < 100000 ? d->mp_quiet + 1 : d->mp_quiet; d->mp_prevclear = clear; }
     d->ls_prev = ls; d->lsp_ok = 1; d->found_prev = found;
     if ((d->fields > 0 || d->vlock) && d->field_line >= base + d->toggle) { finish_field(d); d->toggle ^= 1; }
-    d->s_lines++; d->st.lines = d->s_lines;
+    // (a found pulse is counted with its line: a lock lost at a line whose pulse was found - the checks above - counted
+    // the pulse and not the line, and the log's coasted lines, lines less pulses, went back by one: 2^64 in its column)
+    d->s_lines++; d->st.lines = d->s_lines; d->st.hsyncs += (uint64_t)found;
     d->avg_line_us += 0.01 * (d->L / US - d->avg_line_us);
     // (d->ls: the line's start in time, slots: the slot index and the part of a slot the reads' places have moved by)
     if (found && d->lt_pf && fabs(d->ls - d->lt_ls - d->L) < 2.0) d->lt_la += (d->lt_la > 0 ? 0.004 : 1.0) * (d->ls - d->lt_ls - d->lt_la); else if (!found && d->miss > 8) d->lt_la = 0;
@@ -2360,7 +2366,9 @@ static void nosig_run(aaf_t *d, int64_t have) {
         if (d->ns_row >= base + d->ns_tog) {
             if (!d->rs_quiet) {                                      // (quiet: the field is not handed out, the one shown stays)
                 d->fields++; d->st.fields = d->fields; d->st.nosig_fields++;
+                d->st.miss_run = d->fr_run; d->st.miss_run_line = d->fr_run ? d->fr_at : -1;
                 if (d->cb) d->cb(d->user, &d->field[0][0], &d->fieldc[0][0], base, d->ns_pal, d->ns_L / US, d->ns_tog, d->fields);
+                d->fr_run = 0;
             }
             d->ns_row = 0; d->ns_tog ^= 1;
         }
