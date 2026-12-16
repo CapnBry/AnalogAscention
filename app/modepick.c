@@ -239,3 +239,6 @@ const char *mp_rate_str(char *b, size_t n, int mhz) {
     else snprintf(b, n, "%.2f", mhz / 1000.0);
     return b;
 }
+int mp_by_screen(int edid_valid, int rate_auto, int chosen, unsigned char mode_flags, int disp_mhz, int cam_mhz) {
+    return edid_valid && rate_auto && !chosen && (mode_flags & MP_SYNC) && cam_mhz > 0 && mp_in_class(disp_mhz, cam_mhz, 1);
+}

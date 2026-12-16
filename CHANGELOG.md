@@ -2,7 +2,22 @@
 
 ## Unreleased
 
-- Fast decoder: no more bursts of white sparkles twice a second (the read phase's drift is followed between checks).
+- The fast decoder takes the field parity right from the first field after a lock: the fields were swapped (a line of
+  vertical bob) for the first 60 ms after most locks, and after a gap in the stream or a lock taken again in the other
+  field for as long as the lock held. After a channel change a lock with wrong levels gets the right ones sooner.
+- **Display by the screen**: on a fresh install (no Display picked in the menu yet; the stored setting stays
+  TEAR-FREE) the receiver uses LOW DELAY where Refresh Sync runs at the camera's rate, and TEAR-FREE everywhere else
+  (a fixed output rate such as 120 Hz, no EDID, Refresh Sync OFF, glasses with fixed rates). Measured on the bench
+  (one HDMI capture card, PAL camera, 1080p50, the fast decoder): 2.2 ms median / 2.6 ms p99 from a row on the air to
+  the HDMI port, against 22.7 ms for TEAR-FREE, with no torn frames. LOWEST DELAY (1.7 ms, a rare frame mixing two
+  fields) stays a menu choice. A Display picked in the menu is never changed. `AA_DISPLAY_AUTO=0`: as before.
+  Not yet tried: an NTSC camera, a real TV, real 120 Hz glasses.
+- **LOW DELAY's margin sized for the fast decoder** (`AA_LOW_FAST`, on; `AA_LOW_FAST=0`: as before): floor 1 ms
+  instead of 2, a start window that follows the margin, 3 ms to start from, following after 100 fields. Only a
+  steady picture's lateness counts now: a channel change, pit mode, a lost signal, a mode change or Refresh Sync
+  pulling in no longer leave the margin at up to 10 ms for 72 s, and a real stall lifts it for 30 s, not 72
+  (`AA_LOW_WIN`, `AA_LOW_HOLD`, `AA_LOW_JUMP_US`, `AA_LOW_QUIET_MS`, `AA_LOW_MIN_US`, `AA_LOW_START_US`,
+  `AA_LOW_INIT_US`, `AA_LOW_NMIN`; docs/LATENCY.md "Display by the screen, and LOW DELAY's margin").
 - The fast decoder no longer loses its lock in every field after one loss when, in flight, a stretch of 25 or
   more lines of each field has no sync pulse found: the bands of torn, shifted rows that came for up to 2 s at a time.
 - **Fade hold fill**: Do not drop entire lines where the signal fades, leaving the previous frame's line and a jagged appearance.
@@ -10,6 +25,7 @@
 - The reception log has three more columns for the fast decoder: `held_rows` (rows the fade hold had in the
   field), `sync_miss_run` (the field's longest run of lines without a sync pulse found) and `sync_miss_line` (where
   that run began); `tools/rxlog_stats.py` sums them up. Its `coasted` column no longer shows 2^64 values.
+- Fast decoder: no more bursts of white sparkles twice a second (the read phase's drift is followed between checks, while the picture has its vertical lock).
 
 ## 0.1.0-beta8 (2026-12-12)
 

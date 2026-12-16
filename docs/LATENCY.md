@@ -18,6 +18,9 @@ made yet.
 | TEAR-FREE, Refresh Sync on, PAL camera at 50 Hz / at 100 Hz | 25.5 ms / 20.1 ms mean (DMA wide) | box, 1080p, 2026-12-08 ([HDMI screens](#hdmi-screens-the-mode-from-the-edid-2026-12-08)) |
 | TEAR-FREE, glasses at a fixed 120 Hz, PAL camera | 21.0 ms mean (judder) | box, 1080p, 2026-12-08 |
 | LOW DELAY, Refresh Sync on, PAL camera at 50 Hz | 5.9 ms median | box, 1080p, 2026-12-08 |
+| **Display by the screen** = LOW DELAY, Refresh Sync in step (default where Refresh Sync runs, since 2026-12-17) | 2.2 ms median, 2.6 ms p99 | box, 1080p50, PAL, fast decoder, 2026-12-16 ([below](#display-by-the-screen-and-low-delays-margin-2026-12-17)) |
+| LOWEST DELAY, Refresh Sync in step | 1.7 ms median; a rare captured frame mixes two fields | box, 1080p50, PAL, fast decoder, 2026-12-16 |
+| TEAR-FREE, Refresh Sync in step | 22.7 ms median | box, 1080p50, PAL, fast decoder, 2026-12-16 |
 
 - The receiver's own processing (radio to USB, demodulation, tracking) is about 2 ms; the rest is waiting for the
   display. That is why Refresh Sync, which moves the screen's refresh to just after each field is ready, matters
@@ -43,6 +46,55 @@ the box's CPU), **model** (a calculation from measured inputs, checked against a
 "Latency" here is **capture to HDMI output**: from the moment the radio sampled the last part of a picture line to
 the moment the display controller sends that line out of the HDMI port. The camera before it and the screen after
 it come on top (see "To confirm with a camera").
+
+## Display by the screen, and LOW DELAY's margin (2026-12-17)
+
+**The default.** While no Display has been picked in the menu (a fresh install; the stored `display` stays 0,
+TEAR-FREE), the receiver chooses by the screen: **LOW DELAY where Refresh Sync runs at the camera's rate**, whole
+fields (TEAR-FREE) everywhere else. The rule is `mp_by_screen` in `app/modepick.c` (tested on the PC,
+`app/tests/byscreen_test.c`): the screen's EDID read, the output rate automatic, the mode in use flagged for Refresh
+Sync (`mp_flags`, which folds in the Refresh Sync setting) and in the camera's rate class. So the capture card, TVs and
+monitors with a 50-and-60 Hz range or VRR get LOW DELAY; a fixed output rate (120 Hz), no EDID, Refresh Sync OFF and
+glasses with fixed rates get TEAR-FREE, exactly as before. LOWEST DELAY is never chosen by the screen: it stays a menu
+choice. A Display picked in the menu is kept from then on (a marker file next to the settings, also when the pick
+was TEAR-FREE). While LOW DELAY is chosen by the screen it is TEAR-FREE until Refresh Sync is in step, as always.
+`AA_DISPLAY_AUTO=0` turns the choice off (TEAR-FREE as before); `AA_DISPLAY_AUTO=1` is the bench's earlier variant
+(LOWEST DELAY while Refresh Sync is in step).
+
+**The fast sizing** (`AA_LOW_FAST`, on by default; `AA_LOW_FAST=0`: the classic sizing). The fast decoder hands rows
+out 0.42 ms (p50) / 0.55 ms (p99) after they were on the air, and raced at 1080p50 a field's latest row fell at most
+0.81 ms behind its first rows' usual place, so the classic 2 ms floor and 1.5 ms start edge left a millisecond unused.
+Under the fast sizing: floor 1 ms (`AA_LOW_MIN_US`), the start window's early edge the margin less 0.4 ms within
+0.6 .. 1.5 ms (`AA_LOW_START_US`), 3 ms to start from (`AA_LOW_INIT_US`), following after 100 fields (`AA_LOW_NMIN`),
+and Refresh Sync's margin moved toward it from the start (20 us a refresh).
+
+**What may enter the margin.** After one channel blip on the bench the margin sat at its 10 ms limit for the 72 s of
+its window (11 ms instead of 2.2): Refresh Sync's gentle lock keeps its rate for 3 s and stayed "in step" through the
+blip, and the breaking picture's fields read 5 - 10 ms of lateness. A field's lateness now counts only from a steady
+picture (`app/lowmargin.c`, tested in `app/tests/lowmargin_test.c`): nothing for `AA_LOW_QUIET_MS` (1000) after a
+disturbance - a first row that jumped more than `AA_LOW_JUMP_US` (1000) from the last fields' median, field numbers
+missing, the display mode or the field standard changed, the picture's lock lost (NO SIGNAL), Refresh Sync on and not
+in step - and each field is held back `AA_LOW_HOLD` (5) fields and dropped at a disturbance (the first fields of a
+fade). The history is kept, so after a channel change, pit mode, a lost signal or a mode change the margin is the one
+from before at once. The margin is the most of the last `AA_LOW_WIN` fields (1500 = 30 s at 50 Hz under the fast
+sizing; 3600 = 72 s classic): a real stall of the receiver in a steady picture lifts it, and it comes down by itself
+one window later. Replayed on the bench run's own records (`AA_LATDBG`): the blip run asks 1.0 - 1.2 ms throughout
+instead of 10 ms from the blip on; steady runs are unchanged. The display report counts what was kept out
+("margin window N fields, D disturbances kept out").
+
+**Measured** (box, 1080p50, a PAL camera on the air, the fast decoder, capture to HDMI out from the receiver's stamps
+with `AA_LATDBG=1`, rows 60 .. 259 of the field, the HDMI capture card as the screen and the tear check with
+`AA_FIELD_MARK=1`; one capture card, 2026-12-16):
+
+| Display | Capture to HDMI out | Frames |
+|---|---|---|
+| By the screen: LOW DELAY, Refresh Sync in step | 2.2 ms median, 2.6 ms p99 | no strips |
+| LOWEST DELAY (menu), Refresh Sync in step | 1.7 ms median | a rare frame mixes two fields (thin strips in 0.39 % of captured frames) |
+| TEAR-FREE, Refresh Sync in step | 22.7 ms median | whole fields |
+| Whole fields at a fixed 120 Hz | 20.1 ms median, 28.2 ms p99 | whole fields (judder) |
+| LOWEST DELAY forced on a fixed 120 Hz | | a seam in 41 % of captured frames |
+
+Not tested yet: an NTSC camera, a real TV, real 120 Hz glasses; the screen's own delay comes on top.
 
 ## HDMI screens: the mode from the EDID (2026-12-08)
 

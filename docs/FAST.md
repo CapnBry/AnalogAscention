@@ -1344,3 +1344,50 @@ Known limit, not changed: a fade that straddles two of `fade_scan`'s eighths is 
 only half faded), so the lines it hits are not held at all and show part of a line of noise. Fades that start on an
 eighth (an antenna change: whole units) are found.
 
+
+## The field parity, and levels after a channel change (2026-12-16)
+
+A sync scorecard over the 66 recordings of the corpus (`fast20/rec`, `rec/dd`, `rec/nz`, two of
+`bandwidth/fusiondec/pic/p13`): every line the tracker draws, its place against a straight line through the measured
+sync edges around it, and its field line against the vertical intervals (the two fields' clusters of mid-line pulses,
+312 and 313 lines apart, NTSC 262 and 263). Lock, jitter and the noise ladder were as expected [measured]: clean
+signals 7.5 - 13 ns rms, the ladder rec/nz 10.7 ns (clean) to 29 ns (2 dB) with no lock lost at any step. The
+vertical count was not:
+
+- **The field parity** (which field of the frame a field is: the callback's parity, and the half line its rows are
+  drawn at) was wrong on 138 809 of the 1.84 million drawn lines (7.5 %), a line of vertical bob. The first field
+  start read after a lock has no field before it to count from, and it kept the parity the lock began with: wrong
+  by chance, for the first three fields (about 60 ms) of most recordings. After a gap in the stream or a lock taken
+  again in the other field it stayed wrong for the whole lock: the readings then alternated between one that
+  disagrees and a trusted one that agrees a line off, and the agreeing one cleared the count of disagreeing ones
+  before it reached two. Recordings antA 48 % of their drawn lines, antsw2 55 %, antsw1 35 %, synclip 42 %, chback1
+  all of its locked ones.
+- **Levels after a channel change**: on chback1 a lock taken in the moment after the change had its levels 1 - 1.9 MHz
+  off for 0.73 s. New levels need twelve lines in a row with a pulse whose tip and porch agree; one receive chain
+  still settling gave stray lines (two lines in three), and each started the count over.
+
+The changes (`engine/aaf.c`, `line_begin`):
+
+- A field start with no field before it to count from takes its parity from its first line's sync pulse: a line's
+  (4.7 us: the slots 3.0 - 4.2 us after the edge still at sync level) or an equalising pulse's. On clean recordings
+  that agreed with the parity the lock settled on at 201 of 204 PAL and 233 of 245 NTSC field starts.
+- A trusted reading clears the count of parity disagreements only when it also agrees in place.
+- While twelve agreeing lines are collected for new levels, up to three stray lines for each agreeing one no
+  longer start the count over (not on a weak signal: there the levels follow a tenth as fast, and the change made
+  pitc's pulses found 61 -> 55 %).
+
+On the corpus [measured]: drawn lines with a wrong field line 144 542 -> 7 020, of them with the wrong parity
+138 809 -> 1 419 (none left on the clean, antenna and NTSC recordings; synclip 7 903 -> 1 095 on its stretch of clipped
+sync); lock losses 286 -> 282 (chback1 35 -> 31, jitter there 52.2 -> 46.5 ns rms, p99.9 259 -> 232 ns), every other
+recording's losses and jitter as before. The level change alters only antB, antsw1, chback1, synclip and topit.
+One mean of 20 slots a line more, no buffering: no latency change.
+
+New `make fasttest` cases (the generator's camera can mark its first field, `gen_t.mark`, and start in the second,
+`gen_t.t0`): "field parity from the first field" (PAL, NTSC; a start in either field) and "field parity after a gap
+in the stream" (frames lost: NTSC 30 and 40, PAL 80 and 100). On the decoder before the change all four fail (the
+NTSC start in the second field: 17 of 17 fields swapped; every gap: all fields after it swapped); with it they pass.
+The level case was not made in the generator: a carrier step on a running lock is followed by the levels as they
+are, and the stuck state needs a lock taken during the step.
+
+Still open: the real pit-mode recordings at about 7 dB C/N (same_a: 72 locks lost in 4.3 s; np_5785, NTSC: no right
+lock in 4 s; pitc: 47.5 ns rms, p99.9 273 ns), which the white-noise ladder does not show.

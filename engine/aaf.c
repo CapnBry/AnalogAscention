@@ -123,13 +123,13 @@ struct aaf {
     double slip; uint32_t sph; struct { int64_t at; double d; uint32_t ph; } sl[4]; int sl_i;   // time - slot count; the last steps of it
     // tracker (levels as frequencies: foff - slot value)
     int locked, pal, std_mode, fast; double ls, L, Lnom, ls_prev; float S, B, Bv, g; int miss, age, lsp_ok, found_prev;
-    int miss_at, fr_run, fr_at;                    // (the reception log: the field line the run of missed pulses began on; the field's longest run so far and its line)
+    int miss_at, fr_run, fr_at, levstr;                    // (the reception log: the field line the run of missed pulses began on; the field's longest run so far and its line)
     float tipn2; int64_t trk_at;        // (no line can start before this slot is there)
     int acq_fail, acq_skip;             // line searches without a find in a row; stretches passed over since
     int tl_stale, tl_carry;                       // units went by without a line lock: the reads' phase was not followed
     int iset, imode;                    // the boundary weights in use (0 straight line, 1 NTSC, 2 PAL); imode 0: always the straight line
     int field_line, toggle, vlock, mp_quiet, mp_prevclear, mp_mis; uint64_t s_lines, last_first, fields; double avg_line_us;
-    uint64_t last_first2; int vsure, vdbg;                  // the field start before the last; the vertical lock has been confirmed by a frame of them
+    uint64_t last_first2; int vsure, vdbg; int wide_prev;                  // the field start before the last; the vertical lock has been confirmed by a frame of them
     // the line being drawn
     int ln_on, ln_emit, ln_row, ln_col, ln_cuse, ln_cur, ln_cnext, ln_hr; uint64_t ln_sl; double ln_ta;
     uint8_t hb[AAF_COLS / 2 + 96];      // the line's even pixels (colour on: the odd ones are made from them)
@@ -2246,9 +2246,13 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         if (d->levbad && St - Bp > MHZ(0.5) && fabsf(St - d->levSc) < 0.25f * gc && fabsf(Bp - d->levBc) < 0.25f * gc) {
             d->levSc += 0.25f * (St - d->levSc); d->levBc += 0.25f * (Bp - d->levBc);
             if (++d->levbad >= 12) { d->S = d->levSc; d->B = d->Bv = d->levBc; d->g = d->S - d->B; d->levbad = 0; d->st.relevel++; }
-        } else if (St - Bp > MHZ(0.5)) { d->levSc = St; d->levBc = Bp; d->levbad = 1; }
+        } else if (!d->wkv && d->levbad && ++d->levstr <= 3 * d->levbad + 4) { }   // (stray lines - a receive chain still settling after a channel change, clicks - up to three for each that agrees do not start the count over)
+        else if (St - Bp > MHZ(0.5)) { d->levSc = St; d->levBc = Bp; d->levbad = 1; d->levstr = 0; }
         else d->levbad = 0;
     }
+    // (the sync pulse's width: a line's (4.7 us) or an equalising pulse's (2.35 us), the slots 3.0 - 4.2 us after its edge; the
+    // first line of a field's vertical interval has the one in one field and the other in the other: the field's parity)
+    const int wide = found && fmean(d, a + 50, a + 70) > d->B + 0.5f * g;
     // a sync pulse in the middle of the line before: the vertical interval (seen one line late, no row before the
     // 16th is drawn)
     int midp = 0, clear = 0;
@@ -2324,7 +2328,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         // never gives a trusted reading: for it nothing changes.)
         const int64_t gap = (int64_t)(d->s_lines - 1 - d->last_first), gap2 = (int64_t)(d->s_lines - 1 - d->last_first2);
         d->last_first2 = d->last_first; d->last_first = d->s_lines - 1;
-        const int good = gap == base || gap == base + 1, trusted = good && gap2 == 2 * base + 1, want = good ? (int)(base + 1 - gap) : d->toggle;
+        const int good = gap == base || gap == base + 1, trusted = good && gap2 == 2 * base + 1, want = good ? (int)(base + 1 - gap) : d->found_prev ? d->wide_prev : d->toggle;   // (no field before to count from - a new lock, a gap: the parity from the first line's sync width)
         const int differs = d->field_line != 1 || (good && d->toggle != want);
         if (d->vdbg) fprintf(stderr, "vfirst line %llu: gap %lld gap2 %lld trusted %d | field line %d toggle %d want %d, lock %d sure %d mis %d\n", (unsigned long long)d->s_lines, (long long)gap, (long long)gap2, trusted, d->field_line, d->toggle, want, d->vlock, d->vsure, d->mp_mis);
         // On a weak signal the pulse is found a line or two early or late (noise before it, its first pulses missed)
@@ -2345,7 +2349,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
             if (d->v_conf < 8) d->v_conf++;
             d->v_altn = 0;
             if (off) { if (off == d->v_off) { if (++d->v_offn >= 3) move = 1; } else { d->v_off = off; d->v_offn = 1; } } else d->v_offn = 0;
-            if (trusted && d->toggle != want) { if (++d->mp_mis >= 2) move = 1; } else if (trusted) d->mp_mis = 0;
+            if (trusted && d->toggle != want) { if (++d->mp_mis >= 2) move = 1; } else if (trusted && !off) d->mp_mis = 0;   // (a wrong parity: the readings agree and disagree in turn, the agreeing ones a line off - they must not clear the count)
             if (!off && trusted && d->toggle == want) d->vsure = 1;
         } else {
             const int64_t ga = (int64_t)(d->s_lines - 1) - d->v_alt; int same = 0;
@@ -2359,7 +2363,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         }
     }
     if (d->lsp_ok) { d->mp_quiet = midp ? 0 : d->mp_quiet < 100000 ? d->mp_quiet + 1 : d->mp_quiet; d->mp_prevclear = clear; }
-    d->ls_prev = ls; d->lsp_ok = 1; d->found_prev = found;
+    d->ls_prev = ls; d->lsp_ok = 1; d->found_prev = found; d->wide_prev = wide;
     if ((d->fields > 0 || d->vlock) && d->field_line >= base + d->toggle) { finish_field(d); d->toggle ^= 1; }
     // (a found pulse is counted with its line: a lock lost at a line whose pulse was found - the checks above - counted
     // the pulse and not the line, and the log's coasted lines, lines less pulses, went back by one: 2^64 in its column)
@@ -3162,7 +3166,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     // 0.53 -> 0.24). Looked at everywhere its price on the box was 86 -> 96 us a frame (every unit: 104 and no
     // better; every fourth: 92, but the worst field 12); where the next step is due (drift_due), 86 -> 87 (long1,
     // 6.5 s: 3144 tails looked at for 21 987, the same picture).
-    else if (live && known && C == 0 && !d->tl_carry && drift_due(d)) {
+    else if (live && d->vlock && known && C == 0 && !d->tl_carry && drift_due(d)) {   // (only with a vertical lock: without one the tail's evidence is noise's, and pit mode coming back took 1.8 s longer - pit1: 18 -> 50 locks lost)
         d->st.tl_drscr++;
         if (!have_ev) { if (!d->ph_done) phases_unit(d, raw, d->PBf, 27, NGRP, un->ant); tl_evidence_tail(d, d->PBf); }
         int32_t tc[3] = {0, 0, 0}, c1;
@@ -3399,8 +3403,8 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     if (!d->fb) { aaf_free(d); return NULL; }
     d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->early = getenv("AAF_EARLY") ? atoi(getenv("AAF_EARLY")) : 1;   // (0: a count under zero waits for the next stretch, as before 2026-12-11)
-    d->drift = getenv("AAF_DRIFT") ? atoi(getenv("AAF_DRIFT")) : 2;   // (units between the tail's drift checks; 0: none, every CHECK units only, as before 2026-12-15)
     d->em_row = -1;
+    d->drift = getenv("AAF_DRIFT") ? atoi(getenv("AAF_DRIFT")) : 2;   // (units between the tail's drift checks; 0: none, every CHECK units only, as before 2026-12-15)
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
     d->Lnom = 63.5555556 * US; d->avg_line_us = 63.5555556; d->tab_pal = -1;
