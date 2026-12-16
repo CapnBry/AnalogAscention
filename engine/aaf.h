@@ -108,6 +108,12 @@ void aaf_set_iqbal(aaf_t *d, int mode);
 // the pair stream (alternating): each chain's samples with its own I / Q balance taken off - mode 59's numbers (aaf_set_iqbal's,
 // built in and as measured), A's and B's per sample; 0 off (the default), 1 on (aa_fast: on, AA_FAST_PIQ=0 off)
 void aaf_set_pair_iqbal(aaf_t *d, int on);
+// the pair stream at the default rate: B's antenna path a fraction of a native sample off A's, measured from the
+// signal (the steps' alternating part against the frequency) and taken off each step between the chains. Off by default.
+void aaf_set_pair_bdelay(aaf_t *d, int on);
+// the pair stream at the default rate: the native samples' rates through a 13-tap lowpass, flat to 5 MHz, before
+// the slots (a step of one native sample alone lets the FM noise through to 11 MHz). Off by default.
+void aaf_set_pair_lowpass(aaf_t *d, int on);
 // What goes out while there is no picture (rows and fields at the standard's pace): 0 flat grey, 1 black, 2 the last
 // picture as it is.
 void aaf_set_colour_gates(aaf_t *d, int lo, int hi, int slo, int shi);   // ... the weak signal's (20, 35) and the strong one's (5, 15) apart
@@ -160,7 +166,7 @@ typedef struct {
     // (the default rate: the 22.4 MS/s samples read on the 20-cycle grid) units so decoded; blocks of 64 steps off the
     // unit's grid (reads come late); units whose rest was placed again block by block; the last unit's stamp error (bins)
     uint64_t pf_beat_units, pf_beat_flagged, pf_beat_refits, pf_beat_phase; int pf_beat_dl;   // (pf_beat_phase: the grid's phase moved by a bin)
-    uint64_t pf_beat_split, pf_beat_quick; int pf_beat_jump, pf_beat_e2;   // (quick: units the off-grid look passed without the full check)   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))
+    uint64_t pf_beat_split, pf_beat_quick; double pf_bdel; int pf_beat_jump, pf_beat_e2;   // (quick: units the off-grid look passed without the full check)   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))
 } aaf_stats_t;
 void aaf_stats(const aaf_t *d, aaf_stats_t *st);
 

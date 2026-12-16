@@ -496,6 +496,8 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     aaf_set_line_cb(fd, on_line); f_audio = 0;
     aaf_prepare(w_colour, w_sharp, detail_now());                 // (the filter tables of the settings it will be given)
     if (getenv("AA_FAST_IQ")) aaf_set_iqbal(fd, atoi(getenv("AA_FAST_IQ")));
+    aaf_set_pair_bdelay(fd, getenv("AA_FAST_BDEL") ? atoi(getenv("AA_FAST_BDEL")) : 1);
+    aaf_set_pair_lowpass(fd, getenv("AA_FAST_PLP") ? atoi(getenv("AA_FAST_PLP")) : 1);   // (the default rate: the native samples' lowpass, on)   // (the default rate: B's own delay measured and taken off, on)
     aaf_set_pair_iqbal(fd, getenv("AA_FAST_PIQ") ? atoi(getenv("AA_FAST_PIQ")) : 1);   // (the pair stream: each chain's I / Q balance, on)              // (test switches: 0 / 1 / 2; colour smoothing 0 / 1)
     if (getenv("AA_FAST_CSMOOTH")) aaf_set_csmooth(fd, atoi(getenv("AA_FAST_CSMOOTH")));
     prof_on = getenv("AA_FAST_PROF") && atoi(getenv("AA_FAST_PROF"));

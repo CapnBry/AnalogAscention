@@ -102,7 +102,9 @@ double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4
     // bi2 on (the USB window); ti only its first two; the native samples' starts pos0 + 125 j (lv) and their levels fa)
     int bfast, bi2; int64_t bpos; int32_t bdl, bj2; const int16_t *fa;
     int bqb[8], bqbn;
-    int fch;                             // (the default rate: the chain the unit's fit takes - 0 A, 1 B: the stronger, 2 dB either way)                    // (the steps of other lengths than 125 / 250 (bq_bad of them): where, when found (-1 not))
+    int fch;                             // (the default rate: the chain the unit's fit takes - 0 A, 1 B: the stronger, 2 dB either way)
+    int lp;                              // (the default rate: the native samples' lowpass this unit - aaf_set_pair_lowpass)
+    double bk, bk_n, bk_d; int bk_u;     // (the default rate: B's delay K (native samples), the statistic's sums, units counted - pf_bdelay)                    // (the steps of other lengths than 125 / 250 (bq_bad of them): where, when found (-1 not))
     int64_t bgh[125], bgh2[125]; int bgn;           // (the default rate: the fit's step costs by their read's place in its native sample, over the units - pf_beat_phase)
     int bjump, bwin;                     // (the default rate: the unit's reads after bwin (cycles after its start) bjump cycles later - aaf_pair_unit_t's win, span)
     const int16_t *t125; int t125_ok;    // (u125's slots 4 at a time: per place x of the first boundary in its step, pf_s125_make)
@@ -1595,6 +1597,84 @@ static inline int pf_fill8_neon(const pf_t *f, int j, int16_t *out) {
     return 8 + __builtin_popcount(m);
 }
 #endif
+// (the default rate) B's own delay: B's antenna path holds its signal K native samples after A's (p12, bdel4: -0.10
+// and -0.22 - the two streams, 2026-12-16). Each step from A to B then turns K x the frequency short, from B to A as
+// much long: off each, the frequency the three steps around it make (their alternating parts cancel there) less the
+// unit's mean (B's turn psi is fitted at its own). K: every 4th unit, the steps' alternating part a bin against that
+// frequency, summed over 16 of them (64 units, 13 ms), K moved by half what they say (slope -1.85: measured on
+// p12 at three K). p12/rec_lo2250 video SNR 31.1 -> 37.8 dB, rec_afcon 25.4 -> 39.5. A kind unit (one antenna on
+// both channels) measures 0: the delay is the antenna's path, not the channel's - left as it is.
+static const int32_t PF_RK[3 * PF_KMAX + 1] = {0, 65536, 32768, 21845, 16384, 13107, 10923, 9362, 8192, 7282, 6554, 5958, 5461, 5041, 4681, 4369};   // (65536 / k)
+static inline int pf_bd_k3(const pf_t *f, int j, int *k) {     // (steps j - 1 .. j + 1 whole native samples: their counts; 0 not)
+    for (int t = 0; t < 3; t++) { const int dt = f->dq[j - 1 + t]; k[t] = dt / 125; if (k[t] < 1 || k[t] > PF_KMAX || k[t] * 125 != dt) return 0; }
+    return 1;
+}
+static void pf_bdelay(aaf_t *d, pf_t *f, int nw) {
+    if (nw < 8) return;
+    int64_t s0 = 0, n0 = 0; for (int j = 0; j < nw - 1; j++) { s0 += f->A[j]; n0 += f->dq[j]; }
+    if (n0 <= 0) return;
+    const int32_t F0 = (int32_t)((125 * s0) / n0), Kq = (int32_t)lrint(f->bk * 32768.0);   // (the mean turn a native sample; K Q15)
+    if (Kq) {
+        int ap = f->A[0], ac = f->A[1];                          // (the neighbours as they were)
+        for (int j = 1; j < nw - 2; j++) {
+            const int an = f->A[j + 1], sg = (f->so[j + 1] % 280 != 0) - (f->so[j] % 280 != 0); int k[3];
+            if (sg && pf_bd_k3(f, j, k)) {
+                const int32_t F = (int32_t)(((int64_t)(ap + ac + an) * PF_RK[k[0] + k[1] + k[2]]) >> 16) - F0;   // (a native sample's turn there, less the mean)
+                f->A[j] = (int16_t)(ac - sg * ((Kq * F + 16384) >> 15));
+            }
+            ap = ac; ac = an;
+        }
+    }
+    if (d->st.pf_units & 3) return;                              // (the statistic: every 4th unit, on the steps as they are now)
+    // (only where the chains are alike: both used, both over 10 dB C/N, within 6 dB)
+    // (and their powers within 6 dB, both over 20 levels rms: p7/rec_fusedual, B's power a quarter of A's, moved K about
+    // -0.08 .. +0.05 and left it at +0.05: video SNR 37.5 -> 33.9)
+    if (f->amode != 0 || fmin(f->e_sa, f->e_sb) < 10.0 || fmax(f->e_sa, f->e_sb) > 4.0 * fmin(f->e_sa, f->e_sb) || fmin(f->Ra, f->Rb) < 400.0 || fmax(f->Ra, f->Rb) > 4.0 * fmin(f->Ra, f->Rb)) return;
+    double num = 0, den = 0;
+    for (int j = 1; j < nw - 2; j++) {
+        const int sg = (f->so[j + 1] % 280 != 0) - (f->so[j] % 280 != 0); int k[3];
+        if (!sg || !pf_bd_k3(f, j, k)) continue;
+        const double D = (double)f->A[j] / k[1] - 0.5 * ((double)f->A[j - 1] / k[0] + (double)f->A[j + 1] / k[2]);
+        const double F = (double)(f->A[j - 1] + f->A[j] + f->A[j + 1]) / (k[0] + k[1] + k[2]) - F0;   // (a native sample's turn, less the mean)
+        const double g = sg * F * (1.0 / k[1] + 0.5 / k[0] + 0.5 / k[2]);   // (what a K more takes off D)
+        num += D * g; den += g * g;
+    }
+    f->bk_n += num; f->bk_d += den;
+    if (++f->bk_u < 16) return;
+    static double FX = -99; if (FX == -99) FX = getenv("AAF_BDK") ? atof(getenv("AAF_BDK")) : 99;   // (DEBUG: K held there)
+    if (FX != 99) { f->bk = FX; f->bk_n = f->bk_d = 0; f->bk_u = 0; d->st.pf_bdel = f->bk; return; }
+    if (f->bk_d > 0) { const double e = f->bk_n / f->bk_d; f->bk += 0.5 * e; f->bk = f->bk > 0.5 ? 0.5 : f->bk < -0.5 ? -0.5 : f->bk; }
+    f->bk_n = f->bk_d = 0; f->bk_u = 0; d->st.pf_bdel = f->bk;
+}
+// (the default rate) the native samples' rates through a lowpass, 13 taps, flat to 5 MHz (0.96 .. 1.0), 0.06 from 7.5
+// (remez, 128ths). Steps of one native sample - most at 20 M reads a second - pass the FM noise up to 11.2 MHz, which
+// the 10 M reads of one chain alone (2 .. 3 native samples a step, spread evenly) never had: one antenna on both
+// channels gave the sync tip's video SNR 31.6 dB, its 10 M reads alone 39.4 (synthetic, C/N 30); with it 37.7.
+// p12/rec_lo2250 37.3 -> 40.5, rec_afcon 39.0 -> 42.6, the burst's gain kept (0.71). The unit's first and last 6
+// left as they are. C and NEON the same integers.
+static const int16_t PF_LP13[13] = {-3, 4, 6, -9, -7, 39, 68, 39, -7, -9, 6, 4, -3};
+static int16_t PF_LPT[PF_W + 32] AL16;
+static void pf_lowpass_c(int16_t *x, int m) {
+    memcpy(PF_LPT, x, sizeof(int16_t) * (size_t)m);
+    for (int i = 6; i < m - 6; i++) { int32_t a = 64; for (int t = 0; t < 13; t++) a += PF_LP13[t] * PF_LPT[i - 6 + t]; x[i] = (int16_t)(a >> 7); }
+}
+#if defined(AAF_NEON)
+static void pf_lowpass_neon(int16_t *x, int m) {
+    memcpy(PF_LPT, x, sizeof(int16_t) * (size_t)m);
+    const int16_t *T = PF_LPT; int i = 6;
+    for (; i + 8 <= m - 6; i += 8) {                             // (each tap's pair summed wide, then the tap: 32-bit, the C's sums)
+        int32x4_t lo = vdupq_n_s32(64), hi = lo;
+        for (int t = 0; t < 6; t++) {
+            const int16x8_t a = vld1q_s16(T + i - 6 + t), b = vld1q_s16(T + i + 6 - t);
+            lo = vmlaq_n_s32(lo, vaddl_s16(vget_low_s16(a), vget_low_s16(b)), PF_LP13[t]); hi = vmlaq_n_s32(hi, vaddl_high_s16(a, b), PF_LP13[t]);
+        }
+        const int16x8_t c = vld1q_s16(T + i);
+        lo = vmlal_n_s16(lo, vget_low_s16(c), PF_LP13[6]); hi = vmlal_high_n_s16(hi, c, PF_LP13[6]);
+        vst1q_s16(x + i, vcombine_s16(vmovn_s32(vshrq_n_s32(lo, 7)), vmovn_s32(vshrq_n_s32(hi, 7))));
+    }
+    for (; i < m - 6; i++) { int32_t a = 64; for (int t = 0; t < 13; t++) a += PF_LP13[t] * T[i - 6 + t]; x[i] = (int16_t)(a >> 7); }
+}
+#endif
 static int pf_fill(pf_t *f, int nw) {
     int m = 1;
     if (f->bq_n == nw - 1 && f->bqbn >= 0 && f->bq_bad) {   // (the others from the list: valid lengths, their samples)
@@ -1628,6 +1708,12 @@ static int pf_fill(pf_t *f, int nw) {
 #undef PF_FILL1
     // (the native samples' levels stay in PF_FA (fa: pf_slots' own), their starts t0 + 125 j by lv - nothing written out
     // but the lengths)
+    if (f->lp && m > 13) {                                        // (the m - 1 written: PF_FA[m - 1], the last sample's end, never is - it held what it held)
+#if defined(AAF_NEON)
+        if (f->neon_ok) pf_lowpass_neon(PF_FA, m - 1); else
+#endif
+        pf_lowpass_c(PF_FA, m - 1);
+    }
     f->fa = PF_FA; f->ti = f->tib; f->sov = 1; f->pos0 = t0; f->lv_lo = 0; f->lv_n = m; f->lv_k = 125; f->lv_b = 0;
     { int i = 0;
 #if defined(AAF_NEON)
@@ -2285,6 +2371,8 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
             pf_beat_refit(d, f, nw2, nbk);
             refit_done: PM(21);
         }
+        if (d->pf_bd && !f->kind) pf_bdelay(d, f, nw2);
+        f->lp = d->pf_lp;
         PM(22); const int m = pf_fill(f, nw2);
         PM(15);
         if (m > 0) { f->u125 = 1; pf_slots(d, f, m, m - 2); }
@@ -2364,7 +2452,7 @@ int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *
     if (!d->pf_live || (f->started && (G != f->G || N != f->N || f->alt != 2 || lock != f->lock || u->seq - f->seq - 1u > 2000u))) aaf_restart(d);
     d->pf_live = 1;
     if (!d->au_pairs) { d->au_pairs = 1; if (d->au_on) au_weights(d); }   // (the sound's weights for the uniform grid)
-    if (!f->started || G != f->G || N != f->N || f->alt != 2 || lock != f->lock) { pf_geometry(f, G, N); f->alt = 2; f->lock = lock; f->tau7 = 7 * G / 2; f->T0[0] = f->T1[0] = 0; f->ganc_ok = 0; }
+    if (!f->started || G != f->G || N != f->N || f->alt != 2 || lock != f->lock) { pf_geometry(f, G, N); f->alt = 2; f->lock = lock; f->tau7 = 7 * G / 2; f->bk = f->bk_n = f->bk_d = 0; f->bk_u = 0; f->T0[0] = f->T1[0] = 0; f->ganc_ok = 0; }
     f->beat = !lock && G == 40;                                  // (the default rate word: pf_beat_*)
     // (the reads' wait at the USB window: the header's span less the reads' own time and PF_SPAN0; the second part's
     // grid from the signal follows 7 (span - N G - c) to 1.5 bins over 4903 units (r_s1a / r_s2a) for c 115 - 17.86 k:
