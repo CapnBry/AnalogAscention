@@ -1039,6 +1039,7 @@ static void snapshot_if_asked(void) {
 // reading counts when seen on two polls in a row; the arrows repeat after 450 ms every 140 ms (a repeat is queued with
 // KEY_REP set: the menu takes bigger steps on a held arrow).
 #define KEY_REP 0x80
+#define KEY_SAFE 0x40    // not a key: ESC was held for 10 s (keythread), the HDMI output goes back to a safe one (ui_safe_output)
 #define K_NONE (-1)
 static unsigned now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (unsigned)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u); }
 static int key_classify(int mv) {
@@ -1076,15 +1077,22 @@ static void *keythread(void *arg) {
     // otherwise keep a normal thread off the core long enough to miss a press
     if (getenv("AA_KEYRT") && atoi(getenv("AA_KEYRT")) > 0) { struct sched_param sp; memset(&sp, 0, sizeof sp); sp.sched_priority = 1; pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp); }
     keystate_t ks = {K_NONE, 0, K_NONE, 0};
+    const int safe_hold_ms = getenv("AA_SAFE_HOLD_MS") ? atoi(getenv("AA_SAFE_HOLD_MS")) : 10000;
     const int keydbg = getenv("AA_KEYDBG") != NULL, hooks = aa_debug_hooks();
     unsigned last = now_ms(), late = 0, latemax = 0;
     while (aa_running()) {
         usleep(25000);
         { const unsigned n = now_ms(), d = n - last; last = n; if (d >= 100) { late++; if (d > latemax) latemax = d; fprintf(stderr, "app: key thread off its core for %u ms (%u times, longest %u ms)\n", d, late, latemax); } }
         const int k = key_poll(&ks, now_ms());
+        // ESC held for 10 s (AA_SAFE_HOLD_MS; 0: never): the safe HDMI output, once a hold. For a screen that went dark
+        // on the stored mode, rate or Refresh Sync: no picture is needed to do it.
+        { static unsigned esc_t0; static int esc_done; const unsigned n = now_ms();
+          if (ks.held != AA_KEY_ESC) { esc_t0 = 0; esc_done = 0; }
+          else if (!esc_t0) esc_t0 = n ? n : 1;
+          else if (!esc_done && safe_hold_ms > 0 && n - esc_t0 >= (unsigned)safe_hold_ms) { esc_done = 1; key_push(KEY_SAFE); fprintf(stderr, "app: ESC held for %d ms: the safe HDMI output\n", safe_hold_ms); } }
         if (k != K_NONE) { key_push(k); if (keydbg) fprintf(stderr, "app: key %s%s\n", key_name[k & ~KEY_REP], k & KEY_REP ? " (held)" : ""); }
         FILE *kf = hooks ? fopen(AA_HOOK "key", "r") : NULL;      // debug hook "key": a key name, as if pressed
-        if (kf) { char ln[32] = ""; if (fgets(ln, sizeof ln, kf)) for (int i = 0; i < AA_KEY_COUNT; i++) if (!strncmp(ln, key_name[i], strlen(key_name[i]))) key_push(i); fclose(kf); unlink(AA_HOOK "key"); }
+        if (kf) { char ln[32] = ""; if (fgets(ln, sizeof ln, kf)) for (int i = 0; i < AA_KEY_COUNT; i++) if (!strncmp(ln, key_name[i], strlen(key_name[i]))) key_push(i); if (!strncmp(ln, "safe", 4)) key_push(KEY_SAFE); fclose(kf); unlink(AA_HOOK "key"); }
     }
     return NULL;
 }
@@ -1811,6 +1819,7 @@ static void *uithread(void *arg) {
             while (keyq_r != keyq_w) {
                 const int k = keyq[keyq_r & 63];
                 { const unsigned wt = t - keyq_t[keyq_r & 63]; if (wt >= 250) fprintf(stderr, "ui: a key waited %u ms for the menu thread\n", wt); }
+                if (k == KEY_SAFE) { ops_setting(NULL, UI_SET_DISPLAY, 0); ui_safe_output(g_ui, t); keyq_r++; nkeys++; continue; }   // (the Display counts as picked: TEAR-FREE stays, no Display by the screen)
                 ui_key(g_ui, (ui_key_t)((int)km[(k & ~KEY_REP) % AA_KEY_COUNT] | (k & KEY_REP ? UI_KEY_REPEAT : 0)), t); keyq_r++; nkeys++;
             }
             if (nkeys || ++sub >= 4) {

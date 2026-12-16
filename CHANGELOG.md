@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Safe HDMI output**: hold ESC for 10 s and the output goes back to what every screen shows: Refresh Sync OFF,
+  Display TEAR-FREE, 1280x720 at 60 Hz (or the first of 59.94 / 50 Hz, 720x480, 640x480 and automatic the screen
+  lists). For a screen that went dark on a resolution, a refresh rate or Refresh Sync: no picture is needed.
+  The settings are stored (`AA_SAFE_HOLD_MS`: the hold in ms, 0 = never).
 - The fast decoder takes the field parity right from the first field after a lock: the fields were swapped (a line of
   vertical bob) for the first 60 ms after most locks, and after a gap in the stream or a lock taken again in the other
   field for as long as the lock held. After a channel change a lock with wrong levels gets the right ones sooner.
