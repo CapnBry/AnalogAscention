@@ -170,9 +170,13 @@ typedef struct {
     uint64_t dots, dot_px;                       // pixels of the bars' rows more than 24 levels from the row above; pixels looked at
     double lag[8192]; int nlag; double fend;     // per row handed out: its line's end on air to the end of the newest frame given to the decoder (s); that end, cycles
     int32_t (*au)[2]; int64_t au_first, au_last;   // sound: the blocks' sums by their number (a block can come in parts: they add up, as in the engine's reader)
+    // paint (case_fadehold): after each field the decoder's field buffer is painted this luma (0: off), so a row the next
+    // field does not draw stands out; per field the rows the line call had and whether they came in order
+    int paint, prow; uint8_t got[AAF_MAX_FIELD_LINES]; uint64_t stale, stale_fields, unordered, rows_missed;
 } cap_t;
 static void on_line(void *user, int row, const uint8_t *luma, const uint8_t *chroma, int pal) {
-    cap_t *c = user; (void)row; (void)luma; (void)chroma; (void)pal;
+    cap_t *c = user; (void)luma; (void)chroma; (void)pal;
+    if (c->paint && row >= 0 && row < AAF_MAX_FIELD_LINES) { if (row <= c->prow) c->unordered++; c->prow = row; c->got[row] = 1; }
     double st, per, head;
     if (c->keep && c->fend > 0 && c->nlag < 8192 && aaf_row_time(c->d, &st, &per, &head) == 1) c->lag[c->nlag++] = (c->fend - (st + per)) * 2.5e-9;
 }
@@ -185,12 +189,23 @@ static void on_audio(void *ctx, int64_t blk, int32_t re, int32_t im) {
     c->au[k][0] += re; c->au[k][1] += im;
     if (blk > c->au_last) c->au_last = blk;
 }
-static void on_field(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) {
+static void on_field_m(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) {
     cap_t *c = user; (void)line_us; (void)no;
     c->fields++; c->pal = pal; c->lines = lines;
     for (int i = 0; i < lines * AAF_COLS; i++) c->sum = (c->sum ^ luma[i]) * 16777619u;
     for (int i = 0; i < lines * AAF_COLS; i++) c->sum = (c->sum ^ chroma[i]) * 16777619u;
     memcpy(c->y, luma, (size_t)lines * AAF_COLS); memcpy(c->c, chroma, (size_t)lines * AAF_COLS);
+    if (c->paint) {         // (the picture's rows: the band's and the bars', clear of the vertical interval)
+        int st = 0;
+        for (int r = 30; r < lines - 6; r++) {
+            // (a row with 48 or more pixels of the paint: the fade's columns left as the field before had them)
+            int n = 0; for (int x = 100; x < 700; x++) n += luma[r * AAF_COLS + x] == c->paint;
+            if (n >= 48) st++;
+            if (c->keep && !c->got[r]) c->rows_missed++;
+        }
+        if (c->keep) { c->stale += (uint64_t)st; c->stale_fields += st > 0; }
+        memset(c->got, 0, sizeof c->got); c->prow = -1;    // (the paint itself: on_field, after the measures)
+    }
     if (!c->keep) return;
     if (lines < c->lines_min) c->lines_min = lines;
     if (lines > c->lines_max) c->lines_max = lines;
@@ -213,6 +228,13 @@ static void on_field(void *user, const uint8_t *luma, const uint8_t *chroma, int
     // colour changes the subcarrier's rest in the luma differs from row to row, in the classic decoder as here.)
     for (int r = r0 + 1; r < r1; r++)
         for (int x = pal ? 26 : 44; x < (pal ? 104 : 120); x++) { const int dv = luma[r * AAF_COLS + x] - luma[(r - 1) * AAF_COLS + x]; c->dots += dv > 24 || dv < -24; c->dot_px++; }
+}
+static void on_field(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) {
+    on_field_m(user, luma, chroma, lines, pal, line_us, parity, no);
+    const cap_t *c = user;
+    // (the callback's buffer is the decoder's own. The paint is darker than the picture's black: the fill keeps a pixel
+    // of the field before that is near white - an OSD's - and one in the range of the rows around it)
+    if (c->paint) memset((uint8_t *)(uintptr_t)luma, c->paint, (size_t)AAF_MAX_FIELD_LINES * AAF_COLS);
 }
 static void cap_reset(cap_t *c) {
     c->keep = 1; c->dots = 0; c->dot_px = 0; c->nlag = 0; c->lines_min = 9999; c->lines_max = 0; c->parity_ok = 1; c->last_parity = -1; c->nacc = 0; c->nband = 0; c->band_row = 0;
@@ -499,6 +521,47 @@ static void case_sound(int khz) {
     end(&r);
 }
 
+// The fade hold over short fades - an antenna change, a null: a unit or less of nothing - in a picture that changes
+// completely from field to field (the decoder's field buffer is painted after each one). A row the hold kept would
+// show the paint: each short run of kept rows has to be made again from the field's own rows around it, and the line
+// call has to have every row of the picture, in order.
+static void case_fadehold(const char *name) {
+    run_t r; if (!begin(name)) return;
+    run_open(&r, 0);
+    aaf_set_fade_hold(r.d, 1000); r.c.paint = 1; r.c.prow = -1;   // (below the picture's black, beyond the fill's range test; not near white)
+    const double tl = run_until_locked(&r, 1.5);
+    check(tl >= 0, "locked");
+    run_for(&r, 0.3); cap_reset(&r.c);
+    uint64_t rng = 99; int gap = 3, nf = 0;
+    for (int i = 0; i < (int)(0.5 / FRAME_S); i++) {
+        uint8_t *b = fbuf[r.nf++ & 1]; frame(&r.g, b);
+        if (--gap == 0) {                       // (every 2 - 6 frames, 252 .. 2016 reads)
+            rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+            static const int len[] = {252, 504, 1008, 2016};
+            // (from an eighth of a unit's start, as the hold looks at them: a fade across two eighths, half of each, is
+            // under its threshold - a known limit of the hold, not of what it does with the rows it keeps)
+            const int n = len[(rng >> 33) & 3], r0 = 252 * (int)((rng >> 40) % (uint64_t)((2 * UR - n) / 252 + 1));
+            uint8_t *q = b + 78;
+            for (int k = r0; k < r0 + n; k++) { q[2 * k] = (uint8_t)(int8_t)(r.g.dc[0][0] + (int)((k * 7) % 3) - 1); q[2 * k + 1] = (uint8_t)(int8_t)(r.g.dc[0][1] + (int)((k * 5) % 3) - 1); }
+            gap = 2 + (int)((rng >> 50) % 5); nf++;
+        }
+        const uint64_t m64 = aaf_mc64(r.d, r.g.end_mc); r.c.fend = m64 ? (double)m64 : 0;
+        if (aaf_frame(r.d, b, FLEN)) { printf("    frame refused\n"); fails++; break; }
+    }
+    aaf_stats_t s; aaf_stats(r.d, &s);
+    if (verbose) printf("      %d fades; rows in a fade %llu, made again %llu, %.0f %% of their width; stale rows %llu in %llu fields; rows not handed out %llu, out of order %llu\n", nf,
+                        (unsigned long long)s.held_rows, (unsigned long long)s.held_filled, s.held_rows ? 100.0 * (double)s.held_px / ((double)s.held_rows * AAF_COLS) : 0.0, (unsigned long long)r.c.stale, (unsigned long long)r.c.stale_fields, (unsigned long long)r.c.rows_missed, (unsigned long long)r.c.unordered);
+    check(s.lock_losses == 0, "no lock lost (%llu)", (unsigned long long)s.lock_losses);
+    check(s.held_rows >= 100, "the hold kept rows (%llu)", (unsigned long long)s.held_rows);
+    check(s.held_filled == s.held_rows, "every kept row made again (%llu of %llu)", (unsigned long long)s.held_filled, (unsigned long long)s.held_rows);
+    check(s.held_px < s.held_rows * (uint64_t)AAF_COLS * 9 / 10, "only the fades' columns made again (%.0f %% of the rows' width)", 100.0 * (double)s.held_px / ((double)s.held_rows * AAF_COLS));
+    check(r.c.stale == 0, "no row of the field before in the picture (%llu)", (unsigned long long)r.c.stale);
+    check(r.c.rows_missed == 0 && r.c.unordered == 0, "the line call had every row, in order (%llu missed, %llu out of order)", (unsigned long long)r.c.rows_missed, (unsigned long long)r.c.unordered);
+    // (the rows made again are the bars: a clean stream's tolerances, but for the hue: the fades move it 2.1 - 2.2
+    // degrees, without the fill as with it, 2026-12-15)
+    check_bars(&r.c, 0, 1.5, 3.0, 0.04, 0.5);
+    end(&r);
+}
 static void all(void) {
     case_bars("ntsc bars", 0, 0);
     case_bars("pal bars", 1, 0);
@@ -515,6 +578,7 @@ static void all(void) {
     case_weak("weak signal, 10 dB", 0, 10, 4, 6, 0.15);
     case_weak("weak signal, 8 dB, pal", 1, 8, 8, 10, 0.35);    // (the colour gate takes saturation off a signal this weak)
     case_nosignal();
+    case_fadehold("fade hold: short fades, the rows made again");
     case_dropout("signal gone and back, ntsc", 0);
     case_dropout("signal gone and back, pal", 1);
     case_standard(1);

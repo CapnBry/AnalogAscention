@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Fade hold fill**: Do not drop entire lines where the signal fades, leaving the previous frame's line and a jagged appearance.
+  Fades now need 8dB C/N instead of -6dB relative, and the sections of low signal are patched from adjacent lines to fill the gap.
+
 ## 0.1.0-beta8 (2026-12-12)
 
 A new decoder for the DMA stream, the fast decoder, is the default. It decodes the radio's frames as they are read,

@@ -101,7 +101,9 @@ typedef struct {
     int fade;                                      // a lock that held is gone, for up to 5 s (what ardsp calls a fade)
     double line_us, sync_mhz, blank_mhz, tip_noise_mhz, snr_db;             // levels above the LO; noise on the sync tip (rms, a slot); video SNR from it (dB, white - black over rms)
     uint64_t holes;                                                         // receiver-off holes seen
-    uint64_t held_rows;                                                     // rows kept from the field before by the fade hold
+    uint64_t held_rows;                                                     // rows whose line ran into a fade (the fade hold)
+    uint64_t held_filled;                                                   // ... of them made again from this field's rows around them (a short run)
+    uint64_t held_px;                                                       // ... their pixels made again or kept from the field before (the fade's columns)
     double chroma_noise;                                                    // the colour cells' noise as the smoothing takes it (levels)
     double sc_hz, burst_gain, burst_noise;                                  // subcarrier against the receiver's clock; burst / half the sync height; the burst's noise over its size (rms, a line)
     double amp_a, amp_b; uint64_t units_b;                                  // carrier amplitude per antenna (running), units read from antenna B

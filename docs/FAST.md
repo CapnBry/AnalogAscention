@@ -584,7 +584,8 @@ Every menu setting and every engine safety net was checked for whether it reache
   (`aaf_set_weak`; `AAF_WEAK` holds for tests). AUTO, the default, is what it did.
 - `aa_colour_info` gives the fast decoder's burst lock and subcarrier offset while it decodes.
 - **Fade hold** (menu, default 1 s): applied since the antenna test below. Until then the fast decoder showed the
-  noisy picture or snow at once.
+  noisy picture or snow at once. Short runs of held rows are made again from the field's own rows since 2026-12-15 (the
+  last section).
 - Reaching it already: the picture settings, Sharpness, DMA detail, Noise reduction, Colour, Standard, Without
   signal, the colour gate, Antenna (the radio's), Gain (the engine's control, from the fast decoder's amplitudes),
   Fine tune and the AFC, the DMA watchdog and its fallback (they act on a plan that produces no samples: the fast
@@ -1199,3 +1200,125 @@ colour gate of fast3 only offline).
   the 33 MB/s stream is not known.
 - The 780 -> 720 column step costs 15 us a frame live. The Cortex-A55 runs 128-bit NEON on a 64-bit datapath, so
   a rewrite gains little; decoding at 720 columns from the start would remove it.
+
+## Fade hold: the rows it keeps made again (2026-12-15)
+
+In flight the owner saw bands in the middle of the picture where every other row or two showed the picture as it was
+a field earlier, moved sideways against the rows around them. The fade hold did it: a line that runs into a fade
+(`fade_scan`: an eighth of a unit under a quarter of the running level, and noisy) is not drawn, so its row keeps
+the field before's - the other field, 1/60 s older and half a row off. On a still picture that cannot be seen; with
+the quad moving it is the picture as it was. Fades of a line or two at a time (an antenna change takes one to two
+units; nulls while flying) leave such rows between this field's own, a band of them. On the bench box with a still
+camera the hold kept 711 rows in 2.5 minutes (669 of them in the first second, at the start's AFC move), so it
+happens there too, unseen.
+
+Now (`held_fill` in `aaf.c`) a run of up to 12 held rows (`HF_MAX`) is made again when the row
+below it is drawn, from this field's rows above and below it, as STEADY's weave decides (`app/fieldout.c`): a pixel
+of the field before stays where it lies within 6 levels of the range of the two rows around the run (still: its
+detail kept), beyond that it fades over 16 levels to the line between them (moving: this field's picture). Longer
+runs - the picture gone - stay held, as the hold is meant to. The colour comes from the row pairs around the run.
+The rows go to the line call then, in order, just before the row below them (a few lines late; the application's
+own copy of the rows, `aa_fast.c`, is made there, so this matters). Status line: `held rows N (M filled)`. (Since
+the same day only the fade's columns of such rows: below.)
+
+Measured on a recording of the quad's camera (1.4 s, C/N 37 dB) with 1127 fades of 252 to 4032 reads and two of
+40 000 put into its reads (`tools/devloop/fadeinj.py`, decoded with `aafbench`), against the same recording without them, rows 20 - 255:
+
+| | rows from the field before, field buffer painted between fields (everything moved; a development option of `aafbench`, since removed) | luma error, mean | the still picture, buffer not painted: luma error, mean |
+|---|---|---|---|
+| hold as before | 2348 | 16.8 | 1.42 |
+| rows made again | 88 (the two long fades) | 2.45 | 1.39 |
+
+`make fasttest` has a new case (`fade hold: ...`): short fades in colour bars, the buffer painted after each field;
+made again, no painted row may be left and the line call must have every row in order (while the fill could be
+turned off, a second case checked that without it the painted rows show). Live on the box: held rows 321, 283 of them filled at the start, nothing else changed (hsync
+100 %, no frame dropped, decoder time as before).
+
+**The detector fired on a strong signal (same day, a flight).** A raw recording of 12 s of flight indoors (C/N 29
+to 32 dB) had 978 rows held. Decoded again with the hold off, matched to the eighths that set them off:
+
+| eighth's power / running level | rows held | specks a row (median) | rows with > 5 specks |
+|---|---|---|---|
+| under 0.003 (-25 dB) | 5 | 139 | 100 % |
+| 0.003 - 0.01 | 12 | 2 | 25 % |
+| 0.01 - 0.26 (-20 to -6 dB) | 819 | 0 | 16 - 30 % (rows not held: 11 %) |
+
+So a quarter of the running level (6 dB) was far too little: multipath dips the carrier 6 to 20 dB while the
+signal is still 10 to 24 dB over the noise, and the line decodes clean; the hold put the field before's row there.
+The classic decoder never did this: its rule is a frame's own C/N under 8 dB. Now the fast decoder's is the same
+(`fade_scan`, `FD_CN`): an eighth is a fade where its power is under
+10^(8/10) x 2 rip^2 of the running level (the antenna's C/N by its envelope ripple, less the dip), and under a
+quarter as before. The flight recording: 978 rows held -> 10, those 10 as bad with the hold off (131 specks a row,
+every one speckled). The recording with put-in fades: 2565 -> 2444 held (the rest: eighths only partly in a fade,
+79 rows more than 6 levels off of 17464); `make fasttest` unchanged. A field of the flight with the old rule shows
+the owner's bands; with the new it is the hold-off picture.
+
+**Only the fade's columns, and a still test (same day, a flight with the quarter rule and the fill).** On the DVR
+the fill made whole rows again where a third of each was in a fade, and wiped an OSD's letters: with a run of held
+rows through white text, dark rows above and below it, the range test took the text for something that moved and
+put the line between the rows there (77.9 s: the `45` and `27:97` gone in the middle). The decoder knows the fade
+to the read: a held line is now drawn as any other, and only its columns in the fade (`held_span`: the fade's
+stretches by the pixels' times, 10 columns more each side) are made again. In the flight recording the median held
+line had 19 % of its picture in a fade (real dropouts, the 8 dB rule: 32 %); made again: 26 % of the width. Those
+columns are kept as the field before left them just before the line is drawn over them (`pvh`: the fade is known at
+the line's start), and the row below the run likewise (`pvb`) - nothing else is copied. The field before's pixel is
+kept where it is in range, as before, or where the row below the run is still as the field before left it (within
+10 levels, the most of 5 columns): an OSD's letters, still while the picture moves. Longer runs than `HF_MAX` get
+the field before's in their columns only.
+
+Measured on the 12 s flight recording with the quarter rule (940 rows held), against the line decoded with the hold
+off, rows where that one is clean; the OSD's rows are 205 - 240:
+
+| | whole rows: luma error, mean | in the columns made again: mean / 99th % | bright pixels (> 200) of the OSD's rows (17 rows) |
+|---|---|---|---|
+| field before's row (the hold as it was) | 12.2 - 13.8 | 13.2 / 62 | 19.5 |
+| whole row made again (first fill) | 6.4 - 6.9 | 6.6 / 18 | 45.4 |
+| fade's columns, range test only | | 6.6 / 18 | 45.3 |
+| fade's columns, still below the run (this) | 1.4 - 1.7 | 6.8 / 18 | 24.4 |
+| fade's columns, history of every row: still at the pixel and around the run (tried) | 1.6 - 2.0 | 8.0 / 21 | 16.3 |
+
+The history (each row as the last two fields left it) bought the OSD's letters back further, but kept more of the
+field before where the picture had moved, and cost 4 - 5 us a frame on the box whether anything faded or not -
+copied before the drawing or after it, prefetched, with non-temporal stores, or as a change map per 4 columns, all
+alike or worse. Dropped.
+
+**Near white kept (a second flight, two raw recordings of 12 s, 4936 rows held, the same day).** Scored the same way:
+the fill beat the field before's row everywhere (short runs 1.8 - 3.1 against 9.3 - 12.1; the fade's columns 7.8 -
+8.1 against 11.2 - 15.8) but for the OSD's bright pixels, 49 - 58 levels off against 16 - 18. The worst: the `S`
+icon's bottom stroke, one row of a field thick, in a fade; the field before and the one before it both had it (255),
+but the rows around it are dark (the range test) and the row below, of the other parity, half a row off, differs
+from the field before's even when still (the still test). So a pixel of the field before at 240 or more is kept too
+(`KB`): 0.5 % of the pixels made again change, 85 % of them nearer the line as decoded with the hold off, the error
+removed 10 times the error added, most of them outside the OSD (highlights); the OSD's bright pixels 16 - 29. 215 ..
+245 alike. One indoor flight: a moving bright sky or glint outdoors may keep more of the field before; not measured.
+`make fasttest` paints the buffer at 1, darker than the picture's black (a paint of 255 is now kept, as meant).
+A third flight (three recordings of 12 s, 6436 rows held, the quarter rule; not looked at before the rule was made):
+short runs 1.8 - 3.6 levels off against 9.2 - 15.1, the fade's columns 7.6 - 8.6 against 10.7 - 15.0; the OSD's
+bright pixels 14.6 - 24.4 (without `KB` 22.9 - 62.3, the field before's row 18.6 - 22.9); of the pixels `KB` changed
+86 - 94 % nearer, the error removed 8 to 45 times the error added.
+
+What the fill does not do: a fade over more than `HF_MAX` rows. In that flight one took rows 126 - 193 of a field
+nearly across (64 rows held; with the hold off the band is noise): its columns are the field before's, and on the
+DVR that is the old band of rows moved sideways (30 s). The 8 dB rule holds 30 rows of it, still a band. A long run
+could show the line as received instead (noise, not moved); not done.
+
+The development switches used for all this (`AAF_FDCN`, the quarter rule back; `AAF_HFILL`, the longest run filled,
+0 none; `AAF_FDLOG` in an `AAF_DEBUG` build, every fade eighth and held row; `aafbench`'s `AAF_POISON`) are gone: the
+8 dB rule and 12 rows are fixed.
+
+Decoder time on the box (A55, receiver stopped, median of 7, us a frame of 271.8 us of signal):
+
+| | quad camera, no fades | 12 s of flight, quarter rule (137 rows held) | camera with put-in fades (2528 held, 2440 made again) |
+|---|---|---|---|
+| before: the held line not drawn, its row the field before's | 110 - 112 | 125 - 126 | 109 - 110 |
+| history of every row (tried) | 117 - 118 | 130 - 131 | 132 |
+| in place (this) | 113 | 126 - 127 | 118 |
+
+With fades a line is now drawn where before it was not, then made again. `make fasttest`'s fade cases paint the
+buffer after each field and check that only the fades' columns are made again; without the fill the paint must
+show in the kept columns.
+
+Known limit, not changed: a fade that straddles two of `fade_scan`'s eighths is under its threshold in both (each is
+only half faded), so the lines it hits are not held at all and show part of a line of noise. Fades that start on an
+eighth (an antenna change: whole units) are found.
+
