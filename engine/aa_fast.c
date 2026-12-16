@@ -363,7 +363,7 @@ int aa_fast_stage_line(char *buf, size_t n) {
 }
 static void take_settings(int *gen) {
     const int g = w_gen; if (g == *gen) return;
-    *gen = g;
+    *gen = g; aaf_pipe_sync(fd);                                 // (the pipeline's second stage done before its settings move)
     aaf_picture_t p; memcpy(&p, &w_pic, sizeof p);            // (the same fields in the same order: aaf.h)
     aaf_set_picture(fd, &p); aaf_set_colour(fd, w_colour); aaf_set_sharpness(fd, w_sharp); aaf_set_detail(fd, detail_now());
     { int g[4] = {w_glo, w_ghi, w_gslo, w_gshi}; const char *e = getenv("AA_FAST_CGATE");   // (AA_FAST_CGATE=0: no colour gate; =LO,HI: these thresholds at every level; =LO,HI,SLO,SHI: weak, strong - whatever the engine says)
@@ -388,10 +388,10 @@ void aa_fast_set_audio(int khz) { w_audio = khz < 0 ? 0 : khz; ardsp_audio_ext_r
 static inline void decode_one(fq_t *f, int *gen) {
     const int64_t t_in = f_stg ? aa_lat_ns() : 0; int64_t t_fr = 0;
     take_settings(gen);
-    { static int seen; const int r = __atomic_load_n(&w_retune, __ATOMIC_ACQUIRE); if (r != seen) { seen = r; aaf_retune(fd); lw_test_done = 1; } }
-    if (f->fresh) aaf_restart_soft(fd);                          // (a stream asked for anew: the picture's rows go on where they were, if the break was short)
+    { static int seen; const int r = __atomic_load_n(&w_retune, __ATOMIC_ACQUIRE); if (r != seen) { seen = r; aaf_pipe_sync(fd); aaf_retune(fd); lw_test_done = 1; } }
+    if (f->fresh) { aaf_pipe_sync(fd); aaf_restart_soft(fd); }                          // (a stream asked for anew: the picture's rows go on where they were, if the break was short)
     const int64_t t0 = aa_lat_on || prof_on || f_inline ? aa_lat_ns() : 0;
-    { const int k = w_audio; if (k != f_audio) { f_audio = k; aaf_set_audio(fd, k, au_block, NULL); } }
+    { const int k = w_audio; if (k != f_audio) { f_audio = k; aaf_pipe_sync(fd); aaf_set_audio(fd, k, au_block, NULL); } }
     if (f_stg) {
         double u0[AAF_STAGES], u1[AAF_STAGES]; uint64_t fr; aaf_stage_get(fd, u0, &fr);
         const int64_t a = aa_lat_ns(), ca = th_cpu_ns(); const int dep = (int)(__atomic_load_n(&fq_head, __ATOMIC_ACQUIRE) - fq_tail);
@@ -497,7 +497,8 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     aaf_prepare(w_colour, w_sharp, detail_now());                 // (the filter tables of the settings it will be given)
     if (getenv("AA_FAST_IQ")) aaf_set_iqbal(fd, atoi(getenv("AA_FAST_IQ")));
     aaf_set_pair_bdelay(fd, getenv("AA_FAST_BDEL") ? atoi(getenv("AA_FAST_BDEL")) : 1);
-    aaf_set_pair_lowpass(fd, getenv("AA_FAST_PLP") ? atoi(getenv("AA_FAST_PLP")) : 1);   // (the default rate: the native samples' lowpass, on)   // (the default rate: B's own delay measured and taken off, on)
+    aaf_set_pair_lowpass(fd, getenv("AA_FAST_PLP") ? atoi(getenv("AA_FAST_PLP")) : 1);
+    aaf_set_pair_pipeline(fd, getenv("AA_FAST_PIPE") ? atoi(getenv("AA_FAST_PIPE")) : 3);   // (the default rate in two stages, the second on core 3; AA_FAST_PIPE=-9 off, -2 / -3 in turn on one thread)   // (the default rate: the native samples' lowpass, on)   // (the default rate: B's own delay measured and taken off, on)
     aaf_set_pair_iqbal(fd, getenv("AA_FAST_PIQ") ? atoi(getenv("AA_FAST_PIQ")) : 1);   // (the pair stream: each chain's I / Q balance, on)              // (test switches: 0 / 1 / 2; colour smoothing 0 / 1)
     if (getenv("AA_FAST_CSMOOTH")) aaf_set_csmooth(fd, atoi(getenv("AA_FAST_CSMOOTH")));
     prof_on = getenv("AA_FAST_PROF") && atoi(getenv("AA_FAST_PROF"));

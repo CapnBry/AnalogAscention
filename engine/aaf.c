@@ -18,11 +18,15 @@
 // The slot rows also go out in time order (a short buffer): the line tracker reads its windows there, and the few
 // pixels at a unit's change are made from it one by one. The plain C versions of the kernels (the reference,
 // aaf_set_ref) do the same arithmetic value for value.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE                      // (pthread_setaffinity_np: the pipeline's second thread on its core)
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 #include "aaf.h"
 #if defined(__aarch64__) && !defined(AAF_NO_NEON)
 #include <arm_neon.h>
@@ -170,6 +174,8 @@ struct aaf {
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
     int stg_on, stg_cur; uint64_t stg_last, stg_acc[AAF_STAGES], stg_frames;   // aaf_stages: the time per stage (the bench's PM sections), timer ticks
+    int stg2_cur; uint64_t stg2_last, stg2_acc[AAF_STAGES];   // (the same on the pipeline's second thread: aaf_set_pair_pipeline)
+    struct pf_pipe *pp;                  // the default rate's second stage (aaf_set_pair_pipeline): NULL when off
     struct pf *pf; int pf_mode, pf_live;  // the pair stream (aaf_pairs.inc): its state, made with its first frame; aaf_set_fusion; pair frames are coming
     int pf_iq;                           // the pair stream: each chain's I / Q balance taken off its samples (aaf_set_pair_iqbal)
     int pf_bd;                           // the default rate: B's own delay measured and taken off the steps (aaf_set_pair_bdelay)
@@ -190,7 +196,12 @@ static inline uint64_t stg_now(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 #endif
 }
-int aaf_stage_mark(aaf_t *d, int s) { const uint64_t t = stg_now(); const int c = d->stg_cur; d->stg_acc[c] += t - d->stg_last; d->stg_last = t; d->stg_cur = s; return c; }
+static __thread int aaf_tl_back;     // (this thread is the pipeline's second: its stage marks apart)
+int aaf_stage_mark(aaf_t *d, int s) {
+    const uint64_t t = stg_now();
+    if (aaf_tl_back) { const int c = d->stg2_cur; d->stg2_acc[c] += t - d->stg2_last; d->stg2_last = t; d->stg2_cur = s; return c; }
+    const int c = d->stg_cur; d->stg_acc[c] += t - d->stg_last; d->stg_last = t; d->stg_cur = s; return c;
+}
 void aaf_stages(aaf_t *d, int on) { d->stg_on = on != 0; }
 void aaf_stage_get(const aaf_t *d, double us[AAF_STAGES], uint64_t *frames) {
 #if defined(__aarch64__)
@@ -198,8 +209,16 @@ void aaf_stage_get(const aaf_t *d, double us[AAF_STAGES], uint64_t *frames) {
 #else
     const uint64_t hz = 1000000000u;
 #endif
-    for (int i = 0; i < AAF_STAGES; i++) us[i] = (double)d->stg_acc[i] * 1e6 / (double)hz;
+    for (int i = 0; i < AAF_STAGES; i++) us[i] = (double)(d->stg_acc[i] + d->stg2_acc[i]) * 1e6 / (double)hz;   // (both threads' when piped: the CPU it takes)
     *frames = d->stg_frames;
+}
+void aaf_stage_get_back(const aaf_t *d, double *us) {
+#if defined(__aarch64__)
+    uint64_t hz; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+#else
+    const uint64_t hz = 1000000000u;
+#endif
+    for (int i = 0; i < AAF_STAGES; i++) us[i] = (double)d->stg2_acc[i] * 1e6 / (double)hz;
 }
 static inline double now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e9 + t.tv_nsec; }
 
@@ -3245,7 +3264,9 @@ int aaf_frame(aaf_t *d, const uint8_t *p, size_t len) {
     aaf_stage_mark(d, 0); d->stg_frames++;
     return r;
 }
+static void pf_pipe_sync(aaf_t *d);
 static int aaf_frame_(aaf_t *d, const uint8_t *p, size_t len) {
+    if (d->pp && !(len >= 78 && !memcmp(p, "AAP1", 4))) pf_pipe_sync(d);   // (anything but the radio's pair stream: the second stage done first)
     if (len >= 78 && p[24] == AAF_PAIR_MODE && !memcmp(p, "AAD1", 4)) return pf_frame(d, p, len);   // (the pair stream: aaf_pairs.inc)
     if (len >= 78 && !memcmp(p, "AAP1", 4)) return pf_frame_aap1(d, p, len);   // (the radio's pair stream, mr2: aaf_pairs.inc)
     if (len < 78 + 2 * 2 * U || memcmp(p, "AAD1", 4) || p[24] != 59 || p[27] < 5) return -1;
@@ -3306,7 +3327,8 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
 }
 static void pf_free(aaf_t *d);
 static void pf_reset(aaf_t *d);
-void aaf_free(aaf_t *d) { if (!d) return; pf_free(d); free(d->fb); free(d->atab[0]); free(d->atab[1]); free(d); }
+static void pf_pipe_stop(aaf_t *d);
+void aaf_free(aaf_t *d) { if (!d) return; pf_pipe_stop(d); pf_free(d); free(d->fb); free(d->atab[0]); free(d->atab[1]); free(d); }
 void aaf_set_picture(aaf_t *d, const aaf_picture_t *p) { d->pic = *p; d->pic_dirty = 1; }
 void aaf_set_colour(aaf_t *d, int on) { d->colour = on != 0; }
 void aaf_set_sharpness(aaf_t *d, int level) { d->sharp = level < 0 ? 0 : level > 7 ? 7 : level; }

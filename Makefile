@@ -93,7 +93,7 @@ apptest:
 # stream's stretches and antenna changes, weak and no signal, sound, how soon a row comes out (engine/tests/aaf_test.c).
 fasttest:
 	@mkdir -p build
-	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_test engine/tests/aaf_test.c engine/aaf.c -lm && build/aaf_test
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -pthread -o build/aaf_test engine/tests/aaf_test.c engine/aaf.c -lm && build/aaf_test
 
 # The two-antenna pair stream (AA_FUSION_STREAM=1, radio image analogascention-dmafuse.img): the radio's own code
 # (firmware/dmafuse/fuse.inc: STREAM mode 61, the guarded bus clock, the per-unit sources) against a simulated DMA
@@ -111,7 +111,7 @@ fusiontest:
 QEMU ?= qemu-aarch64-static
 fasttest-a64:
 	@mkdir -p build
-	$(CC) $(AAF_CFLAGS) -Wno-unused-function -static -Iengine -o build/aaf_test_a64 engine/tests/aaf_test.c engine/aaf.c -lm && $(QEMU) build/aaf_test_a64 -q
+	$(CC) $(AAF_CFLAGS) -Wno-unused-function -static -Iengine -pthread -o build/aaf_test_a64 engine/tests/aaf_test.c engine/aaf.c -lm && $(QEMU) build/aaf_test_a64 -q
 
 colourtest:
 	@mkdir -p build
