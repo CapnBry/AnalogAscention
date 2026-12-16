@@ -127,6 +127,8 @@ void aaf_set_pair_pipeline_hook(aaf_t *d, void (*start)(int cpu));
 void aaf_pipe_sync(aaf_t *d);
 // the second stage's own stage times (aaf_stage_get gives both threads' sums)
 void aaf_stage_get_back(const aaf_t *d, double *us);
+// its units over 200 us alone: their stages summed, how many, the fields they ended (with the stage timer on)
+void aaf_stage_get_back_slow(const aaf_t *d, double *us, uint64_t *n, uint64_t *fields);
 // What goes out while there is no picture (rows and fields at the standard's pace): 0 flat grey, 1 black, 2 the last
 // picture as it is.
 void aaf_set_colour_gates(aaf_t *d, int lo, int hi, int slo, int shi);   // ... the weak signal's (20, 35) and the strong one's (5, 15) apart

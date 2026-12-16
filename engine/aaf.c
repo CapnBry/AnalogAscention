@@ -174,7 +174,7 @@ struct aaf {
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
     int stg_on, stg_cur; uint64_t stg_last, stg_acc[AAF_STAGES], stg_frames;   // aaf_stages: the time per stage (the bench's PM sections), timer ticks
-    int stg2_cur; uint64_t stg2_last, stg2_acc[AAF_STAGES];   // (the same on the pipeline's second thread: aaf_set_pair_pipeline)
+    int stg2_cur; uint64_t stg2_last, stg2_acc[AAF_STAGES], stg2_slow[AAF_STAGES], stg2_nslow, stg2_slowf;   // (slow: the second stage's units over 200 us, their stages summed; how many; the fields they ended)   // (the same on the pipeline's second thread: aaf_set_pair_pipeline)
     struct pf_pipe *pp;                  // the default rate's second stage (aaf_set_pair_pipeline): NULL when off
     void (*pp_hook)(int);                // (called on its thread as it starts, pinned: aaf_set_pair_pipeline_hook)
     struct pf *pf; int pf_mode, pf_live;  // the pair stream (aaf_pairs.inc): its state, made with its first frame; aaf_set_fusion; pair frames are coming
@@ -212,6 +212,15 @@ void aaf_stage_get(const aaf_t *d, double us[AAF_STAGES], uint64_t *frames) {
 #endif
     for (int i = 0; i < AAF_STAGES; i++) us[i] = (double)(d->stg_acc[i] + d->stg2_acc[i]) * 1e6 / (double)hz;   // (both threads' when piped: the CPU it takes)
     *frames = d->stg_frames;
+}
+void aaf_stage_get_back_slow(const aaf_t *d, double *us, uint64_t *n, uint64_t *fields) {
+#if defined(__aarch64__)
+    uint64_t hz; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+#else
+    const uint64_t hz = 1000000000u;
+#endif
+    for (int i = 0; i < AAF_STAGES; i++) us[i] = (double)d->stg2_slow[i] * 1e6 / (double)hz;
+    *n = d->stg2_nslow; *fields = d->stg2_slowf;
 }
 void aaf_stage_get_back(const aaf_t *d, double *us) {
 #if defined(__aarch64__)

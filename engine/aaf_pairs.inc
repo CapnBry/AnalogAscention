@@ -2343,6 +2343,7 @@ static void pf_wswap(pf_t *a, pf_t *b) { PF_SWP(wc); PF_SWP(nwc); PF_SWP(lwc); P
 static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
     const double t0 = pf_now_us();
     d->stg2_last = stg_now(); d->stg2_cur = 0;                    // (every unit: the stage timer may come on while this one runs)
+    uint64_t sg0_[AAF_STAGES]; const int sgo_ = d->stg_on; const uint64_t fl0_ = d->st.fields; if (sgo_) memcpy(sg0_, d->stg2_acc, sizeof sg0_);
     d->anc_mc = k->anc_mc; d->anc_m32 = k->anc_m32; d->anc_bin = k->anc_bin; d->anc_ok = 1;
     {   const int N = k->nzb / 2; int i = 0;                     // (the envelope figures, as pf_unit has them)
         while (i < N) {
@@ -2401,6 +2402,7 @@ static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
     d->st.amp_a += 0.05 * (sqrt((double)k->ua / k->N) - d->st.amp_a); d->st.amp_b += 0.05 * (sqrt((double)k->ub / k->N) - d->st.amp_b);
     if (d->stg_on) aaf_stage_mark(d, 0);
     const double t1 = pf_now_us(); struct pf_pipe *pp = d->pp;
+    if (sgo_ && d->stg_on && t1 - t0 > 200) { for (int i = 0; i < AAF_STAGES; i++) d->stg2_slow[i] += d->stg2_acc[i] - sg0_[i]; d->stg2_nslow++; d->stg2_slowf += d->st.fields - fl0_; }
     pp->back_sum += t1 - t0; pp->n++; { const double l = t1 - k->t_enq; pp->lat_sum += l; if (l > pp->lat_max) pp->lat_max = l; if (t1 - t0 > pp->back_max) pp->back_max = t1 - t0;
         const int ib = (int)((t1 - t0) * 0.5), il = (int)(l * 0.5); pp->h_back[ib < 1023 ? ib : 1023]++; pp->h_lat[il < 1023 ? il : 1023]++; }
     { const int i = (int)(k->idx & 3); pp->snap[i].lk = d->locked; pp->snap[i].T1w = d->T1w; memcpy(pp->snap[i].iq, d->iq, sizeof pp->snap[i].iq); }
