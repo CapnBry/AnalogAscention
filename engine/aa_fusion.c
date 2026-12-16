@@ -84,6 +84,21 @@ void aa_fusion_frame(const uint8_t *p, size_t len, int64_t t_rd)
     const aa_fusion_hook_fn h = __atomic_load_n(&hook, __ATOMIC_ACQUIRE);
     if (h) { st.hooked++; h(hook_user, p, len, &f, t_rd); }
 }
+uint32_t aa_fusion_amp(const uint8_t *p, size_t len, uint64_t s[2], uint64_t n[2], uint64_t k[2])
+{
+    aa_fusion_frame_t f;
+    if (aa_fusion_parse(p, len, &f) != 0 || f.kind == 3) return 0;
+    const int lo = f.kind == 2 ? 1 : 0, hi = f.kind == 1 ? 0 : 1;
+    uint32_t c = 0;
+    for (uint32_t i = 8; i < f.k; i += 16) {
+        const uint8_t *q = f.pairs + 4 * i;
+        for (int h = 0; h < 2; h++) {
+            const int vi = abs((int8_t)q[2 * h]), vq = abs((int8_t)q[2 * h + 1]), x = h ? hi : lo;
+            s[x] += (uint64_t)(vi + vq); n[x]++; k[x] += vi >= 126 || vq >= 126; c++;
+        }
+    }
+    return c;
+}
 
 /* ---- the radio's side ---- */
 static int env_i(const char *n, int d) { const char *e = getenv(n); return e && *e ? atoi(e) : d; }

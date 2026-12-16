@@ -222,6 +222,22 @@ int main(void)
     CHECK(hook_n == 11 && s.hooked == 11 && hook_seq == 0 && hook_p == fb, "hook: %d calls", hook_n);
     aa_fusion_set_hook(NULL, NULL); n = mkframe(1, 1, 2016, 0x40, 0, 0, 0); aa_fusion_frame(fb, n, 0);
     CHECK(hook_n == 11, "no hook: counted only");
-    printf(fails ? "%d FAILURES\n" : "PASS (pair stream host side: start / renew / restart / stop / refusals undone / options; AAP1 parser, the order estimate, counters, hook)\n", fails);
+    /* each antenna's level (aa_fusion_amp): every 16th pair from the 8th, low half A, high half B in dual units */
+    {
+        uint64_t sm[2] = {0, 0}, cn[2] = {0, 0}, kp[2] = {0, 0};
+        n = mkframe(30, 1, 2016, 0x40, 0x00, 0, 0);
+        for (uint32_t i = 0; i < 2016; i++) { fb[78 + 4 * i] = 10; fb[79 + 4 * i] = (uint8_t)-20; fb[80 + 4 * i] = 3; fb[81 + 4 * i] = i == 8 ? 127 : 1; }
+        CHECK(aa_fusion_amp(fb, n, sm, cn, kp) == 2u * 126u && cn[0] == 126 && cn[1] == 126 && sm[0] == 126u * 30u && sm[1] == 125u * 4u + 130u && kp[0] == 0 && kp[1] == 1,
+              "levels, dual: A %llu / %llu B %llu / %llu rails %llu %llu", (unsigned long long)sm[0], (unsigned long long)cn[0], (unsigned long long)sm[1], (unsigned long long)cn[1], (unsigned long long)kp[0], (unsigned long long)kp[1]);
+        fb[76] = 0x02; memset(sm, 0, sizeof sm); memset(cn, 0, sizeof cn); memset(kp, 0, sizeof kp);
+        CHECK(aa_fusion_amp(fb, n, sm, cn, kp) == 252u && cn[0] == 0 && cn[1] == 252, "levels, units of B: both halves B");
+        fb[76] = 0x01; memset(cn, 0, sizeof cn);
+        CHECK(aa_fusion_amp(fb, n, sm, cn, kp) == 252u && cn[0] == 252 && cn[1] == 0, "levels, units of A: both halves A");
+        fb[76] = 0x03; fb[64] = 4; memset(cn, 0, sizeof cn);
+        CHECK(aa_fusion_amp(fb, n, sm, cn, kp) == 0 && cn[0] == 0 && cn[1] == 0, "levels: the counter source counts nothing");
+        n = mkframe(9, 0, 0, 0x44, 0x10, 0, 0); CHECK(aa_fusion_amp(fb, n, sm, cn, kp) == 0, "levels: an error frame counts nothing");
+        n = mkframe(9, 0, 2016, 0, 0, 0, 0); fb[24] = 59; CHECK(aa_fusion_amp(fb, n, sm, cn, kp) == 0 && cn[0] == 0, "levels: not ours");
+    }
+    printf(fails ? "%d FAILURES\n" : "PASS (pair stream host side: start / renew / restart / stop / refusals undone / options; AAP1 parser, the order estimate, counters, hook, each antenna's level)\n", fails);
     return fails ? 1 : 0;
 }

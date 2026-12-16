@@ -87,6 +87,11 @@ extern const uint32_t aa_fusion_taps_stock[AA_FUSION_NTAPS];   /* the radio's de
 int  aa_fusion_parse(const uint8_t *p, size_t len, aa_fusion_frame_t *f);
 void aa_fusion_set_hook(aa_fusion_hook_fn fn, void *user);   /* NULL: frames counted only */
 void aa_fusion_frame(const uint8_t *p, size_t len, int64_t t_rd);   /* the reader's: parse, count, hook */
+/* each antenna's level from one frame, as the engine's per-antenna sums of modes 53 - 59 have it: |I| + |Q| of every
+   16th pair from the 8th (dual units: the low half antenna A, the high half B; units of one antenna: both halves that
+   antenna), the count, those at a rail (|I| or |Q| >= 126), added to s / n / k [0] A, [1] B. Error frames, the counter
+   source and frames that do not parse add nothing; returns the number of halves counted */
+uint32_t aa_fusion_amp(const uint8_t *p, size_t len, uint64_t s[2], uint64_t n[2], uint64_t k[2]);
 void aa_fusion_reset(void);                                         /* counters to 0 (a new run) */
 void aa_fusion_stats(aa_fusion_stats_t *s);
 void aa_fusion_ctl_init(aa_fusion_ctl_t *c, aa_fusion_req_fn req, void *u);   /* options from the environment */
@@ -98,6 +103,7 @@ void aa_fusion_radio_stop(aa_fusion_ctl_t *c);    /* everything back as the radi
 #define AA_FUSION_BUILT 0
 static inline void aa_fusion_set_hook(aa_fusion_hook_fn fn, void *user) { (void)fn; (void)user; }
 static inline void aa_fusion_frame(const uint8_t *p, size_t len, int64_t t_rd) { (void)p; (void)len; (void)t_rd; }
+static inline uint32_t aa_fusion_amp(const uint8_t *p, size_t len, uint64_t s[2], uint64_t n[2], uint64_t k[2]) { (void)p; (void)len; (void)s; (void)n; (void)k; return 0; }
 static inline void aa_fusion_reset(void) {}
 static inline void aa_fusion_stats(aa_fusion_stats_t *s) { *s = (aa_fusion_stats_t){0}; }
 static inline void aa_fusion_ctl_init(aa_fusion_ctl_t *c, aa_fusion_req_fn req, void *u) { *c = (aa_fusion_ctl_t){0}; c->req = req; c->u = u; c->last_step = "-"; }

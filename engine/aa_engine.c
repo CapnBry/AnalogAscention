@@ -1184,6 +1184,10 @@ static void fusion_to_fast(void *user, const uint8_t *p, size_t len, const aa_fu
 }
 static void reader_fusion(const uint8_t *p, size_t len, int64_t t_rd) {
     aa_fusion_frame(p, len, t_rd);
+    {   // (each antenna's level, as modes 53 - 59 count it: the endless step's own gain per antenna, AA_PG, and its log line)
+        uint64_t s_[2] = {0, 0}, n_[2] = {0, 0}, k_[2] = {0, 0};
+        if (aa_fusion_amp(p, len, s_, n_, k_)) for (int x = 0; x < 2; x++) { pa_sum[x] += s_[x]; pa_cnt[x] += n_[x]; pa_clip[x] += k_[x]; }
+    }
     r_frames++; r_bytes += len;
     if (rec_f) {
         const uint32_t rh[2] = {0x52444141u, (uint32_t)len}; const uint64_t ns = (uint64_t)(now_s() * 1e9);
@@ -1614,7 +1618,7 @@ static void es_tick(void) {
         }
     }
     if (scanning()) { if (es_on) es_leave("channel search"); return; }
-    if (!es_on) { if (cur_gain >= 0) es_enter(es_enters ? "again" : "mode 59"); return; }
+    if (!es_on) { if (cur_gain >= 0) es_enter(es_enters ? "again" : fusion_on ? "mode 61" : "mode 59"); return; }
     if (es_fix_t > 0 && now >= es_fix_t) {                              // (the length register back to a field, the gain words once more)
         pthread_mutex_lock(&es_mu);
         if (es_fix_t > 0 && es_on) {
@@ -3171,8 +3175,11 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
                         grid_wide_only() ? "wide (mode 59: the Narrow filter setting is the host's tracking filter on the wide stream)" : dma_wide_ok ? "as the Narrow filter setting (wide on the timeline)" : "NARROW (code 3) whatever the Narrow filter setting",
                         dma_base == 29 ? "A / B / AUTO (per field) on the 32-bit stream" : dma_base == 53 ? "both chains in this stream: AUTO = the radio picks per unit, A / B = patterns 4 / 5" : "A in this stream; B held = mode 29 with the narrow filter; AUTO = A");
     }
-    // (the endless step: mode 59 with the tap swap, on the sweep step. AA_ESTEP=0: the ordinary step)
-    es_want = sample_dma && sweep_ok && dma_base == 53 && dma_grid == 59 && d53_swap() && (getenv("AA_ESTEP") ? atoi(getenv("AA_ESTEP")) != 0 : 1);
+    // (the endless step: mode 59 with the tap swap, on the sweep step; the pair stream, mode 61, too: without it the step
+    // restarts every 16.6 - 16.9 ms, a hole in both antennas each time (coordinator, p7 records 2026-12-16). Mode 61
+    // reads antenna A at e78 (BB+0x014 byte 1, es_bytea 1) and B at e74 (byte 0) without the swap: the same gain map.
+    // AA_ESTEP=0: the ordinary step)
+    es_want = sample_dma && sweep_ok && ((dma_base == 53 && dma_grid == 59 && d53_swap()) || fusion_on) && (getenv("AA_ESTEP") ? atoi(getenv("AA_ESTEP")) != 0 : 1);
     es_bytea = getenv("AA_ES_GMAP") ? atoi(getenv("AA_ES_GMAP")) != 0 : 1;
     if (getenv("AA_ES_LINE")) es_line = atof(getenv("AA_ES_LINE"));
     es_lo_on = getenv("AA_ES_LODIRECT") ? atoi(getenv("AA_ES_LODIRECT")) != 0 : 1;   // (0: an AFC move is a held restart, as before)
