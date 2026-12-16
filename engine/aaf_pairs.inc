@@ -154,6 +154,17 @@ static inline void pf_kq(const int32_t *W, const int16_t *dc, int32_t *KI, int32
     *KQ = (-W[1] * dc[0] + W[0] * dc[1] - W[3] * dc[2] + W[2] * dc[3] + 8) >> 4;
 }
 static inline int pf_c8(int v) { return v < -127 ? -127 : v; }
+// (a chunk's 4 channels' sums of their bytes, -128 taken as -127: the DC estimate's - by NEON 16 pairs at a time, the same sums)
+static inline void pf_dc_sums(const uint8_t *s, int64_t *dt) {
+    int i = 0;
+#if defined(AAF_NEON)
+    {   const int8x16_t lo = vdupq_n_s8(-127); int16x8_t a[4] = {vdupq_n_s16(0), vdupq_n_s16(0), vdupq_n_s16(0), vdupq_n_s16(0)};
+        for (; i + 16 <= PF_CH; i += 16) { const int8x16x4_t v = vld4q_s8((const int8_t *)s + 4 * i); for (int k = 0; k < 4; k++) a[k] = vpadalq_s8(a[k], vmaxq_s8(v.val[k], lo)); }
+        for (int k = 0; k < 4; k++) dt[k] += vaddlvq_s16(a[k]);
+    }
+#endif
+    for (; i < PF_CH; i++) for (int k = 0; k < 4; k++) dt[k] += pf_c8((int8_t)s[4 * i + k]);
+}
 static inline int8_t pf_s8(int32_t v) { return (int8_t)(v > 127 ? 127 : v < -128 ? -128 : v); }
 static void pf_fuse_c(const uint8_t *s, const int32_t *W, const int16_t *dc, int8_t *z, int64_t *sum) {
     int32_t KI, KQ; pf_kq(W, dc, &KI, &KQ);
@@ -735,7 +746,7 @@ PF_NI static void pf_alt_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
 #endif
         pf_alt_dc_c(s, dz, z, cq);
         if (!(c & 3) && (c + 1) * PF_CH + m <= f->N) {
-            for (int i = 0; i < PF_CH; i++) for (int k = 0; k < 4; k++) dt[k] += pf_c8((int8_t)s[4 * i + k]);
+            pf_dc_sums(s, dt);
             const int8_t *za = z;
             if (m) {                                              // (B with the A before it, m pairs on: the next chunk's zero taken off now - again in its turn)
 #ifdef AAF_NEON
@@ -771,7 +782,7 @@ PF_NI static void pf_fuse_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
     int64_t dt[4] = {0, 0, 0, 0}; f->ua = f->ub = 0;
     for (int c = 0; c < f->nch; c++, s += 4 * PF_CH) {
         const int cb = f->bcn + f->bn / PF_CH;                  // (the chunk's place in its block)
-        if (!(c & 3)) for (int i = 0; i < PF_CH; i++) for (int k = 0; k < 4; k++) dt[k] += pf_c8((int8_t)s[4 * i + k]);
+        if (!(c & 3)) pf_dc_sums(s, dt);
         if (cb == 0 && (f->blocks & (f->alt ? PF_ALT_EVERY - 1 : 3)) == 0 && c + 2 <= f->nch) pf_lagtest(d, f, s);   // (a block's first chunk, one block in 4: are the pairs simultaneous)
         int32_t W[4];
         for (int k = 0; k < 4; k++) W[k] = f->T0[k] + (int32_t)(((int64_t)(f->T1[k] - f->T0[k]) * (2 * cb + 1)) / (2 * f->bch));
@@ -2434,6 +2445,7 @@ static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
     PM(19); if (fb->pend_fill && d->dm_init) {                   // (the gap's slots: pf_unit's)
         const int64_t nbn = k->t1 / 168 + 1, nf = nbn - fb->nb + 1;
         if (nf >= 0 && nf <= 14000) {
+            { const int g = d->gf_k++ & 3; d->gf_lo[g] = d->fb_n0 + d->fb_n + fb->nsl; d->gf_hi[g] = d->gf_lo[g] + nf; }   // (in the decoder's slots: no burst from them)
             const double D = d->locked && d->L > 0 ? (d->pal ? 4 : 2) * d->L : 0;
             const int64_t fD = (int64_t)floor(-D); const int32_t wq = (int32_t)lrint((-D - (double)fD) * 65536.0);
             for (int64_t q = 0; q < nf; q++) {
@@ -2715,6 +2727,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     PM(19); if (f->pend_fill && d->dm_init) {                           // (alt 2: the slots of the gap)
         const int64_t nbn = PF_TI(f, 1) / 168 + 1, nf = nbn - f->nb + 1;
         if (nf >= 0 && nf <= 14000 && nh2 == 0) {   // (the gap between units, ~50 slots, or units dropped at the queue: up to 4 of 3360)
+            { const int g = d->gf_k++ & 3; d->gf_lo[g] = d->fb_n0 + d->fb_n + f->nsl; d->gf_hi[g] = d->gf_lo[g] + nf; }   // (in the decoder's slots: no burst from them)
             // Locked: what the slots were 2 lines before (NTSC; 4 PAL: the subcarrier's phase the same), at the line's
             // exact length - a VCR's dropout compensation: the gap's 2 - 3 us of a line as the line before it but one;
             // else the last slot's value held

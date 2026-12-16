@@ -174,6 +174,7 @@ struct aaf {
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
     int stg_on, stg_cur; uint64_t stg_last, stg_acc[AAF_STAGES], stg_frames;   // aaf_stages: the time per stage (the bench's PM sections), timer ticks
+    int64_t gf_lo[4], gf_hi[4]; int gf_k;   // (the pair stream's gap fills, slots [lo, hi): the last four - no burst taken from them, chroma_begin)
     int stg2_cur; uint64_t stg2_last, stg2_acc[AAF_STAGES], stg2_slow[AAF_STAGES], stg2_nslow, stg2_slowf;   // (slow: the second stage's units over 200 us, their stages summed; how many; the fields they ended)   // (the same on the pipeline's second thread: aaf_set_pair_pipeline)
     struct pf_pipe *pp;                  // the default rate's second stage (aaf_set_pair_pipeline): NULL when off
     void (*pp_hook)(int);                // (called on its thread as it starts, pinned: aaf_set_pair_pipeline_hook)
@@ -1616,7 +1617,12 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
     const float ph = atan2f(fi, fr) * (float)(0.5 / M_PI) - ph0, am = sqrtf(fr * fr + fi * fi);
     const int picline = row >= (d->pal ? 8 : 10) && row < (d->pal ? 311 : 261);     // (lines that have a burst)
     d->sw_par = d->sw_par > 0 ? -1 : 1;                              // (PAL: V turns over line by line)
-    if (d->cgate && picline && am > 0.05f * d->g) {
+    // (a burst in the slots a gap between units was filled with - the line 2 / 4 before, between slots: its amplitude
+    // 0.75, its phase off - is no burst: 79 - 89 % of the bursts there were 10 times the noise of the rest, and the loop
+    // took them; p13 kind B, burst noise 0.084 against mode 59's 0.034, 2026-12-16)
+    int gfb = 0; { const int64_t b0 = n0 + d->boff, b1 = b0 + 36; for (int i = 0; i < 4; i++) gfb |= b0 < d->gf_hi[i] && b1 > d->gf_lo[i]; }
+    if (gfb) d->st.pf_gap_bursts++;
+    if (d->cgate && picline && am > 0.05f * d->g && !gfb) {
         // (the band's energy over the burst against its tone's: what is over is noise, as a share of the tone's)
         const int16_t *f = slot(d, n0 + d->boff); int32_t eb = 0;
         for (int t = 0; t < 28; t++) { const int h = cg_d2(f[t], f[t + 2], f[t + 4]); eb += h * h; }
@@ -1626,7 +1632,7 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
         { static int dbg = -1; static unsigned k; if (dbg < 0) dbg = getenv("AAF_CGDBG") ? atoi(getenv("AAF_CGDBG")) : 0; if (dbg && !(k++ % 4001)) fprintf(stderr, "cg burst: am %.0f g %.0f | band energy / tone %.3f | noise share now %.3f smoothed %.3f\n", (double)am, (double)d->g, (double)((float)eb * (18.0f / 28.0f) / (tone > 1.0f ? tone : 1.0f)), (double)nb, (double)d->cg_nb); }
 #endif
     }
-    if (picline && am > 0.05f * d->g) {
+    if (picline && am > 0.05f * d->g && !gfb) {
         if (!d->bl_on) { d->bl_ph = ph; d->bl_dph = 0; d->bl_amp = am; d->bl_on = 1; d->bl_n = 0; d->bz_ok = 0; d->sw_q = 0; d->sw_dis = 0; }
         float pred = d->bl_ph + d->bl_dph, e = ph - pred, ce; int upd = 1; e -= floorf(e + 0.5f);
         if (d->pal) {
