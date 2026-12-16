@@ -69,6 +69,9 @@
 #define PF_NI                            // (-DPF_NI='__attribute__((noinline))': each stage its own function, for a profile)
 #endif
 
+// (the line tracker's clock and levels as the steps' stage sees them - pf_line_anchor: d's serially; piped, as after the
+// unit two before)
+typedef struct { int ok; double ls, L; int c, g; } pf_lcs_t;
 typedef struct pf {
     int G, N, nch, bch, alt;             // cycles a pair; pairs a unit; chunks a unit; chunks a block; the alternating geometry
     double alpha;                        // smoothing per block
@@ -108,6 +111,7 @@ double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4
     int lp;                              // (the default rate: the native samples' lowpass this unit - aaf_set_pair_lowpass)
     int T1c;                             // (the carrier's turn a native sample the steps and fits take: d->T1 serially; piped, the first stage's own)
     int pp_own;                          // (piped: the slots' state is the second stage's pf_t's, not this one's)
+    pf_lcs_t sn_lc; int la_n; int64_t la_sh; double la_c, la_v, la_q, la_pk[19][5];   // (pf_line_anchor: the tracker's clock as the steps take it; the units it learned on, the unit's move (bins), the edges' offset against the clock and the units' mean's variance (bins, bins^2), how often each k came by the fit's cycles off the mean)
     int sn_lk; float sn_iq[2][2], sn_rip;   // (what the second stage found the steps take: the lock, each chain's I / Q balance, the envelope's ripple (0: none yet) - d's serially; piped, as after the unit two before)
     uint64_t pa_mc; uint32_t pa_m32; int64_t pa_bin;   // (piped: the unit's anchor, for the second stage to set)
     double bk, bk_n, bk_d; int bk_u, bk_gen;     // (bk_gen: its resets counted - the second stage, which keeps them while piped, resets its own on a new one) (the default rate: B's delay K (native samples), the statistic's sums, units counted - pf_bdelay)                    // (the steps of other lengths than 125 / 250 (bq_bad of them): where, when found (-1 not))
@@ -146,6 +150,7 @@ static void pf_reset(aaf_t *d) {
     if (f->alt) f->T0[0] = f->T1[0] = 0;
     memset(f->bs, 0, sizeof f->bs); memset(f->ba, 0, sizeof f->ba);
     for (int k = 0; k < 4; k++) f->T0[k] = f->T1[k] = k ? 0 : 1 << PF_QW;   // (until the first block: chain A as it is)
+    f->la_n = 0; f->la_c = 0; f->la_v = 50.0 * 50.0; f->la_q = 0; for (int c = 0; c < 19; c++) for (int q = 0; q < 5; q++) f->la_pk[c][q] = q == 2 ? 0.9 : 0.025;
     d->pf_live = 0;
 }
 void aaf_set_fusion(aaf_t *d, int mode) { d->pf_mode = mode < 0 || mode > 3 ? 0 : mode; }
@@ -2877,6 +2882,7 @@ static void pf_groups(aaf_t *d, pf_t *f) {
 // pf_pipe_sync waits for the ring to empty and hands it back (settings, a restart, another kind of frame).
 enum { PF_NPK = 3 };
 typedef struct pf_pkt {
+    int64_t la_sh;                       // (pf_line_anchor's move of the unit, bins: pf_la_fix)
     uint64_t idx; int64_t twin; int nw2, N, lp, uni, bq_n, bq_bad, bqb[8], bqbn, bqb3[8], bqb3n, bq_bad3, T1, nzb; int64_t t0, t1, ua, ub; uint64_t anc_mc; uint32_t anc_m32; int64_t anc_bin; double t_enq;
     int16_t A[PF_W] AL16, dq[PF_W] AL16; int8_t z[4 * PF_MAXN + 64] AL16;
     int bd, bd_meas, bd_gate, bk_gen, sr_lo, sr_hi, bd_ok, bd_q; int32_t sr_b, sr_h, bd_F0; int32_t so[PF_W] AL16; int8_t cb[PF_W + 16] AL16;   // (B's delay on the second stage: so[] where pf_bd_cb reads it - outside sr_lo .. sr_hi)
@@ -2884,7 +2890,7 @@ typedef struct pf_pkt {
 struct pf_pipe {
     pthread_t th; int cpu, threaded, run, started; pthread_mutex_t mu; pthread_cond_t cv_in, cv_out;
     uint64_t head, tail, h0; pf_pkt_t *pk[PF_NPK]; pf_t *fb; int lag, pend, bd2;   // (bd2: B's delay on the second stage - AA_PAIR_BD2=1)
-    struct { int lk, T1w; float iq[2][2], rip; } snap[4];           // (the second stage's state after unit i: snap[i & 3])
+    struct { int lk, T1w; float iq[2][2], rip; pf_lcs_t lc; } snap[4];           // (the second stage's state after unit i: snap[i & 3])
     double lat_sum, lat_max, back_sum, back_max; uint64_t n, waits, spun, slept; uint32_t h_back[1024], h_lat[1024];   // (2 us bins: p99 at the sync)
 };
 static double pf_now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e6 + (double)t.tv_nsec * 1e-3; }
@@ -2987,6 +2993,118 @@ static inline void pf_win_gate(aaf_t *d, const pf_t *f, int64_t tw) {
     const int64_t T = tw / 168, lo = T - f->nb + d->fb_n0 + d->fb_n + f->nsl - 2; const int g = d->gf_k++ & 3;
     d->gf_lo[g] = lo; d->gf_hi[g] = lo + 5;
 }
+// ---------------------------------------------------------------- the unit's place against the line clock
+// A unit's reads are placed from the radio's cycle count at its start (t0); the signal fits the rest to the cycle
+// (pf_phase_fit2: 17 whole cycles around the units' running mean). The steps are whole native samples, so a place 18
+// cycles (126 bins) off fits the levels as well as the right one, and t0 is not that good: on the p26 records
+// (2026-12-16, kind B and dual) the units' true starts spread over 13 - 28 cycles in two to four groups, and a quarter
+// to two fifths of the units came out one or two native samples (45 - 90 ns) off - each such unit as far sideways in
+// the picture, every line of it: line jitter 0.30 - 0.39 px rms on the read pixels against mode 59's 0.11, the sync
+// edge 0.4 - 1.2 slot off. On p13 the same happens in runs: the place creeps a native sample or two off over 100 - 300
+// units and snaps back. (Mode 59 has none of it: its reads run on without a gap, and a native sample off is a jump
+// between two units' reads that its timeline sees and prices.)
+// The picture's own line clock tells them apart: a line is 1066.7 slots to parts in 10^5, and a unit's mean sync edge
+// is found to 20 - 25 bins rms on a strong signal, against 125 bins a native sample. So, before the steps go on to the
+// fill, each line start the tracker's clock (as the steps' other inputs see it: serially d's, piped the state after the
+// unit two before) puts inside one part of the unit (before the USB window, after it) has its sync edge measured on the
+// unit's steps as the tracker measures it (the time at the sync's level in +-12 slots of it, clsum's rule, in
+// integers). From the unit's 2 - 8 edges against the clock (an offset la_c off, learned), k = -2 .. 2 native samples
+// off by the likelihood of their mean (its variance learned on the units whose k was clear) and how often each k has
+// come for units whose fit took the same whole cycles off the running mean (learned from the posteriors: on p26 the
+// units whose fit lies 3 - 8 cycles under the mean are the ones a native sample off). A unit at k != 0 (posterior over
+// 0.9, all its edges within 62 bins of k, and units of its fit's cycles that far off a quarter of the time or more) is
+// moved back by k native samples: its reads' places and their native samples' starts (the steps' levels and lengths
+// stay); the tracker then sees it in place, which keeps its clock clean of the misplaced units' errors. A run of units
+// off (more than 6 of the last 8 or so) is the picture's place moving - a step that stays (the synthetic stream's
+// I / Q case: a native sample every 130 units) - and the tracker's to follow: none of it moved. Moves only on a strong signal (the envelope's C/N 16 dB or more, the mean's scatter
+// under 40 bins rms) with the tracker locked; nothing waits: the clock comes from lines already decoded, the edges are
+// the unit's own. A unit moved later can leave the slot boundary its fill starts at before its second native sample:
+// the gap's slots go on to it (pf_la_fix, both stages). Measured offline: explore/fusiontiming. AAF_PFLA=0: off.
+static inline void pf_lcs_take(const aaf_t *d, pf_lcs_t *s) {
+    s->ok = d->locked && d->vlock && !d->fast && d->g > 0;
+    s->ls = d->ls; s->L = d->L; s->c = d->foffi - (int)lrintf(d->B); s->g = (int)lrintf(d->g);
+}
+static inline int32_t pf_la_sum(const int16_t *q, int n) { int32_t s = 0; for (int i = 0; i < n; i++) s += q[i]; return s; }   // (the steps' lengths: vectorised)
+typedef struct { int j; int64_t t; } pf_lac_t;                   // (a read and its start: ti[0] and the steps' lengths before it)
+static inline void pf_la_go(const pf_t *f, pf_lac_t *u, int nw, int64_t w0) {   // (on to the last read starting at w0 or before: 32 at a time, then one by one)
+    while (u->j + 33 < nw) { const int32_t a = pf_la_sum(f->dq + u->j, 32); if (u->t + a > w0) break; u->t += a; u->j += 32; }
+    while (u->j + 1 < nw && u->t + f->dq[u->j] <= w0) { u->t += f->dq[u->j]; u->j++; }
+}
+// (one edge: the bins at the sync's level in [T - 12 x 168, T + 12 x 168) - each step's level (its rate a slot), held to
+// [0, g] above the porch as clsum does - in integers; 1 and *E the edge's time where the window holds one)
+static int pf_la_edge(const pf_t *f, int nw, int64_t T, int64_t *E, pf_lac_t *u) {
+    const int64_t w0 = T - 168 * 12, w1 = T + 168 * 12; const int64_t c = f->sn_lc.c, g = f->sn_lc.g;
+    pf_la_go(f, u, nw, w0);
+    int64_t sb = 0, t = u->t;
+    for (int j = u->j; j < nw - 1 && t < w1; t += f->dq[j], j++) {
+        const int dq = f->dq[j]; const int64_t a0 = t > w0 ? t : w0, a1 = t + dq < w1 ? t + dq : w1;
+        if (a1 <= a0 || dq <= 0) continue;
+        int64_t x = (c * dq - 168 * (int64_t)f->A[j]) / dq; x = x < 0 ? 0 : x > g ? g : x;
+        sb += x * (a1 - a0);
+    }
+    sb /= g;
+    if (sb < 4 * 168 || sb > 20 * 168) return 0;                 // (no edge in it: a broad pulse, a click, the picture gone)
+    *E = w1 - sb; return 1;
+}
+static void pf_line_anchor(aaf_t *d, pf_t *f, int nw) {
+    static int LA = -1; if (LA < 0) LA = getenv("AAF_PFLA") ? atoi(getenv("AAF_PFLA")) : 1;
+    f->la_sh = 0;
+    if (!LA || f->sov || !f->sn_lc.ok || f->sn_lc.g < 1 || f->sn_lc.L < 500 || nw < 64) { f->la_n = 0; return; }   // (sov: the places pos0 + so, not ti - the unit on the read grid, no fit's alias)
+    const int i2 = f->bi2 >= 2 && f->bi2 < nw - 1 ? f->bi2 : nw;     // (the second part: reads i2 on)
+    const int64_t t0 = f->ti[0], s1 = pf_la_sum(f->dq, i2 - 1), t2 = i2 < nw ? t0 + s1 + f->dq[i2 - 1] : 0, tn = i2 < nw ? t2 + pf_la_sum(f->dq + i2, nw - 1 - i2) : 0;
+    const double P = 168.0 * f->sn_lc.L, T0 = 168.0 * f->sn_lc.ls + f->la_c; const int64_t M = 168 * 12 + 125;
+    int64_t r[8]; int n = 0;
+    for (int p = 0; p < 2 && n < 8; p++) {                       // (the edges inside one part: a window across the USB window's step is left out)
+        if (p && i2 >= nw) break;
+        const int64_t lo = p ? t2 : t0, hi = p ? tn : t0 + s1;   // (the part's first read's start, its last's)
+        pf_lac_t u = {p ? i2 : 0, lo};
+        for (double k = ceil(((double)(lo + M) - T0) / P); n < 8; k++) {
+            const int64_t T = (int64_t)llrint(T0 + k * P); if (T + M > hi) break;
+            int64_t E; if (pf_la_edge(f, p ? nw : i2, T, &E, &u)) r[n++] = E - T;
+        }
+    }
+    if (n < 2) return;
+    d->st.pf_la_units++;
+    int64_t s = 0; for (int i = 0; i < n; i++) s += r[i];
+    const double m = (double)s / n;                              // (the unit's mean edge against the tracker's clock, the measure's offset la_c off)
+    // (k: how many native samples the unit is off - its posterior from the mean's likelihood (its variance la_v, learned
+    // on the units placed) and how often each k has come for units whose fit took the same whole cycles off the running
+    // mean, la_pk: on p26 the units whose fit lies 3 - 8 cycles under the mean are the ones a native sample off; learned
+    // from the posteriors. A unit whose edges do not agree among themselves (one 62 bins or more off the others' k) is
+    // left as it is and teaches nothing)
+    int db = (int)floor(f->bdl / 7.0) + 9; db = db < 0 ? 0 : db > 18 ? 18 : db;
+    double *pk = f->la_pk[db], lk[5], mx = -1e300, z = 0; int kb = 2;
+    for (int q = 0; q < 5; q++) { const double e = m - 125.0 * (q - 2); lk[q] = log(pk[q]) - e * e / (2.0 * f->la_v); if (lk[q] > mx) { mx = lk[q]; kb = q; } }
+    for (int q = 0; q < 5; q++) z += (lk[q] = exp(lk[q] - mx));
+    const int k = kb - 2; const double post = lk[kb] / z;
+    int agree = 1; for (int i = 0; i < n && agree; i++) agree = fabs((double)r[i] - 125.0 * k) < 62.0;
+    if (!agree) return;
+    for (int q = 0; q < 5; q++) { pk[q] += (lk[q] / z - pk[q]) / 64.0; if (pk[q] < 1e-3) pk[q] = 1e-3; }
+    if (post > 0.9) {                                            // (the measure's offset and the mean's variance, on units whose k is clear)
+        const double e = m - 125.0 * k;
+        f->la_c += e / (f->la_n < 64 ? f->la_n + 1.0 : 64.0); if (f->la_n < 1 << 20) f->la_n++;
+        f->la_v += (1.29 * e * e - f->la_v) / 64.0; if (f->la_v < 100.0) f->la_v = 100.0;   // (1.29: what a Gaussian keeps within 2 sigma made whole)
+    }
+    const double sg = sqrt(f->la_v), q = f->la_q;
+    d->st.pf_la_rms = sg;
+    if (post > 0.9) f->la_q += ((k != 0) - f->la_q) / 8.0;     // (how many of the last units were off: a run of them is the picture's own move, the tracker's to follow)
+    if (!k || f->la_n < 64 || post < 0.9 || pk[kb] < 0.25 || q > 0.6 || sg > 40.0 || !(f->sn_rip > 0 && f->sn_rip < 0.112f)) return;   // (rip 0.112: 16 dB)
+    const int64_t sh = -125 * (int64_t)k;                         // (the whole unit: its reads, their native samples)
+    f->ti[0] += sh;
+    if (f->bfast) { f->ti[1] += sh; f->bdl += (int32_t)sh; } else for (int j = 0; j < nw; j++) { if (j) f->ti[j] += sh; f->sp[j] += sh; }
+    f->la_sh = sh; d->st.pf_la_moves++;
+}
+// (a unit pf_line_anchor moved later, sh bins: the slot boundary its fill starts at (the gap's slots end there) may now lie
+// before its second native sample, and pf_slots would pass over it - the slots' count a slot off from then on. The gap's
+// slots go on over the boundaries the move took past (where the slots' count starts with this unit, the start moves).
+// Exactly as before for any unit not moved, and for one moved, whatever the slots did before the move)
+static void pf_la_fix(aaf_t *d, pf_t *f, int64_t t0, int64_t sh) {
+    if (sh <= 0 || !d->dm_init) return;
+    const int64_t nn = (t0 + 125 + 167) / 168, no = (t0 - sh + 125 + 167) / 168, b = no > f->nb ? no : f->nb, k = nn - b;
+    if (k <= 0) return;
+    if (f->nsl == 0 && d->fb_n == 0) { f->nb += k; d->fb_n0 += k; return; }
+    pf_gap_slots(d, f, k, d->locked && d->L > 0 ? (d->pal ? 4 : 2) * d->L : 0); f->nb += k;
+}
 // the second stage on one unit (fb: its pf_t; k: the unit from the first)
 static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
     const double t0 = pf_now_us();
@@ -3046,6 +3164,7 @@ static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
         memcpy(fb->A, k->A, sizeof(int16_t) * (size_t)nw2); memcpy(fb->dq, k->dq, sizeof(int16_t) * (size_t)nw2);
         pf_bdelay(d, fb, nw2, k->bd_meas, k->bd_gate, NULL, NULL); fA = fb->A; fdq = fb->dq;
     }
+    pf_la_fix(d, fb, fb->tib[0], k->la_sh);
     PM(22); const int m = pf_fill(fb, nw2, fA, fdq);
     PM(15);
     if (m > 0) { fb->u125 = 1; pf_slots(d, fb, m, m - 2); }
@@ -3059,7 +3178,7 @@ static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
     if (sgo_ && d->stg_on && t1 - t0 > 200) { for (int i = 0; i < AAF_STAGES; i++) d->stg2_slow[i] += d->stg2_acc[i] - sg0_[i]; d->stg2_nslow++; d->stg2_slowf += d->st.fields - fl0_; }
     pp->back_sum += t1 - t0; pp->n++; { const double l = t1 - k->t_enq; pp->lat_sum += l; if (l > pp->lat_max) pp->lat_max = l; if (t1 - t0 > pp->back_max) pp->back_max = t1 - t0;
         const int ib = (int)((t1 - t0) * 0.5), il = (int)(l * 0.5); pp->h_back[ib < 1023 ? ib : 1023]++; pp->h_lat[il < 1023 ? il : 1023]++; }
-    { const int i = (int)(k->idx & 3); pp->snap[i].lk = d->locked; pp->snap[i].T1w = d->T1w; memcpy(pp->snap[i].iq, d->iq, sizeof pp->snap[i].iq); pp->snap[i].rip = PF_RIP(d); }
+    { const int i = (int)(k->idx & 3); pp->snap[i].lk = d->locked; pp->snap[i].T1w = d->T1w; memcpy(pp->snap[i].iq, d->iq, sizeof pp->snap[i].iq); pp->snap[i].rip = PF_RIP(d); pf_lcs_take(d, &pp->snap[i].lc); }
     d->st.pf_pipe_spun = pp->spun; d->st.pf_pipe_slept = pp->slept;
     d->st.pf_pipe_units = pp->n; d->st.pf_pipe_lat_us = pp->lat_sum / (double)pp->n; d->st.pf_pipe_lat_max_us = pp->lat_max; d->st.pf_pipe_back_us = pp->back_sum / (double)pp->n;
 }
@@ -3097,7 +3216,7 @@ static pf_pkt_t *pf_pipe_slot(aaf_t *d, pf_t *f) {
         }
         pthread_mutex_unlock(&pp->mu);
     }
-    if (pp->lag) { const int i = (int)((pp->head - 2) & 3); f->sn_lk = pp->snap[i].lk; f->T1c = pp->snap[i].T1w; memcpy(f->sn_iq, pp->snap[i].iq, sizeof f->sn_iq); f->sn_rip = pp->snap[i].rip; }   // (the two after a sync: the state at the sync, pf_pipe_snap0 - the second stage may be on the first of them already)
+    if (pp->lag) { const int i = (int)((pp->head - 2) & 3); f->sn_lk = pp->snap[i].lk; f->T1c = pp->snap[i].T1w; memcpy(f->sn_iq, pp->snap[i].iq, sizeof f->sn_iq); f->sn_rip = pp->snap[i].rip; f->sn_lc = pp->snap[i].lc; }   // (the two after a sync: the state at the sync, pf_pipe_snap0 - the second stage may be on the first of them already)
     pf_pkt_t *k = pp->pk[pp->head % PF_NPK]; k->idx = pp->head; return k;
 }
 static void pf_pipe_run_pend(aaf_t *d) {                         // (in turn, lagged: the unit before's second stage now)
@@ -3114,7 +3233,7 @@ static void pf_pipe_push(aaf_t *d, pf_pkt_t *k) {
 }
 static void pf_pipe_snap0(aaf_t *d) {                           // (the second stage idle: its state as after the two units before the next)
     struct pf_pipe *pp = d->pp;
-    for (int k = 1; k <= 2; k++) { const int i = (int)((pp->head - (uint64_t)k) & 3); pp->snap[i].lk = d->locked; pp->snap[i].T1w = d->T1w; memcpy(pp->snap[i].iq, d->iq, sizeof pp->snap[i].iq); pp->snap[i].rip = PF_RIP(d); }
+    for (int k = 1; k <= 2; k++) { const int i = (int)((pp->head - (uint64_t)k) & 3); pp->snap[i].lk = d->locked; pp->snap[i].T1w = d->T1w; memcpy(pp->snap[i].iq, d->iq, sizeof pp->snap[i].iq); pp->snap[i].rip = PF_RIP(d); pf_lcs_take(d, &pp->snap[i].lc); }
 }
 static void pf_pipe_sync(aaf_t *d) {
     struct pf_pipe *pp = d->pp; if (!pp) return;
@@ -3163,9 +3282,9 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     pf_pkt_t *pk = NULL;
     if (piped) {
         if (!f->pp_own) { pf_slotstate(d->pp->fb, f); if (d->pp->bd2) pf_bkstate(d->pp->fb, f); pf_wswap(f, d->pp->fb); f->pp_own = 1; }
-        if (!d->pp->lag) { f->sn_lk = d->locked; f->T1c = d->T1; memcpy(f->sn_iq, d->iq, sizeof f->sn_iq); f->sn_rip = PF_RIP(d); }   // (in turn, unlagged: as serially - the tests' check of the split)
+        if (!d->pp->lag) { f->sn_lk = d->locked; f->T1c = d->T1; memcpy(f->sn_iq, d->iq, sizeof f->sn_iq); f->sn_rip = PF_RIP(d); pf_lcs_take(d, &f->sn_lc); }   // (in turn, unlagged: as serially - the tests' check of the split)
         pk = pf_pipe_slot(d, f);
-    } else { if (d->pp) pf_pipe_sync(d); f->T1c = d->T1; f->sn_lk = d->locked; memcpy(f->sn_iq, d->iq, sizeof f->sn_iq); f->sn_rip = PF_RIP(d); }
+    } else { if (d->pp) pf_pipe_sync(d); f->T1c = d->T1; f->sn_lk = d->locked; memcpy(f->sn_iq, d->iq, sizeof f->sn_iq); f->sn_rip = PF_RIP(d); pf_lcs_take(d, &f->sn_lc); }
     f->lv_n = 0; f->kr_hi = 0;                                   // (the places all in the table until pf_alt_turn says otherwise; no known run of steps)
     f->wbud = PF_WBUD; f->wu++;                                  // (a new weight table: this many of its bins in this unit)
     f->neon_ok = !d->ref;
@@ -3347,6 +3466,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
         }
         const int bd = d->pf_bd && !f->kind && !f->gov, bd2 = piped && d->pp->bd2;   // (bd2: on the second stage - the same K, the same steps)
         if (bd && !bd2) pf_bdelay(d, f, nw2, !(d->st.pf_units & 15), pf_bd_gate(f), NULL, NULL);
+        pf_line_anchor(d, f, nw2);                               // (the unit's place against the line clock: whole native samples)
         f->lp = d->pf_lp;
         if (piped) {                                             // (the rest on the second stage)
             pk->bd = bd && bd2 ? d->pp->bd2 : 0;
@@ -3362,7 +3482,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
                 memcpy(pk->so, f->so, sizeof(int32_t) * (size_t)a); memcpy(pk->so + b, f->so + b, sizeof(int32_t) * (size_t)(nw2 - b));
             }
             pk->twin = f->bfast && f->bi2 < nw2 ? PF_TI(f, 0) + (f->so[f->bi2] - f->so[0]) + f->bj2 : -1;   // (the window's first read, bins: pf_win_gate - bfast: the places pos + so, the second part bj2 on)
-            pk->nw2 = nw2; pk->N = N; pk->lp = f->lp; pk->uni = f->uni; pk->bq_n = f->bq_n; pk->bq_bad = f->bq_bad; memcpy(pk->bqb, f->bqb, sizeof pk->bqb); pk->bqbn = f->bqbn; memcpy(pk->bqb3, f->bqb3, sizeof pk->bqb3); pk->bqb3n = f->bqb3n; pk->bq_bad3 = f->bq_bad3;
+            pk->la_sh = f->la_sh; pk->nw2 = nw2; pk->N = N; pk->lp = f->lp; pk->uni = f->uni; pk->bq_n = f->bq_n; pk->bq_bad = f->bq_bad; memcpy(pk->bqb, f->bqb, sizeof pk->bqb); pk->bqbn = f->bqbn; memcpy(pk->bqb3, f->bqb3, sizeof pk->bqb3); pk->bqb3n = f->bqb3n; pk->bq_bad3 = f->bq_bad3;
             pk->t0 = f->ti[0]; pk->ua = f->ua; pk->ub = f->ub; pk->anc_mc = f->pa_mc; pk->anc_m32 = f->pa_m32; pk->anc_bin = f->pa_bin;
             memcpy(pk->A, f->A, sizeof(int16_t) * (size_t)nw2); memcpy(pk->dq, f->dq, sizeof(int16_t) * (size_t)nw2);
             pf_pipe_push(d, pk);
@@ -3372,6 +3492,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
             return;
         }
         pf_win_gate(d, f, f->bfast && f->bi2 < nw2 ? PF_TI(f, 0) + (f->so[f->bi2] - f->so[0]) + f->bj2 : -1);
+        pf_la_fix(d, f, f->ti[0], f->la_sh);
         PM(22); const int m = pf_fill(f, nw2, f->A, f->dq);
         PM(15);
         if (m > 0) { f->u125 = 1; pf_slots(d, f, m, m - 2); }
