@@ -59,6 +59,8 @@ typedef struct {
     uint8_t flags;         // 4: an error frame
     uint8_t kind;          // header byte 76 [1:0] (fusion-radio): 0 A and B; 1 A on both channels, 2 B on both (each pair two consecutive native samples of one antenna)
     int order, order_conf;  // the channels' order from the end stamps (aa_fusion.c's rule): B's read i after A's i + order; conf 2 sure, 1 likely, 0 none (no stamps)
+    uint32_t span;         // header 32: cycles from t0 to the unit's end (n pairs x cycles a pair, and the time the reads stood still)
+    uint16_t win;          // header 72 [15:0]: the radio's USB window in the unit (cycles after t0 / 16; 0 none) - the reads after it later by span - n x cycles a pair
 } aaf_pair_unit_t;
 int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *u);
 void aaf_pair_prepare(aaf_t *d);
@@ -152,6 +154,10 @@ typedef struct {
     uint64_t pf_stamp_units, pf_stamp_checks, pf_stamp_disagree, pf_stamp_off, pf_am_changes, pf_slips, pf_fills, pf_kind_units, pf_nsteps, pf_vsteps, pf_vunwrap, pf_nslots, pf_vslots, pf_psi_exact;   // (the steps / slots made, of them by the NEON kernels 8 / 20 at a time)   // (kind units: one antenna on both channels)                                   // pair frames seen; cycles a pair; single antenna because the pairs are not simultaneous; the grid's native phase (bins)
     double pf_wa, pf_rho, pf_rho_lag, pf_lag_ev, pf_snr_a, pf_snr_b, pf_ns_fuse, pf_ns_dem, pf_psi, pf_drop_share;   // (alternating: B's turn onto A, degrees; the share of blocks with one chain left out)
       // A's share of the weights (|wA|^2 / |w|^2); |rho| at lag 0 and the larger of lags +-1 pair (smoothed); per chain C/N (dB) from the pairs; with aaf_set_prof: ns in the combining and in the pair grid's slots
+    // (the default rate: the 22.4 MS/s samples read on the 20-cycle grid) units so decoded; blocks of 64 steps off the
+    // unit's grid (reads come late); units whose rest was placed again block by block; the last unit's stamp error (bins)
+    uint64_t pf_beat_units, pf_beat_flagged, pf_beat_refits, pf_beat_phase; int pf_beat_dl;   // (pf_beat_phase: the grid's phase moved by a bin)
+    uint64_t pf_beat_split; int pf_beat_jump, pf_beat_e2;   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))
 } aaf_stats_t;
 void aaf_stats(const aaf_t *d, aaf_stats_t *st);
 

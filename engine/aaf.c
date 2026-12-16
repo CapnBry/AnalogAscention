@@ -3432,6 +3432,9 @@ void aaf_stats(const aaf_t *d, aaf_stats_t *st) {
         if (d->envm[1] < 4.0f) st->cn_db_b = 0;
         for (int i = 0; i < 2; i++) { st->iq_a[i] = d->iq[i][0]; st->iq_b[i] = d->iq[i][1]; st->iq_ratio[i] = d->iq_r[i]; st->iq_corr[i] = d->iq_x[i]; }
         st->cn_db = a ? st->cn_db_b : st->cn_db_a; st->env_a = d->envm[0]; st->env_b = d->envm[1]; st->clip_pct = 100.0 * d->clipq;
+        // (the pair stream: the envelope's figure is the combined samples' (cn_db); each chain's from the pairs - B's
+        // read 0.0 dB there before, the envelope fed only as antenna A, live 2026-12-16)
+        if (d->pf_live && st->pf_on) { st->cn_db_a = st->pf_snr_a; st->cn_db_b = st->pf_snr_b; }
         st->weak_stage = d->wk_sig;
     // (A weak signal's lock has a picture when a field start was read from the broad pulses in the last second,
     // by this lock or the one before it: noise has none, an empty channel never shows one.)

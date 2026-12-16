@@ -72,6 +72,7 @@ typedef struct {
     int64_t tcyc;                        // (frame_aap1) the next unit's first read, radio cycles
     int lock;                            // (frame_aap1) the target: native rate 20.0 MS/s locked to the reads (rate word 0x30000000), every read its own native sample
     int kind_every;                      // (frame_aap1) every this many units one of kind 1 (A on both channels; header byte 76; fusion-radio's policy)
+    int kind_m;                          // (and B's place in those drawn as in the others: the box's, 2026-12-16 - else after A's read always)
     int end_stamps; double p_stamp_bad;  // (frame_aap1) the end stamps (image 271f0342: A's @16, B's @60, e90 ticks; B - A = 10 x order + 5, a CPU-armed unit), wrong (the other order) in this share of the units
 } gen_t;
 
@@ -279,7 +280,7 @@ static void frame_aap1(gen_t *g, uint8_t *p) {
     put16(p + 40, (int)((e90 - dA + 1703937) % 1703937) & 0xffff); put32(p + 44, (uint32_t)((e90 - dB + 1703937) % 1703937));
     put32(p + 20, (uint32_t)(t0 - 4 * dA - (getenv("AAF_TEST_T0EXACT") ? 0 : (int)(urand(g) * 4))));
     const int kind = g->kind_every && g->seq % g->kind_every == 0 ? 1 : 0; p[76] = (uint8_t)kind;   // (seq: already counted on)
-    const int tau = urand(g) < g->p_tau2 ? g->tau2 : g->tau, m = kind ? 0 : urand(g) < g->p_m1 ? 1 : 0;
+    const int tau = urand(g) < g->p_tau2 ? g->tau2 : g->tau, m = kind && !g->kind_m ? 0 : urand(g) < g->p_m1 ? 1 : 0;
     if (g->end_stamps) {                                         // (only then: the other cases' random numbers as before)
         const int ms = urand(g) < g->p_stamp_bad ? 1 - m : m; const uint32_t ea = (uint32_t)((e90 + 1000 + (int64_t)N * G / 4) % 1703937), eb = (ea + 10 * (uint32_t)ms + 5) % 1703937;
         put32(p + 16, ea); put32(p + 60, eb);
@@ -473,7 +474,7 @@ static int check(int ok, const char *fmt, ...) {
 }
 // (-q: these four, which between them run every NEON kernel - under an emulator a case takes a minute or two)
 static int in_quick(const char *name) {
-    static const char *const q[] = {"ntsc bars", "two antennas, stretches, units without a stamp, pal", "weak signal, 10 dB", "sound subcarrier 6.5 MHz", "pairs: static, C/N 14", "alternating: static, C/N 14", "radio stream: static, C/N 14", "radio stream: Rayleigh 20 m/s, C/N 14, against selection", "radio stream 22.4: static, C/N 14", "radio stream: sound 6.5 MHz, pal, C/N 14"};
+    static const char *const q[] = {"ntsc bars", "two antennas, stretches, units without a stamp, pal", "weak signal, 10 dB", "sound subcarrier 6.5 MHz", "pairs: static, C/N 14", "alternating: static, C/N 14", "radio stream: static, C/N 14", "radio stream: Rayleigh 20 m/s, C/N 14, against selection", "radio stream 22.4: static, C/N 14", "radio stream: sound 6.5 MHz, pal, C/N 14", "default rate: static, C/N 14", "default rate: kind 1 every 4th unit, B a read on in half of all"};
     for (unsigned i = 0; i < sizeof q / sizeof *q; i++) if (!strcmp(name, q[i])) return 1;
     return 0;
 }
@@ -706,6 +707,10 @@ typedef struct {
     double fresh_gap_s;                                     // (0.1 s of the stream, then asked for anew (a retune) and on after this long)
     int snd_khz; double snd_min;                            // (a sound subcarrier (kHz) with a 1 kHz tone, sound on in both decoders; the combined's SNR at least)
 } pcase_t;
+// (the default rate word's cases, pairs_all's second table: the units' gap, cycles - the box's 4492, 2026-12-16; the other
+// tables' 1030 .. 1240 - and kind units with B's place drawn as the others')
+typedef struct { pcase_t c; int gap, kind_m; } dcase_t;
+static int pc_gap, pc_kind_m;
 static cap_t c2;
 static void on_field2(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) { on_field(user, luma, chroma, lines, pal, line_us, parity, no); }
 static void prun_for(run_t *r, aaf_t *d2, double seconds) {
@@ -731,7 +736,8 @@ static void case_pairs(const pcase_t *k) {
     r.g.tau = k->tau2 ? k->G - k->tau2 : k->G / 2;   // (stock: 28 or 24)
     r.g.tau2 = k->tau2; r.g.p_tau2 = k->p_tau2; r.g.p_m1 = k->p_m1; r.g.p_slip = k->p_slip; r.g.stamp_jit = k->jit; r.g.gap_lo = 1030; r.g.gap_hi = 1240; r.g.phi = 37; r.g.agc = 60; r.g.cn2[0] = k->cnA; r.g.cn2[1] = k->cnB;
     r.g.fade = k->fade; r.g.v_ms = k->v; r.g.K = k->K; r.g.e_us[0] = k->eA_us; r.g.e_db[0] = k->eA_db; r.g.e_us[1] = k->eB_us; r.g.e_db[1] = k->eB_db; r.g.e_hz[0] = k->e_hz; r.g.e_hz[1] = -0.7 * k->e_hz;
-    r.g.kind_every = k->kind_every; r.g.end_stamps = k->stamps; r.g.p_stamp_bad = k->p_stamp_bad;
+    r.g.kind_every = k->kind_every; r.g.end_stamps = k->stamps; r.g.p_stamp_bad = k->p_stamp_bad; r.g.kind_m = pc_kind_m;
+    if (pc_gap) r.g.gap_lo = r.g.gap_hi = pc_gap;
     if (k->snd_khz) { r.g.sound_khz = k->snd_khz; r.g.sound_dev = 25e3; r.g.sound_hz = 1000; r.g.sound_mhz = 0.4; }   // (as the mode 59 sound cases)
     if (getenv("AAF_TEST_GAP")) r.g.gap_lo = r.g.gap_hi = atoi(getenv("AAF_TEST_GAP"));   // (DEBUG)
     r.g.lagB = k->lagB; r.g.p_change = k->p_change; r.g.nostamp_every = k->nostamp; r.g.alt = k->alt; r.g.lock = k->alt == 3;
@@ -778,6 +784,11 @@ static void case_pairs(const pcase_t *k) {
     static const char *const cn[4] = {"combined", "chain A alone", "chain B alone", "the better chain per block"};
     if (!bw) check(gain >= k->gain_min, "the white bar's noise %.2f levels combined, %.2f with %s: %+.1f dB (limit %+.1f)", n1, n2, cn[k->cmp], gain, k->gain_min);
     if (!bw && !k->alt) check(k->expect_fb ? s.pf_fallbacks > 0 && s.pf_fallback : s.pf_fallbacks == 0, "pairs %ssimultaneous: |rho| %.2f, at +-1 pair %.2f (evidence %+.3f), C/N A %.1f B %.1f dB, %s (fallbacks %llu)", k->expect_fb ? "not " : "", s.pf_rho, s.pf_rho_lag, s.pf_lag_ev, s.pf_snr_a, s.pf_snr_b, s.pf_fallback ? "one chain" : "combined", (unsigned long long)s.pf_fallbacks);
+    if (verbose && s.pf_beat_units) printf("      the default rate: %llu units, %llu blocks off their grid, %llu units placed again, stamp error %d bins\n", (unsigned long long)s.pf_beat_units, (unsigned long long)s.pf_beat_flagged, (unsigned long long)s.pf_beat_refits, s.pf_beat_dl);
+    // (the stream's reads all on the grid: a unit placed again is the detector's mistake - noise, fades, an echo - or,
+    // with the stamps 8 cycles off and more, the unit's fit a native sample off; limits 5 and 15 %)
+    if (k->alt == 2 && k->G == 40 && pc_gap) { const unsigned long long lim = s.pf_beat_units * (k->jit ? 15 : 5) / 100;
+        check(s.pf_beat_units > 1000 && s.pf_beat_refits <= lim, "the default rate's grid: %llu units, %llu of them placed again block by block (limit %llu), the grid's phase moved %llu times by a bin", (unsigned long long)s.pf_beat_units, (unsigned long long)s.pf_beat_refits, lim, (unsigned long long)s.pf_beat_phase); }
     if (verbose && s.pf_nsteps) printf("      steps %llu (NEON %.1f %%, unwrapped by NEON %.1f %%), slots %llu (NEON %.1f %%)\n", (unsigned long long)s.pf_nsteps, 100.0 * s.pf_vsteps / s.pf_nsteps, 100.0 * s.pf_vunwrap / s.pf_nsteps, (unsigned long long)s.pf_nslots, s.pf_nslots ? 100.0 * s.pf_vslots / s.pf_nslots : 0.0);
     if (k->snd_khz) {
         static const char *const cs[4] = {"combined", "chain A alone", "chain B alone", "the better chain per block"};
@@ -857,6 +868,28 @@ static void pairs_all(void) {
         {"pairs: not simultaneous (B 3 native samples late)",                0, 36, 30, 20,  0, 0,  0, 0, 0,     0, 0,      0,   3,   1,  2.0, 3.0, 0.06, -1.0, 100, 1, 0,   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
     };
     for (unsigned i = 0; i < sizeof P / sizeof *P; i++) case_pairs(&P[i]);
+    static const dcase_t D[] = {
+        // the default rate word (box 2026-12-16: the receiver's 22.4 MS/s samples read on the 20-cycle grid, 3 native
+        // samples in 25 skipped at fixed places - 25 reads 28 samples; units 4492 cycles apart; B after A's next read
+        // in half the units). The reads all on the grid: the radio's part (the box's came late from about a unit's
+        // middle, as mode 59's before tb1). Under fast fading the combined picture is some 3 dB behind the better
+        // chain per block here (the 20.0 MS/s grid's: level with it); the stamps +-2 ticks (+-8 cycles) put some units a
+        // native sample off (the fit's window: +-8 cycles), their colour turned; the units' 11 us gaps cost the sound
+        // (the 20.0 MS/s grid's case with them: 11.8 dB, with 1 .. 1.2k cycles 18 and more)
+        {{"default rate: static, C/N 30",                                     0, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  1.5, 2.5, 0.08, 1.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0},
+        {{"default rate: static, C/N 14",                                     0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 1.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0},
+        {{"default rate: static, C/N 10",                                     0, 40, 10, 10,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.18, 1.5,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0},
+        {{"default rate: static, C/N 14, pal",                                1, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.18, 1.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0},
+        {{"default rate: one antenna faded (A 14, B -3 dB)",                  0, 40, 14, -3,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, -1.0, 100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0},
+        {{"default rate: Rayleigh 20 m/s, C/N 14, against selection",         0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 7.0, 0.25, -4.0,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0},
+        {{"default rate: Rician K=3 20 m/s, C/N 14",                          0, 40, 14, 14,  2, 20, 3, 0, 0,     0, 0,      0,   0,   1,  4.0, 7.0, 0.20, 1.0,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0},
+        {{"default rate: echoes (A 0.5 us -6 dB, B 1 us -10 dB), C/N 30",     0, 40, 30, 30,  0, 0,  0, 0.5, -6,  1.0, -10,  400, 0,   1,  3.0, 15., 0.20, -0.5, 100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0},
+        {{"default rate: kind 1 every 4th unit, B a read on in half of all",  0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.13, 1.0,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 4, 0, 0, 0, 0, 0, 0}, 4492, 1},
+        {{"default rate: stamps +-2 ticks, C/N 14",                           0, 40, 14, 14,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 7.0, 0.20, 1.5,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   1, 0, 0, 0, 0, 0, 0, 0}, 4492, 0},
+        {{"default rate: sound 6.5 MHz, pal, C/N 30",                         1, 40, 30, 30,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  2.0, 4.5, 0.18, 0.0,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 6500, 8}, 4492, 0},
+    };
+    for (unsigned i = 0; i < sizeof D / sizeof *D; i++) { pc_gap = D[i].gap; pc_kind_m = D[i].kind_m; case_pairs(&D[i].c); }
+    pc_gap = pc_kind_m = 0;
 }
 
 static void all(void) {

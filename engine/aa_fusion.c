@@ -91,7 +91,7 @@ void aa_fusion_ctl_init(aa_fusion_ctl_t *c, aa_fusion_req_fn req, void *u)
 {
     memset(c, 0, sizeof *c);
     c->req = req; c->u = u;
-    c->hclk = env_i("AA_FUSION_HCLK", 1) != 0; c->rate = env_i("AA_FUSION_RATE", 1) != 0; c->taps = env_i("AA_FUSION_TAPS", 1) != 0;
+    c->hclk = env_i("AA_FUSION_HCLK", 1) != 0; c->rate = env_i("AA_FUSION_RATE", 0) != 0; c->taps = env_i("AA_FUSION_TAPS", 0) != 0;
     const int dm = env_i("AA_FUSION_DEADMAN_MS", 3000); c->dead_ms = dm < 1000 ? 1000u : dm > 120000 ? 120000u : (uint32_t)dm;
     const char *p = getenv("AA_FUSION_POLICY");
     c->policy = !p || !*p ? 0 : !strcmp(p, "dual") ? 0 : !strcmp(p, "auto") ? 1 : !strcmp(p, "a") || !strcmp(p, "A") ? 2 : !strcmp(p, "b") || !strcmp(p, "B") ? 3 : atoi(p) & 3;

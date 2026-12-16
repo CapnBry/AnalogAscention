@@ -338,9 +338,9 @@ static void dma_taps_init(void) {
     fprintf(stderr, "aa: AA_DMA_TAPS: %d words from BB+0x%03x (radio's 0x%08x -> 0x%08x ...)\n", dma_ntaps, dma_ntaps ? dma_taps[0] : 0, dma_ntaps ? dma_taps_old[0] : 0, dma_ntaps ? dma_taps[1] : 0);
 }
 // The two-antenna pair stream (test setting AA_FUSION_STREAM=1 with the DMA sample path; radio image
-// analogascention-dmafuse.img, firmware/dmafuse; engine/aa_fusion.h): STREAM mode 61 with the bus clock at 300 MHz, the
-// rate word 0x30000000 (native 20.0 MS/s) and the taps w20a, all set by aa_fusion_radio_start and put back by
-// aa_fusion_radio_stop. Its frames ('AAP1') go to aa_fusion_frame (counted, then the hook aa_fusion_set_hook: the
+// analogascention-dmafuse.img, firmware/dmafuse; engine/aa_fusion.h): STREAM mode 61 with the bus clock at 300 MHz (the
+// receiver's own rate word and taps; AA_FUSION_RATE=1 / AA_FUSION_TAPS=1: 0x30000000, 20.0 MS/s, and w20a), all set by
+// aa_fusion_radio_start and put back by aa_fusion_radio_stop. Its frames ('AAP1') go to aa_fusion_frame (counted, then the hook aa_fusion_set_hook: the
 // pair decoder's meeting point; without one nothing is shown). The fusion thread renews the clock's dead man every
 // second, restarts the stream when the radio has lowered the clock (its dead man, an error stop), sends the antenna
 // setting as the source policy (A / B held: one antenna on both channels; AUTO: AA_FUSION_POLICY, default dual) and

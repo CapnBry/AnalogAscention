@@ -107,7 +107,10 @@ int main(void)
     radio_reset();
     unsetenv("AA_FUSION_HCLK"); unsetenv("AA_FUSION_POLICY"); unsetenv("AA_FUSION_RATE"); unsetenv("AA_FUSION_TAPS");
     aa_fusion_ctl_init(&c, sim_req, NULL);
-    CHECK(c.hclk && c.rate && c.taps && c.dead_ms == 3000 && c.policy == 0, "defaults");
+    CHECK(c.hclk && !c.rate && !c.taps && c.dead_ms == 3000 && c.policy == 0, "defaults (the receiver's own rate word and taps)");
+    setenv("AA_FUSION_RATE", "1", 1); setenv("AA_FUSION_TAPS", "1", 1);   // (the run below with both: their writes and their undoing)
+    aa_fusion_ctl_init(&c, sim_req, NULL);
+    CHECK(c.hclk && c.rate && c.taps, "AA_FUSION_RATE=1 AA_FUSION_TAPS=1");
     int r = aa_fusion_radio_start(&c);
     {
         const char *const w[] = {"STREAM 0", "PEEK 20c 1", "PEEK 210 33", "HCLK 1 3000", "HCLK 9 0", "HCLK 10 0", "POKE 210 16", "POKE 250 16", "POKE 290 1", "POKE 20c 1", "STREAM 61"};
@@ -168,6 +171,13 @@ int main(void)
     }
     aa_fusion_radio_stop(&c); CHECK(stock(), "stop (no rate / taps)");
     unsetenv("AA_FUSION_POLICY"); unsetenv("AA_FUSION_RATE"); unsetenv("AA_FUSION_TAPS"); unsetenv("AA_FUSION_HY"); unsetenv("AA_FUSION_DEADMAN_MS");
+    radio_reset(); aa_fusion_ctl_init(&c, sim_req, NULL);
+    R.nlog = 0; r = aa_fusion_radio_start(&c);
+    {
+        const char *const w[] = {"STREAM 0", "HCLK 1 3000", "HCLK 9 0", "HCLK 10 0", "STREAM 61"};
+        CHECK(r == 0 && logis(w, 5) && R.rate == AA_FUSION_RATE_STOCK && !memcmp(R.taps, aa_fusion_taps_stock, sizeof R.taps), "the defaults: the receiver's rate word and taps left as they are"); if (!logis(w, 5)) logdump();
+    }
+    aa_fusion_radio_stop(&c); CHECK(stock(), "stop (defaults)");
     /* ---- frames ---- */
     aa_fusion_frame_t f;
     size_t n = mkframe(7, 3, 2016, 0x40, 0x00, 0, 0);

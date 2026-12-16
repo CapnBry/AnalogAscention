@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Part of AnalogAscention.
 /* The two-antenna pair stream (radio image analogascention-dmafuse.img, firmware/dmafuse/fuse.inc): STREAM mode 61
- * with the bus clock at 300 MHz, the receive resampler at 20.0 MS/s and the FIR taps w20a. A test setting
- * (AA_FUSION_STREAM=1 with the DMA sample path), off by default; the default path does not touch any of this.
+ * with the bus clock at 300 MHz; the receiver's own rate word (22.4 MS/s) and FIR taps by default (box 2026-12-16: the
+ * 20.0 MS/s rate word 0x30000000 made the reads drop native samples; AA_FUSION_RATE=1 / AA_FUSION_TAPS=1 set it and
+ * the taps w20a, for trials). A test setting (AA_FUSION_STREAM=1 with the DMA sample path), off by default; the
+ * default path does not touch any of this.
  *
  * Two parts, both without the engine's state, so that engine/tests/fusion_test.c runs them against a simulated radio:
  * - the radio's side of a run: aa_fusion_radio_start / _renew / _policy / _stop, through a request function the
