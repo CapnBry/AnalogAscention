@@ -159,6 +159,7 @@ struct aaf {
     int16_t cu[2][NC + 2 * CM + 16], cv[2][NC + 2 * CM + 16]; int cprev_ok; uint64_t cprev_line;
     int rs_quiet; double rs_until;       // (after aaf_restart_soft: the raster without a lock counts its rows and draws none)
     int rs_pend, rs_pal, rs_row, rs_tog, fmc_ok; double rs_ls, rs_L; uint32_t fmc_prev; uint64_t ns_hist;
+    int drift, dr_dir, dr_P; uint32_t dr_last;   // (the read phase's drift looked for on a unit's tail every drift units: AAF_DRIFT; 0 only every CHECK units, as before. dr_*: its steps' way and spacing, so as to look only where the next is due)
     int pair, pair_acq, pr_on, pr_rest, early, prl_on, prl_found, tc_n[2]; int32_t tc_avg[2]; int bk_on, bk_C[2], bk_rest[2], bk_b[2], bk_agree[2], bk_try[2]; uint64_t bk_u[2]; struct unit prl_un; struct unit hu; const uint8_t *hraw;   // (one unit without a stamp: the pair's stretch from the stamps around it, AAF_PAIR=0 as before; hu: a unit held for the stamp two on)
     // (the fade hold, aaf_set_fade_hold: fd_ref the running level (power), fd_us the fade so far, fd_s / fd_q the held
     // stretches (slots): the one going and the one before; lost_at: where the hold after a lost lock counts from)
@@ -2976,6 +2977,36 @@ static void hole_scan(aaf_t *d, const uint8_t *raw, int ant, int64_t pos0) {
     }
 #undef DARK
 }
+// The read phase's drift (below, after the check every CHECK units) comes a bin at a time, one way, at a steady
+// spacing: on the bench box 3584 units between steps, every time (recordings spark1 - 3). Each bin the phase moves,
+// by a check or the pair's acquisition, is noted here; two the same way give the spacing, and the tail is then looked
+// at only within a 32nd of it (and 16 units) either side of where the next is due, 7 % of the units there. A step
+// found elsewhere, or none where it was due, and the tail is looked at everywhere until the next two; a move of more
+// than a bin (a phase taken afresh) starts over.
+#define DR_IDLE 16384u                                   // (units, 2.2 s: with no spacing known and no step for so long, every 4th look)
+static void drift_seen(aaf_t *d, int dv) {
+    const uint32_t since = d->ucount - d->dr_last;
+    if (dv == d->dr_dir && since >= 32) {
+        const int P = d->dr_P;
+        d->dr_P = P && (int)since <= P + P / 32 + 16 && (int)since >= P - P / 32 - 16 ? (3 * P + (int)since + 2) / 4 : (int)since;
+    } else d->dr_P = 0;
+    d->dr_dir = dv; d->dr_last = d->ucount;
+}
+static void drift_moved(aaf_t *d, int sh) {             // (the phase taken afresh, sh bins on: a bin is a drift step, more starts over)
+    if (abs(sh) == 1) drift_seen(d, sh);
+    else if (sh) { d->dr_dir = d->dr_P = 0; d->dr_last = d->ucount; }
+}
+static int drift_due(aaf_t *d) {
+    if (d->drift <= 0) return 0;
+    const uint32_t since = d->ucount - d->dr_last;
+    if (d->dr_P) {
+        const int W = d->dr_P / 32 + 16;
+        if ((int)since <= d->dr_P + W) return (int)since >= d->dr_P - W && d->ucount % d->drift == 0;
+        d->dr_P = 0;                                     // (none where it was due: look everywhere again)
+    }
+    return d->ucount % (since > DR_IDLE ? 4 * d->drift : d->drift) == 0;
+}
+
 HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit *nx, const uint8_t *raw, const uint8_t *rawn, const struct unit *n2) {
     int have_ev = 0;
     const double t0 = d->prof ? now_ns() : 0;
@@ -2989,11 +3020,11 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
     d->iset = d->imode ? 1 + (d->pal != 0) : 0;
     if (d->tl_v < 0) {                                           // (a stream's first unit)
         EV(); d->tl_v = tl_acquire(d, NULL); d->st.tl_acq++;
-        d->pos0 += (d->tl_v - (int)(d->pos0 % 125) + 125) % 125;
+        d->pos0 += (d->tl_v - (int)(d->pos0 % 125) + 125) % 125; drift_moved(d, 2);
     } else if (live && d->tl_stale) {
         EV(); const int v = tl_acquire(d, NULL); d->st.tl_acq++;
         int sh = (v - d->tl_v + 125) % 125; if (sh > 62) sh -= 125;
-        if (sh) { d->pos0 += sh; d->tl_v = (int)(d->pos0 % 125); if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, sh / 168.0); }
+        if (sh) { d->pos0 += sh; d->tl_v = (int)(d->pos0 % 125); if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, sh / 168.0); drift_moved(d, sh); }
     }
     d->tl_stale = !live;
     const int gap = !(nx->seq == un->seq + (un->idx ? 1u : 0u) && nx->idx == (un->idx ^ 1));
@@ -3103,13 +3134,46 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
         for (int i = 0; i < 9; i++) { const int c = tl_cost(d, d->tl_v + cand[i]); if (!i) c0 = bc = c; else if (c < bc) { bc = c; bi = i; } }
         if (bi && bc + (bi < 5 ? 300 : 3000) < c0) {
             dv = bi < 5 ? (cand[bi] > 0 ? 1 : -1) : cand[bi];
-            if (bi < 5) d->st.tl_drift++; else d->st.tl_slip++;
+            if (bi < 5) { d->st.tl_drift++; drift_seen(d, dv); } else d->st.tl_slip++;
         } else if (c0 > 2015 * 100 && (d->ucount / CHECK) % 16 == 15) {   // (nothing fits: is there a better phase at all?)
             int ca; const int va = tl_acquire(d, &ca);
             if (ca + 6000 < c0) { dv = (va - d->tl_v + 125) % 125; if (dv > 62) dv -= 125; d->st.tl_slip++; }
         }
         if (dv) {                                                // (the reads, and the slots with them, lie dv bins later)
             d->pos0 += dv; d->tl_v = (int)(d->pos0 % 125);
+            if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, dv / 168.0);
+        }
+    }
+    // The two clocks drift against each other steadily, one way: on the bench box (VRX Pro, 2026-12-15) the reads came a
+    // bin (1/7 cycle) earlier every 3584 units, 0.4875 s. The check above sees it only at its next turn, up to 63
+    // units (8.6 ms, 135 lines) later; until then every read within a bin of a native sample's edge has the other
+    // length of step (1 for 2, 2 for 3), its step is taken a whole turn off, and the picture has a white dash of
+    // 6 - 7 pixels there: 60 - 70 of them over half a field, twice a second (recordings spark1, spark2: 66 and 72 in
+    // one field, 0 - 2 in the others; units 3526 - 3583 and 7109 - 7167 a bin out). So every other unit (AAF_DRIFT)
+    // has the bin either side looked at on its tail (the stretch count's tail evidence, an eighth of the whole check's
+    // price, and its 40 for the 300). The tail alone is too noisy to move the phase (its +-1 differences spread over
+    // -400 .. +850 on a still picture, a bin out -250 .. -500; the whole unit's +1000 .. +4500 against -1800 .. -4200):
+    // where it asks (one unit in six), the whole unit's evidence decides, as the check above. The drift is then a unit
+    // or two out at most: spark2's worst field 72 -> 3 dashes, its mean 2.0 -> 0.32 a field (spark1: 12 -> 3,
+    // 0.53 -> 0.24). Looked at everywhere its price on the box was 86 -> 96 us a frame (every unit: 104 and no
+    // better; every fourth: 92, but the worst field 12); where the next step is due (drift_due), 86 -> 87 (long1,
+    // 6.5 s: 3144 tails looked at for 21 987, the same picture).
+    else if (live && d->vlock && known && C == 0 && !d->tl_carry && drift_due(d)) {   // (only with a vertical lock: without one the tail's evidence is noise's, and pit mode coming back took 1.8 s longer - pit1: 18 -> 50 locks lost)
+        d->st.tl_drscr++;
+        if (!have_ev) { if (!d->ph_done) phases_unit(d, raw, d->PBf, 27, NGRP, un->ant); tl_evidence_tail(d, d->PBf); }
+        int32_t tc[3] = {0, 0, 0}, c1;
+        for (int k = 0; k < 3; k++) {
+            int ph = (d->tl_v + k - 1 + 12 * (NBUR - TAILB) + 125) % 125;
+            for (int b = NBUR - TAILB; b < NBUR; b++) { bcosts(d, b, ph, 1, &c1); tc[k] += c1; ph += 12; ph -= 125 & -(ph >= 125); }
+        }
+        int dv = 0;
+        if (tc[0] + 40 < tc[1] || tc[2] + 40 < tc[1]) {
+            EV(); d->st.tl_drchk++;
+            const int c0 = tl_cost(d, d->tl_v), cm = tl_cost(d, d->tl_v - 1), cp = tl_cost(d, d->tl_v + 1);
+            dv = cm + 300 < c0 && cm <= cp ? -1 : cp + 300 < c0 && cp < cm ? 1 : 0;
+        }
+        if (dv) {
+            d->pos0 += dv; d->tl_v = (int)(d->pos0 % 125); d->st.tl_drift++; drift_seen(d, dv);
             if (d->dm_init) slip_add(d, d->fb_n0 + d->fb_n, dv / 168.0);
         }
     }
@@ -3253,7 +3317,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
             phases_unit(d, rawn, d->PBs, 0, NGRP, nx->ant); pb_an(d, d->PBs); tl_evidence(d);
             const int v2 = tl_acquire(d, NULL); d->st.tl_acq++;
             int sh = (v2 - (int)(pos0n % 125) + 125) % 125; if (sh > 62) sh -= 125;
-            pos0n += sh;
+            pos0n += sh; drift_moved(d, sh);
         }
     }
     // (After the pair the next unit's phase from its own signal, as the search with every count open took it - but
@@ -3269,7 +3333,7 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
 #ifdef AAF_DEBUG
         if (getenv("AAF_TLSTAT")) fprintf(stderr, "pairacq u %lld sh %d wkv %d\n", (long long)d->ucount, sh, d->wkv);
 #endif
-        if (abs(sh) <= d->pair_acq) pos0n += sh;
+        if (abs(sh) <= d->pair_acq) { pos0n += sh; drift_moved(d, sh); }
     }
     if (d->prof) d->st.ns_tl += now_ns() - t0;
     if (un->r < U) {                                             // (the stamp: the radio's cycle count at read r)
@@ -3331,6 +3395,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->early = getenv("AAF_EARLY") ? atoi(getenv("AAF_EARLY")) : 1;   // (0: a count under zero waits for the next stretch, as before 2026-12-11)
     d->em_row = -1;
+    d->drift = getenv("AAF_DRIFT") ? atoi(getenv("AAF_DRIFT")) : 2;   // (units between the tail's drift checks; 0: none, every CHECK units only, as before 2026-12-15)
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
     d->Lnom = 63.5555556 * US; d->avg_line_us = 63.5555556; d->tab_pal = -1;
