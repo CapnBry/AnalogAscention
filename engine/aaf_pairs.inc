@@ -2322,7 +2322,7 @@ static void pf_wswap(pf_t *a, pf_t *b) { PF_SWP(wc); PF_SWP(nwc); PF_SWP(lwc); P
 // the second stage on one unit (fb: its pf_t; k: the unit from the first)
 static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
     const double t0 = pf_now_us();
-    if (d->stg_on) { d->stg2_last = stg_now(); d->stg2_cur = 0; }
+    d->stg2_last = stg_now(); d->stg2_cur = 0;                    // (every unit: the stage timer may come on while this one runs)
     d->anc_mc = k->anc_mc; d->anc_m32 = k->anc_m32; d->anc_bin = k->anc_bin; d->anc_ok = 1;
     {   const int N = k->nzb / 2; int i = 0;                     // (the envelope figures, as pf_unit has them)
         while (i < N) {
