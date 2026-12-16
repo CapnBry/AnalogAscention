@@ -1307,8 +1307,14 @@ static void pf_beat_phase(aaf_t *d, pf_t *f, const int64_t *SP, int n) {   // (S
 static int64_t PF_SPA[PF_W]; static int16_t PF_PA[PF_W] AL16;
 static int pf_a_sel(const pf_t *f, int nh, int i0, int i1, int mx, int64_t add, int h) {
     const int32_t G7 = 7 * f->G; int n = 0;
-    if (f->bfast && G7 == 280) {                                 // (the default rate's G: % 280 a multiply, not a division a read)
-        for (int i = i0; i < i1 && n < mx; i++) if (f->so[i] % 280 == h) { PF_SPA[n] = f->bpos + f->so[i] + add; PF_PA[n] = f->P[nh + i]; n++; }
+    if (f->bfast && G7 == 280 && i0 < i1) {                      // (the default rate: each place against the next one of the class -
+        // the places rise, so the same reads as x % 280 == h; the A55 waited on the remainder every read, 6 % of a unit's time)
+        const int64_t b = f->bpos + add; int32_t e = f->so[i0] + ((h - f->so[i0] % 280) % 280 + 280) % 280;
+        for (int i = i0; i < i1 && n < mx; i++) {
+            const int32_t x = f->so[i];
+            if (x > e) e = x + ((h - x % 280) % 280 + 280) % 280;   // (a read of the class missing: the next one after x)
+            if (x == e) { PF_SPA[n] = b + x; PF_PA[n] = f->P[nh + i]; n++; e += 280; }
+        }
         return n;
     }
     if (f->bfast) { for (int i = i0; i < i1 && n < mx; i++) if (f->so[i] % G7 == h) { PF_SPA[n] = f->bpos + f->so[i] + add; PF_PA[n] = f->P[nh + i]; n++; } return n; }
@@ -2278,7 +2284,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
             // (a unit read in two parts - the radio's USB window, image 525537a6: the reads after it later by the time
             // the header gives; to the cycle from the signal, the fit's 17 whole cycles on the second part's reads)
             if (f->bjump > 0 && f->bwin > 0) {
-                const int32_t thr = 7 * f->bwin; int i2 = 0; while (i2 < N && f->so[i2] < thr) i2++;
+                const int32_t thr = 7 * f->bwin; int i2 = 0, hi = N; while (i2 < hi) { const int md = (i2 + hi) >> 1; if (f->so[md] < thr) i2 = md + 1; else hi = md; }   // (the places rise: the first at thr or after)
                 if (i2 >= 64 && N - i2 >= 128) {
                     if (!f->bfast) for (int i = nh + i2; i < nh + N; i++) f->sp[i] += 7 * (int64_t)f->bjump;
                     int c2[17]; for (int i = 0; i < 17; i++) c2[i] = f->phi + 7 * (i - 8);
