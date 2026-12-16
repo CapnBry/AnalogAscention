@@ -108,7 +108,7 @@ double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4
     int pp_own;                          // (piped: the slots' state is the second stage's pf_t's, not this one's)
     int sn_lk; float sn_iq[2][2];         // (what the second stage found the steps take: the lock, each chain's I / Q balance - d's serially; piped, as after the unit two before)
     uint64_t pa_mc; uint32_t pa_m32; int64_t pa_bin;   // (piped: the unit's anchor, for the second stage to set)
-    double bk, bk_n, bk_d; int bk_u;     // (the default rate: B's delay K (native samples), the statistic's sums, units counted - pf_bdelay)                    // (the steps of other lengths than 125 / 250 (bq_bad of them): where, when found (-1 not))
+    double bk, bk_n, bk_d; int bk_u, bk_gen;     // (bk_gen: its resets counted - the second stage, which keeps them while piped, resets its own on a new one) (the default rate: B's delay K (native samples), the statistic's sums, units counted - pf_bdelay)                    // (the steps of other lengths than 125 / 250 (bq_bad of them): where, when found (-1 not))
     int64_t bgh[125], bgh2[125]; int bgn;           // (the default rate: the fit's step costs by their read's place in its native sample, over the units - pf_beat_phase)
     int sr_lo, sr_hi; int32_t sr_b, sr_h;   // (pf_alt_turn: so[n] = sr_b + sr_h n for n in [sr_lo, sr_hi) - both chains in turn everywhere, written out)
     int bjump, bwin; int j2ref, j2n, j2mad, j2out;   // (j2: the second part's steady shift and its shifts' mean distance from it (1/16 cycle), how many near it, far ones running)                     // (the default rate: the unit's reads after bwin (cycles after its start) bjump cycles later - aaf_pair_unit_t's win, span)
@@ -1235,7 +1235,29 @@ static inline int16x8_t pf_kerr8(int16x8_t y, int k, int16x8_t kT1, int16x8_t re
 static void pf_fit_dc8(const int16_t *PP, const int16_t *Dd, const int16_t *r, int T1, int32_t *Dc, int i, int n8) {
     const int16x8_t d2 = vdupq_n_s16(280);
     const int16x8_t t1 = vdupq_n_s16((int16_t)(T1 - 16384)), t2 = vdupq_n_s16((int16_t)(2 * T1 - 32768)), t3 = vdupq_n_s16((int16_t)(3 * T1 - 49152));
-    for (int k = 0; k < n8; k++, i += 8) {
+    int k = 0;
+    // (16 a pass, the even steps' lanes and the odd ones' apart (VLD2): steps i and i + 1 share six of their seven rates -
+    // the middle two of those six (a 6-sorter pruned to them, 20 min / max) and each median the seventh clamped between
+    // them: the same medians, 24 min / max for 16 where the 7-sorter took 52)
+    for (; k + 2 <= n8; k += 2, i += 16) {
+        const int16x8x2_t q0 = vld2q_s16(r + i - 3), q1 = vld2q_s16(r + i - 1), q2 = vld2q_s16(r + i + 1), q3 = vld2q_s16(r + i + 3);
+        int16x8_t a = q0.val[1], b = q1.val[0], c = q1.val[1], dd = q2.val[0], e = q2.val[1], g = q3.val[0];   // (r[s - 2 .. s + 3], s = i + 2 t)
+#define CX(x, y) do { const int16x8_t lo = vminq_s16(x, y), hi = vmaxq_s16(x, y); x = lo; y = hi; } while (0)
+        CX(a, g); CX(b, dd); CX(c, e); CX(b, c); CX(dd, e); CX(a, dd); CX(c, g);
+#undef CX
+        const int16x8_t s2 = vmaxq_s16(vmaxq_s16(a, b), vminq_s16(c, dd)), s3 = vminq_s16(vmaxq_s16(c, dd), vminq_s16(e, g));
+        const int16x8_t me = vminq_s16(vmaxq_s16(q0.val[0], s2), s3), mo = vminq_s16(vmaxq_s16(q3.val[1], s2), s3);   // (steps s and s + 1: r[s - 3], r[s + 4] the seventh)
+        const int16x8x2_t D = vld2q_s16(Dd + i), P0 = vld2q_s16(PP + i), P1 = vld2q_s16(PP + i + 1);
+        int16x8_t dc[2];
+        for (int h = 0; h < 2; h++) {
+            const int16x8_t y = vsubq_s16(P0.val[h], P1.val[h]), ref = h ? mo : me;
+            const int16x8_t e1 = pf_kerr8(y, 1, t1, ref), e2 = pf_kerr8(y, 2, t2, ref), e3 = pf_kerr8(y, 3, t3, ref);
+            dc[h] = vbslq_s16(vceqq_s16(D.val[h], d2), vsubq_s16(e3, e2), vsubq_s16(e2, e1));
+        }
+        const int16x8_t lo = vzip1q_s16(dc[0], dc[1]), hi = vzip2q_s16(dc[0], dc[1]);
+        vst1q_s32(Dc + i, vmovl_s16(vget_low_s16(lo))); vst1q_s32(Dc + i + 4, vmovl_high_s16(lo)); vst1q_s32(Dc + i + 8, vmovl_s16(vget_low_s16(hi))); vst1q_s32(Dc + i + 12, vmovl_high_s16(hi));
+    }
+    for (; k < n8; k++, i += 8) {
         int16x8_t v0 = vld1q_s16(r + i - 3), v1 = vld1q_s16(r + i - 2), v2 = vld1q_s16(r + i - 1), v3 = vld1q_s16(r + i), v4 = vld1q_s16(r + i + 1), v5 = vld1q_s16(r + i + 2), v6 = vld1q_s16(r + i + 3);
 #define CX(a, b) do { const int16x8_t lo = vminq_s16(a, b), hi = vmaxq_s16(a, b); a = lo; b = hi; } while (0)
         CX(v0, v5); CX(v0, v3); CX(v1, v6); CX(v2, v4); CX(v0, v1); CX(v3, v5); CX(v2, v6); CX(v2, v3); CX(v3, v6); CX(v4, v5); CX(v1, v4); CX(v1, v3); CX(v3, v4);
@@ -1758,13 +1780,18 @@ static void pf_bd_cb_gen(const pf_t *f, int j, int j1) {        // (PF_CB for re
 #endif
     for (; j < j1; j++) PF_CB[j] = (int8_t)(f->so[j] % 280 != 0);
 }
-static void pf_bd_cb(const pf_t *f, int nw) {
-    int a = 0, b = 0; (void)b;
+// (pf_alt_turn's line, so[n] = sr_b + 140 n: the chains alternate there, the first's from sr_b / 140 + n - 13k
+// instructions a dual unit by the floats, 8702a7e. so[] read outside a .. b only)
+static inline void pf_bd_reg(const pf_t *f, int nw, int *a, int *b) {
+    *a = *b = 0;
 #if defined(AAF_NEON)
-    // (pf_alt_turn's line, so[n] = sr_b + 140 n: the chains alternate there, the first's from sr_b / 140 + n - 13k
-    // instructions a dual unit by the floats, 8702a7e)
-    if (f->neon_ok && f->sr_h == 140 && f->sr_hi > f->sr_lo && f->sr_b % 140 == 0) { a = f->sr_lo; b = f->sr_hi < nw ? f->sr_hi : nw; if (b < a) b = a; }
+    if (f->neon_ok && f->sr_h == 140 && f->sr_hi > f->sr_lo && f->sr_b % 140 == 0) { *a = f->sr_lo; *b = f->sr_hi < nw ? f->sr_hi : nw; if (*b < *a) *b = *a; }
+#else
+    (void)f; (void)nw;
 #endif
+}
+static void pf_bd_cb(const pf_t *f, int nw) {
+    int a, b; pf_bd_reg(f, nw, &a, &b); (void)b;
     pf_bd_cb_gen(f, 0, a);
     int j = a;
 #if defined(AAF_NEON)
@@ -1790,8 +1817,8 @@ static void pf_bd_cb(const pf_t *f, int nw) {
 #endif
     for (; j < nw - 1; j++) PF_SG[j] = (int16_t)(PF_CB[j + 1] - PF_CB[j]);
 }
-static void pf_bd_flags(const pf_t *f, int nw) {               // (and each step's native samples, for the statistic)
-    pf_bd_cb(f, nw); int j = 0;
+static void pf_bd_k1(const pf_t *f, int nw) {                  // (each step's native samples, for the statistic)
+    int j = 0;
 #if defined(AAF_NEON)
     if (f->neon_ok) {                                            // (dt / 125 by (2 dt 263) >> 16: exact on the multiples of 125 up to 305 of them)
         const int16x8_t one = vdupq_n_s16(1), kmax = vdupq_n_s16(PF_KMAX);
@@ -1804,6 +1831,14 @@ static void pf_bd_flags(const pf_t *f, int nw) {               // (and each step
 #endif
     for (; j < nw - 1; j++) { const int dt = f->dq[j]; PF_K1[j] = (int8_t)(dt > 0 && dt % 125 == 0 && dt <= 125 * PF_KMAX ? dt / 125 : 0); }
     PF_K1[nw - 1] = 0;
+}
+static void pf_bd_flags(const pf_t *f, int nw) { pf_bd_cb(f, nw); pf_bd_k1(f, nw); }
+static void pf_bd_sg(int nw) {                                   // (PF_SG from PF_CB - as pf_bd_cb writes it)
+    int j = 0;
+#if defined(AAF_NEON)
+    for (; j + 8 <= nw - 1; j += 8) vst1q_s16(PF_SG + j, vmovl_s8(vsub_s8(vld1_s8(PF_CB + j + 1), vld1_s8(PF_CB + j))));
+#endif
+    for (; j < nw - 1; j++) PF_SG[j] = (int16_t)(PF_CB[j + 1] - PF_CB[j]);
 }
 // (the apply pass in 16 bits, in place, one pass: F = rdmulh(ac, R) + rdmulh(hadd(am, ap), 2 R) with R = 32768 / (k0 + k1
 // + k2) - a native sample's turn there - its difference from the mean saturated, times K (rdmulh); C and NEON the same
@@ -1910,11 +1945,15 @@ static void pf_bd_apply(pf_t *f, int nw, int F0c, int Kq, int q) {
         prev = ac;
     }
 }
-static void pf_bdelay(aaf_t *d, pf_t *f, int nw) {
-    if (nw < 8) return;
-    const int meas = !(d->st.pf_units & 15);                     // (the statistic every 16th unit)
-    const int32_t Kq = (int32_t)lrint(f->bk * 32768.0);           // (K, Q15)
-    if (!Kq && !meas) return;
+// (the statistic's gate: only where the chains are alike - both used, both over 10 dB C/N, within 6 dB - and their powers
+// within 6 dB, both over 20 levels rms: p7/rec_fusedual, B's power a quarter of A's, moved K about -0.08 .. +0.05 and
+// left it at +0.05: video SNR 37.5 -> 33.9)
+static inline int pf_bd_gate(const pf_t *f) {
+    return !(f->amode != 0 || fmin(f->e_sa, f->e_sb) < 10.0 || fmax(f->e_sa, f->e_sb) > 4.0 * fmin(f->e_sa, f->e_sb) || fmin(f->Ra, f->Rb) < 400.0 || fmax(f->Ra, f->Rb) > 4.0 * fmin(f->Ra, f->Rb));
+}
+// (the steps' mean turn a native sample, F0, and whether all are 125 / 250 bins long, q; ok: some length at all)
+typedef struct { int ok, q; int32_t F0; } pf_bdp_t;
+static void pf_bd_sums(const pf_t *f, int nw, pf_bdp_t *p) {
     int64_t s0 = 0, n0 = 0; int j = 0, q = 1;                  // (q: every step 125 / 250 bins)
 #if defined(AAF_NEON)
     if (f->neon_ok) {
@@ -1924,15 +1963,23 @@ static void pf_bdelay(aaf_t *d, pf_t *f, int nw) {
     }
 #endif
     for (; j < nw - 1; j++) { s0 += f->A[j]; n0 += f->dq[j]; q &= f->dq[j] == 125 || f->dq[j] == 250; }
-    if (n0 <= 0) return;
-    const int32_t F0 = (int32_t)((125 * s0) / n0);                // (the mean turn a native sample)
-    if (meas) pf_bd_flags(f, nw); else pf_bd_cb(f, nw);
+    p->ok = n0 > 0; p->q = q; p->F0 = n0 > 0 ? (int32_t)((125 * s0) / n0) : 0;   // (the mean turn a native sample)
+}
+// (meas: the statistic this unit - every 16th; gate: pf_bd_gate's. Piped, the second stage may run it on the unit's
+// steps (AA_PAIR_BD2): the same K, the same integers - its state handed on with the slots'. pre, cb: the first stage's
+// sums and chains (PF_CB) for the unit - AA_PAIR_BD2=2; NULL: made here)
+static void pf_bdelay(aaf_t *d, pf_t *f, int nw, int meas, int gate, const pf_bdp_t *pre, const int8_t *cb) {
+    if (nw < 8) return;
+    const int32_t Kq = (int32_t)lrint(f->bk * 32768.0);           // (K, Q15)
+    if (!Kq && !meas) return;
+    pf_bdp_t p_; if (!pre) { pf_bd_sums(f, nw, &p_); pre = &p_; }
+    if (!pre->ok) return;
+    const int32_t F0 = pre->F0; const int q = pre->q; int j;
+    if (cb) { memcpy(PF_CB, cb, (size_t)nw); pf_bd_sg(nw); if (meas) pf_bd_k1(f, nw); }
+    else if (meas) pf_bd_flags(f, nw); else pf_bd_cb(f, nw);
     if (Kq) pf_bd_apply(f, nw, F0 > 32767 ? 32767 : F0 < -32768 ? -32768 : F0, Kq, q);
     if (!meas) return;                                           // (the statistic: on the steps as they are now)
-    // (only where the chains are alike: both used, both over 10 dB C/N, within 6 dB)
-    // (and their powers within 6 dB, both over 20 levels rms: p7/rec_fusedual, B's power a quarter of A's, moved K about
-    // -0.08 .. +0.05 and left it at +0.05: video SNR 37.5 -> 33.9)
-    if (f->amode != 0 || fmin(f->e_sa, f->e_sb) < 10.0 || fmax(f->e_sa, f->e_sb) > 4.0 * fmin(f->e_sa, f->e_sb) || fmin(f->Ra, f->Rb) < 400.0 || fmax(f->Ra, f->Rb) > 4.0 * fmin(f->Ra, f->Rb)) return;
+    if (!gate) return;                                           // (pf_bd_gate)
     // (every third step - an odd stride: both directions - integers through 65536 / k, a double multiply-add a step, no
     // division: the doubles and divisions of every step took 270 us a frame on the A55, 0d31906; the unit's first 1024
     // alone saw the same part of the picture every time - synthetic bars -0.251 for -0.2)
@@ -2623,10 +2670,11 @@ enum { PF_NPK = 3 };
 typedef struct pf_pkt {
     uint64_t idx; int64_t twin; int nw2, N, lp, uni, bq_n, bq_bad, bqb[8], bqbn, T1, nzb; int64_t t0, t1, ua, ub; uint64_t anc_mc; uint32_t anc_m32; int64_t anc_bin; double t_enq;
     int16_t A[PF_W] AL16, dq[PF_W] AL16; int8_t z[4 * PF_MAXN + 64] AL16;
+    int bd, bd_meas, bd_gate, bk_gen, sr_lo, sr_hi, bd_ok, bd_q; int32_t sr_b, sr_h, bd_F0; int32_t so[PF_W] AL16; int8_t cb[PF_W + 16] AL16;   // (B's delay on the second stage: so[] where pf_bd_cb reads it - outside sr_lo .. sr_hi)
 } pf_pkt_t;
 struct pf_pipe {
     pthread_t th; int cpu, threaded, run, started; pthread_mutex_t mu; pthread_cond_t cv_in, cv_out;
-    uint64_t head, tail, h0; pf_pkt_t *pk[PF_NPK]; pf_t *fb; int lag, pend;
+    uint64_t head, tail, h0; pf_pkt_t *pk[PF_NPK]; pf_t *fb; int lag, pend, bd2;   // (bd2: B's delay on the second stage - AA_PAIR_BD2=1)
     struct { int lk, T1w; float iq[2][2]; } snap[4];           // (the second stage's state after unit i: snap[i & 3])
     double lat_sum, lat_max, back_sum, back_max; uint64_t n, waits, spun, slept; uint32_t h_back[1024], h_lat[1024];   // (2 us bins: p99 at the sync)
 };
@@ -2655,6 +2703,9 @@ static void pf_slotstate(pf_t *to, const pf_t *fr) {
     memcpy(to->ring, fr->ring, sizeof to->ring); to->rn = fr->rn; to->rn0 = fr->rn0; to->nb = fr->nb; to->jb = fr->jb; to->e_ok = fr->e_ok; to->eb = fr->eb;
     memcpy(to->sl, fr->sl, sizeof(int16_t) * (size_t)fr->nsl); to->nsl = fr->nsl; to->lastv = fr->lastv; to->pend_fill = fr->pend_fill;
     memcpy(to->env, fr->env, sizeof to->env); to->nenv = fr->nenv;
+}
+static void pf_bkstate(pf_t *to, const pf_t *fr) {               // (B's delay's state: the second stage's while piped with bd2)
+    to->bk = fr->bk; to->bk_n = fr->bk_n; to->bk_d = fr->bk_d; to->bk_u = fr->bk_u; to->bk_gen = fr->bk_gen;
 }
 // (the weight tables - made a few bins a unit - go with the slots: the second stage goes on with the same ones, so
 // the same slots come out as serially; swapped back at the sync)
@@ -2768,7 +2819,25 @@ static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
     fb->bq_n = k->bq_n; fb->bq_bad = k->bq_bad; memcpy(fb->bqb, k->bqb, sizeof fb->bqb); fb->bqbn = k->bqbn;
     fb->ti = fb->tib; fb->tib[0] = k->t0; fb->sov = 0; fb->lp = k->lp; fb->neon_ok = !d->ref; fb->uni = k->uni; fb->lock = 0; fb->wbud = PF_WBUD; fb->wu++;
     pf_win_gate(d, fb, k->twin);
-    PM(22); const int m = pf_fill(fb, nw2, k->A, k->dq);
+    const int16_t *fA = k->A, *fdq = k->dq;
+    if (k->bd == 2) {                                            // (B's delay split: the apply and the statistic here)
+        PM(21);
+        if (fb->bk_gen != k->bk_gen) { fb->bk = fb->bk_n = fb->bk_d = 0; fb->bk_u = 0; fb->bk_gen = k->bk_gen; }
+        if (k->bd_ok && nw2 >= 8 && (k->bd_meas || lrint(fb->bk * 32768.0))) {
+            memcpy(fb->A, k->A, sizeof(int16_t) * (size_t)nw2); memcpy(fb->dq, k->dq, sizeof(int16_t) * (size_t)nw2);
+            const pf_bdp_t p = {k->bd_ok, k->bd_q, k->bd_F0};
+            pf_bdelay(d, fb, nw2, k->bd_meas, k->bd_gate, &p, k->cb); fA = fb->A; fdq = fb->dq;
+        }
+    } else if (k->bd) {                                          // (B's delay: pf_unit's, here - on fb's copy of the steps)
+        PM(21);
+        if (fb->bk_gen != k->bk_gen) { fb->bk = fb->bk_n = fb->bk_d = 0; fb->bk_u = 0; fb->bk_gen = k->bk_gen; }
+        fb->sr_lo = k->sr_lo; fb->sr_hi = k->sr_hi; fb->sr_b = k->sr_b; fb->sr_h = k->sr_h;
+        int a = 0, b = 0; pf_bd_reg(fb, nw2, &a, &b);
+        memcpy(fb->so, k->so, sizeof(int32_t) * (size_t)a); memcpy(fb->so + b, k->so + b, sizeof(int32_t) * (size_t)(nw2 - b));
+        memcpy(fb->A, k->A, sizeof(int16_t) * (size_t)nw2); memcpy(fb->dq, k->dq, sizeof(int16_t) * (size_t)nw2);
+        pf_bdelay(d, fb, nw2, k->bd_meas, k->bd_gate, NULL, NULL); fA = fb->A; fdq = fb->dq;
+    }
+    PM(22); const int m = pf_fill(fb, nw2, fA, fdq);
     PM(15);
     if (m > 0) { fb->u125 = 1; pf_slots(d, fb, m, m - 2); }
     else { d->dm_init = 0; d->st.pf_gaps++; }                    // (not reached serially either: the fill's fallback wants the first stage's places - the slots start afresh)
@@ -2843,7 +2912,7 @@ static void pf_pipe_sync(aaf_t *d) {
     if (pp->threaded) { pthread_mutex_lock(&pp->mu); while (pp->tail != pp->head) pthread_cond_wait(&pp->cv_out, &pp->mu); pthread_mutex_unlock(&pp->mu); }
     else pf_pipe_run_pend(d);
     pp->h0 = pp->head; pf_pipe_snap0(d);
-    pf_t *f = d->pf; if (f && f->pp_own) { pf_slotstate(f, pp->fb); pf_wswap(f, pp->fb); f->pp_own = 0; }
+    pf_t *f = d->pf; if (f && f->pp_own) { pf_slotstate(f, pp->fb); if (pp->bd2) pf_bkstate(f, pp->fb); pf_wswap(f, pp->fb); f->pp_own = 0; }
     d->st.pf_pipe_units = pp->n; d->st.pf_pipe_waits = pp->waits; d->st.pf_pipe_back_max_us = pp->back_max; d->st.pf_pipe_spun = pp->spun; d->st.pf_pipe_slept = pp->slept;
     for (int h = 0; h < 2; h++) {                                // (the 99th percentiles, 2 us bins)
         const uint32_t *H = h ? pp->h_lat : pp->h_back; uint64_t c = 0; int i = 0;
@@ -2871,7 +2940,7 @@ void aaf_set_pair_pipeline(aaf_t *d, int cpu) {
     for (int i = 0; i < PF_NPK && ok; i++) { pp->pk[i] = aligned_alloc(64, (sizeof(pf_pkt_t) + 63) & ~(size_t)63); ok = pp->pk[i] != NULL; }
     if (!ok) { for (int i = 0; i < PF_NPK; i++) free(pp->pk[i]); free(pp->fb); free(pp); return; }
     pf_t *fb = pp->fb; fb->ti = fb->tib; fb->alt = 2;
-    pp->cpu = cpu; pp->threaded = cpu >= -1; pp->lag = cpu != -2; pp->run = 1; d->pp = pp; pf_pipe_snap0(d);
+    pp->cpu = cpu; pp->threaded = cpu >= -1; pp->lag = cpu != -2; pp->run = 1; pp->bd2 = getenv("AA_PAIR_BD2") ? atoi(getenv("AA_PAIR_BD2")) : 0; if (pp->bd2 < 0 || pp->bd2 > 2) pp->bd2 = 0; d->pp = pp; pf_pipe_snap0(d);
     if (pp->threaded) {
         pthread_mutex_init(&pp->mu, NULL); pthread_cond_init(&pp->cv_in, NULL); pthread_cond_init(&pp->cv_out, NULL);
         if (pthread_create(&pp->th, NULL, pf_pipe_main, d)) { pthread_mutex_destroy(&pp->mu); pthread_cond_destroy(&pp->cv_in); pthread_cond_destroy(&pp->cv_out); pp->threaded = 0; d->pp = NULL; for (int i = 0; i < PF_NPK; i++) free(pp->pk[i]); free(fb); free(pp); return; }
@@ -2884,7 +2953,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     const int piped = d->pp && f->beat && f->alt == 2 && !f->lock && f->nh == 0;
     pf_pkt_t *pk = NULL;
     if (piped) {
-        if (!f->pp_own) { pf_slotstate(d->pp->fb, f); pf_wswap(f, d->pp->fb); f->pp_own = 1; }
+        if (!f->pp_own) { pf_slotstate(d->pp->fb, f); if (d->pp->bd2) pf_bkstate(d->pp->fb, f); pf_wswap(f, d->pp->fb); f->pp_own = 1; }
         if (!d->pp->lag) { f->sn_lk = d->locked; f->T1c = d->T1; memcpy(f->sn_iq, d->iq, sizeof f->sn_iq); }   // (in turn, unlagged: as serially - the tests' check of the split)
         pk = pf_pipe_slot(d, f);
     } else { if (d->pp) pf_pipe_sync(d); f->T1c = d->T1; f->sn_lk = d->locked; memcpy(f->sn_iq, d->iq, sizeof f->sn_iq); }
@@ -3067,9 +3136,22 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
             pf_beat_refit(d, f, nw2, nbk);
             refit_done: PM(21);
         }
-        if (d->pf_bd && !f->kind) pf_bdelay(d, f, nw2);
+        const int bd = d->pf_bd && !f->kind, bd2 = piped && d->pp->bd2;   // (bd2: on the second stage - the same K, the same steps)
+        if (bd && !bd2) pf_bdelay(d, f, nw2, !(d->st.pf_units & 15), pf_bd_gate(f), NULL, NULL);
         f->lp = d->pf_lp;
         if (piped) {                                             // (the rest on the second stage)
+            pk->bd = bd && bd2 ? d->pp->bd2 : 0;
+            if (pk->bd == 2) {                                   // (split: the sums and the chains here, where the places are)
+                pf_bdp_t p = {0, 0, 0}; if (nw2 >= 8) pf_bd_sums(f, nw2, &p);
+                pk->bd_ok = p.ok; pk->bd_F0 = p.F0; pk->bd_q = p.q;
+                if (p.ok) { pf_bd_cb(f, nw2); memcpy(pk->cb, PF_CB, (size_t)nw2); }
+                pk->bd_meas = !(d->st.pf_units & 15); pk->bd_gate = pf_bd_gate(f); pk->bk_gen = f->bk_gen;
+            } else if (pk->bd) {                                            // (B's delay there: what it reads of this stage's)
+                pk->bd_meas = !(d->st.pf_units & 15); pk->bd_gate = pf_bd_gate(f); pk->bk_gen = f->bk_gen;
+                pk->sr_lo = f->sr_lo; pk->sr_hi = f->sr_hi; pk->sr_b = f->sr_b; pk->sr_h = f->sr_h;
+                int a = 0, b = 0; pf_bd_reg(f, nw2, &a, &b);
+                memcpy(pk->so, f->so, sizeof(int32_t) * (size_t)a); memcpy(pk->so + b, f->so + b, sizeof(int32_t) * (size_t)(nw2 - b));
+            }
             pk->twin = f->bfast && f->bi2 < nw2 ? PF_TI(f, 0) + (f->so[f->bi2] - f->so[0]) + f->bj2 : -1;   // (the window's first read, bins: pf_win_gate - bfast: the places pos + so, the second part bj2 on)
             pk->nw2 = nw2; pk->N = N; pk->lp = f->lp; pk->uni = f->uni; pk->bq_n = f->bq_n; pk->bq_bad = f->bq_bad; memcpy(pk->bqb, f->bqb, sizeof pk->bqb); pk->bqbn = f->bqbn;
             pk->t0 = f->ti[0]; pk->ua = f->ua; pk->ub = f->ub; pk->anc_mc = f->pa_mc; pk->anc_m32 = f->pa_m32; pk->anc_bin = f->pa_bin;
@@ -3167,7 +3249,7 @@ int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *
     if (!d->pf_live || (f->started && (G != f->G || N != f->N || f->alt != 2 || lock != f->lock || u->seq - f->seq - 1u > 2000u))) { pf_pipe_sync(d); aaf_restart(d); }
     d->pf_live = 1;
     if (!d->au_pairs) { d->au_pairs = 1; if (d->au_on) au_weights(d); }   // (the sound's weights for the uniform grid)
-    if (!f->started || G != f->G || N != f->N || f->alt != 2 || lock != f->lock) { pf_geometry(f, G, N); f->alt = 2; f->lock = lock; f->tau7 = 7 * G / 2; f->bk = f->bk_n = f->bk_d = 0; f->bk_u = 0; f->T0[0] = f->T1[0] = 0; f->ganc_ok = 0; f->j2n = f->j2mad = f->j2out = 0; }
+    if (!f->started || G != f->G || N != f->N || f->alt != 2 || lock != f->lock) { pf_geometry(f, G, N); f->alt = 2; f->lock = lock; f->tau7 = 7 * G / 2; f->bk = f->bk_n = f->bk_d = 0; f->bk_u = 0; f->bk_gen++; f->T0[0] = f->T1[0] = 0; f->ganc_ok = 0; f->j2n = f->j2mad = f->j2out = 0; }
     f->beat = !lock && G == 40;                                  // (the default rate word: pf_beat_*)
     // (the reads' wait at the USB window: the header's span less the reads' own time and PF_SPAN0; the second part's
     // grid from the signal follows 7 (span - N G - c) to 1.5 bins over 4903 units (r_s1a / r_s2a) for c 115 - 17.86 k:
