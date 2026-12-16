@@ -187,7 +187,9 @@ static struct { int have, late; double x; int64_t last_t; unsigned long held; } 
 // regime by itself. A row later than the margin is not a tear line but a strip of the field before for one refresh
 // (counted: "rows late"). Not raced: a screen not at the camera's rate, the picture upside down or zoomed, fewer than
 // three buffers. Tests: AA_LOW=1 (as the menu's LOW DELAY for a run), the debug hook "low"; AA_LOW_Q / AA_LOW_GUARD_US
-// / AA_LOW_MAX_US (the margin's percentile, guard and limit), AA_LOW_MARGIN_US (a fixed margin).
+// / AA_LOW_MAX_US (the margin's percentile, guard and limit), AA_LOW_MARGIN_US (a fixed margin); AA_LOW_FAST=1 and
+// AA_LOW_MIN_US / AA_LOW_START_US / AA_LOW_INIT_US / AA_LOW_NMIN (the floor, start edge, first margin and settle sized for
+// the fast decoder's rows: below).
 static volatile int low_on;                        // LOW DELAY asked and possible (app_poll)
 static volatile int racing, race_buf = -1;         // (tracking thread) this field's rows go to the screen; into this buffer
 static volatile int64_t beam_v0; static volatile double beam_P;   // the last vblank and the refresh (display thread)
@@ -201,13 +203,38 @@ static struct {
 } lw;
 static volatile double low_margin_ns = 8500e3;     // what the lock's lowest-delay margin is to be (tracking thread -> display thread)
 static double low_q = -1, low_guard_ns, low_max_ns, low_fix_ns;
+// The margin's floor, the start window's early edge, the margin to start from and the fields before it follows them
+// were sized for the classic decoder (its rows: capture -> row p50 1.5, p99 3.2 ms, with stalls). The fast decoder hands
+// rows out at 0.42 ms p50 / 0.55 ms p99 and, raced at 1080p50 (box, 2026-12-16, explore/display/e1), a field's latest
+// row fell at most 0.81 ms (p99.9 0.49) behind its first rows' usual place: the 2 ms floor left 1.2 ms unused. AA_LOW_FAST=1
+// sizes them from that lateness instead (off by default; each also on its own):
+//   AA_LOW_MIN_US    the floor (2000; FAST 1000)
+//   AA_LOW_START_US  the start window's early edge (1500; FAST: the margin less 0.4 ms, 0.6 .. 1.5 ms), so that a margin
+//                    under 1.5 ms can still start a race (with 1500 the first rows held at the margin never enter it)
+//   AA_LOW_INIT_US   the margin until the fields' own lateness is known (8500; FAST 3000)
+//   AA_LOW_NMIN      fields before the margin follows their lateness (300 = 6 s at 50 Hz; FAST 100)
+//   FAST also moves the lock's margin toward the wanted one from the start (20 us a refresh), not after the lock's own
+//   300 references (vlock.c margin_adapt): settled in ~4 - 6 s after the picture locks instead of ~13 - 15.
+static int low_fast; static double low_min_ns = 2000e3, low_start_ns = 1500e3; static unsigned low_nmin = 300;
 static void low_env(void) {
     if (low_q >= 0) return;
     const char *q = getenv("AA_LOW_Q"), *g = getenv("AA_LOW_GUARD_US"), *mx = getenv("AA_LOW_MAX_US"), *fx = getenv("AA_LOW_MARGIN_US");
+    low_fast = getenv("AA_LOW_FAST") && atoi(getenv("AA_LOW_FAST")) > 0;
+    const char *mn = getenv("AA_LOW_MIN_US"), *st = getenv("AA_LOW_START_US"), *in = getenv("AA_LOW_INIT_US"), *nm = getenv("AA_LOW_NMIN");
+    low_min_ns = (mn ? atof(mn) : low_fast ? 1000.0 : 2000.0) * 1e3; if (low_min_ns < 300e3) low_min_ns = 300e3;
+    low_start_ns = st ? atof(st) * 1e3 : low_fast ? -1 : 1500e3;          // (-1: from the margin, low_start())
+    low_nmin = nm ? (unsigned)atoi(nm) : low_fast ? 100u : 300u; if (low_nmin < 20) low_nmin = 20; if (low_nmin > LW_N) low_nmin = LW_N;
     low_guard_ns = (g ? atof(g) : 500.0) * 1e3; low_max_ns = (mx ? atof(mx) : 10000.0) * 1e3; low_fix_ns = fx ? atof(fx) * 1e3 : 0;
-    low_q = q ? atof(q) : 1.0; if (low_q < 0.5) low_q = 0.5; if (low_q > 1) low_q = 1;
+    if (in || low_fast) low_margin_ns = (in ? atof(in) : 3000.0) * 1e3;
     if (low_fix_ns > 0) low_margin_ns = low_fix_ns;
+    if (low_fast || mn || st || in || nm)
+        fprintf(stderr, "app: display: low delay margin from the rows' lateness: floor %.2f ms, start window from %s, %.2f ms to start, following after %u fields%s\n",
+                low_min_ns / 1e6, low_start_ns < 0 ? "the margin less 0.4 ms" : st ? "AA_LOW_START_US" : "1.5 ms", low_margin_ns / 1e6, low_nmin, low_fast ? " (AA_LOW_FAST)" : "");
+    double lq = q ? atof(q) : 1.0; if (lq < 0.5) lq = 0.5; if (lq > 1) lq = 1;
+    __atomic_thread_fence(__ATOMIC_RELEASE); low_q = lq;                    // (last: low_q >= 0 says the rest is set)
 }
+// the start window's early edge (ns): fixed, or (AA_LOW_FAST) the margin less 0.4 ms, 0.6 .. 1.5 ms
+static double low_start(void) { if (low_start_ns >= 0) return low_start_ns; const double s = low_margin_ns - 400e3; return s < 600e3 ? 600e3 : s > 1500e3 ? 1500e3 : s; }
 // one more field: need = its first rows' usual time before the beam less its latest row's (ns)
 static void low_need(double need) {
     int b = need <= 0 ? 0 : (int)(need / 50e3) + 1; if (b >= LW_B) b = LW_B - 1;
@@ -215,11 +242,11 @@ static void low_need(double need) {
     if (lw.nnum >= LW_N) lw.nhist[lw.nring[k]]--;
     lw.nring[k] = (uint8_t)b; lw.nhist[b]++; lw.nnum++;
     const unsigned n = lw.nnum < LW_N ? lw.nnum : LW_N;
-    if (n < 300 || low_fix_ns > 0) return;
+    if (n < low_nmin || low_fix_ns > 0) return;
     const unsigned want = (unsigned)ceil(low_q * n); unsigned c = 0; int q = 0;
     for (; q < LW_B - 1; q++) { c += lw.nhist[q]; if (c >= want) break; }
     lw.need_q = q * 50e3;
-    double m = lw.need_q + low_guard_ns; if (m < 2000e3) m = 2000e3; if (m > low_max_ns) m = low_max_ns;
+    double m = lw.need_q + low_guard_ns; if (m < low_min_ns) m = low_min_ns; if (m > low_max_ns) m = low_max_ns;
     low_margin_ns = m;
 }
 static int cmp_dbl(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
@@ -312,6 +339,9 @@ static void vl_tick(uint32_t seq, int64_t v0) {
             if (lo != low_was && (vk.adapt || low_fix_ns > 0)) vk.margin_ns = low_margin_ns;
             vk.adapt_min_ns[0] = vk.adapt_max_ns[0] = low_margin_ns;      // (the lock moves its margin there by 20 us a refresh)
             if (low_fix_ns > 0 || !vk.adapt) vk.margin_ns = low_fix_ns > 0 ? low_fix_ns : vk.margin_ns;
+            else if (low_fast && vk.lnum < 300) {                         // (AA_LOW_FAST: before the lock's own margin_adapt runs)
+                const double d = low_margin_ns - vk.margin_ns; vk.margin_ns += d > 20e3 ? 20e3 : d < -20e3 ? -20e3 : d;
+            }
         } else if (low_was > 0) {
             vk.adapt_min_ns[0] = 600e3; vk.adapt_max_ns[0] = 3000e3;
             if (vk.adapt) vk.margin_ns = 1300e3;
@@ -773,7 +803,9 @@ static void low_row(int lo, int row, int r, int vis, int pal, int mode) {
             // (the early side: no closer to the beam than the margin the late rows ask for, less 1 ms to start and
             // 2.5 ms to stay: the lock holds the first rows within +-0.7 ms of that margin; without it the phase
             // drifts, and rows 1 ms before the beam would be late at every hiccup)
-            double wlo = (racing ? 0.5e6 : 1.5e6) + (D < 0 ? -D : 0); const double wm = low_margin_ns - (racing ? 2.5e6 : 1.0e6);
+            // (AA_LOW_START_US / AA_LOW_FAST: the start edge, low_env above)
+            low_env();
+            double wlo = (racing ? 0.5e6 : low_start()) + (D < 0 ? -D : 0); const double wm = low_margin_ns - (racing ? 2.5e6 : 1.0e6);
             if (wlo < wm) wlo = wm;
             const double whi = P - (D > 0 ? D : 0) - (racing ? 1.5e6 : 2.5e6);
             const int rb = race_buf;
@@ -1765,7 +1797,7 @@ static void display_report(const char *what) {
         for (int k = 0; k < 40 && tot; k++) { c += lw.hist[k]; if (!g1 && c * 1000 >= tot) { p1 = k * 0.25; g1 = 1; } if (!g50 && c * 2 >= tot) { p50 = k * 0.25; g50 = 1; } }
         fprintf(stderr, "; rows to the screen: fields raced %lu, whole %lu, starts %lu, stops %lu; first row %.2f ms before the beam (median of 5), a field's least p0.1 %.2f / p50 %.2f / min %.2f ms; fields with rows late %lu (%.3f %%), rows late %lu",
                 lw.raced, lw.flipped, lw.starts, lw.stops, lw.med / 1e6, p1, p50, lw.min_ms, lw.fields_late, tot ? 100.0 * (double)lw.fields_late / (double)tot : 0.0, lw.rows_late);
-        if (low_on) fprintf(stderr, "; low delay margin %.2f ms (%s: a field's latest row p%g %.2f ms behind + %.2f)", low_margin_ns / 1e6, low_fix_ns > 0 ? "fixed" : lw.nnum < 300 ? "to start" : "following", low_q * 100, lw.need_q / 1e6, low_guard_ns / 1e6);
+        if (low_on) fprintf(stderr, "; low delay margin %.2f ms (%s: a field's latest row p%g %.2f ms behind + %.2f)", low_margin_ns / 1e6, low_fix_ns > 0 ? "fixed" : lw.nnum < low_nmin ? "to start" : "following", low_q * 100, lw.need_q / 1e6, low_guard_ns / 1e6);
     }
     if (finc.fields) fprintf(stderr, "; rows as they come: %lu fields, %lu done whole at the end, %lu rows again", finc.fields, finc.full, finc.rows_redone);
     if (vl_mode) fprintf(stderr, "; lock %s (%s), error %+.2f ms, %+d lines (limits +%d / -%d), camera field %.3f us, %d refresh%s a field, display frame %.1f us measured at the mode's length, %lu writes, %lu frame length changes"
