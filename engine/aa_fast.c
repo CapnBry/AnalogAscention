@@ -412,6 +412,6 @@ void aa_fast_info(aa_fast_info_t *i) {
     i->frames = n_frames; i->dropped = n_dropped; i->restarts = a.restarts; i->cpu_us = cpu_us; i->lat_us = lat_us; i->lat_max_us = lat_max; lat_max = 0;
     i->prof[0] = pv_frame; i->prof[1] = pv_adapt; i->prof[2] = pv_line; i->prof[3] = pv_field;
     i->queued = (int)(__atomic_load_n(&fq_head, __ATOMIC_SEQ_CST) - __atomic_load_n(&fq_tail, __ATOMIC_SEQ_CST));
-    i->holes = a.holes; i->held_rows = a.held_rows; i->video_snr_db = a.snr_db; i->burst_noise = a.burst_noise; i->cn_a = a.cn_db_a; i->cn_b = a.cn_db_b; i->sc_hz = a.sc_hz; i->colour = a.colour_locked; i->weak_stage = a.weak_stage;
+    i->holes = a.holes; i->held_rows = a.held_rows; i->held_filled = a.held_filled; i->video_snr_db = a.snr_db; i->burst_noise = a.burst_noise; i->cn_a = a.cn_db_a; i->cn_b = a.cn_db_b; i->sc_hz = a.sc_hz; i->colour = a.colour_locked; i->weak_stage = a.weak_stage;
     for (int k = 0; k < 2; k++) { i->iq_a[k] = a.iq_a[k]; i->iq_b[k] = a.iq_b[k]; }
 }

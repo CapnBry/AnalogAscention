@@ -163,10 +163,16 @@ struct aaf {
     // (the fade hold, aaf_set_fade_hold: fd_ref the running level (power), fd_us the fade so far, fd_s / fd_q the held
     // stretches (slots): the one going and the one before; lost_at: where the hold after a lost lock counts from)
     int hold_ms, fd_on, lost_ok; float fd_ref; uint32_t fd_good, fd_cool; double fd_us, fd_ep, fd_t0, fd_s0, fd_s1, fd_q0, fd_q1, lost_at;
+    // (rows the fade hold kept, held_fill: hr_n rows from hr_lo, hr_up = the row above them is this field's; em_row the
+    // last row of this field drawn)
+    int hr_lo, hr_n, hr_up, em_row;
+    int ln_dmg; int16_t hx0[AAF_MAX_FIELD_LINES], hx1[AAF_MAX_FIELD_LINES];   // (this line runs into a fade; per row the columns it took, held_span)
     int ns_tail;                         // (units without stamps: the stretch count from the unit's tail, AAF_NSTAIL=0 the search as it was)
     int cgate, cg_wkf, ln_gw, ce_ok[2]; float cg_l[2], cg_h[2], cg_rlo, cg_kg, cg_nb, cg_kt, cg_n0, cg_n1; int32_t ce[2][NC / 2 + CM + 40] AL16; int16_t cg_tu[NC + 40] AL16, cg_tv[NC + 40] AL16;   // (the bursts' band energy along the line, a cell each: sample x's at CEO + (x >> 1))              // the colour gate: on, the noise's share of the band's energy on the bursts, the strength on this line (Q15)
     uint8_t field[AAF_MAX_FIELD_LINES][AAF_COLS], fieldc[AAF_MAX_FIELD_LINES][AAF_COLS];
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
+    uint8_t pvh[AAF_MAX_FIELD_LINES][AAF_COLS];   // (a fade's row: its columns in the fade as the field before left them, line_begin; held_fill)
+    uint8_t pvb[AAF_COLS] AL16;                   // (the row below a run of them so, line_begin; held_fill's still test)
 };
 
 // development: the CPU's counters per stage (the bench supplies aaf_pmu; -DAAF_PMU)
@@ -1752,7 +1758,10 @@ HOT static void chroma_pack(aaf_t *d, int row, int have_prev) {
 }
 
 // ---------------------------------------------------------------- tracker
+static void held_fill(aaf_t *d, int below);
 static void finish_field(aaf_t *d) {
+    if (d->hr_n) held_fill(d, -1);                               // (kept rows down to the field's end)
+    d->em_row = -1;
     int lines = d->field_line;
     if (lines > 200) {
         d->fields++; d->st.fields = d->fields;
@@ -1883,6 +1892,85 @@ HOT static void nr_row(aaf_t *d, int row) {
     for (; x < AAF_COLS; x++) { const int df = (int)y[x] - (int)o[x]; const uint8_t r = df >= -128 && df <= 127 ? (uint8_t)(o[x] + NR8[df + 128]) : y[x]; y[x] = r; o[x] = r; }
     if (row + 1 < AAF_MAX_FIELD_LINES) for (int k = 0; k < AAF_COLS; k += 64) __builtin_prefetch(d->nr_prev[row + 1] + k, 1);   // (the next row's: a line from now)
 }
+// The fade hold's rows. A line that runs into a fade (fade_scan) is drawn as any other, and only its columns in the
+// fade (held_span, plus HM columns for the filters' reach) are made again: the rest of the line is good. Those columns
+// are saved as the field before left them before the line is drawn over them (pvh, line_begin). When the row below a
+// run of such rows is drawn, each pixel of the run gets:
+// - the field before's (P), where it lies within T0 levels of the range of the rows above and below the run (a still
+//   edge between them, as STEADY's weave decides), or where the row below the run is still (within TM levels of the
+//   field before's, pvb; the most of 5 columns), or where P is near white (KB and up: an OSD's stroke one row of a field
+//   thick, dark rows around it, passes neither test);
+// - else, over 16 levels, the line between the rows above and below (this field's own picture, smooth across the run).
+// Taking the field before's whole row instead showed in motion as bands of rows moved sideways. A run longer than
+// HF_MAX rows (the picture gone) keeps the field before's in its columns. Colour: a row pair with such a row takes the
+// pairs' around the run. The rows go to the application (lcb) just before the row below them: in order, a few lines late.
+#define HF_MAX 12                        // (the longest run of such rows made again)
+#define HM 10                            // (columns either side of a fade's stretch: the luma filter's reach, the demodulator's edge)
+// (line_begin, after ln_ta: the columns of this line in a fade; 0 when none of its picture is)
+static int held_span(aaf_t *d, int row) {
+    const double ta = d->ln_ta, tb = ta + AAF_COLS * PXS;
+    double a = 1e300, b = -1e300;
+    if (d->fd_s1 > d->fd_s0 && d->fd_s0 < tb && d->fd_s1 > ta) { if (d->fd_s0 < a) a = d->fd_s0; if (d->fd_s1 > b) b = d->fd_s1; }
+    if (d->fd_q1 > d->fd_q0 && d->fd_q0 < tb && d->fd_q1 > ta) { if (d->fd_q0 < a) a = d->fd_q0; if (d->fd_q1 > b) b = d->fd_q1; }
+    if (b < a) return 0;
+    int x0 = (int)floor((a - ta) / PXS) - HM, x1 = (int)ceil((b - ta) / PXS) + HM;
+    x0 = x0 < 0 ? 0 : x0; x1 = x1 > AAF_COLS ? AAF_COLS : x1;
+    if (x1 <= x0) return 0;
+    d->hx0[row] = (int16_t)x0; d->hx1[row] = (int16_t)x1;
+    return 1;
+}
+// below: the row under the run (drawn, this field's), or -1 (the run reached the field's end, or what came after it
+// was not drawn): then the row above alone; neither: the field before's.
+static void held_fill(aaf_t *d, int below) {
+    const int lo = d->hr_lo, n = d->hr_n, up = d->hr_up && lo >= 1 ? lo - 1 : -1;
+    d->hr_n = 0;
+    if (n <= 0) return;
+    const int fill = n <= HF_MAX && (up >= 0 || below >= 0);
+    const uint8_t *A = d->field[up >= 0 ? up : below >= 0 ? below : lo], *B = d->field[below >= 0 ? below : up >= 0 ? up : lo];
+    // (fresh colour pairs: the one above; the one below only if the row below starts one. Neither: the colour as it is)
+    const int cu = up >= 0 ? (up & ~1) : -1, cb = below >= 0 && !(below & 1) ? below : -1;
+    const uint8_t *CA = cu >= 0 ? d->fieldc[cu] : cb >= 0 ? d->fieldc[cb] : NULL, *CB = cb >= 0 ? d->fieldc[cb] : CA;
+    enum { T0 = 6, TM = 10, KB = 240 };
+    // (still below the run: this field's row under it as the field before left it, within TM levels - the most of 5
+    // columns -, 0 .. 16 over the next 16; the row above it is drawn over before the run is known: not looked at.
+    // Unknown (the run reached the field's end): moving)
+    uint8_t mv[AAF_COLS] AL16;
+    int x0 = AAF_COLS, x1 = 0;
+    for (int k = 0; k < n; k++) { if (d->hx0[lo + k] < x0) x0 = d->hx0[lo + k]; if (d->hx1[lo + k] > x1) x1 = d->hx1[lo + k]; }
+    if (fill && below >= 0 && x1 > x0) {
+        uint8_t ch[AAF_COLS] AL16, c3[AAF_COLS] AL16;
+        const int c0 = x0 - 2 < 0 ? 0 : x0 - 2, c1 = x1 + 2 > AAF_COLS ? AAF_COLS : x1 + 2;
+        const uint8_t *N = d->field[below], *O = d->pvb;
+        for (int x = c0; x < c1; x++) ch[x] = (uint8_t)abs(N[x] - O[x]);
+        for (int x = c0; x < c1; x++) { int v = ch[x]; if (x > c0 && ch[x - 1] > v) v = ch[x - 1]; if (x + 1 < c1 && ch[x + 1] > v) v = ch[x + 1]; c3[x] = (uint8_t)v; }
+        for (int x = x0; x < x1; x++) {
+            int v = c3[x]; if (x - 1 >= c0 && c3[x - 1] > v) v = c3[x - 1]; if (x + 1 < c1 && c3[x + 1] > v) v = c3[x + 1];
+            v -= TM; mv[x] = (uint8_t)(v < 0 ? 0 : v > 16 ? 16 : v);
+        }
+    } else if (x1 > x0) memset(mv + x0, 16, (size_t)(x1 - x0));
+    for (int k = 0; k < n; k++) {
+        const int r = lo + k, rx0 = d->hx0[r], rx1 = d->hx1[r], w = up < 0 ? 256 : below < 0 ? 0 : (256 * (k + 1) + (n + 1) / 2) / (n + 1);
+        uint8_t *D = d->field[r]; const uint8_t *P = d->pvh[r];
+        if (!fill) memcpy(D + rx0, P + rx0, (size_t)(rx1 - rx0));   // (the hold as it was, in the fade's columns only)
+        else for (int x = rx0; x < rx1; x++) {
+            const int a = A[x], b = B[x], p = P[x], lo_ = a < b ? a : b, hi = a < b ? b : a;
+            const int m = (a * (256 - w) + b * w + 128) >> 8, e = p > hi ? p - hi : p < lo_ ? lo_ - p : 0;
+            int al = e - T0; al = al < 0 ? 0 : al > 16 ? 16 : al;
+            al = al < mv[x] ? al : mv[x];                         // (trusted if in range or still below the run,
+            if (p >= KB) al = 0;                                  // or near white: an OSD's letters, a highlight)
+            D[x] = (uint8_t)((p * (16 - al) + m * al + 8) >> 4);
+        }
+        if (fill && !(r & 1) && CA) {
+            uint8_t *C = d->fieldc[r];
+            if (cu < 0 || cb < 0) memcpy(C, cu >= 0 ? CA : CB, AAF_COLS);
+            else for (int x = 0; x < AAF_COLS; x++) C[x] = (uint8_t)((CA[x] * (256 - w) + CB[x] * w + 128) >> 8);
+        }
+        if (fill) d->st.held_filled++;
+        d->st.held_px += (uint64_t)(rx1 - rx0);
+    }
+    d->em_row = lo + n - 1;
+    if (d->lcb) for (int k = 0; k < n; k++) d->lcb(d->user, lo + k, d->field[lo + k], d->fieldc[(lo + k) & ~1], d->pal);
+}
 HOT static void line_end(aaf_t *d) {
     if (!d->ln_on) return;
     d->ln_on = 0;
@@ -1899,7 +1987,16 @@ HOT static void line_end(aaf_t *d) {
     if (d->wk_want | d->wk_st) weak_row(d, row);
     d->nr_str = d->nr_wk;                                        // (a picture's row; the rows without one, nosig_row, keep the plain table: snow stays snow)
     if (d->nr_on) nr_row(d, row);
-    if (!(row & 1)) { if (use) chroma_pack(d, row, have_prev); else { memset(d->fieldc[row], 128, AAF_COLS); d->fcs_ok[row >> 1] = 0; } }
+    // (a row whose line ran into a fade: its colour stays the field before's until held_fill)
+    if (!(row & 1) && !d->ln_dmg) { if (use) chroma_pack(d, row, have_prev); else { memset(d->fieldc[row], 128, AAF_COLS); d->fcs_ok[row >> 1] = 0; } }
+    if (d->ln_dmg) {                                             // (a run of such rows: held_fill when the row below it is drawn)
+        if (d->hr_n && row == d->hr_lo + d->hr_n) d->hr_n++;
+        else { if (d->hr_n) held_fill(d, -1); d->hr_lo = row; d->hr_n = 1; d->hr_up = d->em_row == row - 1; }
+        PM(8);
+        return;
+    }
+    if (d->hr_n && row == d->hr_lo + d->hr_n) held_fill(d, row);   // (the run just above this row: made from it and the row above the run)
+    d->em_row = row;
     if (d->lcb) d->lcb(d->user, row, d->field[row], d->fieldc[row & ~1], d->pal);
     PM(8);
 }
@@ -2001,7 +2098,7 @@ static int trk_acquire(aaf_t *d, int64_t n0) {
     d->S = bS; d->B = d->Bv = bB; d->g = bS - bB;
     d->ls = (double)n0 + bestpos - 4 + d->Lnom + slip_at(d, n0, NULL);     // (the box of 70 fits the sync of 78 over 8 places)
     d->locked = 1; d->fast = 40; d->miss = 0; d->age = 0; d->vlock = 0; d->vprov = 0; d->v_conf = d->v_altn = d->v_offn = 0; d->vsure = 0; d->wv_cnt = 0; d->wv_n = 0; d->wv_c1 = d->wv_c2 = 0; d->wv_last = 0; d->hq = 0.7f; d->field_line = 0; d->toggle = 0; d->mp_quiet = 0; d->mp_prevclear = 0; d->mp_mis = 0;
-    d->bl_on = 0; d->cprev_ok = 0; d->tipn2 = 0; d->lsp_ok = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0;
+    d->bl_on = 0; d->cprev_ok = 0; d->tipn2 = 0; d->lsp_ok = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->hr_n = 0;
     d->hits = 0; d->levbad = 0; d->levgood = 0; d->levq = 0;                                    // (a new lock shows its levels hold before its lines are drawn: noise makes locks too)
     memset(d->fcs_ok, 0, sizeof d->fcs_ok);
     return 1;
@@ -2277,12 +2374,19 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     const int row = d->vlock ? d->field_line - d->toggle : -1;
     if (d->vlock) d->field_line++;
     int emit = row >= 16 && row < AAF_MAX_FIELD_LINES;
-    // (the fade hold: a line that runs into a held stretch is not drawn - its row, luma and colour, stays the field
-    // before's, and the application is not called for it)
-    const int held = emit && d->fd_on && d->hold_ms > 0 && fd_in(d, d->ls + 0.12 * d->L, d->ls + 0.98 * d->L);
-    if (held) { emit = 0; d->st.held_rows++; }
+    // (the fade hold: a line that runs into a held stretch is drawn, and its columns in the stretch are made again by
+    // held_fill; a run of such rows ends without a row drawn below it here)
+    if (d->hr_n && !(emit && row == d->hr_lo + d->hr_n)) held_fill(d, -1);
+    int held = emit && d->fd_on && d->hold_ms > 0 && fd_in(d, d->ls + 0.12 * d->L, d->ls + 0.98 * d->L);
     d->ln_on = 1; d->ln_row = row; d->ln_emit = emit; d->ln_hr = d->half && d->colour && !d->pal; d->ln_col = d->ln_hr ? -2 : 0; d->ln_sl = d->s_lines; d->ln_n8ok = 0;
     d->ln_ta = d->ls + (d->pal ? 9.775 : 8.975) * US * (d->L / d->Lnom);           // the first pixel's left edge, in time
+    if (held && !held_span(d, row)) held = 0;                    // (the fade missed the picture part: nothing to make again)
+    d->ln_dmg = held;
+    if (held) {
+        d->st.held_rows++;
+        memcpy(d->pvh[row] + d->hx0[row], d->field[row] + d->hx0[row], (size_t)(d->hx1[row] - d->hx0[row]));   // (the field before's, before this line is drawn over it)
+    } else if (emit && d->hr_n && row == d->hr_lo + d->hr_n)
+        memcpy(d->pvb, d->field[row], AAF_COLS);                 // (the row below a run, as the field before left it: held_fill's still test)
     if (emit) {
         // black and white: out = K (y - black), K steps a slot unit; before the multiply the difference is shifted up as far as
         // 1.5 x white allows
@@ -2613,7 +2717,7 @@ HOT static void unit_run(aaf_t *d, const uint8_t *raw, const uint8_t *rawn, int 
         d->fb_n = 0; d->fb_n0 = n; d->slip = (double)(s0 - 168 * n) / 168.0; d->sph = (uint32_t)(int64_t)llrint(d->slip * d->fsc_slot * 4294967296.0);
         d->aph = (uint32_t)(int64_t)llrint(d->slip * d->au_slot * 4294967296.0); d->au_have = 0;
         memset(d->sl, 0, sizeof d->sl); memset(d->e8c, 0, sizeof d->e8c); memset(d->hrow, 0, sizeof d->hrow); memset(d->uh, 0, sizeof d->uh); memset(d->vh, 0, sizeof d->vh);
-        d->dm_init = 1; d->locked = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->trk_at = 0;
+        d->dm_init = 1; d->locked = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->hr_n = 0; d->trk_at = 0;
     } else if (d->T1w != d->T1) retune(d);
     const int64_t Gu = pos0n - (pos0 + 168 * (int64_t)(U - 1 + NBUR - 1) + 14 * (int64_t)sumc);
     const int reset = Gu > 168 * 16000 || Gu < 336, Ge = reset ? 672 : (int)Gu, nxh = Ge > 672 + 84 ? (Ge - 672 + 84) / 168 : 0;
@@ -2782,6 +2886,14 @@ static void hole_run(aaf_t *d, double start, int len) {
 // test of 2026-12-11: a dark dashed row at every change, where the classic showed none).
 static void fade_scan(aaf_t *d, const uint8_t *raw, int ant, int64_t pos0) {
     const int zi = d->dcq[ant][0] / 256, zq = d->dcq[ant][1] / 256;
+    // (How far under the running level a stretch has to be. A quarter (6 dB) alone takes a strong signal's multipath
+    // dips, which still decode clean, for fades. As the classic decoder's rule: a stretch is a fade only where its
+    // own C/N is under FD_CN dB, the antenna's C/N by the envelope (rip: C/N = 1 / (2 rip^2)) less its dip: power
+    // under 10^(FD_CN / 10) x 2 rip^2 of the level, and never over a quarter. Without a C/N figure: a quarter.)
+    enum { FD_CN = 8 };
+    const float fd_cnk = 6.3095734f;                             // (10^(FD_CN / 10))
+    float kq = 0.25f;
+    if (d->rip_ok[ant] && d->rip[ant] > 0.0f) { const float k = fd_cnk * 2.0f * d->rip[ant] * d->rip[ant]; if (k < kq) kq = k; }
     for (int j = 0; j < 8; j++) {
         uint32_t s1 = 0; uint64_t s2 = 0;
 #ifdef AAF_NEON
@@ -2817,7 +2929,7 @@ static void fade_scan(aaf_t *d, const uint8_t *raw, int ant, int64_t pos0) {
         // rows kept from the tracker and the gain control told "a fade" for as long as it lasted: the gain stayed
         // 21 counts under what the signal needed, 5 s without a picture where the classic showed the weak one after
         // 2, NTSC sweep 2026-12-11.)
-        const int low = bad && d->fd_good >= 2000 && m < 0.25f * d->fd_ref;
+        const int low = bad && d->fd_good >= 2000 && m < kq * d->fd_ref;
         if (d->fd_ep > 0 || low) {
             d->fd_ep += 17.0; d->fd_cool = low ? 0 : d->fd_cool + 1;
             if (d->fd_cool >= 3000) d->fd_ep = 0;
@@ -3214,6 +3326,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     if (!d->fb) { aaf_free(d); return NULL; }
     d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->early = getenv("AAF_EARLY") ? atoi(getenv("AAF_EARLY")) : 1;   // (0: a count under zero waits for the next stretch, as before 2026-12-11)
+    d->em_row = -1;
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
     d->Lnom = 63.5555556 * US; d->avg_line_us = 63.5555556; d->tab_pal = -1;
@@ -3266,7 +3379,7 @@ void aaf_set_weak(aaf_t *d, int mode) { if (!getenv("AAF_WEAK")) d->wk_mode = mo
 void aaf_restart(aaf_t *d) {
     d->pu.valid = 0; d->hu.valid = 0; d->pr_on = 0; d->prl_on = 0; d->tc_n[0] = d->tc_n[1] = 0; d->tc_avg[0] = d->tc_avg[1] = 0; d->bk_agree[0] = d->bk_agree[1] = 0; d->bk_try[0] = d->bk_try[1] = 0; d->bk_C[0] = d->bk_C[1] = -1; d->fd_on = 0; d->fd_us = 0; d->fd_ep = 0; d->fd_cool = 0; d->fd_ref = 0; d->fd_good = 0; d->lost_ok = 0; d->tl_v = -1; d->tl_pend = 0; d->ph_done = 0; d->dm_init = 0;
     if (d->locked) d->st.lock_losses++;
-    d->locked = 0; d->vlock = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->st.restarts++;
+    d->locked = 0; d->vlock = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->hr_n = 0; d->st.restarts++;
     d->rs_quiet = 0; d->rs_pend = 0; d->ns_hist = 0;
 }
 // The picture lock afresh, the stream as it is (the engine's lock watchdog: no picture for seconds on a strong
@@ -3274,7 +3387,7 @@ void aaf_restart(aaf_t *d) {
 // its own); the reads' places stay.
 void aaf_retune(aaf_t *d) {
     if (d->locked) d->st.lock_losses++;
-    d->locked = 0; d->vlock = 0; d->vprov = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0;
+    d->locked = 0; d->vlock = 0; d->vprov = 0; d->fade = 0; d->g_hold = 0; d->wv_seen = 0; d->ln_on = 0; d->ln_emit = d->ln_cuse = 0; d->hr_n = 0;
     d->ns_on = 0; d->rs_quiet = 0; d->trk_at = 0; d->lost_ok = 0; d->fd_on = 0; d->fd_us = 0; d->fd_ep = 0; d->fd_cool = 0; d->st.retunes++;
     d->fd_ref = 0; d->fd_good = 0;                                  // (another channel is not a fade: its level is its own, and the channel left is not held - it stayed for the hold time, live 2026-12-11)
 }
