@@ -515,9 +515,17 @@ static void pf_block_alt(aaf_t *d, pf_t *f) {
         // 21.9 (10 dB: 27.8), 2026-12-16)
         static double DB = -1; if (DB < 0) DB = getenv("AAF_PFDB") ? atof(getenv("AAF_PFDB")) : 4.0;
         const double dr = f->beat ? DB : DR, ur = f->beat ? DB / 1.6 : UR_;
-        if (m == 0) { if (dr * f->e_sb < f->e_sa && f->e_sb < CAP) m = 1; else if (dr * f->e_sa < f->e_sb && f->e_sa < CAP) m = 2; }
-        else if (m == 1) { if (ur * f->e_sb > f->e_sa || f->e_sb > CUP) m = 0; }
-        else if (m == 2) { if (ur * f->e_sa > f->e_sb || f->e_sa > CUP) m = 0; }
+        // (the default rate, weak: a chain under the FM threshold - its C/N under TH - and TR under the other is left out
+        // too, back 1 dB above both: its clicks cost more than its samples give - p25w, A at 0 dB, B at 3 - 7: both
+        // chains 7 times the temporal noise of B alone. AAF_PFTH / AAF_PFTR, linear)
+        static double TH = -1, TR = 1.41; if (TH < 0) { TH = getenv("AAF_PFTH") ? atof(getenv("AAF_PFTH")) : 0; if (getenv("AAF_PFTR")) TR = atof(getenv("AAF_PFTR")); }
+#define PF_WK(x, y) (f->beat && TH > 0 && (x) < TH && TR * (x) < (y))
+#define PF_WKS(x, y) (f->beat && TH > 0 && (x) < 1.26 * TH && TR * (x) < 1.26 * (y))
+        if (m == 0) { if (dr * f->e_sb < f->e_sa && f->e_sb < CAP) m = 1; else if (dr * f->e_sa < f->e_sb && f->e_sa < CAP) m = 2; else if (PF_WK(f->e_sb, f->e_sa)) m = 1; else if (PF_WK(f->e_sa, f->e_sb)) m = 2; }
+        else if (m == 1) { if ((ur * f->e_sb > f->e_sa || f->e_sb > CUP) && !PF_WKS(f->e_sb, f->e_sa)) m = 0; }
+        else if (m == 2) { if ((ur * f->e_sa > f->e_sb || f->e_sa > CUP) && !PF_WKS(f->e_sa, f->e_sb)) m = 0; }
+#undef PF_WK
+#undef PF_WKS
     }
     if (f->fch == 0 && f->e_sb > 1.585 * f->e_sa) f->fch = 1; else if (f->fch == 1 && f->e_sa > 1.585 * f->e_sb) f->fch = 0;
     if (m != f->amode) f->amode_n++;
@@ -1573,6 +1581,11 @@ static void pf_bc_de(const pf_t *f, int j, int j1) {             // (PF_DE for s
 }
 static int pf_beat_check(aaf_t *d, pf_t *f, int nw, int *nbo) {
     const int nbt = (nw + PF_BB - 1) / PF_BB;
+    // (weak: both chains under BMC C/N (linear) - the classes' costs are the noise's, and the margins below are crossed
+    // by chance: p25w, A 0 dB / B 3 - 7 dB, 600 - 2450 refits in 3000 units against 78 strong, each unit then off the
+    // NEON paths (an odd step a block). No moves looked for there. AAF_BMC)
+    static double BMC = -1; if (BMC < 0) BMC = getenv("AAF_BMC") ? atof(getenv("AAF_BMC")) : 0;
+    if (BMC > 0 && f->e_sa < BMC && f->e_sb < BMC) { *nbo = nbt; d->st.pf_beat_quick++; return 0; }
     if (f->bq_n == nw - 1) {
         // (a look first: every 8th block, the last, and those at the USB window - reads late stay late, so a unit off its
         // grid shows in them; none with its best class PF_BH / 2 under its own: none moved, the rest not looked at)
