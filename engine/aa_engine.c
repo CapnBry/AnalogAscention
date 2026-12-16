@@ -1195,8 +1195,9 @@ static void reader_fusion(const uint8_t *p, size_t len, int64_t t_rd) {
         if (--rec_left <= 0) { FILE *t_ = rec_f; rec_f = NULL; fclose(t_); rename(AA_HOOK "rec.tmp", AA_HOOK "rec.bin"); }
     }
 }
+static int reader_core = 3;            // (the pair stream with the fast decoder: core 0 - aa_engine_start)
 static void *reader(void *arg) {
-    (void)arg; pin(3); rt_prio(10);
+    (void)arg; pin(reader_core); rt_prio(10);
     int64_t t_fill = 0; last_frame_ns = mono_ns();
     static uint8_t buf[16384];
     ardsp_tb3_t tb3; memset(&tb3, 0, sizeof tb3);
@@ -3237,6 +3238,9 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
         { const char *e = getenv("AA_DMA_PQN"); const int v = e ? atoi(e) : dma_grid == 57 || dma_grid == 59 ? 16 : 8; pqn = v < 1 ? 1 : v > PQN ? PQN : v; }
         if (!pq || start_thread(&th_plan, &have_plan, planner, NULL)) return start_failed();
     }
+    // (the pair stream with the fast decoder: the reader on core 0, where the USB interrupt wakes it anyway and it is
+    // light; core 3 is the pipeline's second stage's alone - on core 0 the interrupts stalled it for 2.5 ms, 399b11c)
+    reader_core = getenv("AA_READER_CORE") ? atoi(getenv("AA_READER_CORE")) : fusion_on && fast_dec ? 0 : 3;
     if (start_thread(&th_reader, &have_reader, reader, NULL)) return start_failed();
     for (int i = 0; i < n_workers; i++) if (start_thread(&th_worker[i], &have_worker[i], worker, (void *)(intptr_t)i)) return start_failed();
     if (start_thread(&th_agc, &have_agc, agc, NULL)) return start_failed();
