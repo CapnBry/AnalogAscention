@@ -110,6 +110,7 @@ double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4
     uint64_t pa_mc; uint32_t pa_m32; int64_t pa_bin;   // (piped: the unit's anchor, for the second stage to set)
     double bk, bk_n, bk_d; int bk_u;     // (the default rate: B's delay K (native samples), the statistic's sums, units counted - pf_bdelay)                    // (the steps of other lengths than 125 / 250 (bq_bad of them): where, when found (-1 not))
     int64_t bgh[125], bgh2[125]; int bgn;           // (the default rate: the fit's step costs by their read's place in its native sample, over the units - pf_beat_phase)
+    int sr_lo, sr_hi; int32_t sr_b, sr_h;   // (pf_alt_turn: so[n] = sr_b + sr_h n for n in [sr_lo, sr_hi) - both chains in turn everywhere, written out)
     int bjump, bwin; int j2ref, j2n, j2mad, j2out;   // (j2: the second part's steady shift and its shifts' mean distance from it (1/16 cycle), how many near it, far ones running)                     // (the default rate: the unit's reads after bwin (cycles after its start) bjump cycles later - aaf_pair_unit_t's win, span)
     const int16_t *t125; int t125_ok;    // (u125's slots 4 at a time: per place x of the first boundary in its step, pf_s125_make)
     struct { uint8_t i01[16], i2a[16], ib[8]; int16_t w[3][4]; int8_t dj4; uint8_t nx; } s125[125];
@@ -308,7 +309,7 @@ static inline void pf_claim(void *p, size_t n) {
 PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
     const int32_t G7 = 7 * f->G, H7 = f->alt == 2 ? f->tau7 : G7 / 2; const int m = f->alt == 2 ? f->am : 0, N = f->N; int n = 0;
     pf_claim(f->so, sizeof(int32_t) * (size_t)(2 * N));          // (the places: up to 2N written below, none read past the unit's count)
-    f->mreg = 0; f->lv_n = 0;
+    f->mreg = 0; f->lv_n = 0; f->sr_lo = f->sr_hi = 0; f->sr_h = H7;
     if (m) {                                                    // (B a pair or two on: the samples merged in time order; B's from a copy)
         f->uni = 0;
         { int a = 1; for (int c = 0; c < f->nch; c++) if (f->cmode[c]) { a = 0; break; } f->mreg = a && 2 * H7 == G7; }   // (both chains everywhere: the places a straight line but at the two ends - pf_steps' lengths)
@@ -373,6 +374,10 @@ PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
         }
         }
         for (int i = N - m; i < N; i++) if (f->cmode[i / PF_CH] != 1) { P[n] = PB[i]; f->so[n++] = G7 * (i + m) + H7; }
+        if (f->mreg && m < N && !f->lv_n) { f->sr_lo = m; f->sr_hi = 2 * N - m; f->sr_b = H7 * m; }   // (A_j at 2 j - m: so 2 j H7; B_j-m after it)
+#ifdef PF_SR_CHECK
+        for (int k = f->sr_lo; k < f->sr_hi; k++) if (f->so[k] != f->sr_b + H7 * k) { fprintf(stderr, "sr check: so[%d] %d\n", k, f->so[k]); abort(); }
+#endif
         f->nz = n; return;
     }
     f->uni = 2 * H7 == G7;
@@ -417,6 +422,10 @@ PF_NI static void pf_alt_turn(pf_t *f, int16_t *P) {
             if (md != 1) { P[n] = (int16_t)(P[2 * i + 1] - ps); f->so[n++] = G7 * i + H7; }
         }
     }
+    if (f->uni) { f->sr_lo = 0; f->sr_hi = n; f->sr_b = 0; }      // (every chunk both, in place: so[n] = H7 n)
+#ifdef PF_SR_CHECK
+    for (int k = f->sr_lo; k < f->sr_hi; k++) if (f->so[k] != f->sr_b + H7 * k) { fprintf(stderr, "sr check u: so[%d] %d\n", k, f->so[k]); abort(); }
+#endif
     f->nz = n;
 }
 // complex helpers for the estimator (double: a block's few dozen operations)
@@ -849,6 +858,7 @@ PF_NI static void pf_phases(const aaf_t *d, pf_t *f, const int8_t *z, int n, int
 #define PF_SO(f, j) ((unsigned)((j) - (f)->lv_lo) < (unsigned)(f)->lv_n ? (f)->lv_k * (j) + (f)->lv_b : (f)->so[j])
 #define PF_TI(f, j) ((f)->sov ? (f)->pos0 + (int64_t)PF_SO(f, j) : (f)->ti[j])
 static __thread uint8_t PF_BQ[PF_W + 16] AL16;                             // (the default rate: a step's read's class, its place in its native sample / 5; 25 a step not 140 bins)
+static int16_t PF_NT_DQ[125][8] AL16; static uint8_t PF_NT_Q[125][8];   // (8 reads 140 bins apart from place rho in its native sample: the steps' lengths, the reads' classes - pf_get)
 #if defined(AAF_NEON)
 // (the default rate) pf_nats' numbers 8 at a time: the places from the first's (S0 = sp[0] + phi = 125 qB + rB, all
 // later ones within 2^25 bins on), each native sample's start 125 floor((rB + rel) / 125) on from 125 qB - phi (the
@@ -914,8 +924,22 @@ static int pf_bnats_neon(pf_t *f, int nw) {
 #define PF_REL4(o) ({ const int32x4_t ix_ = vaddq_s32(vdupq_n_s32(o), vio); vaddq_s32(vsubq_s32(vld1q_s32(f->so + (o)), vso0), vandq_s32(vreinterpretq_s32_u32(vcgeq_s32(ix_, vbi)), vbj)); })
 #define PF_FL4(r) ({ const uint32x4_t u_ = vaddq_u32(vreinterpretq_u32_s32(r), vrB); vcombine_u32(vshrn_n_u64(vmull_u32(vget_low_u32(u_), vget_low_u32(K)), 32), vshrn_n_u64(vmull_high_u32(u_, K), 32)); })
     // (each place's floor once: the next 8's first is this 8's neighbour - EXT; the places read past nw are not taken)
-    int32x4_t r0 = PF_REL4(0), r1 = PF_REL4(4); uint32x4_t f0 = PF_FL4(r0), f1 = PF_FL4(r1);
+    // (pf_alt_turn's line, so[n] = sr_b + 140 n: a run of blocks of 8 reads 140 bins apart, 9 places on it - their lengths
+    // and classes only the first's place in its native sample rho tells: from PF_NT, rho 5 less (mod 125) a block on;
+    // the same numbers as the multiply's floors, which are exact here. 35k instructions a dual unit before, 8702a7e)
+    const int reg = f->sr_h == 140 && f->sr_hi > f->sr_lo, ra = f->sr_lo, rb = f->sr_hi;
+    int32x4_t r0 = vdupq_n_s32(0), r1 = r0; uint32x4_t f0 = vdupq_n_u32(0), f1 = f0; int have = 0; int32_t mnS = 0, mxS = 0;
     for (; j + 16 <= nw; j += 8) {                               // (so[j + 15] inside the unit: so is PF_W long)
+        if (reg && j >= ra && j + 9 <= rb && (bi2 <= j || bi2 > j + 8 || !bj2)) {
+            int je = rb - 9 < nw - 16 ? rb - 9 : nw - 16; if (bj2 && bi2 > j && bi2 - 9 < je) je = bi2 - 9;   // (the run's last block: the line's end, the window's step)
+            const int32_t rel0 = f->sr_b + 140 * j - so0 + (j >= bi2 ? bj2 : 0); const int js = j;
+            int rho = (int)((((int64_t)rB + rel0) % 125 + 125) % 125);
+            for (;; j += 8) { vst1q_s16(f->dq + j, vld1q_s16(PF_NT_DQ[rho])); vst1_u8(PF_BQ + j, vld1_u8(PF_NT_Q[rho])); rho = rho >= 5 ? rho - 5 : rho + 120; if (j + 8 > je) break; }
+            const int32_t rel1 = rel0 + 140 * (j - js) + 1120;
+            mnS = rel0 < mnS ? rel0 : mnS; mxS = rel1 > mxS ? rel1 : mxS;
+            have = 0; continue;
+        }
+        if (!have) { r0 = PF_REL4(j); r1 = PF_REL4(j + 4); f0 = PF_FL4(r0); f1 = PF_FL4(r1); }
         const int32x4_t n0 = PF_REL4(j + 8), n1 = PF_REL4(j + 12), s0 = vextq_s32(r0, r1, 1), s1 = vextq_s32(r1, n0, 1);
         mn = vminq_s32(mn, vminq_s32(r0, r1)); mx = vmaxq_s32(mx, vmaxq_s32(s0, s1));
         const uint32x4_t m0 = PF_FL4(n0), m1 = PF_FL4(n1), g0 = vextq_u32(f0, f1, 1), g1 = vextq_u32(f1, m0, 1);
@@ -928,8 +952,9 @@ static int pf_bnats_neon(pf_t *f, int nw) {
         const uint32x4_t q1 = vshrq_n_u32(vmulq_n_u32(vsubq_u32(vaddq_u32(vreinterpretq_u32_s32(r1), vrB), vmulq_n_u32(f1, 125)), 13108), 16);
         const uint32x4_t e0 = vceqq_s32(vsubq_s32(s0, r0), c140), e1 = vceqq_s32(vsubq_s32(s1, r1), c140);
         vst1_u8(PF_BQ + j, vbsl_u8(vmovn_u16(vcombine_u16(vmovn_u32(e0), vmovn_u32(e1))), vmovn_u16(vcombine_u16(vmovn_u32(q0), vmovn_u32(q1))), q25));
-        r0 = n0; r1 = n1; f0 = m0; f1 = m1;
+        r0 = n0; r1 = n1; f0 = m0; f1 = m1; have = 1;
     }
+    if (mnS < 0 || mxS >= (1 << 25)) return 0;
 #undef PF_REL4
 #undef PF_FL4
     if (vminvq_s32(mn) < 0 || vmaxvq_s32(mx) >= (1 << 25)) return 0;
@@ -1233,25 +1258,30 @@ static int pf_phase_fit2(const aaf_t *d, pf_t *f, const int64_t *SP, const int16
     (void)f;
     const int T1 = f->T1c;
     int easy = SP[0] >= 0 && n >= 16;                            // (every step one read or two: 140 / 280 bins)
-    PF_HN = -1; int i0d = 0;
+    PF_HN = -1; int i0d = 0, all2 = 1;                          // (all2: every step 280 bins)
 #if defined(AAF_NEON)
     if (f->neon_ok && n >= 16 && SP[n - 1] - SP[0] < (1 << 30) && SP[n - 1] - SP[0] > -(1 << 30)) {   // (the places' low words: their differences exact - a unit's places)
         const int32x4_t z = vdupq_n_s32(0), cap = vdupq_n_s32(30000); const int16x8_t c140 = vdupq_n_s16(140), c280 = vdupq_n_s16(280);
-        uint16x8_t ok = vdupq_n_u16(0xffff);
+        uint16x8_t ok = vdupq_n_u16(0xffff), ok2 = ok;
         for (; i0d + 8 <= n - 1; i0d += 8) {
             const int32_t *q = (const int32_t *)(SP + i0d);
             const int32x4_t a0 = vld2q_s32(q).val[0], a1 = vld2q_s32(q + 8).val[0], b0 = vld2q_s32(q + 2).val[0], b1 = vld2q_s32(q + 10).val[0];
             const int16x8_t D = vcombine_s16(vmovn_s32(vminq_s32(vmaxq_s32(vsubq_s32(b0, a0), z), cap)), vmovn_s32(vminq_s32(vmaxq_s32(vsubq_s32(b1, a1), z), cap)));
-            vst1q_s16(Dd + i0d, D); ok = vandq_u16(ok, vorrq_u16(vceqq_s16(D, c140), vceqq_s16(D, c280)));
+            vst1q_s16(Dd + i0d, D); ok = vandq_u16(ok, vorrq_u16(vceqq_s16(D, c140), vceqq_s16(D, c280))); ok2 = vandq_u16(ok2, vceqq_s16(D, c280));
         }
-        easy &= vminvq_u16(ok) != 0;
+        easy &= vminvq_u16(ok) != 0; all2 = vminvq_u16(ok2) != 0;
     }
 #endif
     for (int i = i0d; i < n - 1; i++) {
         const int64_t D = SP[i + 1] - SP[i]; Dd[i] = (int16_t)(D > 30000 ? 30000 : D < 0 ? 0 : D);
-        easy &= Dd[i] == 140 || Dd[i] == 280;
+        easy &= Dd[i] == 140 || Dd[i] == 280; all2 &= Dd[i] == 280;
     }
-    if (easy) for (int i = 0; i < n - 1; i++) kl[i] = (uint8_t)(Dd[i] == 280 ? 2 : 1);   // (D / 125: 1 for 140, 2 for 280)
+#if defined(AAF_NEON)
+    const int kneed = !f->neon_ok;                               // (the NEON path takes the lengths from Dd)
+#else
+    const int kneed = 1;
+#endif
+    if (easy) { if (kneed) for (int i = 0; i < n - 1; i++) kl[i] = (uint8_t)(Dd[i] == 280 ? 2 : 1); }   // (D / 125: 1 for 140, 2 for 280)
     else for (int i = 0; i < n - 1; i++) { const int64_t D = SP[i + 1] - SP[i]; kl[i] = (uint8_t)(D / 125); }
     int done = 0;
 #if defined(AAF_NEON)
@@ -1264,7 +1294,7 @@ static int pf_phase_fit2(const aaf_t *d, pf_t *f, const int64_t *SP, const int16
         for (int i = 0; i < m; i++) {
             if (i == i0 && k8) { i += 8 * k8 - 1; continue; }
             int16_t w[7]; for (int t = 0; t < 7; t++) { int q = i - 3 + t; q = q < 0 ? 0 : q > n - 2 ? n - 2 : q; w[t] = r[q]; }
-            const int ref = med7(w), k = kl[i];
+            const int ref = med7(w), k = Dd[i] == 280 ? 2 : 1;
             Dc[i] = pf_kerr((int16_t)(PP[i] - PP[i + 1]), k + 1, T1, ref) - pf_kerr((int16_t)(PP[i] - PP[i + 1]), k, T1, ref);
         }
         done = 1;
@@ -1289,13 +1319,33 @@ static int pf_phase_fit2(const aaf_t *d, pf_t *f, const int64_t *SP, const int16
         // is 125 - D mod 125 or more: 110 for 140, 95 for 280. The steps' costs summed by that place once, per
         // length; then each candidate's 15 and 30 places - the same sums as the loop below, n x candidates steps)
         int64_t *H1 = PF_H1, *H2 = PF_H2; memset(H1, 0, sizeof PF_H1); memset(H2, 0, sizeof PF_H2); PF_HN = n;
+        const int s0 = (int)(SP[0] % 125);
+#if defined(AAF_NEON)
+        if (all2 && f->neon_ok && n - 1 >= 200) {
+            // (every step two reads, 280 bins: step i's place (30 i) mod 125 - the costs summed by i mod 25 (8 at a time
+            // into 200 sums, folded), the same integers; H1 empty, so each candidate's 30 places hold 6 of the 25 sums)
+            int32_t acc[200] AL16; memset(acc, 0, sizeof acc); int i = 0, p = 0;
+            for (; i + 8 <= n - 1; i += 8) { vst1q_s32(acc + p, vaddq_s32(vld1q_s32(acc + p), vld1q_s32(Dc + i))); vst1q_s32(acc + p + 4, vaddq_s32(vld1q_s32(acc + p + 4), vld1q_s32(Dc + i + 4))); p += 8; p -= p == 200 ? 200 : 0; }
+            int64_t S[25]; for (int r = 0; r < 25; r++) { int64_t t = 0; for (int k = 0; k < 8; k++) t += acc[r + 25 * k]; S[r] = t; }
+            for (; i < n - 1; i++) S[i % 25] += Dc[i];
+            int64_t H5[25];                                          // (H2 at 5 k: (30 r) mod 125 = 5 k)
+            for (int r = 0, rb = 0; r < 25; r++) { H2[rb] = S[r]; H5[rb / 5] = S[r]; rb += 30; rb -= rb >= 125 ? 125 : 0; }
+            for (int ci = 0; ci < nc; ci++) {
+                const int ph = (cand[ci] % 125 + 125) % 125, r0 = (s0 + ph) % 125;
+                const int q2 = (95 - r0 + 125) % 125, k0 = (q2 + 4) / 5;   // (places q2 .. q2 + 29: the multiples of 5 among them, 5 k0 on)
+                int64_t sc = 0; for (int k = k0; k < k0 + 6; k++) sc += H5[k % 25];
+                if (sc < bc) { b2c = bc; bc = sc; best = ci; } else if (sc < b2c) b2c = sc;
+            }
+            PF_MARG = b2c - bc; PF_BC = bc;
+            return best;
+        }
+#endif
         {   int64_t *const HH[2] = {H1, H2};                         // (no branch: the step's length picks the sum and the stride)
             for (int i = 0, rb = 0; i < n - 1; i++) { const int two = Dd[i] == 280; HH[two][rb] += Dc[i]; rb += 15 + 15 * two; rb -= rb >= 125 ? 125 : 0; }
         }
         // (each candidate's 15 and 30 places: prefix sums over the histograms twice round - the same sums)
         int64_t P1[251], P2[251]; P1[0] = P2[0] = 0;
         for (int q = 0; q < 250; q++) { const int u = q < 125 ? q : q - 125; P1[q + 1] = P1[q] + H1[u]; P2[q + 1] = P2[q] + H2[u]; }
-        const int s0 = (int)(SP[0] % 125);
         for (int ci = 0; ci < nc; ci++) {
             const int ph = (cand[ci] % 125 + 125) % 125, r0 = (s0 + ph) % 125;
             const int q1 = (110 - r0 + 125) % 125, q2 = (95 - r0 + 125) % 125;
@@ -1353,12 +1403,25 @@ static int pf_a_sel(const pf_t *f, int nh, int i0, int i1, int mx, int64_t add, 
         const int64_t b = f->bpos + add; const float32x4_t r280 = vdupq_n_f32(1.0f / 280.0f); const int32x4_t hv = vdupq_n_s32(h);
         static const uint8_t bw[8] = {1, 2, 4, 8, 16, 32, 64, 128}; const uint8x8_t bwv = vld1_u8(bw);
         uint32x4_t up = vdupq_n_u32(0xffffffffu); int i = i0;
+        const int reg = f->sr_h == 140 && f->sr_hi > f->sr_lo && (f->sr_b - h) % 140 == 0, c = (f->sr_b - h) / 140;   // (pf_alt_turn's line: read k taken when c + k is even)
         for (; i + 9 <= i1 && n < mx; i += 8) {
+            if (reg && i >= f->sr_lo && i + 9 <= f->sr_hi && n + 4 <= mx) {
+                const int o = (c + i) & 1; const int32x4_t x = o ? vld2q_s32(f->so + i).val[1] : vld2q_s32(f->so + i).val[0]; const int64x2_t bb = vdupq_n_s64(b);
+                vst1q_s64(PF_SPA + n, vaddw_s32(bb, vget_low_s32(x))); vst1q_s64(PF_SPA + n + 2, vaddw_high_s32(bb, x));
+                vst1_s16(PF_PA + n, o ? vld2_s16(f->P + nh + i).val[1] : vld2_s16(f->P + nh + i).val[0]);
+                n += 4; continue;
+            }
             const int32x4_t x0 = vld1q_s32(f->so + i), x1 = vld1q_s32(f->so + i + 4), y0 = vsubq_s32(x0, hv), y1 = vsubq_s32(x1, hv);
             const int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vcvtq_f32_s32(y0), r280)), q1 = vcvtnq_s32_f32(vmulq_f32(vcvtq_f32_s32(y1), r280));
             const uint16x8_t eq = vcombine_u16(vmovn_u32(vceqq_s32(vmulq_n_s32(q0, 280), y0)), vmovn_u32(vceqq_s32(vmulq_n_s32(q1, 280), y1)));
             up = vandq_u32(up, vandq_u32(vcgtq_s32(vld1q_s32(f->so + i + 1), x0), vcgtq_s32(vld1q_s32(f->so + i + 5), x1)));
             unsigned m = vaddv_u8(vand_u8(vmovn_u16(eq), bwv));
+            if ((m == 0x55 || m == 0xaa) && n + 4 <= mx) {       // (every second read, as both chains in turn give them: 4 at once)
+                const int o = m == 0xaa; const int32x4_t x = o ? vld2q_s32(f->so + i).val[1] : vld2q_s32(f->so + i).val[0]; const int64x2_t bb = vdupq_n_s64(b);
+                vst1q_s64(PF_SPA + n, vaddw_s32(bb, vget_low_s32(x))); vst1q_s64(PF_SPA + n + 2, vaddw_high_s32(bb, x));
+                vst1_s16(PF_PA + n, o ? vld2_s16(f->P + nh + i).val[1] : vld2_s16(f->P + nh + i).val[0]);
+                n += 4; continue;
+            }
             while (m && n < mx) { const int k = __builtin_ctz(m); m &= m - 1; PF_SPA[n] = b + f->so[i + k]; PF_PA[n] = f->P[nh + i + k]; n++; }
         }
         if (vminvq_u32(up)) {                                    // (rising: the rest read by read, the same test)
@@ -1677,12 +1740,11 @@ static const int32_t PF_RK[3 * PF_KMAX + 1] = {0, 65536, 32768, 21845, 16384, 13
 // A55, 9a9a9bb)
 static __thread int8_t PF_CB[PF_W + 16] AL16, PF_K1[PF_W + 16] AL16; static __thread int16_t PF_SG[PF_W + 16] AL16;   // (SG: CB[j + 1] - CB[j], the apply's)
 static const int32_t PF_R15[3 * PF_KMAX + 1] = {0, 32768, 16384, 10923, 8192, 6554, 5461, 4681, 4096, 3641, 3277, 2979, 2731, 2521, 2341, 2185};   // (32768 / k)
-static void pf_bd_cb(const pf_t *f, int nw) {
-    int j = 0;
+static void pf_bd_cb_gen(const pf_t *f, int j, int j1) {        // (PF_CB for reads j .. j1 - 1 from their places)
 #if defined(AAF_NEON)
     if (f->neon_ok) {                                            // (8 reads at a time: x - 280 round(x / 280) in floats, exact for |x| < 2^22 - a unit's places)
         const float32x4_t r280 = vdupq_n_f32(1.0f / 280.0f); const uint8x8_t one = vdup_n_u8(1);
-        for (; j + 8 <= nw; j += 8) {
+        for (; j + 8 <= j1; j += 8) {
             const int32x4_t x0 = vld1q_s32(f->so + j), x1 = vld1q_s32(f->so + j + 4);
             const int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vcvtq_f32_s32(x0), r280)), q1 = vcvtnq_s32_f32(vmulq_f32(vcvtq_f32_s32(x1), r280));
             const uint16x8_t eq = vcombine_u16(vmovn_u32(vceqq_s32(vmulq_n_s32(q0, 280), x0)), vmovn_u32(vceqq_s32(vmulq_n_s32(q1, 280), x1)));
@@ -1690,7 +1752,34 @@ static void pf_bd_cb(const pf_t *f, int nw) {
         }
     }
 #endif
-    for (; j < nw; j++) PF_CB[j] = (int8_t)(f->so[j] % 280 != 0);
+    for (; j < j1; j++) PF_CB[j] = (int8_t)(f->so[j] % 280 != 0);
+}
+static void pf_bd_cb(const pf_t *f, int nw) {
+    int a = 0, b = 0; (void)b;
+#if defined(AAF_NEON)
+    // (pf_alt_turn's line, so[n] = sr_b + 140 n: the chains alternate there, the first's from sr_b / 140 + n - 13k
+    // instructions a dual unit by the floats, 8702a7e)
+    if (f->neon_ok && f->sr_h == 140 && f->sr_hi > f->sr_lo && f->sr_b % 140 == 0) { a = f->sr_lo; b = f->sr_hi < nw ? f->sr_hi : nw; if (b < a) b = a; }
+#endif
+    pf_bd_cb_gen(f, 0, a);
+    int j = a;
+#if defined(AAF_NEON)
+    if (b > a) {
+        static const int8_t p01[32] = {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
+        static const int16_t s01[16] = {1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1};
+        const int ph = (f->sr_b / 140) & 1;                      // (read n's chain: (ph + n) & 1)
+        for (; j + 16 <= b; j += 16) vst1q_s8(PF_CB + j, vld1q_s8(p01 + ((ph + j) & 1)));
+        for (; j < b; j++) PF_CB[j] = (int8_t)((ph + j) & 1);
+        int k = a; const int ke = b - 1 < nw - 1 ? b - 1 : nw - 1;   // (SG[k] = CB[k + 1] - CB[k]: +1 from an A, -1 from a B)
+        for (; k + 8 <= ke; k += 8) vst1q_s16(PF_SG + k, vld1q_s16(s01 + ((ph + k) & 1)));
+        pf_bd_cb_gen(f, b, nw);
+        int t = 0;
+        if (f->neon_ok) for (; t + 8 <= nw - 1; t += 8) { if (t >= a && t + 8 <= k) { t = k - 8; continue; } vst1q_s16(PF_SG + t, vmovl_s8(vsub_s8(vld1_s8(PF_CB + t + 1), vld1_s8(PF_CB + t)))); }
+        for (; t < nw - 1; t++) if (t < a || t >= k) PF_SG[t] = (int16_t)(PF_CB[t + 1] - PF_CB[t]);
+        return;
+    }
+#endif
+    pf_bd_cb_gen(f, j, nw);
     j = 0;
 #if defined(AAF_NEON)
     if (f->neon_ok) for (; j + 8 <= nw - 1; j += 8) vst1q_s16(PF_SG + j, vmovl_s8(vsub_s8(vld1_s8(PF_CB + j + 1), vld1_s8(PF_CB + j))));
@@ -1744,10 +1833,50 @@ static int pf_bd_apply_q(pf_t *f, int nw, int F0c, int Kq, int *prev) {
     *prev = vgetq_lane_s16(pv, 7); return j;
 }
 #endif
+#if defined(AAF_NEON)
+// (some steps not 125 / 250 bins, all of them in the odd steps' list: blocks whose steps j - 1 .. j + 8 are all 125 /
+// 250 by pf_bd_apply_q's arithmetic, the others by the general one - the same integers block for block. The box's
+// dual units had a few odd steps at the ends and the USB window, so the general pass ran on all: 29 us a unit, 8702a7e)
+static int pf_bd_apply_l(pf_t *f, int nw, int F0c, int Kq, int *prev) {
+    static const int16_t r1[8] = {0, 32767, 16384, 10923, 8192, 6554, 5461, 4681}, r2[8] = {0, 0, 0, 21846, 16384, 13108, 10922, 9362};
+    static const uint8_t rlo[16] = {0x00, 0x00, 0x00, 0xab, 0x00, 0x9a, 0x55, 0x49, 0x00, 0x39, 0xcd, 0xa3, 0xab, 0xd9, 0x25, 0x89};
+    static const uint8_t rhi[16] = {0x00, 0x80, 0x40, 0x2a, 0x20, 0x19, 0x15, 0x12, 0x10, 0x0e, 0x0c, 0x0b, 0x0a, 0x09, 0x09, 0x08};
+    const uint8x16_t t1 = vreinterpretq_u8_s16(vld1q_s16(r1)), t2 = vreinterpretq_u8_s16(vld1q_s16(r2)), tlo = vld1q_u8(rlo), thi = vld1q_u8(rhi);
+    const int16x8_t f0 = vdupq_n_s16((int16_t)F0c), c250 = vdupq_n_s16(250), one = vdupq_n_s16(1), kmax = vdupq_n_s16(PF_KMAX); const uint16x8_t ib = vdupq_n_u16(0x100);
+#define PF_BDK(v) ({ const int16x8_t v_ = (v), q_ = vqdmulhq_n_s16(v_, 263); vandq_s16(q_, vreinterpretq_s16_u16(vandq_u16(vceqq_s16(vmulq_n_s16(q_, 125), v_), vandq_u16(vcgeq_s16(q_, one), vcleq_s16(q_, kmax))))); })
+    const int *bq = f->bqb, nbq = f->bqbn; int kb = 0;
+    int16x8_t pv = vdupq_n_s16(f->A[0]), kpv = vdupq_n_s16((int16_t)pf_bd_k(f->dq[0])), kc = PF_BDK(vld1q_s16(f->dq + 1));
+    int j = 1;
+    for (; j + 8 <= nw - 2 && j + 16 <= PF_W; j += 8) {
+        while (kb < nbq && bq[kb] < j - 1) kb++;
+        const int nb = kb < nbq ? bq[kb] : INT32_MAX;              // (the next odd step at j - 1 or after)
+        const int16x8_t kn = nb > j + 15 ? vsubq_s16(one, vreinterpretq_s16_u16(vceqq_s16(vld1q_s16(f->dq + j + 8), c250))) : PF_BDK(vld1q_s16(f->dq + j + 8));
+        const int16x8_t ac = vld1q_s16(f->A + j), ap = vld1q_s16(f->A + j + 1), am = vextq_s16(pv, ac, 7);
+        if (nb > j + 8) {                                          // (steps j - 1 .. j + 8 all 125 / 250: pf_bd_apply_q's block)
+            const int16x8_t ks = vaddq_s16(vaddq_s16(vextq_s16(kpv, kc, 7), kc), vextq_s16(kc, kn, 1));
+            const uint8x16_t ix = vreinterpretq_u8_u16(vmlaq_n_u16(ib, vreinterpretq_u16_s16(ks), 0x202));
+            const int16x8_t F = vaddq_s16(vqrdmulhq_s16(ac, vreinterpretq_s16_u8(vqtbl1q_u8(t1, ix))), vqrdmulhq_s16(vhaddq_s16(am, ap), vreinterpretq_s16_u8(vqtbl1q_u8(t2, ix))));
+            vst1q_s16(f->A + j, vmlsq_s16(ac, vqrdmulhq_n_s16(vqsubq_s16(F, f0), (int16_t)Kq), vld1q_s16(PF_SG + j)));
+        } else {                                                   // (pf_bd_apply's general block)
+            const int16x8_t km = vextq_s16(kpv, kc, 7), kp = vextq_s16(kc, kn, 1);
+            const uint16x8_t ok = vandq_u16(vandq_u16(vtstq_s16(km, km), vtstq_s16(kc, kc)), vtstq_s16(kp, kp));
+            const int16x8_t sg = vandq_s16(vmovl_s8(vsub_s8(vld1_s8(PF_CB + j + 1), vld1_s8(PF_CB + j))), vreinterpretq_s16_u16(ok));
+            const uint8x8_t ks = vmovn_u16(vreinterpretq_u16_s16(vaddq_s16(vaddq_s16(km, kc), kp)));
+            const int16x8_t R = vreinterpretq_s16_u16(vorrq_u16(vmovl_u8(vqtbl1_u8(tlo, ks)), vshlq_n_u16(vmovl_u8(vqtbl1_u8(thi, ks)), 8)));
+            const int16x8_t F = vaddq_s16(vqrdmulhq_s16(ac, R), vqrdmulhq_s16(vhaddq_s16(am, ap), vshlq_n_s16(R, 1)));
+            vst1q_s16(f->A + j, vmlsq_s16(ac, vqrdmulhq_n_s16(vqsubq_s16(F, f0), (int16_t)Kq), sg));
+        }
+        pv = ac; kpv = kc; kc = kn;
+    }
+#undef PF_BDK
+    *prev = vgetq_lane_s16(pv, 7); return j;
+}
+#endif
 static void pf_bd_apply(pf_t *f, int nw, int F0c, int Kq, int q) {
     (void)q; int j = 1, prev = f->A[0];                                  // (prev: the step before j as it was)
 #if defined(AAF_NEON)
     if (q && f->neon_ok && nw >= 24) j = pf_bd_apply_q(f, nw, F0c, Kq, &prev);
+    else if (f->neon_ok && nw >= 24 && f->bq_n == nw - 1 && f->bqbn >= 0) j = pf_bd_apply_l(f, nw, F0c, Kq, &prev);
     else if (f->neon_ok && nw >= 24) {
         static const uint8_t rlo[16] = {0x00, 0x00, 0x00, 0xab, 0x00, 0x9a, 0x55, 0x49, 0x00, 0x39, 0xcd, 0xa3, 0xab, 0xd9, 0x25, 0x89};
         static const uint8_t rhi[16] = {0x00, 0x80, 0x40, 0x2a, 0x20, 0x19, 0x15, 0x12, 0x10, 0x0e, 0x0c, 0x0b, 0x0a, 0x09, 0x09, 0x08};
@@ -1826,7 +1955,7 @@ static void pf_bdelay(aaf_t *d, pf_t *f, int nw) {
 // p12/rec_lo2250 37.3 -> 40.5, rec_afcon 39.0 -> 42.6, the burst's gain kept (0.71). The unit's first and last 6
 // left as they are. C and NEON the same integers.
 static const int16_t PF_LP13[13] = {-3, 4, 6, -9, -7, 39, 68, 39, -7, -9, 6, 4, -3};
-static __thread int16_t PF_LPT[PF_W + 32] AL16;
+static __thread int16_t PF_LPT[PF_W + 48] AL16;
 static void pf_lowpass_c(int16_t *x, int m) {                   // (each tap's pair summed in 16 bits, as the vector does - the rates are far inside)
     memcpy(PF_LPT, x, sizeof(int16_t) * (size_t)m);
     for (int i = 6; i < m - 6; i++) {
@@ -1837,8 +1966,32 @@ static void pf_lowpass_c(int16_t *x, int m) {                   // (each tap's p
 }
 #if defined(AAF_NEON)
 static void pf_lowpass_neon(int16_t *x, int m) {
-    memcpy(PF_LPT, x, sizeof(int16_t) * (size_t)m);
-    const int16_t *T = PF_LPT; int i = 6;
+    memcpy(PF_LPT + 8, x, sizeof(int16_t) * (size_t)m);            // (8 on: the EXT pass reads T[i - 8] from i = 6)
+    const int16_t *T = PF_LPT + 8; int i = 6;
+#ifndef PF_NO_EXT
+    // (two blocks of 8 a pass, the 13 taps' samples by EXT from 4 loads: 24 unaligned loads a pass before - 21 % of the
+    // fill's time on the A55, 8702a7e. T[i - 8 .. i + 23] read, those outside [0, m) not used)
+    for (; i + 16 <= m - 6; i += 16) {
+        const int16x8_t w0 = vld1q_s16(T + i - 8), w1 = vld1q_s16(T + i), w2 = vld1q_s16(T + i + 8), w3 = vld1q_s16(T + i + 16);
+        for (int h = 0; h < 2; h++) {
+            const int16x8_t L = h ? w1 : w0, C = h ? w2 : w1, R = h ? w3 : w2;
+            int16x8_t p[6];
+            p[0] = vaddq_s16(vextq_s16(L, C, 2), vextq_s16(C, R, 6)); p[1] = vaddq_s16(vextq_s16(L, C, 3), vextq_s16(C, R, 5));
+            p[2] = vaddq_s16(vextq_s16(L, C, 4), vextq_s16(C, R, 4)); p[3] = vaddq_s16(vextq_s16(L, C, 5), vextq_s16(C, R, 3));
+            p[4] = vaddq_s16(vextq_s16(L, C, 6), vextq_s16(C, R, 2)); p[5] = vaddq_s16(vextq_s16(L, C, 7), vextq_s16(C, R, 1));
+            const int16x8_t c = C;
+            int32x4_t al = vmull_n_s16(vget_low_s16(p[0]), PF_LP13[0]), bl = vmull_n_s16(vget_low_s16(p[1]), PF_LP13[1]);
+            int32x4_t ah = vmull_high_n_s16(p[0], PF_LP13[0]), bh = vmull_high_n_s16(p[1], PF_LP13[1]);
+            al = vmlal_n_s16(al, vget_low_s16(p[2]), PF_LP13[2]); bl = vmlal_n_s16(bl, vget_low_s16(p[3]), PF_LP13[3]);
+            ah = vmlal_high_n_s16(ah, p[2], PF_LP13[2]); bh = vmlal_high_n_s16(bh, p[3], PF_LP13[3]);
+            al = vmlal_n_s16(al, vget_low_s16(p[4]), PF_LP13[4]); bl = vmlal_n_s16(bl, vget_low_s16(p[5]), PF_LP13[5]);
+            ah = vmlal_high_n_s16(ah, p[4], PF_LP13[4]); bh = vmlal_high_n_s16(bh, p[5], PF_LP13[5]);
+            al = vmlal_n_s16(al, vget_low_s16(c), PF_LP13[6]); ah = vmlal_high_n_s16(ah, c, PF_LP13[6]);
+            const int32x4_t r = vdupq_n_s32(64), lo = vaddq_s32(vaddq_s32(al, bl), r), hi = vaddq_s32(vaddq_s32(ah, bh), r);
+            vst1q_s16(x + i + 8 * h, vcombine_s16(vmovn_s32(vshrq_n_s32(lo, 7)), vmovn_s32(vshrq_n_s32(hi, 7))));
+        }
+    }
+#endif
     for (; i + 8 <= m - 6; i += 8) {                             // (the pairs in 16 bits, two chains of products: the A55's multiply-add waits less)
         int16x8_t p[6]; for (int t = 0; t < 6; t++) p[t] = vaddq_s16(vld1q_s16(T + i - 6 + t), vld1q_s16(T + i + 6 - t));
         const int16x8_t c = vld1q_s16(T + i);
@@ -1990,7 +2143,25 @@ static void pf_unwrap8_neon(pf_t *f, int j, int dt, int n8) {   // (n8 x 8 steps
 // exact there; int16 lanes wrap as the reference's int16 store does)
 static void pf_unwrap8_beat_neon(pf_t *f, int j, int n8) {
     const int16x8_t h = vdupq_n_s16(8192), m14 = vdupq_n_s16(16383), d2 = vdupq_n_s16(250);
-    for (int k = 0; k < n8; k++, j += 8) {
+    int k = 0;
+#ifndef PF_NO_EXT
+    // (two blocks a pass, the neighbours' rates by EXT from 4 loads - as pf_unwrap8_neon: 16 unaligned loads of r0 a pass
+    // before, the A55 waited on them, 8702a7e. r0[j - 8 .. j + 23] read; j - 8 .. j - 3 and j + 18 .. are not used)
+#define PF_UWB(ra, rb, rc, re, jj) do { \
+        const int16x8_t lo_ = vmaxq_s16(vminq_s16(ra, rb), vminq_s16(rc, re)), hi_ = vminq_s16(vmaxq_s16(ra, rb), vmaxq_s16(rc, re)); \
+        const int16x8_t med_ = vhaddq_s16(lo_, hi_); \
+        const int16x8_t pred_ = vaddq_s16(med_, vandq_s16(med_, vreinterpretq_s16_u16(vceqq_s16(vld1q_s16(f->dq + (jj)), d2)))); \
+        const int16x8_t a0_ = vld1q_s16(f->A + (jj)); \
+        vst1q_s16(f->A + (jj), vaddq_s16(pred_, vsubq_s16(vandq_s16(vaddq_s16(vsubq_s16(a0_, pred_), h), m14), h))); } while (0)
+    for (; k + 2 <= n8; k += 2, j += 16) {
+        const int16_t *r = f->r0 + j;
+        const int16x8_t w0 = vld1q_s16(r - 8), w1 = vld1q_s16(r), w2 = vld1q_s16(r + 8), w3 = vld1q_s16(r + 16);
+        PF_UWB(vextq_s16(w0, w1, 6), vextq_s16(w0, w1, 7), vextq_s16(w1, w2, 1), vextq_s16(w1, w2, 2), j);
+        PF_UWB(vextq_s16(w1, w2, 6), vextq_s16(w1, w2, 7), vextq_s16(w2, w3, 1), vextq_s16(w2, w3, 2), j + 8);
+    }
+#undef PF_UWB
+#endif
+    for (; k < n8; k++, j += 8) {
         const int16x8_t ra = vld1q_s16(f->r0 + j - 2), rb = vld1q_s16(f->r0 + j - 1), rc = vld1q_s16(f->r0 + j + 1), re = vld1q_s16(f->r0 + j + 2);
         const int16x8_t lo = vmaxq_s16(vminq_s16(ra, rb), vminq_s16(rc, re)), hi = vminq_s16(vmaxq_s16(ra, rb), vmaxq_s16(rc, re));
         const int16x8_t med = vhaddq_s16(lo, hi);
@@ -2464,6 +2635,48 @@ static inline int16_t pf_fill_at(const pf_t *f, int64_t i0, int64_t at, int32_t 
     const int v0 = pf_gv(f, i0), v1 = pf_gv(f, i0 + 1);
     return (int16_t)(v0 + (int)(((int64_t)(v1 - v0) * wq + 32768) >> 16));
 }
+// the gap's nf slots: the slot D back (pf_fill_at) where the stream is locked, else the last value held; slot by slot as
+// before, NEON 8 at a time where all eight take the cubic (it holds from the first on: i0 and the slot rise together)
+// and no hand-on falls among them - the same integers (Q14 weights in 16 bits, the sums in 32, the clamp saturating).
+// (336 slots a unit at the default rate, one by one through pf_gv: 28k instructions of the second stage's 180k, 8702a7e)
+static void pf_gap_slots(aaf_t *d, pf_t *f, int64_t nf, double D) {
+    const int64_t fD = (int64_t)floor(-D); const int32_t wq = (int32_t)lrint((-D - (double)fD) * 65536.0); int32_t cw[4]; pf_cub_w(wq, cw);
+    const int lim = (int)(sizeof f->sl / sizeof f->sl[0]) - 8;
+#if defined(AAF_NEON)
+    const int vok = !d->ref && cw[0] >= -32768 && cw[0] <= 32767 && cw[1] >= -32768 && cw[1] <= 32767 && cw[2] >= -32768 && cw[2] <= 32767 && cw[3] >= -32768 && cw[3] <= 32767;
+#endif
+    for (int64_t k = 0; k < nf;) {
+        const int64_t at = f->rn + f->nsl;
+#if defined(AAF_NEON)
+        if (vok && nf - k >= 8 && f->nsl + 8 < lim) {
+            if (D <= 0) { vst1q_s16(f->sl + f->nsl, vdupq_n_s16(f->lastv)); f->nsl += 8; k += 8; continue; }
+            const int64_t i0 = at + fD;
+            if (i0 - 1 >= f->rn0 && i0 - 1 >= f->rn - 8000 && i0 + 9 < at) {   // (the cubic for all eight: slots i0 - 1 .. i0 + 9 of the history)
+                int16_t tmp[16]; const int16_t *g;
+                if (i0 + 9 < f->rn && ((i0 - 1) & 8191) + 11 <= 8192) g = f->ring + ((i0 - 1) & 8191);
+                else if (i0 - 1 >= f->rn) g = f->sl + (i0 - 1 - f->rn);
+                else { for (int t = 0; t < 11; t++) tmp[t] = (int16_t)pf_gv(f, i0 - 1 + t); g = tmp; }
+                const int16x8_t a0 = vld1q_s16(g), a1 = vld1q_s16(g + 1), a2 = vld1q_s16(g + 2), a3 = vld1q_s16(g + 3);
+                int32x4_t lo = vmull_n_s16(vget_low_s16(a0), (int16_t)cw[0]), hi = vmull_high_n_s16(a0, (int16_t)cw[0]);
+                lo = vmlal_n_s16(lo, vget_low_s16(a1), (int16_t)cw[1]); hi = vmlal_high_n_s16(hi, a1, (int16_t)cw[1]);
+                lo = vmlal_n_s16(lo, vget_low_s16(a2), (int16_t)cw[2]); hi = vmlal_high_n_s16(hi, a2, (int16_t)cw[2]);
+                lo = vmlal_n_s16(lo, vget_low_s16(a3), (int16_t)cw[3]); hi = vmlal_high_n_s16(hi, a3, (int16_t)cw[3]);
+                const int32x4_t r = vdupq_n_s32(8192);
+                vst1q_s16(f->sl + f->nsl, vcombine_s16(vqmovn_s32(vshrq_n_s32(vaddq_s32(lo, r), 14)), vqmovn_s32(vshrq_n_s32(vaddq_s32(hi, r), 14))));
+                f->nsl += 8; k += 8; continue;
+            }
+        }
+#endif
+        int16_t v = f->lastv;
+        if (D > 0) {
+            const int64_t i0 = at + fD;
+            if (i0 >= f->rn0 && i0 >= f->rn - 8000 && i0 + 1 < at) v = pf_fill_at(f, i0, at, wq, cw);
+        }
+        f->sl[f->nsl++] = v;
+        if (f->nsl >= lim) pf_groups(d, f);   // (a long fill: handed on as it goes)
+        k++;
+    }
+}
 static inline void pf_win_gate(aaf_t *d, const pf_t *f, int64_t tw) {
     if (tw < 0) return;
     const int64_t T = tw / 168, lo = T - f->nb + d->fb_n0 + d->fb_n + f->nsl - 2; const int g = d->gf_k++ & 3;
@@ -2488,17 +2701,7 @@ static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
         const int64_t nbn = k->t1 / 168 + 1, nf = nbn - fb->nb + 1;
         if (nf >= 0 && nf <= 14000) {
             { const int g = d->gf_k++ & 3; d->gf_lo[g] = d->fb_n0 + d->fb_n + fb->nsl; d->gf_hi[g] = d->gf_lo[g] + nf; }   // (in the decoder's slots: no burst from them)
-            const double D = d->locked && d->L > 0 ? (d->pal ? 4 : 2) * d->L : 0;
-            const int64_t fD = (int64_t)floor(-D); const int32_t wq = (int32_t)lrint((-D - (double)fD) * 65536.0); int32_t cw[4]; pf_cub_w(wq, cw);
-            for (int64_t q = 0; q < nf; q++) {
-                const int64_t at = fb->rn + fb->nsl; int16_t v = fb->lastv;
-                if (D > 0) {
-                    const int64_t i0 = at + fD;
-                    if (i0 >= fb->rn0 && i0 >= fb->rn - 8000 && i0 + 1 < at) v = pf_fill_at(fb, i0, at, wq, cw);
-                }
-                fb->sl[fb->nsl++] = v;
-                if (fb->nsl >= (int)(sizeof fb->sl / sizeof fb->sl[0]) - 8) pf_groups(d, fb);
-            }
+            pf_gap_slots(d, fb, nf, d->locked && d->L > 0 ? (d->pal ? 4 : 2) * d->L : 0);
             fb->nb = nbn; fb->jb = 0; fb->e_ok = 0; d->st.pf_fills++;
             if (fb->nsl > 1024) pf_groups(d, fb);
         } else { d->dm_init = 0; d->st.pf_gaps++; }
@@ -2778,18 +2981,8 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
             // Locked: what the slots were 2 lines before (NTSC; 4 PAL: the subcarrier's phase the same), at the line's
             // exact length - a VCR's dropout compensation: the gap's 2 - 3 us of a line as the line before it but one;
             // else the last slot's value held
-            const double D = d->locked && d->L > 0 ? (d->pal ? 4 : 2) * d->L : 0;
-            // (the slot D back: i0 = at + floor(-D), the same fraction for every slot - Q16, the integers per slot)
-            const int64_t fD = (int64_t)floor(-D); const int32_t wq = (int32_t)lrint((-D - (double)fD) * 65536.0); int32_t cw[4]; pf_cub_w(wq, cw);
-            for (int64_t k = 0; k < nf; k++) {
-                const int64_t at = f->rn + f->nsl; int16_t v = f->lastv;
-                if (D > 0) {
-                    const int64_t i0 = at + fD;
-                    if (i0 >= f->rn0 && i0 >= f->rn - 8000 && i0 + 1 < at) v = pf_fill_at(f, i0, at, wq, cw);
-                }
-                f->sl[f->nsl++] = v;
-                if (f->nsl >= (int)(sizeof f->sl / sizeof f->sl[0]) - 8) pf_groups(d, f);   // (a long fill: handed on as it goes)
-            }
+            // (the slot D back: i0 = at + floor(-D), the same fraction for every slot - Q16, the integers per slot: pf_gap_slots)
+            pf_gap_slots(d, f, nf, d->locked && d->L > 0 ? (d->pal ? 4 : 2) * d->L : 0);
             f->nb = nbn; f->jb = 0; f->e_ok = 0; d->st.pf_fills++;
             if (f->nsl > 1024) pf_groups(d, f);                  // (units dropped at the queue: the fill handed on, the unit's own slots to have room)
         } else { d->dm_init = 0; d->st.pf_gaps++; }
@@ -2886,7 +3079,9 @@ static pf_t *pf_get(aaf_t *d) {
     pf_atab(f); if (!f->atab) { free(f); return NULL; }
     // (the shared tables made here, on the caller's thread, once: made at a first unit they raced another decoder's second
     // stage reading them - the pipeline's test failed now and then under load, 2026-12-16)
-    static int tabs_pf; if (!tabs_pf) { for (int t = 1; t < 126 * PF_KMAX; t++) { PF_RQ[t] = (int32_t)((125 * 32768 + t / 2) / t); PF_SC[t] = (int32_t)lrint(t * 65536.0 / 125.0); } tabs_pf = 1; }
+    static int tabs_pf; if (!tabs_pf) { for (int t = 1; t < 126 * PF_KMAX; t++) { PF_RQ[t] = (int32_t)((125 * 32768 + t / 2) / t); PF_SC[t] = (int32_t)lrint(t * 65536.0 / 125.0); }
+        for (int r = 0; r < 125; r++) for (int k = 0; k < 8; k++) { const int rk = (r + 15 * k) % 125; PF_NT_DQ[r][k] = (int16_t)(125 * (1 + (rk >= 110))); PF_NT_Q[r][k] = (uint8_t)(rk / 5); }
+        tabs_pf = 1; }
 #if defined(AAF_NEON) && !defined(PF_NO_NEON_FILL)
     if (!pf_ft_ok) pf_ft_make();
 #endif
