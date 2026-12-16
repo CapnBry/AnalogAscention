@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Enable 'Color level fix' for fast decoder, new calibration
+
 ## 0.1.0-beta9 (2026-12-18)
 
 **Re-issued on 2026-12-18 with the fix for the stutter at a weak signal** (below). The first beta9 of the same day
