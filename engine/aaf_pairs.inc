@@ -97,7 +97,7 @@ double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4
     int started; uint32_t seq, m32; uint64_t m64; int64_t pos;   // pos: where the next unit's first pair is expected (bins)
     int phi, phi_ok, stale, dr_n; int64_t dr_c[5];
     int beat, u125;                      // (alt 2, the default rate: pf_beat_*; u125: the samples one native sample apart, every step 125 bins - pf_fill)
-    int64_t bgh[125]; int bgn;           // (the default rate: the fit's step costs by their read's place in its native sample, over the units - pf_beat_phase)
+    int64_t bgh[125], bgh2[125]; int bgn;           // (the default rate: the fit's step costs by their read's place in its native sample, over the units - pf_beat_phase)
     int bjump, bwin;                     // (the default rate: the unit's reads after bwin (cycles after its start) bjump cycles later - aaf_pair_unit_t's win, span)
     const int16_t *t125; int t125_ok;    // (u125's slots 4 at a time: per place x of the first boundary in its step, pf_s125_make)
     struct { uint8_t i01[16], i2a[16], ib[8]; int16_t w[3][4]; int8_t dj4; uint8_t nx; } s125[125];
@@ -962,36 +962,98 @@ static inline int pf_kerr(int y, int k, int T1, int ref) {
 // reads that land on a sample's first bin tell a bin from the next), each unit then only its whole cycles off
 // (phi + 7 e, e within 8 of the units before's mean).
 static int32_t PF_DC[PF_W];                                     // (pf_phase_fit2's per step costs: the default rate's phase refined from them, pf_beat_phase)
-static int pf_phase_fit2(const aaf_t *d, pf_t *f, int j0, int n, const int *cand, int nc) {
-    int32_t *Dc = PF_DC; static int16_t r[PF_W], Dd[PF_W]; static uint8_t kl[PF_W];
-    if (n > PF_W) n = PF_W;
-    const int T1 = d->T1; const int64_t *SP = f->sp + j0; const int16_t *PP = f->P + j0;
-    for (int i = 0; i < n - 1; i++) {
-        const int64_t D = SP[i + 1] - SP[i]; Dd[i] = (int16_t)(D > 30000 ? 30000 : D < 0 ? 0 : D);
-        int km = (int)((D + 62) / 125); km = km < 1 ? 1 : km > PF_KMAX ? PF_KMAX : km; kl[i] = (uint8_t)(D / 125);
-        const int16_t y = (int16_t)(PP[i] - PP[i + 1]); const int a = 4096 * km + ((int16_t)(uint16_t)(y + km * T1 - 16384 * km) >> 2);
-        r[i] = (int16_t)(((int64_t)a * PF_RQ[125 * km] + 16384) >> 15);
+#if defined(AAF_NEON)
+// (pf_phase_fit2's per-step figures, 8 at a time, for steps of one or two reads (140 / 280 bins: km = kl = 1 / 2):
+// the rate a native sample r (km 1: a itself, RQ 32768; km 2: (a + 1) >> 1, RQ 16384), then for i in [i0, i1) the
+// median of r[i - 3 .. i + 3] and Dc = kerr(kl + 1) - kerr(kl) - the C loop's int arithmetic in int16 lanes: the
+// turns wrap mod 2^16 and are taken mod 2^14, the same)
+static void pf_fit_r8(const int16_t *PP, const int16_t *Dd, int T1, int16_t *r, int n8) {
+    const int16x8_t d2 = vdupq_n_s16(280), c1 = vdupq_n_s16((int16_t)(T1 - 16384)), c2 = vdupq_n_s16((int16_t)(2 * T1 - 32768));
+    for (int k = 0; k < n8; k++) {
+        const uint16x8_t two = vceqq_s16(vld1q_s16(Dd + 8 * k), d2);
+        const int16x8_t y = vsubq_s16(vld1q_s16(PP + 8 * k), vld1q_s16(PP + 8 * k + 1));
+        const int16x8_t a1 = vsraq_n_s16(vdupq_n_s16(4096), vaddq_s16(y, c1), 2), a2 = vsraq_n_s16(vdupq_n_s16(8192), vaddq_s16(y, c2), 2);
+        vst1q_s16(r + 8 * k, vbslq_s16(two, vqrdmulhq_n_s16(a2, 16384), a1));
     }
+}
+static inline int16x8_t pf_kerr8(int16x8_t y, int k, int16x8_t kT1, int16x8_t ref) {
+    const int16x8_t a = vsraq_n_s16(vdupq_n_s16((int16_t)(4096 * k)), vaddq_s16(y, kT1), 2);
+    const int16x8_t e = vsubq_s16(a, vmulq_n_s16(ref, (int16_t)k));
+    return vabsq_s16(vsubq_s16(vandq_s16(vaddq_s16(e, vdupq_n_s16(8192)), vdupq_n_s16(16383)), vdupq_n_s16(8192)));
+}
+static void pf_fit_dc8(const int16_t *PP, const int16_t *Dd, const int16_t *r, int T1, int32_t *Dc, int i, int n8) {
+    const int16x8_t d2 = vdupq_n_s16(280);
+    const int16x8_t t1 = vdupq_n_s16((int16_t)(T1 - 16384)), t2 = vdupq_n_s16((int16_t)(2 * T1 - 32768)), t3 = vdupq_n_s16((int16_t)(3 * T1 - 49152));
+    for (int k = 0; k < n8; k++, i += 8) {
+        int16x8_t v0 = vld1q_s16(r + i - 3), v1 = vld1q_s16(r + i - 2), v2 = vld1q_s16(r + i - 1), v3 = vld1q_s16(r + i), v4 = vld1q_s16(r + i + 1), v5 = vld1q_s16(r + i + 2), v6 = vld1q_s16(r + i + 3);
+#define CX(a, b) do { const int16x8_t lo = vminq_s16(a, b), hi = vmaxq_s16(a, b); a = lo; b = hi; } while (0)
+        CX(v0, v5); CX(v0, v3); CX(v1, v6); CX(v2, v4); CX(v0, v1); CX(v3, v5); CX(v2, v6); CX(v2, v3); CX(v3, v6); CX(v4, v5); CX(v1, v4); CX(v1, v3); CX(v3, v4);
+#undef CX
+        const uint16x8_t two = vceqq_s16(vld1q_s16(Dd + i), d2);
+        const int16x8_t y = vsubq_s16(vld1q_s16(PP + i), vld1q_s16(PP + i + 1));
+        const int16x8_t e1 = pf_kerr8(y, 1, t1, v3), e2 = pf_kerr8(y, 2, t2, v3), e3 = pf_kerr8(y, 3, t3, v3);
+        const int16x8_t dc = vbslq_s16(two, vsubq_s16(e3, e2), vsubq_s16(e2, e1));
+        vst1q_s32(Dc + i, vmovl_s16(vget_low_s16(dc))); vst1q_s32(Dc + i + 4, vmovl_high_s16(dc));
+    }
+}
+#endif
+static int pf_phase_fit2(const aaf_t *d, pf_t *f, const int64_t *SP, const int16_t *PP, int n, const int *cand, int nc) {
+    int32_t *Dc = PF_DC; static int16_t r[PF_W] AL16, Dd[PF_W + 8] AL16; static uint8_t kl[PF_W];
+    if (n > PF_W) n = PF_W;
+    (void)f;
+    const int T1 = d->T1;
+    int easy = SP[0] >= 0 && n >= 16;                            // (every step one read or two: 140 / 280 bins)
     for (int i = 0; i < n - 1; i++) {
-        int16_t w[7]; for (int t = 0; t < 7; t++) { int q = i - 3 + t; q = q < 0 ? 0 : q > n - 2 ? n - 2 : q; w[t] = r[q]; }
-        const int ref = med7(w), k = kl[i];
-        Dc[i] = k >= 1 && k + 1 <= PF_KMAX ? pf_kerr((int16_t)(PP[i] - PP[i + 1]), k + 1, T1, ref) - pf_kerr((int16_t)(PP[i] - PP[i + 1]), k, T1, ref) : 0;
+        const int64_t D = SP[i + 1] - SP[i]; Dd[i] = (int16_t)(D > 30000 ? 30000 : D < 0 ? 0 : D); kl[i] = (uint8_t)(D / 125);
+        easy &= Dd[i] == 140 || Dd[i] == 280;
+    }
+    int done = 0;
+#if defined(AAF_NEON)
+    if (easy && f->neon_ok) {
+        const int m = n - 1, n8 = m / 8;
+        pf_fit_r8(PP, Dd, T1, r, n8);
+        for (int i = 8 * n8; i < m; i++) { const int km = Dd[i] / 125; const int16_t y = (int16_t)(PP[i] - PP[i + 1]); const int a = 4096 * km + ((int16_t)(uint16_t)(y + km * T1 - 16384 * km) >> 2); r[i] = (int16_t)(((int64_t)a * PF_RQ[125 * km] + 16384) >> 15); }
+        const int i0 = 3, k8 = (m - 3 - i0) / 8;                 // (r[i + 3] inside: i + 3 <= m - 1)
+        pf_fit_dc8(PP, Dd, r, T1, Dc, i0, k8);
+        for (int i = 0; i < m; i++) {
+            if (i == i0 && k8) { i += 8 * k8 - 1; continue; }
+            int16_t w[7]; for (int t = 0; t < 7; t++) { int q = i - 3 + t; q = q < 0 ? 0 : q > n - 2 ? n - 2 : q; w[t] = r[q]; }
+            const int ref = med7(w), k = kl[i];
+            Dc[i] = pf_kerr((int16_t)(PP[i] - PP[i + 1]), k + 1, T1, ref) - pf_kerr((int16_t)(PP[i] - PP[i + 1]), k, T1, ref);
+        }
+        done = 1;
+    }
+#endif
+    if (!done) {
+        for (int i = 0; i < n - 1; i++) {
+            const int64_t D = SP[i + 1] - SP[i];
+            int km = (int)((D + 62) / 125); km = km < 1 ? 1 : km > PF_KMAX ? PF_KMAX : km;
+            const int16_t y = (int16_t)(PP[i] - PP[i + 1]); const int a = 4096 * km + ((int16_t)(uint16_t)(y + km * T1 - 16384 * km) >> 2);
+            r[i] = (int16_t)(((int64_t)a * PF_RQ[125 * km] + 16384) >> 15);
+        }
+        for (int i = 0; i < n - 1; i++) {
+            int16_t w[7]; for (int t = 0; t < 7; t++) { int q = i - 3 + t; q = q < 0 ? 0 : q > n - 2 ? n - 2 : q; w[t] = r[q]; }
+            const int ref = med7(w), k = kl[i];
+            Dc[i] = k >= 1 && k + 1 <= PF_KMAX ? pf_kerr((int16_t)(PP[i] - PP[i + 1]), k + 1, T1, ref) - pf_kerr((int16_t)(PP[i] - PP[i + 1]), k, T1, ref) : 0;
+        }
     }
     int best = 0; int64_t bc = INT64_MAX;
-    {   // (every step 140 bins - the 20-cycle grid without a gap: a step spans two native samples where its start's
-        // place in its sample (mod 125) is 110 or more; the steps' sums by that place once, then each candidate's
-        // 15 places - the same sums as the loop below, 17 x 512 steps a unit before)
-        int all = SP[0] >= 0; for (int i = 0; i < n - 1 && all; i++) all = Dd[i] == 140;
-        if (all) {
-            static int64_t H[125]; memset(H, 0, sizeof H);
-            for (int i = 0, rb = 0; i < n - 1; i++) { H[rb] += Dc[i]; rb += 15; if (rb >= 125) rb -= 125; }   // (140 mod 125)
-            for (int ci = 0; ci < nc; ci++) {
-                const int ph = (cand[ci] % 125 + 125) % 125, r0 = (int)((SP[0] + ph) % 125); int64_t sc = 0;
-                for (int t = 0; t < 15; t++) sc += H[(110 - r0 + t + 125) % 125];
-                if (sc < bc) { bc = sc; best = ci; }
-            }
-            return best;
+    if (easy) {
+        // (a step of D bins spans one native sample more than D / 125 where its start's place in its sample (mod 125)
+        // is 125 - D mod 125 or more: 110 for 140, 95 for 280. The steps' costs summed by that place once, per
+        // length; then each candidate's 15 and 30 places - the same sums as the loop below, n x candidates steps)
+        static int64_t H1[125], H2[125]; memset(H1, 0, sizeof H1); memset(H2, 0, sizeof H2);
+        for (int i = 0, rb = 0; i < n - 1; i++) {
+            if (Dd[i] == 140) { H1[rb] += Dc[i]; rb += 15; } else { H2[rb] += Dc[i]; rb += 30; }
+            if (rb >= 125) rb -= 125;
         }
+        for (int ci = 0; ci < nc; ci++) {
+            const int ph = (cand[ci] % 125 + 125) % 125, r0 = (int)((SP[0] + ph) % 125); int64_t sc = 0;
+            for (int t = 0, q = (110 - r0 + 125) % 125; t < 15; t++) { sc += H1[q]; if (++q == 125) q = 0; }
+            for (int t = 0, q = (95 - r0 + 125) % 125; t < 30; t++) { sc += H2[q]; if (++q == 125) q = 0; }
+            if (sc < bc) { bc = sc; best = ci; }
+        }
+        return best;
     }
     for (int ci = 0; ci < nc; ci++) {
         const int ph = (cand[ci] % 125 + 125) % 125; int rr = (int)((SP[0] + ph) % 125); int64_t sc = 0;
@@ -1006,21 +1068,33 @@ static int pf_phase_fit2(const aaf_t *d, pf_t *f, int j0, int n, const int *cand
 // place on the grid (decaying over some 64 units): every 16 units the phase moved by the bin -3 .. 3 whose sum is
 // the least (a step two native samples where its read lies in the last 15 bins of one). (Synthetic bars, grid phase
 // 37: a third of the units off their grid before - the first bin of the 5 a sample off for some reads.)
-static void pf_beat_phase(aaf_t *d, pf_t *f, int j0, int n) {
-    for (int a = 0; a < 125; a++) f->bgh[a] -= f->bgh[a] >> 6;
-    const int64_t *SP = f->sp + j0;
-    for (int i = 0; i < n - 1; i++) { if (SP[i + 1] - SP[i] != 140) continue; const int a = (int)(((SP[i] + f->phi) % 125 + 125) % 125); f->bgh[a] += PF_DC[i]; }
+static void pf_beat_phase(aaf_t *d, pf_t *f, const int64_t *SP, int n) {   // (SP: the fit's places - one read's steps 140 bins, two reads' 280)
+    for (int a = 0; a < 125; a++) { f->bgh[a] -= f->bgh[a] >> 6; f->bgh2[a] -= f->bgh2[a] >> 6; }
+    for (int i = 0; i < n - 1; i++) {
+        const int64_t D = SP[i + 1] - SP[i]; if (D != 140 && D != 280) continue;
+        const int a = (int)(((SP[i] + f->phi) % 125 + 125) % 125); if (D == 140) f->bgh[a] += PF_DC[i]; else f->bgh2[a] += PF_DC[i];
+    }
     if (++f->bgn < 16) return;
     f->bgn = 0; int64_t c[7]; int bd = 3;
-    for (int k = 0; k < 7; k++) { c[k] = 0; for (int a = 0; a < 125; a++) if ((a + k - 3 + 125) % 125 >= 110) c[k] += f->bgh[a]; }
+    for (int k = 0; k < 7; k++) { c[k] = 0; for (int a = 0; a < 125; a++) { const int q = (a + k - 3 + 125) % 125; if (q >= 110) c[k] += f->bgh[a]; if (q >= 95) c[k] += f->bgh2[a]; } }
     for (int k = 0; k < 7; k++) if (c[k] < c[bd]) bd = k;
     if (bd != 3) {
-        const int dlt = bd - 3; int64_t t[125];
-        for (int a = 0; a < 125; a++) t[(a + dlt + 125) % 125] = f->bgh[a];
-        memcpy(f->bgh, t, sizeof t); f->phr += dlt; d->st.pf_beat_phase++;
+        const int dlt = bd - 3; int64_t t[125], t2[125];
+        for (int a = 0; a < 125; a++) { t[(a + dlt + 125) % 125] = f->bgh[a]; t2[(a + dlt + 125) % 125] = f->bgh2[a]; }
+        memcpy(f->bgh, t, sizeof t); memcpy(f->bgh2, t2, sizeof t2); f->phr += dlt; d->st.pf_beat_phase++;
     }
 }
-#define PF_SPAN0 115
+// (the default rate) the fit's samples: chain A's reads alone in [i0, i1) of the unit (steps of 280 bins: half the
+// work, and none of B's place), at most mx; their count
+static int64_t PF_SPA[PF_W]; static int16_t PF_PA[PF_W] AL16;
+static int pf_a_only(const pf_t *f, int nh, int i0, int i1, int mx) {
+    const int32_t G7 = 7 * f->G; int n = 0;
+    for (int i = i0; i < i1 && n < mx; i++) if (f->so[i] % G7 == 0) { PF_SPA[n] = f->sp[nh + i]; PF_PA[n] = f->P[nh + i]; n++; }
+    return n;
+}
+#ifndef PF_SPAN0
+#define PF_SPAN0 101
+#endif
 // (alt 2) The steps, with the reads' slips found as they come: a read that came 4 cycles late (the bus; about 27 a
 // unit at hclk 300, bandwidth/fusiondec/lab_gap.py) and every read after it with it moves the native samples they
 // land on, and a step taken a native sample short or long is off by a quarter turn or so. Per step, where the read
@@ -1654,19 +1728,24 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     else if (f->alt == 2) {                                     // (once the phase in the cycle on a whole unit; every unit its whole cycles off)
         if (!f->phi_ok) {
             int cand[125]; for (int i = 0; i < 125; i++) cand[i] = i;
-            f->phr = pf_phase_fit2(d, f, 0, N, cand, 125); f->phi_ok = 1; f->ec = 0; d->st.pf_acq++;
+            if (f->beat) { const int na = pf_a_only(f, nh, 0, N, PF_W); f->phr = pf_phase_fit2(d, f, PF_SPA, PF_PA, na, cand, 125); }
+            else f->phr = pf_phase_fit2(d, f, f->sp, f->P, N, cand, 125);
+            f->phi_ok = 1; f->ec = 0; d->st.pf_acq++;
         }
         const int e0 = (int)lrint(f->ec); int cand[17]; for (int i = 0; i < 17; i++) cand[i] = f->phr + 7 * (e0 + i - 8);
         // (the default rate: on the unit's samples 256 .. 767 - the box's reads came on another grid for some 100 reads
         // at a unit's start, 2026-12-16)
-        const int fo = f->beat && N >= 1024 ? 256 : 0;
-        const int b = pf_phase_fit2(d, f, fo, N < 512 ? N : 512, cand, 17); f->phi = ((cand[b] % 125) + 125) % 125;
+        // (the default rate: chain A's reads in samples 256 .. 1279, some 512 - before the USB window)
+        const int fo = f->beat && N >= 1024 ? 256 : 0, na = f->beat ? pf_a_only(f, nh, fo, fo + 1024 < N ? fo + 1024 : N, PF_W) : 0;
+        const int b = f->beat ? pf_phase_fit2(d, f, PF_SPA, PF_PA, na, cand, 17) : pf_phase_fit2(d, f, f->sp, f->P, N < 512 ? N : 512, cand, 17);
+        f->phi = ((cand[b] % 125) + 125) % 125;
         f->ec += 0.0625 * ((e0 + b - 8) - f->ec);
         if (f->beat) {                                           // (the unit onto the one grid: its stamps' error off its places)
             const int phs = f->phr + (int)lrint(7 * f->ec), dl = cand[b] - phs;
             for (int i = nh; i < nh + N; i++) f->sp[i] += dl;
             f->phi = ((phs % 125) + 125) % 125; d->st.pf_beat_dl = dl;
-            pf_beat_phase(d, f, nh + fo, N < 512 ? N : 512);   // (the costs of the fit just made)
+            for (int i = 0; i < na; i++) PF_SPA[i] += dl;
+            pf_beat_phase(d, f, PF_SPA, na);                     // (the costs of the fit just made)
             // (a unit read in two parts - the radio's USB window, image 525537a6: the reads after it later by the time
             // the header gives; to the cycle from the signal, the fit's 17 whole cycles on the second part's reads)
             if (f->bjump > 0 && f->bwin > 0) {
@@ -1674,8 +1753,8 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
                 if (i2 >= 64 && N - i2 >= 128) {
                     for (int i = nh + i2; i < nh + N; i++) f->sp[i] += 7 * (int64_t)f->bjump;
                     int c2[17]; for (int i = 0; i < 17; i++) c2[i] = f->phi + 7 * (i - 8);
-                    const int j2 = nh + i2 + 16, n2 = N - i2 - 16 < 512 ? N - i2 - 16 : 512;
-                    const int b2 = pf_phase_fit2(d, f, j2, n2, c2, 17);
+                    const int n2 = pf_a_only(f, nh, i2 + 16, N, 1024);
+                    const int b2 = pf_phase_fit2(d, f, PF_SPA, PF_PA, n2, c2, 17);
                     if (b2 != 8) for (int i = nh + i2; i < nh + N; i++) f->sp[i] += 7 * (b2 - 8);
                     d->st.pf_beat_split++; d->st.pf_beat_jump = f->bjump; d->st.pf_beat_e2 = b2 - 8;
                 }
@@ -1828,9 +1907,11 @@ int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *
     if (!d->au_pairs) { d->au_pairs = 1; if (d->au_on) au_weights(d); }   // (the sound's weights for the uniform grid)
     if (!f->started || G != f->G || N != f->N || f->alt != 2 || lock != f->lock) { pf_geometry(f, G, N); f->alt = 2; f->lock = lock; f->tau7 = 7 * G / 2; f->T0[0] = f->T1[0] = 0; f->ganc_ok = 0; }
     f->beat = !lock && G == 40;                                  // (the default rate word: pf_beat_*)
-    // (the reads' wait at the USB window: the header's span less the reads' own time and PF_SPAN0 - the span's own
-    // excess, a unit without a window: 116 cycles median, image of 2026-12-16 q1a; with it, the second part's grid
-    // from the signal 7 (span - N G - 115) bins on, to 1.5 bins over 4903 units, r_s1a / r_s2a)
+    // (the reads' wait at the USB window: the header's span less the reads' own time and PF_SPAN0; the second part's
+    // grid from the signal follows 7 (span - N G - c) to 1.5 bins over 4903 units (r_s1a / r_s2a) for c 115 - 17.86 k:
+    // 97 the one that puts it on the first part's time - p7/rec_fusedA (one chain on both channels, live): the
+    // burst's phase 0.005 turn the same before and after the window with 97 .. 106, 0.1 turn apart with 115; 101 the
+    // middle, the fit +-8 cycles round it)
     {   const int64_t jw = (int64_t)u->span - (int64_t)G * N - PF_SPAN0;
         f->bjump = u->win && jw > 0 && jw < 4000 ? (int)jw : 0; f->bwin = 16 * (int)u->win; }
     d->st.frames++; d->st.pf_on = 1; d->st.pf_g = G; d->st.pf_alt = lock ? 3 : 2;
