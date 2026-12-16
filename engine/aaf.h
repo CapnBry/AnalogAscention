@@ -114,6 +114,11 @@ void aaf_set_pair_bdelay(aaf_t *d, int on);
 // the pair stream at the default rate: the native samples' rates through a 13-tap lowpass, flat to 5 MHz, before
 // the slots (a step of one native sample alone lets the FM noise through to 11 MHz). Off by default.
 void aaf_set_pair_lowpass(aaf_t *d, int on);
+// the cost governor's call (aa_fast, before each frame): on, the frame's two-antenna unit is decoded as one chain - the one
+// with the better C/N by each chain's own noise (M2M4), not its level - the steps and slots of a kind unit's cost, no B
+// delay. A unit the decoder takes as one chain anyway (a chain left out) is not counted. 0: as the decoder chooses.
+// (A weak-signal class needs no call: both chains under AAF_GOVW C/N, linear - one chain, the better; off by default.)
+void aaf_pair_cheap(aaf_t *d, int on);
 // the pair stream at the default rate in two stages on two threads: this one places the reads and turns them into
 // steps (the fit, the natives, the steps, the turns); a second thread, on core cpu (-1: any; -2: no thread - the
 // second stage called in turn, for the tests), makes the slots from them and everything after (the fill, the
@@ -187,6 +192,8 @@ typedef struct {
     uint64_t pf_pipe_spun, pf_pipe_slept;   // (aaf_set_pair_spin: the second stage's waits for a unit ended by the spin / those that slept)
     uint64_t pf_pipe_units, pf_pipe_waits; double pf_pipe_lat_us, pf_pipe_lat_max_us, pf_pipe_back_us, pf_pipe_lat_p99_us, pf_pipe_back_p99_us, pf_pipe_back_max_us;   // (the pipeline: units through the second stage, the first stage's waits for room; enqueued -> done, mean and largest; the second stage's time a unit)
     uint64_t pf_gap_bursts, pf_beat_split, pf_beat_quick, pf_beat_alias; double pf_bdel; int pf_beat_jump, pf_beat_e2;   // (quick: units the off-grid look passed without the full check)   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))   // (alias: second parts placed by the units before's shift, the header's a native sample off)
+    uint64_t pf_beat_kweak;              // (kind units whose off-grid check was left out: the envelope's C/N under AAF_KBMC)
+    uint64_t pf_gov_units, pf_gov_weak;  // (two-antenna units decoded as one chain: by aaf_pair_cheap (the cost governor), of them by the weak-signal class)
 } aaf_stats_t;
 void aaf_stats(const aaf_t *d, aaf_stats_t *st);
 

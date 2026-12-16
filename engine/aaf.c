@@ -183,6 +183,7 @@ struct aaf {
     int pf_iq;                           // the pair stream: each chain's I / Q balance taken off its samples (aaf_set_pair_iqbal)
     int pf_bd;                           // the default rate: B's own delay measured and taken off the steps (aaf_set_pair_bdelay)
     int pf_lp;                           // the default rate: the native samples' lowpass, 5 MHz (aaf_set_pair_lowpass)
+    int pf_cheap;                        // the cost governor: the next pair frame's two-antenna unit as one chain (aaf_pair_cheap)
 };
 
 // development: the CPU's counters per stage (the bench supplies aaf_pmu; -DAAF_PMU)
@@ -3379,6 +3380,7 @@ void aaf_set_iqbal(aaf_t *d, int mode) { d->iq_mode = mode < 0 || mode > 2 ? 2 :
 void aaf_set_pair_iqbal(aaf_t *d, int on) { d->pf_iq = on != 0; }
 void aaf_set_pair_bdelay(aaf_t *d, int on) { d->pf_bd = on != 0; }
 void aaf_set_pair_lowpass(aaf_t *d, int on) { d->pf_lp = on != 0; }
+void aaf_pair_cheap(aaf_t *d, int on) { d->pf_cheap = on != 0; }
 const uint8_t *aaf_nr_table(int rest) { if (!tabs_done) tabs_init(); return rest == 3 ? NRES : rest == 2 ? NR8S : rest ? NRE : NR8; }
 int aaf_nr_strong(const aaf_t *d) { return d->nr_str; }
 void aaf_set_noise_reduction(aaf_t *d, int on) { on = on != 0; if (on && !d->nr_on) memset(d->nr_ok, 0, sizeof d->nr_ok); d->nr_on = on; }

@@ -409,8 +409,9 @@ static void *fusionctl(void *arg) {
                     s.hooked ? "frames to the pair decoder" : "no pair decoder hooked: no picture (counted only)");
             if (s.hooked && fast_dec) {                                  // (the pair decoder: its CPU a frame - one unit, about 204 us of signal at hclk 300)
                 aa_fast_info_t fi; aa_fast_info(&fi); const double fus_us = df ? dt * 1e6 / (double)df : 0;
-                fprintf(stderr, "aa: pair decoder: %llu frames taken, %llu dropped at its queue (%llu all told); %.1f us CPU a frame of %.1f us (%.0f %% of a core); read -> decoded %.0f us (most %.0f); C/N %.1f dB\n",
-                        (unsigned long long)fus_pushed, (unsigned long long)fus_dropped, (unsigned long long)fi.dropped, fi.cpu_us, fus_us, fus_us > 0 ? 100.0 * fi.cpu_us / fus_us : 0.0, fi.lat_us, fi.lat_max_us, fi.cn_a);
+                fprintf(stderr, "aa: pair decoder: %llu frames taken, %llu dropped at its queue (%llu all told); %.1f us CPU a frame of %.1f us (%.0f %% of a core); read -> decoded %.0f us (most %.0f, p99 %.0f; since the start mean %.0f p99 %.0f most %.0f); C/N %.1f dB; governor: %llu units as one chain (%llu weak class), asked %llu queue / %llu budget, %llu frames skipped to catch up, load %.0f %%; fields %llu, without lock %llu, lock losses %llu\n",
+                        (unsigned long long)fus_pushed, (unsigned long long)fus_dropped, (unsigned long long)fi.dropped, fi.cpu_us, fus_us, fus_us > 0 ? 100.0 * fi.cpu_us / fus_us : 0.0, fi.lat_us, fi.lat_max_us, fi.lat_p99_us, fi.lat_all_us, fi.lat_all_p99_us, fi.lat_all_max_us, fi.cn_a,
+                        (unsigned long long)fi.gov_cheap, (unsigned long long)fi.gov_weak, (unsigned long long)fi.gov_queue, (unsigned long long)fi.gov_budget, (unsigned long long)fi.skipped, 100 * fi.load, (unsigned long long)fi.fields, (unsigned long long)fi.nosig_fields, (unsigned long long)fi.lock_losses);
             }
             { char sl[2048]; if (fast_dec && aa_fast_stage_line(sl, sizeof sl)) fprintf(stderr, "aa: pair stages (AA_PAIR_STAGES): %s\n", sl); }
             s0 = s;

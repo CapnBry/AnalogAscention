@@ -24,6 +24,7 @@
 #include <string.h>
 #include <time.h>
 #include "../aaf.h"
+#pragma weak aaf_pair_cheap                     // (the mode 59 identity check links this file against an aaf.c without it)
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -503,7 +504,7 @@ static int check(int ok, const char *fmt, ...) {
 }
 // (-q: these four, which between them run every NEON kernel - under an emulator a case takes a minute or two)
 static int in_quick(const char *name) {
-    static const char *const q[] = {"ntsc bars", "two antennas, stretches, units without a stamp, pal", "weak signal, 10 dB", "sound subcarrier 6.5 MHz", "pairs: static, C/N 14", "alternating: static, C/N 14", "radio stream: static, C/N 14", "radio stream: Rayleigh 20 m/s, C/N 14, against selection", "radio stream 22.4: static, C/N 14", "radio stream: sound 6.5 MHz, pal, C/N 14", "default rate: static, C/N 14", "default rate: kind 1 every 4th unit, B a read on in half of all"};
+    static const char *const q[] = {"ntsc bars", "two antennas, stretches, units without a stamp, pal", "weak signal, 10 dB", "sound subcarrier 6.5 MHz", "pairs: static, C/N 14", "alternating: static, C/N 14", "radio stream: static, C/N 14", "radio stream: Rayleigh 20 m/s, C/N 14, against selection", "radio stream 22.4: static, C/N 14", "radio stream: sound 6.5 MHz, pal, C/N 14", "default rate: static, C/N 14", "default rate: kind 1 every 4th unit, B a read on in half of all", "default rate: every unit the governor's way (one chain), A 14 B 20 dB", "default rate: one antenna on both channels, C/N 9"};
     for (unsigned i = 0; i < sizeof q / sizeof *q; i++) if (!strcmp(name, q[i])) return 1;
     return 0;
 }
@@ -738,8 +739,8 @@ typedef struct {
 } pcase_t;
 // (the default rate word's cases, pairs_all's second table: the units' gap, cycles - the box's 4492, 2026-12-16; the other
 // tables' 1030 .. 1240 - and kind units with B's place drawn as the others')
-typedef struct { pcase_t c; int gap, kind_m, split, iq, bd, lp; double tip_min; int pol, pipe; double hdr; int tail; } dcase_t;   // (tail: gen_t's, cycles)   // (hdr: split units' header wait too long this often)   // (pipe: aaf_set_pair_pipeline - 1 its two stages in turn against the other decoder serially, 2 its second thread against the other in turn with the thread's lag: the same fields)   // (bd: B's path's delay, thousandths of a native sample, aaf_set_pair_bdelay on; lp: aaf_set_pair_lowpass on; tip_min: the sync tip's video SNR, dB, at least)
-static int pc_gap, pc_kind_m, pc_split, pc_iq, pc_bd, pc_lp, pc_pol, pc_pipe, pc_tail; static double pc_tip, pc_hdr;   // (pc_pol: the radio's policy auto, dB; one unit late)
+typedef struct { pcase_t c; int gap, kind_m, split, iq, bd, lp; double tip_min; int pol, pipe; double hdr; int tail, gov; } dcase_t;   // (gov: aaf_pair_cheap on - every two-antenna unit the cost governor's way, one chain)   // (tail: gen_t's, cycles)   // (hdr: split units' header wait too long this often)   // (pipe: aaf_set_pair_pipeline - 1 its two stages in turn against the other decoder serially, 2 its second thread against the other in turn with the thread's lag: the same fields)   // (bd: B's path's delay, thousandths of a native sample, aaf_set_pair_bdelay on; lp: aaf_set_pair_lowpass on; tip_min: the sync tip's video SNR, dB, at least)
+static int pc_gap, pc_kind_m, pc_split, pc_iq, pc_bd, pc_lp, pc_pol, pc_pipe, pc_tail, pc_gov; static double pc_tip, pc_hdr;   // (pc_pol: the radio's policy auto, dB; one unit late)
 static cap_t c2;
 static void on_field2(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) { on_field(user, luma, chroma, lines, pal, line_us, parity, no); }
 static void prun_for(run_t *r, aaf_t *d2, double seconds) {
@@ -777,6 +778,7 @@ static void case_pairs(const pcase_t *k) {
     if (pc_bd) { aaf_set_pair_bdelay(r.d, 1); aaf_set_pair_bdelay(d2, 1); }   // (B's delay measured and taken off)
     if (pc_lp) { aaf_set_pair_lowpass(r.d, 1); aaf_set_pair_lowpass(d2, 1); }   // (the native samples' lowpass)
     if (pc_iq & 2) { aaf_set_pair_iqbal(r.d, 1); aaf_set_pair_iqbal(d2, 1); }
+    if (pc_gov && aaf_pair_cheap) { aaf_pair_cheap(r.d, 1); if (pc_pipe) aaf_pair_cheap(d2, 1); }   // (every two-antenna unit as one chain: the governor's cheap way; the pipeline's cases: the other decoder too - the split checked)
     if (pc_pipe == 1) aaf_set_pair_pipeline(r.d, -2);            // (the two stages in turn: the other decoder serially)
     if (pc_pipe == 2) { aaf_set_pair_pipeline(r.d, -1); aaf_set_pair_pipeline(d2, -3); }   // (a second thread; the other in turn with its lag)   // (the pair stream's I / Q balance on)                  // (the combining's gain alone: no weak-signal row filters, which one decoder would switch on and the other not)
     { const aaf_picture_t pp = {0, -1, A.bri, A.con, A.sat, A.hue, 100, 1, 100, 0, 0, 0}; aaf_set_picture(d2, &pp); aaf_set_ref(d2, use_ref); aaf_set_fusion(d2, k->cmp); }
@@ -846,6 +848,8 @@ static void case_pairs(const pcase_t *k) {
         for (int64_t b = 0; b <= r.c.au_last - r.c.au_first && b < AU_MAX; b++) r.c.sum = (r.c.sum ^ (uint32_t)(r.c.au[b][0] * 31 + r.c.au[b][1])) * 16777619u;   // (the sound in the checksum: NEON = the reference)
         free(r.c.au); r.c.au = NULL; free(c2.au); c2.au = NULL;
     }
+    if (pc_gov) check(s.pf_gov_units > 0 && (double)s.pf_gov_units + s.pf_drop_share * (double)s.pf_units >= 0.9 * (double)s.pf_units && (use_ref || (s.pf_vsteps * 10 >= s.pf_nsteps * 9 && s.pf_vunwrap * 10 >= s.pf_nsteps * 9)), "one chain throughout: %llu of %llu units by the governor, the rest the decoder's own choice (%.0f %% of the blocks; limit 90 %% together), steps by NEON %.1f %%, turns %.1f %% (limits 90 %% with the NEON kernels: 250 / 375-bin steps on them)", (unsigned long long)s.pf_gov_units, (unsigned long long)s.pf_units, 100 * s.pf_drop_share, s.pf_nsteps ? 100.0 * s.pf_vsteps / s.pf_nsteps : 0, s.pf_nsteps ? 100.0 * s.pf_vunwrap / s.pf_nsteps : 0);
+    if (k->kind_every == 1 && k->cnA < 12) check(s.pf_beat_kweak * 10 >= s.pf_beat_units * 9, "kind units under 12 dB: the off-grid check left out in %llu of %llu units (limit 90 %%)", (unsigned long long)s.pf_beat_kweak, (unsigned long long)s.pf_beat_units);
     if (k->m59_s > 0) check(s.pf_slot_skip == 0 && s.restarts >= 1, "the slots counted afresh with the pair stream: %llu slot boundaries before a unit's first sample (limit 0), %llu restarts", (unsigned long long)s.pf_slot_skip, (unsigned long long)s.restarts);
     if (k->stamps) {                                            // (B's place from the stamps where they are right; the test's checks find wrong ones)
         check(s.pf_stamp_units > 0, "the end stamps read: B's place from them in %.1f %% of units, where the place test was undecided", 100.0 * s.pf_stamp_units / s.pf_units);
@@ -979,9 +983,17 @@ static void pairs_all(void) {
         {{"default rate: policy sel, quiet units with the probe tail after the payload, Rayleigh 20 m/s, C/N 14", 0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 9.0, 0.25, -7.5,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 17600, 1, 1, 0, 0, 1, 0, -1, 0, 0, 1318},
         // (pal, strong, as the unit's scene: the 44-us gap's fill costs the bars' luma up to +4.3 levels - 1.0 with the 11-us gap)
         {{"default rate: policy sel, quiet units with the probe tail after the payload, pal, C/N 28",               1, 40, 28, 26,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  5.0, 4.5, 0.18, -1.0,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 17600, 1, 1, 0, 0, 1, 0, -1, 0, 0, 1318},
+        // (the cost governor, aa_fast: a unit that would not fit decoded as one chain, the better by C/N - here every
+        // unit. B 6 dB over A: never worse than B alone (the other decoder), the lock and the bars kept, the steps of 2 and
+        // 3 native samples on the NEON kernels. With B's delay, the balance and the lowpass on, as aa_fast)
+        {{"default rate: every unit the governor's way (one chain), A 14 B 20 dB",                                 0, 40, 14, 20,  0, 0,  0, 0, 0,     0, 0,      0,   0,   2,  2.0, 4.5, 0.13, -0.3,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 1},
+        {{"default rate: every unit the governor's way, Rayleigh 20 m/s, units in two parts, pipeline, C/N 14",    0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,  0,  4.0, 9.0, 0.25, -1.5,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 1, 2, 0, 1, 0, 0, 1, 0, 0, 1},
+        // (one antenna on both channels at a weak signal: no off-grid check under 12 dB by the envelope - on noise it moved
+        // blocks in up to 99 % of the units live (p28, 7 dB), the unit then off the NEON paths, 205 - 260 us)
+        {{"default rate: one antenna on both channels, C/N 9",                                                    0, 40, 9, 9,    0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  5.0, 9.0, 0.30, -0.1, 300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 1, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0, 0, 1, 0, 0, 0, 0},
     };
-    for (unsigned i = 0; i < sizeof D / sizeof *D; i++) { pc_gap = D[i].gap; pc_kind_m = D[i].kind_m; pc_split = D[i].split; pc_iq = D[i].iq; pc_bd = D[i].bd; pc_lp = D[i].lp; pc_tip = D[i].tip_min; pc_pol = D[i].pol; pc_pipe = D[i].pipe; pc_hdr = D[i].hdr; pc_tail = D[i].tail; case_pairs(&D[i].c); }
-    pc_gap = pc_kind_m = pc_split = pc_iq = pc_bd = pc_lp = pc_pol = pc_pipe = pc_tail = 0; pc_tip = pc_hdr = 0;
+    for (unsigned i = 0; i < sizeof D / sizeof *D; i++) { pc_gap = D[i].gap; pc_kind_m = D[i].kind_m; pc_split = D[i].split; pc_iq = D[i].iq; pc_bd = D[i].bd; pc_lp = D[i].lp; pc_tip = D[i].tip_min; pc_pol = D[i].pol; pc_pipe = D[i].pipe; pc_hdr = D[i].hdr; pc_tail = D[i].tail; pc_gov = D[i].gov; case_pairs(&D[i].c); }
+    pc_gap = pc_kind_m = pc_split = pc_iq = pc_bd = pc_lp = pc_pol = pc_pipe = pc_tail = pc_gov = 0; pc_tip = pc_hdr = 0;
 }
 
 static void all(void) {

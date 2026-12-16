@@ -21,6 +21,12 @@ typedef struct {
     int queued;                                       // frames waiting now
     double prof[4];                                   // AA_FAST_PROF=1, us a frame: the whole decode call; of it the 720-column rows, the application's row call, its field call
     double video_snr_db, burst_noise, cn_a, cn_b, iq_a[2], iq_b[2], sc_hz; int colour, weak_stage;
+    // the pair stream's cost governor (aa_fast.c): units decoded as one chain (asked for: the queue past its mark, the CPU
+    // budget; of all, the decoder's weak-signal class), frames skipped to catch up (the oldest waiting, a gap the decoder
+    // fills), the decoding thread's share of its core (busy time / stream time, the last ~0.1 s)
+    uint64_t gov_cheap, gov_queue, gov_budget, gov_weak, skipped; double load;
+    double lat_p99_us, lat_all_us, lat_all_p99_us, lat_all_max_us;   // (read -> decoded: p99 since the last call; mean, p99, largest since the start)
+    uint64_t fields, nosig_fields, lock_losses;
 } aa_fast_info_t;
 #ifdef AA_FAST
 // Start the decoding thread (core, real-time priority as the engine's own pin / priority calls take them). 0 = running.

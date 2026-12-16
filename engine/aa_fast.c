@@ -59,6 +59,22 @@ static volatile uint64_t n_frames, n_dropped;
 static uint64_t n_fields_;
 #define LAT_GRID (400e6 / 8.4e6)                  // cycles of the radio's clock in a sample of the classic decoder's grid
 static volatile double cpu_us, lat_us, lat_max;
+// The pair stream's cost governor (AA_PAIR_GOV=0: off). A unit that would not fit is decoded the cheap way, not dropped:
+// its two-antenna unit as one chain, the better by C/N (aaf_pair_cheap) - when frames wait behind it (AA_PAIR_GOV_Q,
+// default 2: the queue's mark), or when the decoding thread's time would pass AA_PAIR_GOV_LOAD (default 0.90) of the
+// stream's time (a credit: the share of each frame's period less the frame's time, kept between -4 and +2 periods - a
+// real-time thread over 95 % of its core is stopped 50 ms a second, sched_rt_runtime_us; dual units live took 94 %,
+// 2026-12-16). Behind all the same (a stall), it catches up: with AA_PAIR_GOV_SKIP (default 6) frames waiting, the
+// oldest are left out, 3 at most at a time (a gap the decoder fills, up to 4 units; more starts its slots afresh) - read
+// -> decoded back near one frame within a few, where a full queue had held 7 - 10 ms for good (p28). Less delay, never
+// more: a cheap unit takes less time than the one it stands for.
+static int gv_on, gv_q = 2, gv_skip = 6; static double gv_load = 0.90, gv_credit, gv_ld;
+static volatile double gv_per;                         // (the frames' period, us: the reader's pushes, smoothed)
+static int64_t gv_tpush;
+static volatile uint64_t gv_queue, gv_budget, gv_skipped;
+#define LH_N 4096                                      // (read -> decoded in 5 us bins, to 20 ms: p99)
+static uint32_t lat_h[LH_N], lat_ha[LH_N]; static double lat_sa, lat_mxa; static uint64_t lat_na;
+static double lh_p99(const uint32_t *h) { uint64_t n = 0, c = 0; for (int i = 0; i < LH_N; i++) n += h[i]; if (!n) return 0; int i = 0; while (i < LH_N - 1 && (c += h[i]) * 100 < 99 * n) i++; return 5.0 * (i + 1); }
 // AA_FAST_PROF=1: where the thread's time goes (wall clock, ns): the whole aaf_frame call, of it the 720-column rows,
 // the application's row call and its field call
 static int prof_on; static int64_t pr_frame, pr_adapt, pr_line, pr_field; static volatile double pv_frame, pv_adapt, pv_line, pv_field;
@@ -375,6 +391,7 @@ int aa_fast_stage_line(char *buf, size_t n) {
                 if (ev[ev_shown].k == 'S') o += (size_t)snprintf(buf + o, n - o, " S%.0f:%.0fus/%s/cpu%.0f", ev[ev_shown].ms, ev[ev_shown].v, ev[ev_shown].st >= 0 ? nm[ev[ev_shown].st] : "?", ev[ev_shown].cpu);
                 else if (ev[ev_shown].k == 'P') o += (size_t)snprintf(buf + o, n - o, " P%.0f:%.1fms/q%d", ev[ev_shown].ms, ev[ev_shown].v * 1e-3, ev[ev_shown].st);
                 else if (ev[ev_shown].k == 'O') o += (size_t)snprintf(buf + o, n - o, " O%.0f:%.0fus", ev[ev_shown].ms, ev[ev_shown].v);
+                else if (ev[ev_shown].k == 'K') o += (size_t)snprintf(buf + o, n - o, " K%.0f:%.0f", ev[ev_shown].ms, ev[ev_shown].v);
                 else o += (size_t)snprintf(buf + o, n - o, " D%.0f-%.0f:%.0f", ev[ev_shown].ms, ev[ev_shown].cpu, ev[ev_shown].v);
             }
             if (ev_n > EVN && ev_shown == EVN) { o += (size_t)snprintf(buf + o, n - o, " (+%d more)", ev_n - EVN); ev_shown++; }
@@ -383,6 +400,8 @@ int aa_fast_stage_line(char *buf, size_t n) {
     if (r_on && o < n) o += (size_t)snprintf(buf + o, n - o, "; rows thread: core %d, %llu wakes, %llu rows and %llu field calls dropped (ring full)", r_core, (unsigned long long)r_wakes, (unsigned long long)r_dropped, (unsigned long long)r_fdropped);
     if (spin_us > 0 && o < n) o += (size_t)snprintf(buf + o, n - o, "; spin %d us: decoder %llu spun / %llu slept, rows %llu / %llu, second stage %llu / %llu",
                                                  spin_us, (unsigned long long)f_spun, (unsigned long long)f_slept, (unsigned long long)r_spun, (unsigned long long)r_slept, (unsigned long long)a.pf_pipe_spun, (unsigned long long)a.pf_pipe_slept);
+    if (gv_on && o < n) o += (size_t)snprintf(buf + o, n - o, "; governor: %llu units as one chain (%llu weak class), asked %llu queue / %llu budget, %llu frames skipped, load %.0f %%, period %.1f us",
+                                         (unsigned long long)a.pf_gov_units, (unsigned long long)a.pf_gov_weak, (unsigned long long)gv_queue, (unsigned long long)gv_budget, (unsigned long long)gv_skipped, 100 * gv_ld, gv_per);
     if (o < n) o += (size_t)snprintf(buf + o, n - o, "; fields %llu (no lock %llu), locked %d, lock losses %llu, restarts %llu, retunes %llu, slot restarts %llu, gaps filled %llu",
                                      (unsigned long long)a.fields, (unsigned long long)a.nosig_fields, a.locked, (unsigned long long)a.lock_losses, (unsigned long long)a.restarts, (unsigned long long)a.retunes, (unsigned long long)a.pf_gaps, (unsigned long long)a.pf_fills);
     return 1;
@@ -411,13 +430,23 @@ static volatile int w_audio; static int f_audio;
 static void au_block(void *ctx, int64_t blk, int32_t re, int32_t im) { (void)ctx; ardsp_audio_ext(blk, re, im); }
 #define AU_LVL_K 0.047                               // (kHz of the subcarrier's deviation a unit of the reader's level: a synthetic one of 300 kHz reads 6200 - 6450, eight recordings)
 void aa_fast_set_audio(int khz) { w_audio = khz < 0 ? 0 : khz; ardsp_audio_ext_rate(khz > 0 ? AAF_AU_RATE : 0, AU_LVL_K); }
-static inline void decode_one(fq_t *f, int *gen) {
+static inline void decode_one(fq_t *f, int *gen, int depth) {
     const int64_t t_in = f_stg ? aa_lat_ns() : 0; int64_t t_fr = 0;
     take_settings(gen);
     { static int seen; const int r = __atomic_load_n(&w_retune, __ATOMIC_ACQUIRE); if (r != seen) { seen = r; aaf_pipe_sync(fd); aaf_retune(fd); lw_test_done = 1; } }
     if (f->fresh) { aaf_pipe_sync(fd); aaf_restart_soft(fd); }                          // (a stream asked for anew: the picture's rows go on where they were, if the break was short)
     const int64_t t0 = aa_lat_on || prof_on || f_inline ? aa_lat_ns() : 0;
     { const int k = w_audio; if (k != f_audio) { f_audio = k; aaf_pipe_sync(fd); aaf_set_audio(fd, k, au_block, NULL); } }
+    const int pair = gv_on && depth >= 0 && !memcmp(f->buf, "AAP1", 4);
+    if (pair) {                                                   // (the governor: this frame the cheap way?)
+        // (the queue's mark counts only when this frame has waited too - frames that came together in one USB read are not
+        // the decoder behind)
+        const double waited = f->t_rd ? (double)(aa_lat_ns() - f->t_rd) * 1e-3 : 0;
+        const int why = depth >= gv_q && (gv_per <= 0 || waited > 1.5 * gv_per) ? 1 : gv_per > 0 && gv_credit < 0 ? 2 : 0;
+        if (why == 1) gv_queue++; else if (why == 2) gv_budget++;
+        aaf_pair_cheap(fd, why != 0);
+    }
+    const int64_t tg0 = pair ? aa_lat_ns() : 0;
     if (f_stg) {
         double u0[AAF_STAGES], u1[AAF_STAGES]; uint64_t fr; aaf_stage_get(fd, u0, &fr);
         const int64_t a = aa_lat_ns(), ca = th_cpu_ns(); const int dep = (int)(__atomic_load_n(&fq_head, __ATOMIC_ACQUIRE) - fq_tail);
@@ -430,6 +459,12 @@ static inline void decode_one(fq_t *f, int *gen) {
         if (dur > sw_dur) { sw_dur = dur; aaf_stage_get(fd, u1, &fr); for (int i = 0; i < AAF_STAGES; i++) sw_st[i] = u1[i] - u0[i]; }
     } else aaf_frame(fd, f->buf, f->len);
     const int64_t t1 = aa_lat_ns(); const double us = (double)(t1 - (f->t_rd ? f->t_rd : t0)) * 1e-3;   // (read() returned -> decoded, rows and fields handed on)
+    if (pair && gv_per > 0) {                                     // (the credit: the period's share less this frame's time)
+        const double per = gv_per, dur = (double)(t1 - tg0) * 1e-3;
+        gv_credit += gv_load * per - dur; if (gv_credit > 2 * per) gv_credit = 2 * per; else if (gv_credit < -4 * per) gv_credit = -4 * per;
+        gv_ld += 0.01 * (dur / per - gv_ld);
+    }
+    { const int b = (int)(us * 0.2); lat_h[b < 0 ? 0 : b < LH_N ? b : LH_N - 1]++; lat_ha[b < 0 ? 0 : b < LH_N ? b : LH_N - 1]++; lat_sa += us; lat_na++; if (us > lat_mxa) lat_mxa = us; }
     if (f_stg && t1 - t_in > 1000000 + t_fr) ev_add('O', (double)(t1 - t_in - t_fr) * 1e-3, -1, 0);   // (over 1 ms outside the frame's decoding: the settings, a restart)
     if (prof_on) pr_frame += t1 - t0;
     if (f_inline) wall_ns += (double)(t1 - t0);
@@ -459,7 +494,7 @@ static void *fast_main(void *arg) {
     if (f_rt && f_prio > 0) f_rt(f_prio);
     int gen = 0; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0_);
     while (f_run) {
-        const uint64_t t = fq_tail;
+        uint64_t t = fq_tail;
         if (t == __atomic_load_n(&fq_head, __ATOMIC_SEQ_CST)) {
             if (spin_ne(&fq_head, t, &f_run)) { f_spun++; continue; }
             f_slept++;
@@ -468,6 +503,14 @@ static void *fast_main(void *arg) {
             if (t == __atomic_load_n(&fq_head, __ATOMIC_SEQ_CST) && f_run) futex_(&fq_word, FUTEX_WAIT_PRIVATE, w);
             __atomic_store_n(&fq_sleep, 0, __ATOMIC_SEQ_CST);
             continue;
+        }
+        int depth = (int)(__atomic_load_n(&fq_head, __ATOMIC_ACQUIRE) - t - 1);   // (frames waiting behind this one)
+        if (gv_on && depth >= gv_skip && !memcmp(fq[fq_bi[t % FQ]].buf, "AAP1", 4)) {   // (behind: the oldest left out, 3 at most - the decoder fills the gap)
+            const int k = depth - 1 < 3 ? depth - 1 : 3; int fr = 0;
+            for (int i = 0; i < k; i++) fr |= fq[fq_bi[(t + (uint64_t)i) % FQ]].fresh;
+            t += (uint64_t)k; depth -= k; gv_skipped += (uint64_t)k;
+            if (fr) fq[fq_bi[t % FQ]].fresh = 1;
+            if (f_stg) ev_add('K', k, -1, 0);
         }
         {   // (the frame's 8 KB asked for from the reader's core at once, not line by line as the first stage reaches it; the
             // next one's towards the shared cache, if it is in)
@@ -478,10 +521,10 @@ static void *fast_main(void *arg) {
         if (f_stg) {                                             // (not running with frames waiting: preempted)
             static int64_t te; static int dw; const int64_t a = aa_lat_ns();
             if (te && dw > 0 && a - te > 1000000) ev_add('P', (double)(a - te) * 1e-3, dw, 0);
-            decode_one(&fq[fq_bi[t % FQ]], &gen);
+            decode_one(&fq[fq_bi[t % FQ]], &gen, depth);
             te = aa_lat_ns(); dw = (int)(__atomic_load_n(&fq_head, __ATOMIC_ACQUIRE) - (t + 1));
         } else
-        decode_one(&fq[fq_bi[t % FQ]], &gen);
+        decode_one(&fq[fq_bi[t % FQ]], &gen, depth);
         __atomic_store_n(&fq_tail, t + 1, __ATOMIC_SEQ_CST);
     }
     return NULL;
@@ -538,6 +581,12 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     aaf_set_pair_pipeline_hook(fd, pipe_start);                  // (the second stage's thread at the decoder's priority: on core 0 with the USB interrupts, read -> decoded 1.1 ms at most at the normal one, 2026-12-16)
     aaf_set_pair_pipeline(fd, getenv("AA_FAST_PIPE") ? atoi(getenv("AA_FAST_PIPE")) : 3);   // (the default rate in two stages, the second on core 3 alone: the engine puts the reader on core 0 then (aa_engine.c, reader_core) - on core 0 the interrupts stalled the second stage 2.5 ms, on 3 with the reader kind units dropped 1500 a second, 2026-12-16; AA_FAST_PIPE=-9 off, -2 / -3 in turn on one thread)
     fq_head = fq_tail = 0; fq_word = 0; for (int i = 0; i < FQ; i++) fq_bi[i] = (uint8_t)i; n_frames = n_dropped = 0; cpu_us = lat_us = lat_max = 0;
+    gv_on = f_want_thread && !(getenv("AA_PAIR_GOV") && !atoi(getenv("AA_PAIR_GOV")));
+    gv_q = getenv("AA_PAIR_GOV_Q") ? atoi(getenv("AA_PAIR_GOV_Q")) : 2; if (gv_q < 1) gv_q = 1;
+    gv_skip = getenv("AA_PAIR_GOV_SKIP") ? atoi(getenv("AA_PAIR_GOV_SKIP")) : 6; if (gv_skip < 2) gv_skip = 2;
+    gv_load = getenv("AA_PAIR_GOV_LOAD") ? atof(getenv("AA_PAIR_GOV_LOAD")) : 0.90; if (!(gv_load > 0)) gv_load = 10;
+    gv_credit = 0; gv_ld = 0; gv_per = 0; gv_tpush = 0; gv_queue = gv_budget = gv_skipped = 0;
+    memset(lat_h, 0, sizeof lat_h); memset(lat_ha, 0, sizeof lat_ha); lat_sa = lat_mxa = 0; lat_na = 0;
     // On the reader thread, frame by frame as read (the default: no hand-over, no second thread to wake), or on a
     // thread of its own behind a queue (AA_FAST_THREAD=1)
     f_inline = !f_want_thread && !(getenv("AA_FAST_THREAD") && atoi(getenv("AA_FAST_THREAD"))); in_gen = 0; in_k = 0; nf_ = 0; wall_ns = 0;
@@ -586,8 +635,13 @@ int aa_fast_push(const uint8_t *p, size_t len, int64_t t_rd, int fresh) {
     if (f_inline) {                                                  // (two frames' memory in turn: the decoder still reads the one before)
         fq_t *f = &fq[in_k++ & 1];
         f->len = len; f->fresh = fresh; f->t_rd = t_rd; f->t_q = 0; memcpy(f->buf, p, len);
-        f_here = 1; decode_one(f, &in_gen); f_here = 0;
+        f_here = 1; decode_one(f, &in_gen, -1); f_here = 0;
         return 0;
+    }
+    if (gv_on) {                                                     // (the frames' period, every frame that comes - dropped or not)
+        const int64_t tn = t_rd ? t_rd : aa_lat_ns();
+        if (gv_tpush) { const double dt = (double)(tn - gv_tpush) * 1e-3; if (dt > 50 && dt < 2000) gv_per = gv_per > 0 ? gv_per + (dt - gv_per) / 64 : dt; }
+        gv_tpush = tn;
     }
     const uint64_t h = fq_head;
     if (h - __atomic_load_n(&fq_tail, __ATOMIC_SEQ_CST) >= (f_want_thread ? FQ : FQ_59) - 2) { n_dropped++; if (f_stg) ev_add('D', (double)(h - fq_tail), -1, 0); return -1; }
@@ -651,4 +705,7 @@ void aa_fast_info(aa_fast_info_t *i) {
     i->queued = (int)(__atomic_load_n(&fq_head, __ATOMIC_SEQ_CST) - __atomic_load_n(&fq_tail, __ATOMIC_SEQ_CST));
     i->holes = a.holes; i->held_rows = a.held_rows; i->video_snr_db = a.snr_db; i->burst_noise = a.burst_noise; i->cn_a = a.cn_db_a; i->cn_b = a.cn_db_b; i->sc_hz = a.sc_hz; i->colour = a.colour_locked; i->weak_stage = a.weak_stage;
     for (int k = 0; k < 2; k++) { i->iq_a[k] = a.iq_a[k]; i->iq_b[k] = a.iq_b[k]; }
+    i->gov_cheap = a.pf_gov_units; i->gov_weak = a.pf_gov_weak; i->gov_queue = gv_queue; i->gov_budget = gv_budget; i->skipped = gv_skipped; i->load = gv_ld;
+    i->lat_p99_us = lh_p99(lat_h); memset(lat_h, 0, sizeof lat_h); i->lat_all_us = lat_na ? lat_sa / (double)lat_na : 0; i->lat_all_p99_us = lh_p99(lat_ha); i->lat_all_max_us = lat_mxa;
+    i->fields = a.fields; i->nosig_fields = a.nosig_fields; i->lock_losses = a.lock_losses;
 }
