@@ -83,6 +83,9 @@ typedef struct {
                                          // aliases a native sample (18 cycles) off: the reads' levels alike; the true wait then steady, 27 - 28)
     int kind_m;                          // (and B's place in those drawn as in the others: the box's, 2026-12-16 - else after A's read always)
     int end_stamps; double p_stamp_bad;  // (frame_aap1) the end stamps (image 271f0342: A's @16, B's @60, e90 ticks; B - A = 10 x order + 5, a CPU-armed unit), wrong (the other order) in this share of the units
+    int tail;                            // (frame_aap1, kind units: the probe tail OUTSIDE the payload as image fb31be88's quiet units send it - this many
+                                         // cycles (32 dual pairs and one LLI fetch a channel) after the data: in the header's span (32) and so in P (28 =
+                                         // span / k, stretched), the end stamps after it (64 bit 3), the next unit's start that much later)
 } gen_t;
 
 static double urand(gen_t *g) { g->rng ^= g->rng << 13; g->rng ^= g->rng >> 7; g->rng ^= g->rng << 17; return (double)(g->rng >> 11) / 9007199254740992.0; }
@@ -336,10 +339,16 @@ static void frame_aap1(gen_t *g, uint8_t *p) {
         }
     }
     if (g->agc > 0) for (int a = 0; a < 2; a++) { const double rms = sqrt(pw[a] / N); g->gl[a] = rms > 1e-3 ? g->agc / rms : 1000; if (g->gl[a] > 1000) g->gl[a] = 1000; }
-    put32(p + 32, (uint32_t)(tA[N - 1] + G - t0 + (wp ? 97 + (g->p_hdr > 0 && urand(g) < g->p_hdr ? 11 + (int)(urand(g) * 13) : 0) : 0)));
+    const int tl = g->tail > 0 && kind ? g->tail : 0;            // (the probe tail's time: kinds 3 / 4 only, after the data)
+    put32(p + 32, (uint32_t)(tA[N - 1] + G - t0 + (wp ? 97 + (g->p_hdr > 0 && urand(g) < g->p_hdr ? 11 + (int)(urand(g) * 13) : 0) : 0) + tl));
     if (wp) put32(p + 72, (uint32_t)((int64_t)G * wp / 16) | (1u << 16));
-    g->end_mc = (uint32_t)(tA[N - 1] + G);
-    g->tcyc = tA[N - 1] + G + g->gap_lo + (int64_t)(urand(g) * (g->gap_hi - g->gap_lo + 1));
+    if (tl) {                                                    // (the radio's own: P = the unit's cycles / k, the end stamps after the tail)
+        uint32_t sp; memcpy(&sp, p + 32, 4); put32(p + 28, (uint32_t)(((uint64_t)sp << 8) / (uint32_t)N));
+        p[64] |= 8;
+        if (g->end_stamps) { uint32_t e; for (int o = 16; o <= 60; o += 44) { memcpy(&e, p + o, 4); put32(p + o, (e + (uint32_t)tl / 4) % 1703937); } }
+    }
+    g->end_mc = (uint32_t)(tA[N - 1] + G + tl);
+    g->tcyc = tA[N - 1] + G + tl + g->gap_lo + (int64_t)(urand(g) * (g->gap_hi - g->gap_lo + 1));
 }
 
 // ---- the decoder's fields, measured ------------------------------------------------------------------------------
@@ -729,8 +738,8 @@ typedef struct {
 } pcase_t;
 // (the default rate word's cases, pairs_all's second table: the units' gap, cycles - the box's 4492, 2026-12-16; the other
 // tables' 1030 .. 1240 - and kind units with B's place drawn as the others')
-typedef struct { pcase_t c; int gap, kind_m, split, iq, bd, lp; double tip_min; int pol, pipe; double hdr; } dcase_t;   // (hdr: split units' header wait too long this often)   // (pipe: aaf_set_pair_pipeline - 1 its two stages in turn against the other decoder serially, 2 its second thread against the other in turn with the thread's lag: the same fields)   // (bd: B's path's delay, thousandths of a native sample, aaf_set_pair_bdelay on; lp: aaf_set_pair_lowpass on; tip_min: the sync tip's video SNR, dB, at least)
-static int pc_gap, pc_kind_m, pc_split, pc_iq, pc_bd, pc_lp, pc_pol, pc_pipe; static double pc_tip, pc_hdr;   // (pc_pol: the radio's policy auto, dB; one unit late)
+typedef struct { pcase_t c; int gap, kind_m, split, iq, bd, lp; double tip_min; int pol, pipe; double hdr; int tail; } dcase_t;   // (tail: gen_t's, cycles)   // (hdr: split units' header wait too long this often)   // (pipe: aaf_set_pair_pipeline - 1 its two stages in turn against the other decoder serially, 2 its second thread against the other in turn with the thread's lag: the same fields)   // (bd: B's path's delay, thousandths of a native sample, aaf_set_pair_bdelay on; lp: aaf_set_pair_lowpass on; tip_min: the sync tip's video SNR, dB, at least)
+static int pc_gap, pc_kind_m, pc_split, pc_iq, pc_bd, pc_lp, pc_pol, pc_pipe, pc_tail; static double pc_tip, pc_hdr;   // (pc_pol: the radio's policy auto, dB; one unit late)
 static cap_t c2;
 static void on_field2(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) { on_field(user, luma, chroma, lines, pal, line_us, parity, no); }
 static void prun_for(run_t *r, aaf_t *d2, double seconds) {
@@ -757,7 +766,7 @@ static void case_pairs(const pcase_t *k) {
     r.g.tau = k->tau2 ? k->G - k->tau2 : k->G / 2;   // (stock: 28 or 24)
     r.g.tau2 = k->tau2; r.g.p_tau2 = k->p_tau2; r.g.p_m1 = k->p_m1; r.g.p_slip = k->p_slip; r.g.stamp_jit = k->jit; r.g.gap_lo = 1030; r.g.gap_hi = 1240; r.g.phi = 37; r.g.agc = 60; r.g.cn2[0] = k->cnA; r.g.cn2[1] = k->cnB;
     r.g.fade = k->fade; r.g.v_ms = k->v; r.g.K = k->K; r.g.e_us[0] = k->eA_us; r.g.e_db[0] = k->eA_db; r.g.e_us[1] = k->eB_us; r.g.e_db[1] = k->eB_db; r.g.e_hz[0] = k->e_hz; r.g.e_hz[1] = -0.7 * k->e_hz;
-    r.g.kind_every = k->kind_every; r.g.end_stamps = k->stamps; r.g.p_stamp_bad = k->p_stamp_bad; r.g.kind_m = pc_kind_m; r.g.split = pc_split; r.g.iqimb = pc_iq & 1; r.g.bdk = pc_bd / 1000.0; r.g.pol_db = pc_pol < 0 ? 1 : pc_pol; r.g.pol_sel = pc_pol < 0; r.g.pol_lat = 1; r.g.p_hdr = pc_hdr;
+    r.g.kind_every = k->kind_every; r.g.end_stamps = k->stamps; r.g.p_stamp_bad = k->p_stamp_bad; r.g.kind_m = pc_kind_m; r.g.split = pc_split; r.g.iqimb = pc_iq & 1; r.g.bdk = pc_bd / 1000.0; r.g.pol_db = pc_pol < 0 ? 1 : pc_pol; r.g.pol_sel = pc_pol < 0; r.g.pol_lat = 1; r.g.p_hdr = pc_hdr; r.g.tail = pc_tail;
     if (pc_gap) r.g.gap_lo = r.g.gap_hi = pc_gap;
     if (k->snd_khz) { r.g.sound_khz = k->snd_khz; r.g.sound_dev = 25e3; r.g.sound_hz = 1000; r.g.sound_mhz = 0.4; }   // (as the mode 59 sound cases)
     if (getenv("AAF_TEST_GAP")) r.g.gap_lo = r.g.gap_hi = atoi(getenv("AAF_TEST_GAP"));   // (DEBUG)
@@ -961,9 +970,18 @@ static void pairs_all(void) {
         // the balance, B's delay and the lowpass on, so the carrier moves and the balance and delay are measured)
         {{"default rate: the pipeline's two stages in turn, Rayleigh 20 m/s, C/N 14",                              0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   0,  4.0, 9.0, 0.25, -0.1,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 2, -200, 1, 0, 0, 1, 0},
         {{"default rate: the pipeline on a second thread, Rayleigh 20 m/s, C/N 14",                                0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   0,  4.0, 9.0, 0.25, -0.1,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 2, -200, 1, 0, 0, 2, 0},
+        // (policy sel with QUIET units as image fb31be88 sends them, 2026-12-17 - the unit's live failure, no lock in 5 s: every
+        // unit one antenna on both channels (kind 1 / 2 by the levels, a unit late) with its probe tail of 32 dual pairs
+        // AFTER the data and outside the payload: the header's span (32) and P (28) take its 1318 cycles (32 pairs at 40 and
+        // one LLI fetch, ~38: fusion-radio BENCH.md), the end stamps come after it (64 bit 3), the next unit's start after
+        // it and a gap of ~44 us (a unit every 249 us); the frame split for USB, its window in the unit (header 72). Before
+        // the fix the window's wait was taken as span - N G - 101, 1300 cycles too long: the reads after the window 33 pairs late)
+        {{"default rate: policy sel, quiet units with the probe tail after the payload, Rayleigh 20 m/s, C/N 14", 0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   3,  4.0, 9.0, 0.25, -7.5,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 17600, 1, 1, 0, 0, 1, 0, -1, 0, 0, 1318},
+        // (pal, strong, as the unit's scene: the 44-us gap's fill costs the bars' luma up to +4.3 levels - 1.0 with the 11-us gap)
+        {{"default rate: policy sel, quiet units with the probe tail after the payload, pal, C/N 28",               1, 40, 28, 26,  0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  5.0, 4.5, 0.18, -1.0,  100, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 17600, 1, 1, 0, 0, 1, 0, -1, 0, 0, 1318},
     };
-    for (unsigned i = 0; i < sizeof D / sizeof *D; i++) { pc_gap = D[i].gap; pc_kind_m = D[i].kind_m; pc_split = D[i].split; pc_iq = D[i].iq; pc_bd = D[i].bd; pc_lp = D[i].lp; pc_tip = D[i].tip_min; pc_pol = D[i].pol; pc_pipe = D[i].pipe; pc_hdr = D[i].hdr; case_pairs(&D[i].c); }
-    pc_gap = pc_kind_m = pc_split = pc_iq = pc_bd = pc_lp = pc_pol = pc_pipe = 0; pc_tip = pc_hdr = 0;
+    for (unsigned i = 0; i < sizeof D / sizeof *D; i++) { pc_gap = D[i].gap; pc_kind_m = D[i].kind_m; pc_split = D[i].split; pc_iq = D[i].iq; pc_bd = D[i].bd; pc_lp = D[i].lp; pc_tip = D[i].tip_min; pc_pol = D[i].pol; pc_pipe = D[i].pipe; pc_hdr = D[i].hdr; pc_tail = D[i].tail; case_pairs(&D[i].c); }
+    pc_gap = pc_kind_m = pc_split = pc_iq = pc_bd = pc_lp = pc_pol = pc_pipe = pc_tail = 0; pc_tip = pc_hdr = 0;
 }
 
 static void all(void) {

@@ -1492,6 +1492,9 @@ static int pf_a_only(const pf_t *f, int nh, int i0, int i1, int mx, int64_t add)
 #ifndef PF_SPAN0
 #define PF_SPAN0 101
 #endif
+#ifndef PF_TAILF
+#define PF_TAILF 38                      // (the radio's probe tail's LLI fetch, cycles: fusion-radio BENCH.md, from the link runs' slope; p13's 16-pair tails 37)
+#endif
 #ifndef PF_FITN
 #define PF_FITN 512                      // (the default rate: chain A's reads a unit's fit takes, and its second part's)
 #endif
@@ -3300,6 +3303,17 @@ static int pf_frame_aap1(aaf_t *d, const uint8_t *p, size_t len) {
     memcpy(&u.seq, p + 4, 4); memcpy(&k, p + 8, 4); memcpy(&u.t0, p + 20, 4); memcpy(&u.p256, p + 28, 4); memcpy(&u.rate_word, p + 36, 4); memcpy(&u.e90_a, p + 40, 2); memcpy(&u.e90_b, p + 44, 4); u.flags = p[25]; u.kind = p[76] & 3; memcpy(&u.span, p + 32, 4); { uint32_t w; memcpy(&w, p + 72, 4); u.win = w >> 16 ? (uint16_t)(w & 0xffff) : 0; }   // (the split image's: its upper half set; an older image had a constant there, upper half 0)
     if (u.flags & 4) return 0;
     if (p[27] != 16 || k > PF_MAXN || len < 78 + (size_t)k * 4) return -1;
+    // (a probe tail outside the payload - 76 bit 2, the end stamps after it 64 bit 3; policies auto / sel: its pairs and
+    // their LLI fetch are in the unit's cycles @32 (S to E), not in its reads: taken off, else a quiet unit's USB window
+    // wait (span - N G - PF_SPAN0) was the tail's time too long and the reads after the window placed that late - image
+    // fb31be88's 32 pairs: 1318 cycles, no lock, 2026-12-17. The tail's pairs a multiple of 16 (fb31be88 32, f3c67b69 16:
+    // p13/rec_s_auto's tail units P 40.398 against 40.062, 677 cycles), the nearest to what the span has over N G, so
+    // the window's wait (27 .. 51 cycles) stays. Gapless images: the tail in the payload, 64 bit 3 clear, nothing here)
+    if ((p[76] & 4) && (p[64] & 8)) {
+        const uint32_t g0 = (u.p256 + 128) >> 8, g = g0 >= 38 && g0 <= 42 ? 40u : g0 >= 49 && g0 <= 55 ? 52u : g0;
+        const int64_t ex = (int64_t)u.span - (int64_t)g * k - PF_SPAN0 - PF_TAILF, q = 16 * (int64_t)g;
+        if (ex >= q / 2) u.span -= (uint32_t)((ex + q / 2) / q * q + PF_TAILF);
+    }
     {   // (the order from the end stamps: A's @16, B's @60, e90 ticks, wrap 1703937; chain flags @64 - aa_fusion.c's rule,
         // there order_conf 2 right in 98 % of the CPU-armed units, fusion-radio BENCH.md)
         uint32_t ea, eb; memcpy(&ea, p + 16, 4); memcpy(&eb, p + 60, 4); const int chain = p[64]; enum { E90P = 1703937 };
