@@ -43,6 +43,7 @@ typedef struct {
     double p_change;                     // share of unit changes stretched likewise
     int nostamp_every;                   // one unit in this many comes without a time stamp (0: none; the radio: one in 740, never two in a row)
     int ant_run;                         // 0: antenna A only; n: n units on A, n on B and so on
+    int nosync_lo, nosync_hi;            // field lines lo .. hi - 1 (both fields) have no sync pulse (0, 0: none)
     double amp[2], cph[2]; int dc[2][2]; // per antenna: carrier amplitude (counts), phase (turns), DC offset of I and Q
     int sound_khz; double sound_dev, sound_hz, sound_mhz;   // sound subcarrier: kHz (0 none), its deviation (Hz), the tone, its size in the video (MHz of carrier deviation)
     // state
@@ -82,6 +83,7 @@ static void camera(const gen_t *g, double t, double *Y, double *U, double *V) {
     *Y = 0; *U = 0; *V = 0;
     if (v1 || v2) { if (th < (broad ? tbroad : teq)) *Y = sync; return; }
     if ((h & 1) && tl < H / 2) return;                                    // (the half line before the second field's first sync)
+    if (tl < tsync && g->nosync_hi > g->nosync_lo) { const int hl = pal ? (h < 625 ? h : h - 625) : (h < 525 ? h : h - 525); if (hl / 2 >= g->nosync_lo && hl / 2 < g->nosync_hi) return; }   // (a pulse the receiver cannot find)
     if (tl < tsync) { *Y = sync; return; }
     const int hf = pal ? (h < 625 ? h : h - 625) : (h < 525 ? h : h - 525);
     const int first = pal ? 46 : 42, picline = hf >= first && hf < (pal ? 620 : 520);
@@ -439,6 +441,25 @@ static void case_dropout(const char *name, int pal) {
     check_bars(&r.c, pal, 1.5, 2.0, 0.04, 0.5);
     end(&r);
 }
+// Every field has a stretch of lines whose sync pulse is not found (flight logs of 2026-12-14: 18 to 36 lines a field
+// in half of the locked fields, at 25 - 35 dB C/N). A lock that has held rides through it; one lost there (the
+// carrier jammed for 30 ms) must come back and stay, not be lost again in every field.
+static void case_sync_stretch(void) {
+    run_t r; if (!begin("a stretch of 31 lines without sync in every field, the lock lost once")) return;
+    run_open(&r, 0); r.g.cn_db = 30;
+    run_until_locked(&r, 1.0); run_for(&r, 0.3);
+    r.g.nosync_lo = 30; r.g.nosync_hi = 61; run_for(&r, 0.2);
+    aaf_stats_t s; aaf_stats(r.d, &s); const uint64_t l0 = s.lock_losses;
+    check(l0 == 0, "the lock rides through the stretch (lost %llu times)", (unsigned long long)l0);
+    r.g.signal = 0; r.g.cn_db = 0; run_for(&r, 0.03); r.g.signal = 1; r.g.cn_db = 30;     // (noise at the carrier's power: no fade, the lock goes)
+    aaf_stats(r.d, &s); const uint64_t l1 = s.lock_losses;
+    check(l1 > l0, "the jam ends the lock (lost %llu times)", (unsigned long long)(l1 - l0));
+    run_for(&r, 0.15); aaf_stats(r.d, &s); const uint64_t l2 = s.lock_losses;
+    run_for(&r, 0.5); aaf_stats(r.d, &s);
+    check(s.locked && s.vlock, "locked again");
+    check(s.lock_losses == l2, "and kept: lost %llu times in the 0.5 s after it (every field: 30)", (unsigned long long)(s.lock_losses - l2));
+    end(&r);
+}
 // the camera's standard changed under the running receiver
 static void case_standard(int to_pal) {
     run_t r; if (!begin(to_pal ? "ntsc camera, then pal" : "pal camera, then ntsc")) return;
@@ -517,6 +538,7 @@ static void all(void) {
     case_nosignal();
     case_dropout("signal gone and back, ntsc", 0);
     case_dropout("signal gone and back, pal", 1);
+    case_sync_stretch();
     case_standard(1);
     case_standard(0);
     case_settings("settings: brightness +30, contrast 80 %", (adj_t){30, 80, 100, 0});

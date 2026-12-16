@@ -1176,6 +1176,28 @@ Not verified with this change: the bench unit was not connected when it was made
 decoder as the default was not run on it (the same decoder with `AA_DECODER=fast` was, as 0.1.0-beta7-fast2; the
 colour gate of fast3 only offline).
 
+## A lock lost in flight came back only to be lost in every field (2026-12-15)
+
+A tester's beta8 flights (NTSC, 147 s and 107 s, C/N 27 - 28 dB median) showed bands of torn, sideways-shifted rows
+for single frames, often in runs. The reception logs and the DVR [measured]:
+
+- In about half of the locked fields 18 - 36 lines had no sync pulse found (the bench: about 1 % of status lines).
+  A lock older than 4000 lines rides out 200 such lines; a younger one ended after 24. Once a lock was lost, every
+  new one died in the next field's stretch: a lock loss in every field for 0.1 - 2.2 s at a time (1401 losses with
+  the picture up in the 147 s flight, 914 fields in runs of five or more), each field with a band from the raster
+  without a lock, the fade hold's old rows in it for the first second (torn under yaw), then black and white.
+- The fade hold did not cause it (the log's `held_frames` is the classic decoder's counter and stays 0 with this
+  one; the status line's `held rows` count the hold's rows: one second of holding is about 14 700 of them).
+- Where the sync-less stretch comes from in flight is not known: multipath alone did not make it in the generator.
+
+The change: a lock that has shown itself (150 pulses found, on 60 % or more of its lines, its levels good) rides out
+200 lines without a pulse as an old one does. Noise finds a pulse on about one line in five, a lock at the wrong line
+length on about one in ten, so neither qualifies; weak signals (30 - 45 % pulses) behave as before; the fade hold
+after a loss still needs the old lock. New test case "a stretch of 31 lines without sync in every field, the lock
+lost once": 30 losses in 0.5 s before, 0 after. All 23 cases pass (x86 C reference, NEON under qemu), 14 bench
+recordings decode byte for byte as before. One comparison a line, no buffering: no latency change (not measured on
+the box).
+
 ## Checks
 
 - NEON against the C reference of every kernel (`AAF_REF=1`): the same field checksum on the box, on strong, empty
