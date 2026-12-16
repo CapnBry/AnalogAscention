@@ -217,6 +217,19 @@ static double low_q = -1, low_guard_ns, low_max_ns, low_fix_ns;
 //   FAST also moves the lock's margin toward the wanted one from the start (20 us a refresh), not after the lock's own
 //   300 references (vlock.c margin_adapt): settled in ~4 - 6 s after the picture locks instead of ~13 - 15.
 static int low_fast; static double low_min_ns = 2000e3, low_start_ns = 1500e3; static unsigned low_nmin = 300;
+// What may enter the margin (2026-12-17; box e6p B2: after a channel blip the gentle lock stayed "in step" through its
+// 3 s hold, fields of the breaking picture read 5 - 10 ms of lateness, and the margin sat at its 10 ms limit for the 72 s
+// of the window - 11 ms instead of 2.2). A field's lateness enters only from a steady picture: no disturbance for
+// AA_LOW_QUIET_MS (1000) - a field whose first row jumped over AA_LOW_JUMP_US (1000) against the last fields' median, a
+// gap in the field numbers, the field standard or the display mode changed, the picture's lock lost (engine status), the
+// display lock not in step - and only after AA_LOW_HOLD (5) more fields without one: a disturbance drops the fields held
+// back, so the fields where a fade begins (their first rows still in place) do not enter either. The margin is the most
+// of the last AA_LOW_WIN fields (1500 = 30 s at 50 Hz; 3600 with AA_LOW_FAST=0): a real stall lifts it for 30 s, not 72.
+// So after a channel change, a lost signal or a mode change the margin is what it was before (the history is kept,
+// nothing of the disturbance in it), and the lock is back at it as soon as it is in step.
+static unsigned low_win = 3600, low_hold_n = 5; static double low_jump_ns = 1000e3; static int64_t low_quiet_ns = 1000000000;
+static struct { double need[16]; int n; int64_t quiet_until; uint64_t last_no; int mgen, pal; unsigned long dist, held_dropped; } lq_ = {{0}, 0, 0, 0, -1, -1, 0, 0};
+static volatile int vl_pic_locked;                 // (display thread, vl_tick) the engine's picture lock
 static void low_env(void) {
     if (low_q >= 0) return;
     const char *q = getenv("AA_LOW_Q"), *g = getenv("AA_LOW_GUARD_US"), *mx = getenv("AA_LOW_MAX_US"), *fx = getenv("AA_LOW_MARGIN_US");
@@ -225,6 +238,12 @@ static void low_env(void) {
     low_min_ns = (mn ? atof(mn) : low_fast ? 1000.0 : 2000.0) * 1e3; if (low_min_ns < 300e3) low_min_ns = 300e3;
     low_start_ns = st ? atof(st) * 1e3 : low_fast ? -1 : 1500e3;          // (-1: from the margin, low_start())
     low_nmin = nm ? (unsigned)atoi(nm) : low_fast ? 100u : 300u; if (low_nmin < 20) low_nmin = 20; if (low_nmin > LW_N) low_nmin = LW_N;
+    { const char *w = getenv("AA_LOW_WIN"), *h = getenv("AA_LOW_HOLD"), *j = getenv("AA_LOW_JUMP_US"), *qm = getenv("AA_LOW_QUIET_MS");
+      low_win = w ? (unsigned)atoi(w) : low_fast ? 1500u : 3600u; if (low_win < 100) low_win = 100; if (low_win > LW_N) low_win = LW_N;
+      if (low_nmin > low_win) low_nmin = low_win;
+      low_hold_n = h ? (unsigned)atoi(h) : 5u; if (low_hold_n > 15) low_hold_n = 15;
+      if (j) low_jump_ns = atof(j) * 1e3;
+      if (qm) low_quiet_ns = (int64_t)(atof(qm) * 1e6); }
     low_guard_ns = (g ? atof(g) : 500.0) * 1e3; low_max_ns = (mx ? atof(mx) : 10000.0) * 1e3; low_fix_ns = fx ? atof(fx) * 1e3 : 0;
     if (in || low_fast) low_margin_ns = (in ? atof(in) : 3000.0) * 1e3;
     if (low_fix_ns > 0) low_margin_ns = low_fix_ns;
@@ -240,9 +259,9 @@ static double low_start(void) { if (low_start_ns >= 0) return low_start_ns; cons
 static void low_need(double need) {
     int b = need <= 0 ? 0 : (int)(need / 50e3) + 1; if (b >= LW_B) b = LW_B - 1;
     const unsigned k = lw.nnum % LW_N;
-    if (lw.nnum >= LW_N) lw.nhist[lw.nring[k]]--;
+    if (lw.nnum >= low_win) lw.nhist[lw.nring[(lw.nnum - low_win) % LW_N]]--;   // (the window: the last low_win fields)
     lw.nring[k] = (uint8_t)b; lw.nhist[b]++; lw.nnum++;
-    const unsigned n = lw.nnum < LW_N ? lw.nnum : LW_N;
+    const unsigned n = lw.nnum < low_win ? lw.nnum : low_win;
     if (n < low_nmin || low_fix_ns > 0) return;
     const unsigned want = (unsigned)ceil(low_q * n); unsigned c = 0; int q = 0;
     for (; q < LW_B - 1; q++) { c += lw.nhist[q]; if (c >= want) break; }
@@ -390,7 +409,7 @@ static void vl_tick(uint32_t seq, int64_t v0) {
         }
         low_was = lo;
     }
-    aa_status_t st; aa_get_status(&st);
+    aa_status_t st; aa_get_status(&st); vl_pic_locked = st.locked;
     const unsigned w = __atomic_load_n(&vl_ref_w, __ATOMIC_ACQUIRE);
     if (w - vl_kind_from < w - vl_ref_r) vl_ref_r = vl_kind_from;   // (the kind changed: from its first reference)
     if (w - vl_ref_r > 8) vl_ref_r = w - 8;
@@ -886,7 +905,20 @@ static int low_field_end(uint64_t no) {
     // rows against the median of the last five measure the lock's motion, not the rows' lateness: box 2026-12-16 (e2l
     // L50, the default path), one such field at 1.3 s read 3.9 ms and held the margin at 4.4 ms for the 72 s of the
     // window: 5.3 ms instead of 3.1 ms median)
-    if (lw.started && lw.refs0 && lw.n >= 5 && lw.fmin < 1e17 && lw.med - lw.fmin < 12e6) { low_env(); if (vk.state == VLK_IN_STEP || !vl_mode) low_need(lw.med - lw.fmin); }   // (also the classic sizing: the same artifact)
+    if (lw.started && lw.refs0) {                 // (what may enter the margin: the block at low_fast above)
+        low_env();
+        const int64_t t = now_ns(); int dist = 0;
+        if (lw.n >= 2 && fabs(lw.s0 - lw.med) > low_jump_ns) dist = 1;              // (the first row jumped)
+        if (lq_.last_no && no != lq_.last_no + 1) dist = 1;                         // (fields missing)
+        if (lq_.mgen != mode_gen || lq_.pal != field_pal) { lq_.mgen = mode_gen; lq_.pal = field_pal; dist = 1; }
+        if (!vl_pic_locked || (vl_mode && vk.state != VLK_IN_STEP)) dist = 1;
+        lq_.last_no = no;
+        if (dist) { lq_.quiet_until = t + low_quiet_ns; lq_.held_dropped += (unsigned long)lq_.n; lq_.n = 0; lq_.dist++; }
+        else if (t >= lq_.quiet_until && lw.n >= 5 && lw.fmin < 1e17 && lw.med - lw.fmin < 12e6) {
+            if (lq_.n > (int)low_hold_n) { low_need(lq_.need[0]); memmove(lq_.need, lq_.need + 1, sizeof lq_.need[0] * (size_t)(lq_.n - 1)); lq_.n--; }
+            lq_.need[lq_.n++] = lw.med - lw.fmin;
+        }
+    }
     if (aa_lat_on && lw.started && (lw.refs0 || lowlat)) {
         aa_lat_rec_t *lr = aa_lat_new(AA_LAT_RACE);
         if (lr) { lr->v[0] = aa_lat_ns(); lr->v[1] = (int64_t)no; lr->v[2] = was; lr->v[3] = (int64_t)lw.s0; lr->v[4] = lw.fmin < 1e17 ? (int64_t)lw.fmin : 0; lr->v[5] = lw.flate; lr->v[6] = (int64_t)lw.med; lr->v[7] = race_buf; }
@@ -1860,6 +1892,7 @@ static void display_report(const char *what) {
         fprintf(stderr, "; rows to the screen: fields raced %lu, whole %lu, starts %lu, stops %lu; first row %.2f ms before the beam (median of 5), a field's least p0.1 %.2f / p50 %.2f / min %.2f ms; fields with rows late %lu (%.3f %%), rows late %lu",
                 lw.raced, lw.flipped, lw.starts, lw.stops, lw.med / 1e6, p1, p50, lw.min_ms, lw.fields_late, tot ? 100.0 * (double)lw.fields_late / (double)tot : 0.0, lw.rows_late);
         if (low_on) fprintf(stderr, "; low delay margin %.2f ms (%s: a field's latest row p%g %.2f ms behind + %.2f)", low_margin_ns / 1e6, low_fix_ns > 0 ? "fixed" : lw.nnum < low_nmin ? "to start" : "following", low_q * 100, lw.need_q / 1e6, low_guard_ns / 1e6);
+        if (low_on) fprintf(stderr, "; margin window %u fields, %lu disturbances kept out (%lu fields held back dropped)", low_win, lq_.dist, lq_.held_dropped);
     }
     if (finc.fields) fprintf(stderr, "; rows as they come: %lu fields, %lu done whole at the end, %lu rows again", finc.fields, finc.full, finc.rows_redone);
     if (disp_auto_env > 0) fprintf(stderr, "; Display by the screen: %s (%s), fell back to whole fields %lu times", disp_auto_env == 2 ? (auto_allowed() && !menu_low && !menu_lowlat ? "LOW DELAY" : "not in use") : auto_state == 1 ? "LOWEST DELAY" : auto_state == 2 ? "whole fields meanwhile" : "not in use",
@@ -1891,6 +1924,7 @@ static void app_poll(void *u) {
             if (++std_n >= 20) { std_n = 0; repick_request(); fprintf(stderr, "app: %s picture: display to %ux%u at %.3f Hz\n", field_pal ? "PAL" : "NTSC", m.hdisplay, m.vdisplay, drmout_mode_mhz(&m) / 1000.0); }
         } else std_n = 0;
     }
+    { aa_status_t sp_; aa_get_status(&sp_); vl_pic_locked = sp_.locked; }   // (the picture's lock, for what may enter LOW DELAY's margin)
     {   // the Display by the screen (every 50 ms): LOWEST DELAY while the lock is in step at the camera's rate
         static int64_t good_since, bad_since; const int64_t t = now_ns();
         const int elig = disp_auto_env == 1 && auto_allowed() && !menu_low && have_out && use_plane && out.nbuf > 1 && out.pfmt == 0 && !pic_flip &&
