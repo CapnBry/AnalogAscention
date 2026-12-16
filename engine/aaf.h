@@ -122,6 +122,8 @@ void aaf_set_pair_lowpass(aaf_t *d, int on);
 // the thread has (the same numbers as threaded: the second stage.s lock, carrier and I / Q balance after the unit two
 // before). aaf_pipe_sync: the second stage.s units all done (before settings change from this thread).
 void aaf_set_pair_pipeline(aaf_t *d, int cpu);
+// a function the second stage's thread calls as it starts, on its core (its priority, say); set before the pipeline
+void aaf_set_pair_pipeline_hook(aaf_t *d, void (*start)(int cpu));
 void aaf_pipe_sync(aaf_t *d);
 // the second stage's own stage times (aaf_stage_get gives both threads' sums)
 void aaf_stage_get_back(const aaf_t *d, double *us);

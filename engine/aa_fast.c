@@ -426,6 +426,7 @@ static inline void decode_one(fq_t *f, int *gen) {
         if (prof_on) { pv_frame = (double)pr_frame / 512e3; pv_adapt = (double)pr_adapt / 512e3; pv_line = (double)pr_line / 512e3; pv_field = (double)pr_field / 512e3; pr_frame = pr_adapt = pr_line = pr_field = 0; }
     }
 }
+static void pipe_start(int cpu) { (void)cpu; const int p = getenv("AA_FAST_PIPE_PRIO") ? atoi(getenv("AA_FAST_PIPE_PRIO")) : f_prio; if (f_rt && p > 0) f_rt(p); }   // (the pair pipeline's second thread: the decoder's priority; AA_FAST_PIPE_PRIO=0 the normal one)
 static void *fast_main(void *arg) {
     (void)arg; f_here = 1;
     if (f_pin) f_pin(f_core);
@@ -498,13 +499,14 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     if (getenv("AA_FAST_IQ")) aaf_set_iqbal(fd, atoi(getenv("AA_FAST_IQ")));
     aaf_set_pair_bdelay(fd, getenv("AA_FAST_BDEL") ? atoi(getenv("AA_FAST_BDEL")) : 1);
     aaf_set_pair_lowpass(fd, getenv("AA_FAST_PLP") ? atoi(getenv("AA_FAST_PLP")) : 1);
-    aaf_set_pair_pipeline(fd, getenv("AA_FAST_PIPE") ? atoi(getenv("AA_FAST_PIPE")) : 3);   // (the default rate in two stages, the second on core 3; AA_FAST_PIPE=-9 off, -2 / -3 in turn on one thread)   // (the default rate: the native samples' lowpass, on)   // (the default rate: B's own delay measured and taken off, on)
     aaf_set_pair_iqbal(fd, getenv("AA_FAST_PIQ") ? atoi(getenv("AA_FAST_PIQ")) : 1);   // (the pair stream: each chain's I / Q balance, on)              // (test switches: 0 / 1 / 2; colour smoothing 0 / 1)
     if (getenv("AA_FAST_CSMOOTH")) aaf_set_csmooth(fd, atoi(getenv("AA_FAST_CSMOOTH")));
     prof_on = getenv("AA_FAST_PROF") && atoi(getenv("AA_FAST_PROF"));
     ev_n = 0; ev_shown = 0; ev_t0 = aa_lat_ns();
     lw_test_s = getenv("AA_FAST_LWTEST") ? atof(getenv("AA_FAST_LWTEST")) : -1; lw_test_done = 0; lw_test_t0 = (double)aa_lat_ns() * 1e-9;
     f_field = field; f_line = line; f_user = user; f_pin = pin; f_core = core; f_rt = rt; f_prio = prio;
+    aaf_set_pair_pipeline_hook(fd, pipe_start);                  // (the second stage's thread at the decoder's priority: on core 0 with the USB interrupts, read -> decoded 1.1 ms at most at the normal one, 2026-12-16)
+    aaf_set_pair_pipeline(fd, getenv("AA_FAST_PIPE") ? atoi(getenv("AA_FAST_PIPE")) : 0);   // (the default rate in two stages, the second on core 0 - the reader has core 3, the rows core 2: live there kind units drop 1500 a second, on 0 none, 2026-12-16; AA_FAST_PIPE=-9 off, -2 / -3 in turn on one thread)   // (the default rate: the native samples' lowpass, on)   // (the default rate: B's own delay measured and taken off, on)
     fq_head = fq_tail = 0; fq_word = 0; for (int i = 0; i < FQ; i++) fq_bi[i] = (uint8_t)i; n_frames = n_dropped = 0; cpu_us = lat_us = lat_max = 0;
     // On the reader thread, frame by frame as read (the default: no hand-over, no second thread to wake), or on a
     // thread of its own behind a queue (AA_FAST_THREAD=1)
