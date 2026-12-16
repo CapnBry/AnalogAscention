@@ -1636,14 +1636,17 @@ static void pf_bdelay(aaf_t *d, pf_t *f, int nw) {
     // (and their powers within 6 dB, both over 20 levels rms: p7/rec_fusedual, B's power a quarter of A's, moved K about
     // -0.08 .. +0.05 and left it at +0.05: video SNR 37.5 -> 33.9)
     if (f->amode != 0 || fmin(f->e_sa, f->e_sb) < 10.0 || fmax(f->e_sa, f->e_sb) > 4.0 * fmin(f->e_sa, f->e_sb) || fmin(f->Ra, f->Rb) < 400.0 || fmax(f->Ra, f->Rb) > 4.0 * fmin(f->Ra, f->Rb)) return;
+    // (every third step - an odd stride: both directions - integers through 65536 / k, a double multiply-add a step, no
+    // division: the doubles and divisions of every step took 270 us a frame on the A55, 0d31906; the unit's first 1024
+    // alone saw the same part of the picture every time - synthetic bars -0.251 for -0.2)
     double num = 0, den = 0;
-    for (int j = 1; j < nw - 2; j++) {
+    for (int j = 1; j < nw - 2; j += 3) {
         const int sg = (f->so[j + 1] % 280 != 0) - (f->so[j] % 280 != 0); int k[3];
         if (!sg || !pf_bd_k3(f, j, k)) continue;
-        const double D = (double)f->A[j] / k[1] - 0.5 * ((double)f->A[j - 1] / k[0] + (double)f->A[j + 1] / k[2]);
-        const double F = (double)(f->A[j - 1] + f->A[j] + f->A[j + 1]) / (k[0] + k[1] + k[2]) - F0;   // (a native sample's turn, less the mean)
-        const double g = sg * F * (1.0 / k[1] + 0.5 / k[0] + 0.5 / k[2]);   // (what a K more takes off D)
-        num += D * g; den += g * g;
+        const int64_t D = (int64_t)f->A[j] * PF_RK[k[1]] - (((int64_t)f->A[j - 1] * PF_RK[k[0]] + (int64_t)f->A[j + 1] * PF_RK[k[2]]) >> 1);   // (Q16, a native sample)
+        const int64_t F = (((int64_t)(f->A[j - 1] + f->A[j] + f->A[j + 1]) * PF_RK[k[0] + k[1] + k[2]]) >> 16) - F0;   // (a native sample's turn, less the mean)
+        const int64_t g = sg * F * (PF_RK[k[1]] + ((PF_RK[k[0]] + PF_RK[k[2]]) >> 1));   // (Q16: what a K more takes off D)
+        num += (double)D * (double)g; den += (double)g * (double)g;
     }
     f->bk_n += num; f->bk_d += den;
     if (++f->bk_u < 16) return;
@@ -1660,25 +1663,36 @@ static void pf_bdelay(aaf_t *d, pf_t *f, int nw) {
 // left as they are. C and NEON the same integers.
 static const int16_t PF_LP13[13] = {-3, 4, 6, -9, -7, 39, 68, 39, -7, -9, 6, 4, -3};
 static int16_t PF_LPT[PF_W + 32] AL16;
-static void pf_lowpass_c(int16_t *x, int m) {
+static void pf_lowpass_c(int16_t *x, int m) {                   // (each tap's pair summed in 16 bits, as the vector does - the rates are far inside)
     memcpy(PF_LPT, x, sizeof(int16_t) * (size_t)m);
-    for (int i = 6; i < m - 6; i++) { int32_t a = 64; for (int t = 0; t < 13; t++) a += PF_LP13[t] * PF_LPT[i - 6 + t]; x[i] = (int16_t)(a >> 7); }
+    for (int i = 6; i < m - 6; i++) {
+        int32_t a = 64 + PF_LP13[6] * PF_LPT[i];
+        for (int t = 0; t < 6; t++) a += PF_LP13[t] * (int16_t)(PF_LPT[i - 6 + t] + PF_LPT[i + 6 - t]);
+        x[i] = (int16_t)(a >> 7);
+    }
 }
 #if defined(AAF_NEON)
 static void pf_lowpass_neon(int16_t *x, int m) {
     memcpy(PF_LPT, x, sizeof(int16_t) * (size_t)m);
     const int16_t *T = PF_LPT; int i = 6;
-    for (; i + 8 <= m - 6; i += 8) {                             // (each tap's pair summed wide, then the tap: 32-bit, the C's sums)
-        int32x4_t lo = vdupq_n_s32(64), hi = lo;
-        for (int t = 0; t < 6; t++) {
-            const int16x8_t a = vld1q_s16(T + i - 6 + t), b = vld1q_s16(T + i + 6 - t);
-            lo = vmlaq_n_s32(lo, vaddl_s16(vget_low_s16(a), vget_low_s16(b)), PF_LP13[t]); hi = vmlaq_n_s32(hi, vaddl_high_s16(a, b), PF_LP13[t]);
-        }
+    for (; i + 8 <= m - 6; i += 8) {                             // (the pairs in 16 bits, two chains of products: the A55's multiply-add waits less)
+        int16x8_t p[6]; for (int t = 0; t < 6; t++) p[t] = vaddq_s16(vld1q_s16(T + i - 6 + t), vld1q_s16(T + i + 6 - t));
         const int16x8_t c = vld1q_s16(T + i);
-        lo = vmlal_n_s16(lo, vget_low_s16(c), PF_LP13[6]); hi = vmlal_high_n_s16(hi, c, PF_LP13[6]);
+        int32x4_t al = vmull_n_s16(vget_low_s16(p[0]), PF_LP13[0]), bl = vmull_n_s16(vget_low_s16(p[1]), PF_LP13[1]);
+        int32x4_t ah = vmull_high_n_s16(p[0], PF_LP13[0]), bh = vmull_high_n_s16(p[1], PF_LP13[1]);
+        al = vmlal_n_s16(al, vget_low_s16(p[2]), PF_LP13[2]); bl = vmlal_n_s16(bl, vget_low_s16(p[3]), PF_LP13[3]);
+        ah = vmlal_high_n_s16(ah, p[2], PF_LP13[2]); bh = vmlal_high_n_s16(bh, p[3], PF_LP13[3]);
+        al = vmlal_n_s16(al, vget_low_s16(p[4]), PF_LP13[4]); bl = vmlal_n_s16(bl, vget_low_s16(p[5]), PF_LP13[5]);
+        ah = vmlal_high_n_s16(ah, p[4], PF_LP13[4]); bh = vmlal_high_n_s16(bh, p[5], PF_LP13[5]);
+        al = vmlal_n_s16(al, vget_low_s16(c), PF_LP13[6]); ah = vmlal_high_n_s16(ah, c, PF_LP13[6]);
+        const int32x4_t r = vdupq_n_s32(64), lo = vaddq_s32(vaddq_s32(al, bl), r), hi = vaddq_s32(vaddq_s32(ah, bh), r);
         vst1q_s16(x + i, vcombine_s16(vmovn_s32(vshrq_n_s32(lo, 7)), vmovn_s32(vshrq_n_s32(hi, 7))));
     }
-    for (; i < m - 6; i++) { int32_t a = 64; for (int t = 0; t < 13; t++) a += PF_LP13[t] * T[i - 6 + t]; x[i] = (int16_t)(a >> 7); }
+    for (; i < m - 6; i++) {
+        int32_t a = 64 + PF_LP13[6] * T[i];
+        for (int t = 0; t < 6; t++) a += PF_LP13[t] * (int16_t)(T[i - 6 + t] + T[i + 6 - t]);
+        x[i] = (int16_t)(a >> 7);
+    }
 }
 #endif
 static int pf_fill(pf_t *f, int nw) {
