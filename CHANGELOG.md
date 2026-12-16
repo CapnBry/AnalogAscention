@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The fast decoder takes the field parity right from the first field after a lock: the fields were swapped (a line of
+  vertical bob) for the first 60 ms after most locks, and after a gap in the stream or a lock taken again in the other
+  field for as long as the lock held. After a channel change a lock with wrong levels gets the right ones sooner.
 - **Display by the screen**: on a fresh install (no Display picked in the menu yet; the stored setting stays
   TEAR-FREE) the receiver uses LOW DELAY where Refresh Sync runs at the camera's rate, and TEAR-FREE everywhere else
   (a fixed output rate such as 120 Hz, no EDID, Refresh Sync OFF, glasses with fixed rates). Measured on the bench

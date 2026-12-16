@@ -123,13 +123,13 @@ struct aaf {
     double slip; uint32_t sph; struct { int64_t at; double d; uint32_t ph; } sl[4]; int sl_i;   // time - slot count; the last steps of it
     // tracker (levels as frequencies: foff - slot value)
     int locked, pal, std_mode, fast; double ls, L, Lnom, ls_prev; float S, B, Bv, g; int miss, age, lsp_ok, found_prev;
-    int miss_at, fr_run, fr_at;                    // (the reception log: the field line the run of missed pulses began on; the field's longest run so far and its line)
+    int miss_at, fr_run, fr_at, levstr;                    // (the reception log: the field line the run of missed pulses began on; the field's longest run so far and its line)
     float tipn2; int64_t trk_at;        // (no line can start before this slot is there)
     int acq_fail, acq_skip;             // line searches without a find in a row; stretches passed over since
     int tl_stale, tl_carry;                       // units went by without a line lock: the reads' phase was not followed
     int iset, imode;                    // the boundary weights in use (0 straight line, 1 NTSC, 2 PAL); imode 0: always the straight line
     int field_line, toggle, vlock, mp_quiet, mp_prevclear, mp_mis; uint64_t s_lines, last_first, fields; double avg_line_us;
-    uint64_t last_first2; int vsure, vdbg;                  // the field start before the last; the vertical lock has been confirmed by a frame of them
+    uint64_t last_first2; int vsure, vdbg; int wide_prev;                  // the field start before the last; the vertical lock has been confirmed by a frame of them
     // the line being drawn
     int ln_on, ln_emit, ln_row, ln_col, ln_cuse, ln_cur, ln_cnext, ln_hr; uint64_t ln_sl; double ln_ta;
     uint8_t hb[AAF_COLS / 2 + 96];      // the line's even pixels (colour on: the odd ones are made from them)
@@ -2244,9 +2244,13 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         if (d->levbad && St - Bp > MHZ(0.5) && fabsf(St - d->levSc) < 0.25f * gc && fabsf(Bp - d->levBc) < 0.25f * gc) {
             d->levSc += 0.25f * (St - d->levSc); d->levBc += 0.25f * (Bp - d->levBc);
             if (++d->levbad >= 12) { d->S = d->levSc; d->B = d->Bv = d->levBc; d->g = d->S - d->B; d->levbad = 0; d->st.relevel++; }
-        } else if (St - Bp > MHZ(0.5)) { d->levSc = St; d->levBc = Bp; d->levbad = 1; }
+        } else if (!d->wkv && d->levbad && ++d->levstr <= 3 * d->levbad + 4) { }   // (stray lines - a receive chain still settling after a channel change, clicks - up to three for each that agrees do not start the count over)
+        else if (St - Bp > MHZ(0.5)) { d->levSc = St; d->levBc = Bp; d->levbad = 1; d->levstr = 0; }
         else d->levbad = 0;
     }
+    // (the sync pulse's width: a line's (4.7 us) or an equalising pulse's (2.35 us), the slots 3.0 - 4.2 us after its edge; the
+    // first line of a field's vertical interval has the one in one field and the other in the other: the field's parity)
+    const int wide = found && fmean(d, a + 50, a + 70) > d->B + 0.5f * g;
     // a sync pulse in the middle of the line before: the vertical interval (seen one line late, no row before the
     // 16th is drawn)
     int midp = 0, clear = 0;
@@ -2322,7 +2326,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         // never gives a trusted reading: for it nothing changes.)
         const int64_t gap = (int64_t)(d->s_lines - 1 - d->last_first), gap2 = (int64_t)(d->s_lines - 1 - d->last_first2);
         d->last_first2 = d->last_first; d->last_first = d->s_lines - 1;
-        const int good = gap == base || gap == base + 1, trusted = good && gap2 == 2 * base + 1, want = good ? (int)(base + 1 - gap) : d->toggle;
+        const int good = gap == base || gap == base + 1, trusted = good && gap2 == 2 * base + 1, want = good ? (int)(base + 1 - gap) : d->found_prev ? d->wide_prev : d->toggle;   // (no field before to count from - a new lock, a gap: the parity from the first line's sync width)
         const int differs = d->field_line != 1 || (good && d->toggle != want);
         if (d->vdbg) fprintf(stderr, "vfirst line %llu: gap %lld gap2 %lld trusted %d | field line %d toggle %d want %d, lock %d sure %d mis %d\n", (unsigned long long)d->s_lines, (long long)gap, (long long)gap2, trusted, d->field_line, d->toggle, want, d->vlock, d->vsure, d->mp_mis);
         // On a weak signal the pulse is found a line or two early or late (noise before it, its first pulses missed)
@@ -2343,7 +2347,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
             if (d->v_conf < 8) d->v_conf++;
             d->v_altn = 0;
             if (off) { if (off == d->v_off) { if (++d->v_offn >= 3) move = 1; } else { d->v_off = off; d->v_offn = 1; } } else d->v_offn = 0;
-            if (trusted && d->toggle != want) { if (++d->mp_mis >= 2) move = 1; } else if (trusted) d->mp_mis = 0;
+            if (trusted && d->toggle != want) { if (++d->mp_mis >= 2) move = 1; } else if (trusted && !off) d->mp_mis = 0;   // (a wrong parity: the readings agree and disagree in turn, the agreeing ones a line off - they must not clear the count)
             if (!off && trusted && d->toggle == want) d->vsure = 1;
         } else {
             const int64_t ga = (int64_t)(d->s_lines - 1) - d->v_alt; int same = 0;
@@ -2357,7 +2361,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         }
     }
     if (d->lsp_ok) { d->mp_quiet = midp ? 0 : d->mp_quiet < 100000 ? d->mp_quiet + 1 : d->mp_quiet; d->mp_prevclear = clear; }
-    d->ls_prev = ls; d->lsp_ok = 1; d->found_prev = found;
+    d->ls_prev = ls; d->lsp_ok = 1; d->found_prev = found; d->wide_prev = wide;
     if ((d->fields > 0 || d->vlock) && d->field_line >= base + d->toggle) { finish_field(d); d->toggle ^= 1; }
     // (a found pulse is counted with its line: a lock lost at a line whose pulse was found - the checks above - counted
     // the pulse and not the line, and the log's coasted lines, lines less pulses, went back by one: 2^64 in its column)
