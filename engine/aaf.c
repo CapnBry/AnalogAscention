@@ -188,6 +188,7 @@ struct aaf {
     int stg3_cur; uint64_t stg3_last, stg3_acc[AAF_STAGES];   // (the middle stage's thread's stage times)
     double pf_trd;                       // (aaf_set_frame_time: the frame's read, us - its units' read -> slots done)
     struct pf *pf; int pf_mode, pf_live;  // the pair stream (aaf_pairs.inc): its state, made with its first frame; aaf_set_fusion; pair frames are coming
+    int pf_vg;                            // the pair stream's vertical readings (line_begin), bits: 1 none from a window in a unit gap, 2 a reading a line off clears no count, 4 (test) 1 only once the lock is sure, 8 good / trusted over several fields (AAF_PFVG, default 11; 0: as before)
     int pf_iq;                           // the pair stream: each chain's I / Q balance taken off its samples (aaf_set_pair_iqbal)
     int pf_bd;                           // the default rate: B's own delay measured and taken off the steps (aaf_set_pair_bdelay)
     int pf_lp;                           // the default rate: the native samples' lowpass, 5 MHz (aaf_set_pair_lowpass)
@@ -2233,6 +2234,18 @@ static int trk_acquire(aaf_t *d, int64_t n0) {
 // count, then what the groups to come need to draw it: its place, black and gain, the colour reference.
 // (slots a .. b touch a stretch the fade hold holds: fade_scan)
 static inline int fd_in(const aaf_t *d, double a, double b) { return (a < d->fd_s1 && b > d->fd_s0) || (a < d->fd_q1 && b > d->fd_q0); }
+// (line_begin, the pair stream: g lines between two field starts read as a whole number of fields, 1 - 8: 1 and *w the
+// later field's parity where that number is odd (its last field 312 / 313 lines: 1 / 0), -1 where even (a frame's
+// multiple exactly); 0 where g is no such sum)
+static int vf_fit(int64_t g, int base, int *w) {
+    const int64_t F2 = 2 * (int64_t)base + 1, n = (2 * g + base) / F2;
+    *w = -1;
+    if (n < 1 || n > 8) return 0;
+    if (!(n & 1)) return g == n / 2 * F2;
+    const int64_t r = g - (n - 1) / 2 * F2;
+    if (r != base && r != base + 1) return 0;
+    *w = (int)(base + 1 - r); return 1;
+}
 HOT static void line_begin(aaf_t *d, double lsi) {
     line_end(d);
     if (d->pic_dirty || d->pic_pal != d->pal) pic_apply(d);
@@ -2365,15 +2378,21 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     }
     // a sync pulse in the middle of the line before: the vertical interval (seen one line late, no row before the
     // 16th is drawn)
-    int midp = 0, clear = 0;
+    // (The pair stream: where the window lies in a gap between units - slots the fill made, not read - the reading is
+    // not taken, nor is the line counted clear. A field's first mid-line pulse in a gap was seen a line late, on the
+    // next one: the field placed a line off, and on a clean signal the readings then disagreed and agreed a line off
+    // in turn - the fields swapped, a line of vertical bob on the screen, for seconds (bench set B: 11-20 % of the
+    // fields, kind and dual alike; live 2026-12-17: a third of the capture frames at 25 mW). AAF_PFVG=0: as before.)
+    int midp = 0, clear = 0, unk = 0;
     if (d->lsp_ok) {
         const int64_t q = (int64_t)floor(d->ls_prev + 0.5 * d->L + 0.5);
-        if (q - 18 >= d->fb_n0) {
+        if (d->pf_live && d->gr_n && (d->pf_vg & 1) && (d->vsure || !(d->pf_vg & 4))) for (int i = 0; i < 4 && i < d->gr_n; i++) { const int j = (d->gr_k - 1 - i) & 7; if (d->gr_lo[j] < q + 36 && d->gr_hi[j] > q - 18) { unk = 1; break; } }   // (the four newest fills: the window lies a line and a half behind the newest slots, a unit is 3.5 lines)
+        if (q - 18 >= d->fb_n0 && !unk) {
             float Bm = fmean(d, q - 18, q - 10), Tm = fmean(d, q + 20, q + 36);
             midp = Tm - Bm > 0.7f * g && Tm - Bm < 1.3f * g && fabsf(Tm - d->S) < 0.4f * g;
             if (!midp && weak_now(d)) { Bm = cmean(d, q - 18, q - 10, d->B - 0.5f * g, 2.0f * g); Tm = cmean(d, q + 20, q + 36, d->B - 0.5f * g, 2.0f * g); midp = Tm - Bm > 0.7f * g && Tm - Bm < 1.3f * g && fabsf(Tm - d->S) < 0.4f * g; }
         }
-        clear = !midp && d->found_prev;
+        clear = !midp && !unk && d->found_prev;
     }
     const int base = d->pal ? 312 : 262;
     if (!d->vlock && d->ns_on && !d->fast && d->levq > 0.5f && d->ns_pal == d->pal) {
@@ -2438,7 +2457,14 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         // never gives a trusted reading: for it nothing changes.)
         const int64_t gap = (int64_t)(d->s_lines - 1 - d->last_first), gap2 = (int64_t)(d->s_lines - 1 - d->last_first2);
         d->last_first2 = d->last_first; d->last_first = d->s_lines - 1;
-        const int good = gap == base || gap == base + 1, trusted = good && gap2 == 2 * base + 1, want = good ? (int)(base + 1 - gap) : d->toggle;
+        int good = gap == base || gap == base + 1, trusted = good && gap2 == 2 * base + 1, want = good ? (int)(base + 1 - gap) : d->toggle;
+        if (d->pf_live && (d->pf_vg & 8) && !trusted) {
+            // (the pair stream: readings left out in unit gaps (above) leave gaps of several fields between those taken;
+            // counted over whole fields - n fields: n / 2 frames, and for n odd one field more of 312 or 313 lines (its
+            // parity) - a reading stays good and trusted as it would be with the ones between taken)
+            int w, w2, w3; const int g1 = vf_fit(gap, base, &w), g2 = vf_fit(gap2, base, &w2), g3 = vf_fit(gap2 - gap, base, &w3);
+            if (g1) { good = 1; want = w >= 0 ? w : d->toggle; trusted = w >= 0 && g2 && g3; }
+        }
         const int differs = d->field_line != 1 || (good && d->toggle != want);
         if (d->vdbg) fprintf(stderr, "vfirst line %llu: gap %lld gap2 %lld trusted %d | field line %d toggle %d want %d, lock %d sure %d mis %d\n", (unsigned long long)d->s_lines, (long long)gap, (long long)gap2, trusted, d->field_line, d->toggle, want, d->vlock, d->vsure, d->mp_mis);
         // On a weak signal the pulse is found a line or two early or late (noise before it, its first pulses missed)
@@ -2459,7 +2485,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
             if (d->v_conf < 8) d->v_conf++;
             d->v_altn = 0;
             if (off) { if (off == d->v_off) { if (++d->v_offn >= 3) move = 1; } else { d->v_off = off; d->v_offn = 1; } } else d->v_offn = 0;
-            if (trusted && d->toggle != want) { if (++d->mp_mis >= 2) move = 1; } else if (trusted) d->mp_mis = 0;
+            if (trusted && d->toggle != want) { if (++d->mp_mis >= 2) move = 1; } else if (trusted && (!off || !d->pf_live || !(d->pf_vg & 2))) d->mp_mis = 0;   // (the pair stream: a reading that agrees in parity but lies a line off does not clear the count - the stuck state above; mode 59: develop's fix/field-parity, 57e15e9)
             if (!off && trusted && d->toggle == want) d->vsure = 1;
         } else {
             const int64_t ga = (int64_t)(d->s_lines - 1) - d->v_alt; int same = 0;
@@ -3462,7 +3488,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     }
     d->fb = malloc((2 * FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->pf_vg = getenv("AAF_PFVG") ? atoi(getenv("AAF_PFVG")) : 11; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->early = getenv("AAF_EARLY") ? atoi(getenv("AAF_EARLY")) : 1;   // (0: a count under zero waits for the next stretch, as before 2026-12-11)
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
