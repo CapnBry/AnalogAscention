@@ -327,6 +327,7 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
     return a->want;
 }
 static aa_fusion_auto_t au; static int au_init;
+static aa_fusion_auto_ev_t au_ev[64]; static uint64_t au_evn;
 void aa_fusion_auto_reset(void) { aa_fusion_auto_init(&au); __atomic_store_n(&au_init, 1, __ATOMIC_RELEASE); }
 void aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us)
 {
@@ -334,8 +335,21 @@ void aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us)
     aa_fusion_frame_t f; double r[2] = {0, 0}; int kind = -1;
     if (aa_fusion_parse(p, len, &f) != 0) return;
     const int m = aa_fusion_mom(&f, r, &kind);
+    const int s0 = au.state, a0 = au.ant;
     const int w = aa_fusion_auto_step(&au, kind, r, m, t_us);
+    if ((au.state != s0 || au.ant != a0) && au.state != 2 && !(s0 == 2 && au.state == 1 && au.ant == a0)) {   /* (a move, not a probe's start or end) */
+        aa_fusion_auto_ev_t *e = &au_ev[au_evn & 63]; e->t_us = t_us; e->from = s0 == 2 ? 1 : s0; e->to = au.state; e->ant = au.ant;
+        e->cn_a = (float)aa_fusion_cn_db(au.r[0]); e->cn_b = (float)aa_fusion_cn_db(au.r[1]);
+        __atomic_store_n(&au_evn, au_evn + 1, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&au.want, w, __ATOMIC_RELEASE);
 }
 int aa_fusion_auto_want(void) { return au_init && au.on ? __atomic_load_n(&au.want, __ATOMIC_ACQUIRE) : -1; }
 void aa_fusion_auto_get(aa_fusion_auto_t *a) { *a = au; }
+int aa_fusion_auto_events(uint64_t *seen, aa_fusion_auto_ev_t *ev, int max)
+{
+    const uint64_t n = __atomic_load_n(&au_evn, __ATOMIC_ACQUIRE); int k = 0;
+    if (n - *seen > 64) *seen = n - 64;
+    while (*seen < n && k < max) { ev[k++] = au_ev[*seen & 63]; (*seen)++; }
+    return k;
+}

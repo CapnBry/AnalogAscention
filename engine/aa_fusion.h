@@ -115,6 +115,10 @@ void   aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us);
 int    aa_fusion_auto_want(void);
 void   aa_fusion_auto_get(aa_fusion_auto_t *a);
 void   aa_fusion_auto_reset(void);
+/* the choice's moves (to one antenna, to both, swaps; not the probes), for the log: up to 64 kept; returns how many
+   were copied after *seen (which it moves on) */
+typedef struct { int64_t t_us; int from, to, ant; float cn_a, cn_b; } aa_fusion_auto_ev_t;
+int    aa_fusion_auto_events(uint64_t *seen, aa_fusion_auto_ev_t *ev, int max);
 
 /* Built in with AA_FUSION defined (the application's Makefile does); without it (the engine's other tests) the
    functions below do nothing and the engine never starts the pair stream. */
@@ -157,5 +161,6 @@ static inline void aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_
 static inline int  aa_fusion_auto_want(void) { return -1; }
 static inline void aa_fusion_auto_get(aa_fusion_auto_t *a) { *a = (aa_fusion_auto_t){0}; }
 static inline void aa_fusion_auto_reset(void) {}
+static inline int  aa_fusion_auto_events(uint64_t *seen, aa_fusion_auto_ev_t *ev, int max) { (void)seen; (void)ev; (void)max; return 0; }
 #endif
 #endif

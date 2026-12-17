@@ -379,7 +379,7 @@ static void *fusionctl(void *arg) {
     const int pol0 = fus.policy; int pol_sent = fus.policy; double t_renew = now_s(), t_log = t_renew, t_rs = 0, back = 1, t_ok = t_renew;
     aa_fusion_stats_t s0; aa_fusion_stats(&s0);
     aa_fusion_auto_t au0; aa_fusion_auto_get(&au0);
-    uint64_t ap_n = 0, ap_fail = 0; double ap_sum = 0, ap_max = 0;   // (the automatic choice's requests: count, refused, time taken)
+    uint64_t ap_n = 0, ap_fail = 0, ev_seen = 0; double ap_sum = 0, ap_max = 0;   // (the automatic choice's requests: count, refused, time taken; its moves logged)
     while (running) {
         // (the automatic choice - fusion-auto, aa_fusion.h - is asked every 2 ms, its policy sent at once: a request
         // takes ~1 - 3 ms; the reader decides per unit and never waits for the radio)
@@ -395,6 +395,11 @@ static void *fusionctl(void *arg) {
                 else fprintf(stderr, "aa: pair stream: source policy %d (%s) -> %d\n", pol, pol == 0 ? "both antennas" : pol == 1 ? "the radio's choice per unit" : pol == 2 ? "antenna A on both channels" : pol == 3 ? "antenna B on both channels" : "the stronger antenna per unit (sel)", r);
                 if (!r) pol_sent = pol;
             }
+        }
+        if (fus_auto) {   // (the choice's moves as they happen: the reader's time, monotonic us)
+            aa_fusion_auto_ev_t ev[8]; const int n = aa_fusion_auto_events(&ev_seen, ev, 8);
+            for (int i = 0; i < n; i++) fprintf(stderr, "aa: pair auto: at %.3f s %s -> %s (C/N A %.1f B %.1f dB)\n", ev[i].t_us / 1e6, ev[i].from == 0 ? "both antennas" : "one antenna",
+                                                ev[i].to == 0 ? "both antennas" : ev[i].ant ? "antenna B" : "antenna A", ev[i].cn_a, ev[i].cn_b);
         }
         if (now - t_renew >= 1.0) {                                   // (the clock's dead man: renewed every second)
             t_renew = now;
