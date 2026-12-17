@@ -248,7 +248,7 @@ void aa_fusion_auto_init(aa_fusion_auto_t *a)
     a->probe_ms = pm >= 20 && pm <= 10000 ? (uint32_t)pm : 250u; a->probe_n = pn >= 2 && pn <= 256 ? (uint32_t)pn : 8u;
     a->dwell_ms = dw >= 0 && dw <= 5000 ? (uint32_t)dw : 20u; a->min_n = 32; a->probe_to_ms = 60;
     { const int pf = env_i("AA_FUSION_AUTO_PROBE_FAR_MS", 1000); a->probe_far_ms = pf >= (int)a->probe_ms && pf <= 10000 ? (uint32_t)pf : a->probe_ms; }
-    a->far_db = env_d("AA_FUSION_AUTO_FAR", 6.0); a->next_ms = a->probe_ms;
+    a->far_db = env_d("AA_FUSION_AUTO_FAR", 6.0); a->next_ms = a->probe_ms; a->rise_db = env_d("AA_FUSION_AUTO_RISE", 6.0);
     a->want = 0; a->state = 0; a->ant = 1; a->last_kind = -1;
 }
 double aa_fusion_cn_db(double r)
@@ -311,7 +311,8 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
     if (a->state == 1) {                                         /* one antenna: probes of the other */
         const double own = a->ant ? cb : ca;
         const int fade = (mask & 1 << a->ant) && own < a->ref - a->fade_db && dt_state > 20000;
-        if (fade || t_us - a->t_probe >= (int64_t)a->next_ms * 1000) {
+        const int rise = (mask & 1 << a->ant) && a->rise_db > 0 && own > a->ref + a->rise_db && dt_state > 20000;   /* (the signal has changed: the other antenna may have too) */
+        if (fade || rise || t_us - a->t_probe >= (int64_t)a->next_ms * 1000) {
             a->state = 2; a->want = 0; a->t_probe = t_us; a->pr[0] = a->pr[1] = 0; a->pn[0] = a->pn[1] = 0; a->probes++; a->fade = fade; if (fade) a->fade_probes++;
         }
         return a->want;

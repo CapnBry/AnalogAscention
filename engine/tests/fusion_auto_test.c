@@ -125,6 +125,12 @@ int main(void) {
       for (int i = 0; i < 2000 && !tsw; i++) { run(&a, c6, c6, 0.225, 2, &ch, k, &w, &te); if (a.state == 0) tsw = te; }
       printf("A back at 6.5 dB: both antennas after %.1f ms\n", (tsw - t0) / 1000.0);
       CHECK(tsw && tsw - t0 <= 300000, "A back: both antennas within one probe period (%.1f ms)", (tsw - t0) / 1000.0); }
+    /* both antennas come up together (pit mode off) from B alone with A far down: a probe at once, both antennas */
+    aa_fusion_auto_init(&a); run(&a, cm3, c6, 600, 2, &ch, k, &w, &te); CHECK(w == 3, "A far down: B alone");
+    { const int64_t t0 = te; int64_t tsw = 0;
+      for (int i = 0; i < 6000 && !tsw; i++) { run(&a, c18, c20, 0.225, 2, &ch, k, &w, &te); if (a.state == 0) tsw = te; }
+      printf("both up to 18 / 20 dB: both antennas after %.1f ms\n", (tsw - t0) / 1000.0);
+      CHECK(tsw && tsw - t0 < 40000, "both up: both antennas within 40 ms (%.1f ms)", (tsw - t0) / 1000.0); }
     /* the weaker antenna about the threshold: no flapping */
     aa_fusion_auto_init(&a); { double (*f)(double) = near3; run(&a, f, c8, 5000, 2, &ch, k, &w, &te); }
     printf("weaker antenna 2.1 - 3.1 dB, 5 s: %d policy changes (%llu probes), to one %llu, to both %llu\n", ch, (unsigned long long)a.probes, (unsigned long long)a.to_single, (unsigned long long)a.to_dual);
