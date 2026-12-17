@@ -175,6 +175,11 @@ struct aaf {
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
     int stg_on, stg_cur; uint64_t stg_last, stg_acc[AAF_STAGES], stg_frames;   // aaf_stages: the time per stage (the bench's PM sections), timer ticks
     int64_t gf_lo[4], gf_hi[4]; int gf_k;   // (the pair stream's gap fills, slots [lo, hi): the last four - no burst taken from them, chroma_begin)
+    // (the pair stream's gap rows, gap_row: the fills' slots [lo, hi) - the last eight, the ones after each other as one;
+    // the rows of the last field of each parity (luma) and the field each was written in; the row before's change
+    // against its own two fields before, a sum a block of GR_B columns, its row and field; the settings (AAF_PFGR..);
+    // the colour cells of the row pair whose running mean stays)
+    int64_t gr_lo[8], gr_hi[8]; int gr_k, gr_n; uint8_t *gr_y; uint64_t gr_f[2][AAF_MAX_FIELD_LINES], gr_mbf; int gr_mbr, gr_mode, gr_m, gr_t, gr_w, gr_nb, gr_kn, gr_ka, gr_kb; uint8_t gr_kc[NC]; uint16_t gr_mb[64];
     int stg2_cur; uint64_t stg2_last, stg2_acc[AAF_STAGES], stg2_slow[AAF_STAGES], stg2_nslow, stg2_slowf;   // (slow: the second stage's units over 200 us, their stages summed; how many; the fields they ended)   // (the same on the pipeline's second thread: aaf_set_pair_pipeline)
     struct pf_pipe *pp;                  // the default rate's second stage (aaf_set_pair_pipeline): NULL when off
     void (*pp_hook)(int);                // (called on its thread as it starts, pinned: aaf_set_pair_pipeline_hook)
@@ -1747,7 +1752,7 @@ HOT static void cgate_row(aaf_t *d, const int16_t *a, const int16_t *b, const in
         for (int k = 0; k < 4; k++) { tu[i + k] = qrdmulh(hu[k], q); tv[i + k] = qrdmulh(hv[k], q); }
     }
 }
-HOT static void chroma_pack(aaf_t *d, int row, int have_prev) {
+HOT static void chroma_pack(aaf_t *d, int row, int have_prev, const uint8_t *kp, int ka, int kb) {   // (kp: cells whose running mean stays as it was, all in ka .. kb - gap_row; NULL none)
     const int16_t *a = d->cu[d->ln_cur] + CM, *b = d->cu[d->ln_cur ^ 1] + CM, *c = d->cv[d->ln_cur] + CM, *e = d->cv[d->ln_cur ^ 1] + CM;
     if (!have_prev) { b = a; e = c; }
     if (d->ln_gw) {                                                   // (the colour gate: the row's two lines as one)
@@ -1757,6 +1762,7 @@ HOT static void chroma_pack(aaf_t *d, int row, int have_prev) {
     uint8_t *pc = d->fieldc[row]; const int ou = 128 + (int)lrintf(d->off_u), ov = 128 + (int)lrintf(d->off_v); int i = 0;
     int16_t *su = d->fcs[row >> 1][0], *sv = d->fcs[row >> 1][1]; const int sm = d->csmooth, fresh = !d->fcs_ok[row >> 1] || !sm;
     d->fcs_ok[row >> 1] = 1;
+    int16_t ksu[NC], ksv[NC]; if (kp && !fresh) { memcpy(ksu + ka, su + ka, sizeof(int16_t) * (size_t)(kb - ka + 1)); memcpy(ksv + ka, sv + ka, sizeof(int16_t) * (size_t)(kb - ka + 1)); }
     // (the cells' change against the fields before is noise only while the picture stands still: with the camera moving
     // it is several times that, and taken for noise it would hold the old colours and take the new ones for none. The
     // burst's own noise bounds it: 62 (PAL 76) levels a unit of it on still pictures at the usual saturation, 1.4 times that allowed)
@@ -1805,6 +1811,13 @@ HOT static void chroma_pack(aaf_t *d, int row, int have_prev) {
         if (fresh) { su[i] = (int16_t)hu; sv[i] = (int16_t)hv; }
         else { su[i] = sat16(su[i] + ((du + (1 << (sh - 1))) >> sh)); sv[i] = sat16(sv[i] + ((dv + (1 << (sh - 1))) >> sh)); }
         nsum += ch < cap ? ch : cap;
+        const int cu_ = su[i] - (su[i] > T64 ? T64 : su[i] < -T64 ? -T64 : su[i]), cv_ = sv[i] - (sv[i] > T64 ? T64 : sv[i] < -T64 ? -T64 : sv[i]);
+        int u = ((cu_ + 32) >> 6) + ou, v = ((cv_ + 32) >> 6) + ov;
+        u = u < 0 ? 0 : u > 255 ? 255 : u; v = v < 0 ? 0 : v > 255 ? 255 : v;
+        pc[4 * i] = pc[4 * i + 2] = (uint8_t)u; pc[4 * i + 1] = pc[4 * i + 3] = (uint8_t)v;
+    }
+    if (kp && !fresh) for (i = ka; i <= kb; i++) if (kp[i]) {       // (a gap's fill taken from the field before: its colour the fields before's, the running mean not moved)
+        su[i] = ksu[i]; sv[i] = ksv[i];
         const int cu_ = su[i] - (su[i] > T64 ? T64 : su[i] < -T64 ? -T64 : su[i]), cv_ = sv[i] - (sv[i] > T64 ? T64 : sv[i] < -T64 ? -T64 : sv[i]);
         int u = ((cu_ + 32) >> 6) + ou, v = ((cv_ + 32) >> 6) + ov;
         u = u < 0 ? 0 : u > 255 ? 255 : u; v = v < 0 ? 0 : v > 255 ? 255 : v;
@@ -1943,6 +1956,109 @@ HOT static void nr_row(aaf_t *d, int row) {
     for (; x < AAF_COLS; x++) { const int df = (int)y[x] - (int)o[x]; const uint8_t r = df >= -128 && df <= 127 ? (uint8_t)(o[x] + NR8[df + 128]) : y[x]; y[x] = r; o[x] = r; }
     if (row + 1 < AAF_MAX_FIELD_LINES) for (int k = 0; k < AAF_COLS; k += 64) __builtin_prefetch(d->nr_prev[row + 1] + k, 1);   // (the next row's: a line from now)
 }
+// ---------------------------------------------------------------- the pair stream's gap rows
+// The radio's units come with a gap between them (some 300 - 450 slots, 18 - 27 us, after every 3361 slots read: 11 % of
+// the picture). The slots there are filled with the slots two lines before (four PAL; pf_gap_slots: the sync and the subcarrier's
+// phase go on for the tracker and the colour), so a row that runs into a gap shows, for a third to a half of its width,
+// the picture two or four rows up: on a still picture with any vertical detail a wrong row. On the p26 records 16 - 21 rows a
+// field stood out from their own median against 0.18 for mode 59, every one of them a gap's (explore/fusiontiming,
+// fusiontiming2). So, as the row ends (nothing waits), its gap's columns - and GR_M either side, the luma filter's reach
+// - are drawn again, block by block (GR_B columns), from one of two rows: this row two fields before (the same place in
+// the picture, a frame ago) or the row above (one row up, the closest the field has). The evidence for a block, sums of |difference|
+// over the same pixels: the row above's change against its own two fields before (the field before's error) and
+// against the row above it (the row above's), and at the run's ends this row's own GR_W pixels next to the gap against
+// the two. The field before where its error is under gr_t / 16 levels on the mean (a still picture: noise) or not over
+// the row above's; else the row above. Measured offline (fusiontiming2): the p26 records' rows standing out 16 - 21 a
+// field -> 0.6 - 0.8; a synthetic picture of still stripes beside moving bars and gratings (mean error on the fill
+// against mode 59's picture): still 1.2 levels (the old fill 104), moving bars 2.0 (the row above 1.9), a moving
+// grating 22 (its best 21), stripes moving down 19 (its best 11; the old fill 80). Where the luma came from the field
+// before, the colour's running mean of its row pair (chroma_pack) is not moved by the fill there and shows as it was.
+// Every row is kept for the field after next: 500 kB, a row's copy a line. AAF_PFGR=0: off (as before); 2: the field
+// before or the fill; 3, 4: the field before / the row above always (tests).
+enum { GR_B = 16, GR_NB = (AAF_COLS + GR_B - 1) / GR_B, GR_CM = 8 };
+static void gr_add(aaf_t *d, int64_t lo, int64_t hi) {           // (a fill's slots, [lo, hi) in the decoder's count)
+    if (hi <= lo) return;
+    const int k = (d->gr_k - 1) & 7;
+    if (d->gr_n && d->gr_hi[k] == lo) { d->gr_hi[k] = hi; return; }
+    const int j = d->gr_k++ & 7; d->gr_lo[j] = lo; d->gr_hi[j] = hi; if (d->gr_n < 8) d->gr_n++;
+}
+static void gr_init(aaf_t *d) {                                  // (with the pair stream's state: the stores)
+    if (d->gr_y) return;
+    d->gr_mode = getenv("AAF_PFGR") ? atoi(getenv("AAF_PFGR")) : 1; d->gr_m = getenv("AAF_PFGR_M") ? atoi(getenv("AAF_PFGR_M")) : 8;
+    d->gr_t = getenv("AAF_PFGR_T") ? atoi(getenv("AAF_PFGR_T")) : 160; d->gr_w = getenv("AAF_PFGR_W") ? atoi(getenv("AAF_PFGR_W")) : 16; d->gr_nb = getenv("AAF_PFGR_N") ? atoi(getenv("AAF_PFGR_N")) : 0;
+    if (!d->gr_mode) return;
+    d->gr_y = malloc((size_t)2 * AAF_MAX_FIELD_LINES * AAF_COLS); if (!d->gr_y) d->gr_mode = 0;
+    memset(d->gr_f, 0, sizeof d->gr_f); d->gr_mbf = 0;
+}
+static inline uint32_t gr_sad(const uint8_t *a, const uint8_t *b, int n) { uint32_t s = 0; for (int i = 0; i < n; i++) s += (uint32_t)abs((int)a[i] - (int)b[i]); return s; }
+static inline uint32_t gr_sad16(const uint8_t *a, const uint8_t *b) {   // (a block's: 16 columns)
+#ifdef AAF_NEON
+    return vaddlvq_u8(vabdq_u8(vld1q_u8(a), vld1q_u8(b)));
+#else
+    return gr_sad(a, b, 16);
+#endif
+}
+static inline uint32_t gr_blk(const uint8_t *a, const uint8_t *b, int j) { return j * GR_B + GR_B <= AAF_COLS ? gr_sad16(a + j * GR_B, b + j * GR_B) : gr_sad(a + j * GR_B, b + j * GR_B, AAF_COLS - j * GR_B); }
+// (the row's gap columns: up to two runs [x0, x1]; 0 none)
+static int gr_cols(const aaf_t *d, int *x0, int *x1) {
+    const double t0 = d->ln_ta - d->slip, w = AAF_COLS * PXS; int n = 0;
+    for (int i = 0; i < d->gr_n; i++) {
+        const double lo = (double)d->gr_lo[i] - t0, hi = (double)d->gr_hi[i] - t0;
+        if (hi <= 0 || lo >= w) continue;
+        int a = (int)floor(lo / PXS - 0.5) - d->gr_m, b = (int)ceil(hi / PXS - 0.5) + d->gr_m;
+        a = a < 0 ? 0 : a; b = b > AAF_COLS - 1 ? AAF_COLS - 1 : b;
+        if (n && a <= x1[n - 1] + 1 && b >= x0[n - 1] - 1) { x0[n - 1] = a < x0[n - 1] ? a : x0[n - 1]; x1[n - 1] = b > x1[n - 1] ? b : x1[n - 1]; continue; }
+        if (n < 2) { x0[n] = a; x1[n] = b; n++; }
+    }
+    return n;
+}
+static void gap_row(aaf_t *d, int row) {
+    const int par = d->toggle & 1; const uint64_t fn = d->fields + 1;
+    uint8_t *y = d->field[row], *py = d->gr_y + ((size_t)par * AAF_MAX_FIELD_LINES + (size_t)row) * AAF_COLS;
+    const int ok = d->gr_f[par][row] && d->gr_f[par][row] + 2 == fn;   // (the row two fields before is there: written, 0 never)
+    const int mbok = ok && d->gr_mbf == fn && d->gr_mbr == row - 1;   // (the row above's change against two fields before, this field)
+    const int up = row > 16 && d->gr_f[par][row - 1] == fn, up2 = up && row > 17 && d->gr_f[par][row - 2] == fn;   // (the rows above: this field's)
+    const uint8_t *u = up ? d->field[row - 1] : NULL, *u2 = up2 ? d->field[row - 2] : NULL;
+    int x0[2], x1[2]; const int n = gr_cols(d, x0, x1);
+    if ((row & 1) && d->gr_kn) { memset(d->gr_kc + d->gr_ka, 0, (size_t)(d->gr_kb - d->gr_ka + 1)); d->gr_kn = 0; }   // (a row pair's first line: its own cells)
+    for (int k = 0; k < n; k++) {
+        d->st.pf_gr_rows++;
+        const int j0 = x0[k] / GR_B, j1 = x1[k] / GR_B, ja = j0 > 0 ? j0 - 1 : 0, jb = j1 + 1 < GR_NB ? j1 + 1 : GR_NB - 1;
+        // (the evidence, sums of |difference| over the same pixels: et the field before's error, es the row above's - the
+        // row above's blocks against its own two fields before and against the row above it; at the run's ends this row's
+        // own pixels next to the gap against the field before and against the row above)
+        uint32_t et[GR_NB], es[GR_NB];
+        for (int j = ja; j <= jb; j++) { et[j] = mbok ? d->gr_mb[j] : 0; es[j] = mbok && up2 ? gr_blk(u, u2, j) : 0; }
+        const int la = x0[k] - d->gr_w < 0 ? 0 : x0[k] - d->gr_w, rb = x1[k] + 1 + d->gr_w > AAF_COLS ? AAF_COLS : x1[k] + 1 + d->gr_w, nl = x0[k] - la, nr = rb - x1[k] - 1;
+        const uint32_t tl = ok ? gr_sad(y + la, py + la, nl) : 0, tr = ok ? gr_sad(y + x1[k] + 1, py + x1[k] + 1, nr) : 0;
+        const uint32_t sl = up ? gr_sad(y + la, u + la, nl) : 0, sr = up ? gr_sad(y + x1[k] + 1, u + x1[k] + 1, nr) : 0;
+        for (int j = j0; j <= j1; j++) {
+            const int s0 = j * GR_B > x0[k] ? j * GR_B : x0[k], s1 = j * GR_B + GR_B - 1 < x1[k] ? j * GR_B + GR_B - 1 : x1[k];
+            int tk = 0;
+            if (ok && d->gr_mode == 3) tk = 1;
+            else if (ok && d->gr_mode != 4) {
+                uint32_t T = 0, S = 0; int c = 0;
+                if (mbok) for (int i = j - d->gr_nb; i <= j + d->gr_nb; i++) if (i >= ja && i <= jb) { T += et[i]; S += es[i]; c += i * GR_B + GR_B <= AAF_COLS ? GR_B : AAF_COLS - i * GR_B; }
+                if (j == j0) { T += tl; S += sl; c += nl; }
+                if (j == j1) { T += tr; S += sr; c += nr; }
+                const int hs = up && (!mbok || up2);             // (es on the same pixels as et)
+                tk = c >= 16 && ((uint64_t)T * 16 < (uint64_t)d->gr_t * (uint64_t)c || (hs && T <= S));   // (the field before where it is near or better than the row above)
+            }
+            if (tk) {
+                memcpy(y + s0, py + s0, (size_t)(s1 - s0 + 1)); d->st.pf_gr_still += (uint64_t)(s1 - s0 + 1);
+                const int c0 = s0 - GR_CM < 0 ? 0 : (s0 - GR_CM) >> 2, c1 = (s1 + GR_CM) >> 2 >= NC ? NC - 1 : (s1 + GR_CM) >> 2;   // (the colour's cells over it: the row pair's)
+                memset(d->gr_kc + c0, 1, (size_t)(c1 - c0 + 1));
+                if (!d->gr_kn) { d->gr_ka = c0; d->gr_kb = c1; d->gr_kn = 1; } else { d->gr_ka = c0 < d->gr_ka ? c0 : d->gr_ka; d->gr_kb = c1 > d->gr_kb ? c1 : d->gr_kb; }
+            }
+            else if (up && d->gr_mode != 2) { memcpy(y + s0, u + s0, (size_t)(s1 - s0 + 1)); d->st.pf_gr_moved += (uint64_t)(s1 - s0 + 1); }
+        }
+    }
+    if (ok) {                                                    // (this row's change for the row after: a sum a block against the row two fields before)
+        for (int j = 0; j < GR_NB; j++) d->gr_mb[j] = (uint16_t)gr_blk(y, py, j);   // (16 x 255 at most)
+        d->gr_mbf = fn; d->gr_mbr = row;
+    } else d->gr_mbf = 0;
+    memcpy(py, y, AAF_COLS); d->gr_f[par][row] = fn;
+}
 HOT static void line_end(aaf_t *d) {
     if (!d->ln_on) return;
     d->ln_on = 0;
@@ -1956,10 +2072,12 @@ HOT static void line_end(aaf_t *d) {
         luma_up(d, hb, d->field[row]);
     } else if (d->ln_col < AAF_COLS) luma_fill(d, d->ln_col, AAF_COLS);
     if (d->lut_on) { uint8_t *p = d->field[row]; for (int x = 0; x < AAF_COLS; x++) p[x] = d->lut[p[x]]; }
+    if (d->gr_y && d->pf_live) gap_row(d, row);
     if (d->wk_want | d->wk_st) weak_row(d, row);
     d->nr_str = d->nr_wk;                                        // (a picture's row; the rows without one, nosig_row, keep the plain table: snow stays snow)
     if (d->nr_on) nr_row(d, row);
-    if (!(row & 1)) { if (use) chroma_pack(d, row, have_prev); else { memset(d->fieldc[row], 128, AAF_COLS); d->fcs_ok[row >> 1] = 0; } }
+    if (!(row & 1)) { if (use) chroma_pack(d, row, have_prev, d->gr_kn ? d->gr_kc : NULL, d->gr_ka, d->gr_kb); else { memset(d->fieldc[row], 128, AAF_COLS); d->fcs_ok[row >> 1] = 0; }
+        if (d->gr_kn) { memset(d->gr_kc + d->gr_ka, 0, (size_t)(d->gr_kb - d->gr_ka + 1)); d->gr_kn = 0; } }
     if (d->lcb) d->lcb(d->user, row, d->field[row], d->fieldc[row & ~1], d->pal);
     PM(8);
 }
@@ -3346,7 +3464,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
 static void pf_free(aaf_t *d);
 static void pf_reset(aaf_t *d);
 static void pf_pipe_stop(aaf_t *d);
-void aaf_free(aaf_t *d) { if (!d) return; pf_pipe_stop(d); pf_free(d); free(d->fb); free(d->atab[0]); free(d->atab[1]); free(d); }
+void aaf_free(aaf_t *d) { if (!d) return; pf_pipe_stop(d); pf_free(d); free(d->gr_y); free(d->fb); free(d->atab[0]); free(d->atab[1]); free(d); }
 void aaf_set_picture(aaf_t *d, const aaf_picture_t *p) { d->pic = *p; d->pic_dirty = 1; }
 void aaf_set_colour(aaf_t *d, int on) { d->colour = on != 0; }
 void aaf_set_sharpness(aaf_t *d, int level) { d->sharp = level < 0 ? 0 : level > 7 ? 7 : level; }

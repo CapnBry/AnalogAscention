@@ -195,6 +195,7 @@ typedef struct {
     uint64_t pf_gap_bursts, pf_beat_split, pf_beat_quick, pf_beat_alias; double pf_bdel; int pf_beat_jump, pf_beat_e2;   // (quick: units the off-grid look passed without the full check)   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))   // (alias: second parts placed by the units before's shift, the header's a native sample off)
     uint64_t pf_beat_kweak;              // (kind units whose off-grid check was left out: the envelope's C/N under AAF_KBMC)
     uint64_t pf_gov_units, pf_gov_weak;  // (two-antenna units decoded as one chain: by aaf_pair_cheap (the cost governor), of them by the weak-signal class)
+    uint64_t pf_gr_rows, pf_gr_still, pf_gr_moved;   // (gap_row: gap runs in rows drawn; their pixels taken from the row two fields before, from the row above)
 } aaf_stats_t;
 void aaf_stats(const aaf_t *d, aaf_stats_t *st);
 

@@ -150,6 +150,7 @@ static void pf_reset(aaf_t *d) {
     if (f->alt) f->T0[0] = f->T1[0] = 0;
     memset(f->bs, 0, sizeof f->bs); memset(f->ba, 0, sizeof f->ba);
     for (int k = 0; k < 4; k++) f->T0[k] = f->T1[k] = k ? 0 : 1 << PF_QW;   // (until the first block: chain A as it is)
+    d->gr_n = 0; d->gr_mbf = 0;
     f->la_n = 0; f->la_c = 0; f->la_v = 50.0 * 50.0; f->la_q = 0; for (int c = 0; c < 19; c++) for (int q = 0; q < 5; q++) f->la_pk[c][q] = q == 2 ? 0.9 : 0.025;
     d->pf_live = 0;
 }
@@ -2461,7 +2462,7 @@ static void pf_unwrap8_k3_neon(pf_t *f, int j, int n8) {
 #undef PF_UWK
 }
 #endif
-PF_NI static void pf_unwrap(pf_t *f, int nw, int j0, int j1) {
+PF_NI static void pf_unwrap_v(pf_t *f, int nw, int j0, int j1) {
 #if defined(AAF_NEON)
     if (f->neon_ok && f->lock) {                                // (the steps of the uniform grid 8 at a time, the rest one by one)
         int j = j0;
@@ -2539,6 +2540,75 @@ PF_NI static void pf_unwrap(pf_t *f, int nw, int j0, int j1) {
         f->A[j] = (int16_t)(pred + (((a0 - pred) + 8192) & 16383) - 8192);
     }
 }
+// (one chain read alone - A every 100 ns, steps of two and three native samples: a step's raw rate lies in a window of
+// +-0.5 turn over its length, +-3.7 MHz for three native samples, and the signal spans some 11 MHz. A sync's overshoot
+// runs past the window for a step or three; their raw rates all wrapped, the median of the four around a step (two of
+// them wrapped) can take the wrong turn: a click at the sync's edge, the edge read 2.3 - 3.4 slots late in one line of
+// 27 of a one-chain decode (p26 kdual m1 / m2, 2026-12-17; the fused stream's steps of one native sample have +-11.2
+// MHz). So after the unwrap: a run of one to three steps of two native samples or more whose rates jump from the step
+// before by more than 0.6 of a turn's rate and come back by as much after it, a turn the other way making both sides
+// meet within 0.4 of one, takes that turn. In integers after either unwrap (C, NEON): the same. AAF_PFUWS=0: off)
+static inline int pf_rfin(const pf_t *f, int k) { return (int)(((int64_t)f->A[k] * PF_RQ[f->dq[k]] + 16384) >> 15); }
+// (step j's exact test and, where it holds, the run's turn; returns the step to go on after)
+static inline int pf_uwf1(pf_t *f, int nw, int j, int j1) {
+    const int dt = f->dq[j];
+    if (dt < 250 || !pf_ok(dt) || !pf_ok(f->dq[j - 1])) return j;
+    const int T = 16384 * 125 / dt, r1 = pf_rfin(f, j - 1), d = pf_rfin(f, j) - r1;
+    if (5 * (d < 0 ? -d : d) <= 3 * T) return j;
+    const int s = d > 0 ? -1 : 1, e0 = d + s * T;
+    if (5 * (e0 < 0 ? -e0 : e0) >= 2 * T) return j;               // (the turn back must meet the step before)
+    for (int m = 1; m <= 3 && j + m < j1 && j + m < nw - 1; m++) {
+        const int k = j + m - 1, dk = f->dq[k];
+        if (dk < 250 || !pf_ok(dk) || !pf_ok(f->dq[j + m])) break;
+        const int Tk = 16384 * 125 / dk, e = pf_rfin(f, j + m) - (pf_rfin(f, k) + s * Tk);
+        if (5 * (e < 0 ? -e : e) < 2 * Tk) {                        // (the step after the run meets the run turned back)
+            int okr = 1; for (int i = j; i <= k; i++) { const int v = f->A[i] + s * 16384; okr &= v >= -32768 && v <= 32767; }
+            if (okr) { for (int i = j; i <= k; i++) f->A[i] = (int16_t)(f->A[i] + s * 16384); return k; }
+            break;
+        }
+    }
+    return j;
+}
+static void pf_unwrap_fix(pf_t *f, int nw, int j0, int j1) {
+    static int on = -1; if (on < 0) on = getenv("AAF_PFUWS") ? atoi(getenv("AAF_PFUWS")) : 1;
+    if (!on) return;
+    const int je = j1 - 1 < nw - 2 ? j1 - 1 : nw - 2; int j = j0 > 1 ? j0 : 1;
+    // (only where steps of three native samples come: one chain read alone, in all or some of the unit's blocks - 16 such
+    // steps in the unit at least, and eight steps at a time only those with one among them (one chain: one in four). The
+    // fused stream's steps of two lie between steps of one, whose windows hold the overshoot: the median is right there)
+    {   int n3 = 0, i = j;
+#if defined(AAF_NEON)
+        if (f->neon_ok) { uint16x8_t c8 = vdupq_n_u16(0); const int16x8_t L3 = vdupq_n_s16(375); for (; i + 8 <= je; i += 8) c8 = vsubq_u16(c8, vcgeq_s16(vld1q_s16(f->dq + i), L3)); n3 = vaddvq_u16(c8); }
+#endif
+        for (; i < je; i++) n3 += f->dq[i] >= 375;
+        if (n3 < 16) return;
+    }
+    while (j < je) {
+        const int e = j + 8 <= je ? j + 8 : je; int go;
+#if defined(AAF_NEON)
+        if (f->neon_ok && e == j + 8) {
+            // (the eight: one of three native samples among them, and a looser test first - |A_j dt_j-1 - A_j-1 dt_j| 11 >
+            // 98304 dt_j-1, a jump of 6 / 11 of a turn's rate, exact, where pf_uwf1 asks 0.6 of one on rates rounded to a
+            // unit - on a step of two native samples or more: the exact test where one of them passes, the same steps
+            // turned as one by one)
+            const int16x8_t a = vld1q_s16(f->A + j), ap = vld1q_s16(f->A + j - 1), t = vld1q_s16(f->dq + j), tp = vld1q_s16(f->dq + j - 1);
+            go = vmaxvq_u16(vcgeq_s16(t, vdupq_n_s16(375))) != 0;
+            if (go) {
+                const int32x4_t K = vdupq_n_s32(98304);
+                const int32x4_t xl = vsubq_s32(vmull_s16(vget_low_s16(a), vget_low_s16(tp)), vmull_s16(vget_low_s16(ap), vget_low_s16(t)));
+                const int32x4_t xh = vsubq_s32(vmull_high_s16(a, tp), vmull_high_s16(ap, t));
+                const uint32x4_t cl = vcgtq_s32(vmulq_n_s32(vabsq_s32(xl), 11), vmulq_s32(K, vmovl_s16(vget_low_s16(tp))));
+                const uint32x4_t ch = vcgtq_s32(vmulq_n_s32(vabsq_s32(xh), 11), vmulq_s32(K, vmovl_high_s16(tp)));
+                go = vmaxvq_u16(vandq_u16(vcombine_u16(vmovn_u32(cl), vmovn_u32(ch)), vcgeq_s16(t, vdupq_n_s16(250)))) != 0;
+            }
+        } else
+#endif
+        { go = 0; for (int i = j; i < e; i++) go |= f->dq[i] >= 375; }
+        if (!go) { j = e; continue; }
+        for (; j < e; j++) j = pf_uwf1(f, nw, j, j1);
+    }
+}
+PF_NI static void pf_unwrap(pf_t *f, int nw, int j0, int j1) { pf_unwrap_v(f, nw, j0, j1); if (f->beat) pf_unwrap_fix(f, nw, j0, j1); }
 // Boundary weights for a step of dd bins between steps of dp and dn, per bin x of the step: the phase at x bins past
 // the sample, from the 4 samples around (aaf.c gi_weights, on places in native samples of 22.4 MS/s: exact for a
 // constant frequency, least squares over the band with the colour subcarrier weighted; set 0: the straight line),
@@ -2951,6 +3021,7 @@ static inline int16_t pf_fill_at(const pf_t *f, int64_t i0, int64_t at, int32_t 
 // and no hand-on falls among them - the same integers (Q14 weights in 16 bits, the sums in 32, the clamp saturating).
 // (336 slots a unit at the default rate, one by one through pf_gv: 28k instructions of the second stage's 180k, 8702a7e)
 static void pf_gap_slots(aaf_t *d, pf_t *f, int64_t nf, double D) {
+    gr_add(d, d->fb_n0 + d->fb_n + f->nsl, d->fb_n0 + d->fb_n + f->nsl + (nf > 0 ? nf : 0));   // (the picture's side: gap_row)
     const int64_t fD = (int64_t)floor(-D); const int32_t wq = (int32_t)lrint((-D - (double)fD) * 65536.0); int32_t cw[4]; pf_cub_w(wq, cw);
     const int lim = (int)(sizeof f->sl / sizeof f->sl[0]) - 8;
 #if defined(AAF_NEON)
@@ -3544,7 +3615,7 @@ static pf_t *pf_get(aaf_t *d) {
     if (!pf_ft_ok) pf_ft_make();
     if (!pf_ft3_ok) pf_ft3_make();
 #endif
-    d->pf = f; pf_reset(d);
+    d->pf = f; pf_reset(d); gr_init(d);
     return f;
 }
 static void pf_geometry(pf_t *f, int G, int N) {
