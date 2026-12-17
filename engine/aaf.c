@@ -196,6 +196,7 @@ struct aaf {
     int stg3_cur; uint64_t stg3_last, stg3_acc[AAF_STAGES];   // (the middle stage's thread's stage times)
     double pf_trd;                       // (aaf_set_frame_time: the frame's read, us - its units' read -> slots done)
     struct pf *pf; int pf_mode, pf_live;  // the pair stream (aaf_pairs.inc): its state, made with its first frame; aaf_set_fusion; pair frames are coming
+    int pf_tw;                            // the pair stream: no window move (T1w) by a lock before the envelope has a figure but by the weak signal's rule (line_begin; AAF_PFTW, default 1; 0: as before)
     float pf_ec, pf_ecq, pf_ecl; int pf_ecn, pf_ecr;   // the pair stream's line edges on a weak signal (line_begin): an edge further off than pf_ecl slots counts as pf_ecl - pf_ecl the edges' (1 - pf_ecq) quantile of |error|, at least pf_ec - unless more than pf_ecn in a row lie off on the same side (pf_ecr: that run, signed). AAF_PFEC (default 1.0; 0: as before), AAF_PFECQ (default 0.3), AAF_PFECN (default 6)
     int pf_vg;                            // the pair stream's vertical readings (line_begin), bits: 1 none from a window in a unit gap, 2 a reading a line off clears no count, 4 (test) 1 only once the lock is sure, 8 good / trusted over several fields (AAF_PFVG, default 11; 0: as before)
     int pf_iq;                           // the pair stream: each chain's I / Q balance taken off its samples (aaf_set_pair_iqbal)
@@ -2413,7 +2414,15 @@ HOT static void line_begin(aaf_t *d, double lsi) {
             // top, came out wrapped and were never found again: live, 2026-12-10, pit mode stayed snow under NO
             // SIGNAL for as long as it lasted, while the same stream decoded from a fresh start gave a picture.)
             // (A strong signal's lock from its first line, as before: nine lines in ten of it have had their pulse.)
-            const int sure = d->wkv ? d->levq > 0.8f && d->v_conf >= 3 && d->wv_last && d->s_lines - d->wv_last < (uint64_t)(d->pal ? 940 : 790) : d->levq > 0.8f || d->hits * 10 >= d->age * 9;
+            // (The pair stream: before its envelope has a figure - the first 50 - 70 ms, the gain still coming up - a lock
+            // is taken as a weak signal's. Live pit mode, 2026-12-17 (explore/fuseweak/rec2, G07): a lock at the 22nd frame, its
+            // sync tip 0.85 MHz under the picture's, 45 of its 50 lines with a pulse - "sure" by the strong signal's rule - took
+            // the windows down, a second such lock to their floor (T1w 1964); the picture's sync tips then lay at the
+            // windows' top and came out wrapped, its levels never held again (levels 0.0 - 0.7 good, the sync tip read
+            // 1.5 - 1.7 MHz low, the picture brightened, lock lost again and again): 1 start in 10 of the two-antenna stream
+            // with one antenna at 0 dB. AAF_PFTW=0: as before.)
+            const int unk = d->pf_live && d->pf_tw && !d->rip_ok[0];
+            const int sure = d->wkv || unk ? d->levq > 0.8f && d->v_conf >= 3 && d->wv_last && d->s_lines - d->wv_last < (uint64_t)(d->pal ? 940 : 790) : d->levq > 0.8f || d->hits * 10 >= d->age * 9;
             const int T1 = (int)(wtop * 65536.0) & ~3; if (sure && abs(T1 - d->T1w) > 96) d->T1w = T1;      // (in steps: the kernel's tables are made for it)
             if (!d->wkv && d->levq > 0.8f && d->age > 400) d->g_hold += (d->g_hold > 0 ? 0.01f : 1.0f) * (d->g - d->g_hold);
         }
@@ -3545,7 +3554,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     }
     d->fb = malloc((2 * FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->pf_vg = getenv("AAF_PFVG") ? atoi(getenv("AAF_PFVG")) : 11; d->pf_ec = getenv("AAF_PFEC") ? (float)atof(getenv("AAF_PFEC")) : 1.0f; d->pf_ecn = getenv("AAF_PFECN") ? atoi(getenv("AAF_PFECN")) : 6; d->pf_ecq = getenv("AAF_PFECQ") ? (float)atof(getenv("AAF_PFECQ")) : 0.3f; d->pf_ecl = 1.0f; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->pf_vg = getenv("AAF_PFVG") ? atoi(getenv("AAF_PFVG")) : 11; d->pf_tw = getenv("AAF_PFTW") ? atoi(getenv("AAF_PFTW")) : 1; d->pf_ec = getenv("AAF_PFEC") ? (float)atof(getenv("AAF_PFEC")) : 1.0f; d->pf_ecn = getenv("AAF_PFECN") ? atoi(getenv("AAF_PFECN")) : 6; d->pf_ecq = getenv("AAF_PFECQ") ? (float)atof(getenv("AAF_PFECQ")) : 0.3f; d->pf_ecl = 1.0f; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->early = getenv("AAF_EARLY") ? atoi(getenv("AAF_EARLY")) : 1;   // (0: a count under zero waits for the next stretch, as before 2026-12-11)
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
@@ -3593,6 +3602,7 @@ void aaf_set_iqbal(aaf_t *d, int mode) { d->iq_mode = mode < 0 || mode > 2 ? 2 :
 void aaf_set_pair_iqbal(aaf_t *d, int on) { d->pf_iq = on != 0; }
 void aaf_set_pair_bdelay(aaf_t *d, int on) { d->pf_bd = on != 0; }
 void aaf_set_pair_lowpass(aaf_t *d, int on) { d->pf_lp = on != 0; }
+void aaf_set_pair_edges(aaf_t *d, double slots) { if (!getenv("AAF_PFEC")) d->pf_ec = slots > 0 ? (float)slots : 0.0f; }   // (the weak loop's edge limit, at least this many slots; 0 off - the tests' comparison. AAF_PFEC holds)
 void aaf_pair_cheap(aaf_t *d, int on) { d->pf_cheap = on != 0; }
 const uint8_t *aaf_nr_table(int rest) { if (!tabs_done) tabs_init(); return rest == 3 ? NRES : rest == 2 ? NR8S : rest ? NRE : NR8; }
 int aaf_nr_strong(const aaf_t *d) { return d->nr_str; }

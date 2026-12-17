@@ -363,6 +363,7 @@ typedef struct {
     double lag[8192]; int nlag; double fend;     // per row handed out: its line's end on air to the end of the newest frame given to the decoder (s); that end, cycles
     int32_t (*au)[2]; int64_t au_first, au_last;   // sound: the blocks' sums by their number (a block can come in parts: they add up, as in the engine's reader)
     double ws[AAF_COLS], ws2[AAF_COLS]; int wn;    // the white bar's pixels: sums and squares per column over the rows kept (its noise)
+    double eg_r2, eg_f, eg_f2; long eg_n, eg_nf;  // the white bar's left edge per row (case_pair_edges): squares of each row's place about its field's mean; the fields' means
 } cap_t;
 static void on_line(void *user, int row, const uint8_t *luma, const uint8_t *chroma, int pal) {
     cap_t *c = user; (void)row; (void)luma; (void)chroma; (void)pal;
@@ -408,11 +409,22 @@ static void on_field(void *user, const uint8_t *luma, const uint8_t *chroma, int
         for (int x = pal ? 26 : 44; x < (pal ? 104 : 120); x++) { const int dv = luma[r * AAF_COLS + x] - luma[(r - 1) * AAF_COLS + x]; c->dots += dv > 24 || dv < -24; c->dot_px++; }
     for (int r = r0 + 1; r < r1; r++) for (int x = pal ? 34 : 52; x < (pal ? 96 : 112); x++) { const double v = luma[r * AAF_COLS + x]; c->ws[x] += v; c->ws2[x] += v * v; }
     c->wn += r1 - r0 - 1;
+    {   // the white bar's left edge in groups of 16 rows (their mean crossing 128, to a part of a pixel - the loop's moves
+        // span tens of lines, a pixel's noise does not): each group's place about the field's mean, and that mean
+        static double ex[AAF_MAX_FIELD_LINES]; int ne = 0; double m = 0;
+        for (int r = r0; r + 16 <= r1; r += 16) {
+            double pr[96]; const int xe = pal ? 70 : 85;
+            for (int x = 18; x <= xe; x++) { int a = 0; for (int k = 0; k < 16; k++) a += luma[(r + k) * AAF_COLS + x]; pr[x - 18] = a / 16.0; }
+            for (int x = 19; x <= xe; x++) if (pr[x - 19] < 128 && pr[x - 18] >= 128) { ex[ne] = x - 1 + (128 - pr[x - 19]) / (pr[x - 18] - pr[x - 19]); m += ex[ne++]; break; }
+        }
+        if (ne >= 6) { m /= ne; for (int i = 0; i < ne; i++) c->eg_r2 += (ex[i] - m) * (ex[i] - m); c->eg_n += ne; c->eg_f += m; c->eg_f2 += m * m; c->eg_nf++; }
+    }
 }
 static void cap_reset(cap_t *c) {
     c->keep = 1; c->dots = 0; c->dot_px = 0; c->nlag = 0; c->lines_min = 9999; c->lines_max = 0; c->parity_ok = 1; c->last_parity = -1; c->nacc = 0; c->nband = 0; c->band_row = 0;
     memset(c->sy, 0, sizeof c->sy); memset(c->su, 0, sizeof c->su); memset(c->sv, 0, sizeof c->sv);
     memset(c->ws, 0, sizeof c->ws); memset(c->ws2, 0, sizeof c->ws2); c->wn = 0;
+    c->eg_r2 = c->eg_f = c->eg_f2 = 0; c->eg_n = c->eg_nf = 0;
 }
 // the white bar's noise: rms of its pixels about their column's mean (levels)
 static double white_noise(const cap_t *c, int pal) {
@@ -874,6 +886,39 @@ static void case_pairs(const pcase_t *k) {
     aaf_free(d2);
     end(&r);
 }
+// The pair stream on a weak signal with one antenna far under the other (live pit mode, 2026-12-17: A about 0 - 2 dB,
+// B 6 - 8 dB). The weak chain's clicks put a few of the lines' sync edges far off; the weak loop counts an edge at most
+// its edges' 70 % quantile off, at least 1 slot (aaf_set_pair_edges). Against the same decoder without the limit, on
+// the white bar's left edge: groups of 16 rows about their field's mean (rms, pixels) and the fields' mean (sd, pixels).
+// (This generator's noise does not give the bench's few far-off edges - at A 2, B 8 dB here its edges are all far
+// off and the limit sits at their quantile: 0.365 against 0.368 px, fields 0.141 against 0.134 - so the cases only
+// hold that the limit costs nothing where it does not help: A 6, B 12 dB 0.066 against 0.069 px, fields 0.038 against
+// 0.040; both at 8 dB 0.118 against 0.132, fields 0.098 against 0.098. The bench recordings show the gain: set A's
+// wobble 0.43 - 0.52 px -> 0.33 - 0.39, explore/fuseweak.)
+static void case_pair_edges(const char *name, double cnA, double cnB, double jit_max, double wob_max) {
+    run_t r; if (!begin(name)) return;
+    run_open(&r, 0);
+    r.g.pairs = 1; r.g.G = 40; r.g.NP = 2016; r.g.tau = 20; r.g.gap_lo = r.g.gap_hi = 4492; r.g.phi = 37; r.g.agc = 60; r.g.cn2[0] = cnA; r.g.cn2[1] = cnB; r.g.alt = 2; r.g.p_m1 = 0.5;
+    memset(&c2, 0, sizeof c2); c2.last_parity = -1;
+    aaf_t *d2 = aaf_new(on_field2, &c2); c2.d = d2;
+    aaf_set_weak(r.d, 0); aaf_set_weak(d2, 0);
+    { const aaf_picture_t pp = {0, -1, A.bri, A.con, A.sat, A.hue, 100, 1, 100, 0, 0, 0}; aaf_set_picture(d2, &pp); aaf_set_ref(d2, use_ref); }
+    aaf_set_pair_edges(d2, 0);
+    pc_pipe = 0; const double tl = prun_until_locked(&r, d2, 1.0);
+    check(tl >= 0 && tl <= 0.3, "line and vertical lock %.0f ms after the stream's start (limit 300)", tl * 1e3);
+    prun_for(&r, d2, 0.3); cap_reset(&r.c); cap_reset(&c2); prun_for(&r, d2, 2.0);
+    aaf_stats_t s; aaf_stats(r.d, &s);
+    check(s.locked && s.vlock && s.lock_losses == 0, "the lock holds (lost %llu times)", (unsigned long long)s.lock_losses);
+    if (check(r.c.eg_nf > 50 && c2.eg_nf > 50, "the bar's edge found in %ld and %ld fields", r.c.eg_nf, c2.eg_nf)) {
+        const double j1 = sqrt(r.c.eg_r2 / r.c.eg_n), j2 = sqrt(c2.eg_r2 / c2.eg_n), f1 = r.c.eg_f / r.c.eg_nf, f2 = c2.eg_f / c2.eg_nf;
+        const double w1 = sqrt(fmax(r.c.eg_f2 / r.c.eg_nf - f1 * f1, 0)), w2 = sqrt(fmax(c2.eg_f2 / c2.eg_nf - f2 * f2, 0));
+        check(j1 <= jit_max * j2, "the rows (groups of 16) about their field's place: %.3f px rms, %.3f without the edge limit (limit x %.2f)", j1, j2, jit_max);
+        check(w1 <= wob_max * w2, "the fields' place: %.3f px sd, %.3f without the edge limit (limit x %.2f)", w1, w2, wob_max);
+    }
+    r.c.sum = (r.c.sum ^ c2.sum) * 16777619u;
+    aaf_free(d2);
+    end(&r);
+}
 static void pairs_all(void) {
     //                name                                                   pal G   C/N A  B   fade v   K  echo A      echo B       Hz  lagB cmp  luma hue  sat   gain  lock fb  stretch nostamp
     static const pcase_t P[] = {
@@ -1007,6 +1052,9 @@ static void pairs_all(void) {
         {{"default rate: one antenna on both channels, C/N 9",                                                    0, 40, 9, 9,    0, 0,  0, 0, 0,     0, 0,      0,   0,   1,  5.0, 9.0, 0.30, -0.1, 300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 1, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 0, 0, 1, 0, 0, 0, 0},
     };
     for (unsigned i = 0; i < sizeof D / sizeof *D; i++) { pc_gap = D[i].gap; pc_kind_m = D[i].kind_m; pc_split = D[i].split; pc_iq = D[i].iq; pc_bd = D[i].bd; pc_lp = D[i].lp; pc_tip = D[i].tip_min; pc_pol = D[i].pol; pc_pipe = D[i].pipe; pc_hdr = D[i].hdr; pc_tail = D[i].tail; pc_gov = D[i].gov; case_pairs(&D[i].c); }
+    pc_gap = pc_kind_m = pc_split = pc_iq = pc_bd = pc_lp = pc_pol = pc_pipe = pc_tail = pc_gov = 0; pc_tip = pc_hdr = 0;
+    case_pair_edges("pair stream, weak: one antenna far under the other (A 6, B 12 dB), the rows steady", 6, 12, 1.0, 1.05);
+    case_pair_edges("pair stream, weak: both antennas alike (8 dB), the rows steady", 8, 8, 1.05, 1.15);
     pc_gap = pc_kind_m = pc_split = pc_iq = pc_bd = pc_lp = pc_pol = pc_pipe = pc_tail = pc_gov = 0; pc_tip = pc_hdr = 0;
 }
 

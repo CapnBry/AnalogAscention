@@ -114,6 +114,7 @@ void aaf_set_pair_bdelay(aaf_t *d, int on);
 // the pair stream at the default rate: the native samples' rates through a 13-tap lowpass, flat to 5 MHz, before
 // the slots (a step of one native sample alone lets the FM noise through to 11 MHz). Off by default.
 void aaf_set_pair_lowpass(aaf_t *d, int on);
+void aaf_set_pair_edges(aaf_t *d, double slots);   /* the pair stream's weak loop: a sync edge counts at most max(slots, its edges' 70 % quantile) off; 0 off (default 1.0, AAF_PFEC) */
 // the cost governor's call (aa_fast, before each frame): on, the frame's two-antenna unit is decoded as one chain - the one
 // with the better C/N by each chain's own noise (M2M4), not its level - the steps and slots of a kind unit's cost, no B
 // delay. A unit the decoder takes as one chain anyway (a chain left out) is not counted. 0: as the decoder chooses.
