@@ -208,6 +208,7 @@ typedef struct {
     double pf_e2e_us, pf_e2e_max_us, pf_e2e_p99_us, pf_e2e_wus; uint64_t pf_e2e_n; double pf_back_wus, pf_back_wp99_us, pf_back_wmax_us;
     uint64_t pf_mid_units, pf_mid_waits; double pf_mid_us, pf_mid_p99_us, pf_mid_max_us;
     uint64_t pf_la_units, pf_la_moves; double pf_la_rms;   // (pf_line_anchor: units with a line start's edge measured, units moved whole by native samples; the unit mean's scatter, bins)
+    uint64_t pf_ca_moves;                                                   // (pf_colour_anchor: units moved a native sample by their class's bursts)
     uint64_t pf_comb_units;              // (pf_comb: dual units whose worse chain was drawn toward the better)
     uint64_t pf_gap_bursts, pf_beat_split, pf_beat_quick, pf_beat_alias; double pf_bdel; int pf_beat_jump, pf_beat_e2;   // (quick: units the off-grid look passed without the full check)   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))   // (alias: second parts placed by the units before's shift, the header's a native sample off)
     uint64_t pf_beat_kweak;              // (kind units whose off-grid check was left out: the envelope's C/N under AAF_KBMC)
