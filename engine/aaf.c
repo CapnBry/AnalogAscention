@@ -196,6 +196,7 @@ struct aaf {
     int stg3_cur; uint64_t stg3_last, stg3_acc[AAF_STAGES];   // (the middle stage's thread's stage times)
     double pf_trd;                       // (aaf_set_frame_time: the frame's read, us - its units' read -> slots done)
     struct pf *pf; int pf_mode, pf_live;  // the pair stream (aaf_pairs.inc): its state, made with its first frame; aaf_set_fusion; pair frames are coming
+    float pf_ec, pf_ecq, pf_ecl; int pf_ecn, pf_ecr;   // the pair stream's line edges on a weak signal (line_begin): an edge further off than pf_ecl slots counts as pf_ecl - pf_ecl the edges' (1 - pf_ecq) quantile of |error|, at least pf_ec - unless more than pf_ecn in a row lie off on the same side (pf_ecr: that run, signed). AAF_PFEC (default 1.0; 0: as before), AAF_PFECQ (default 0.3), AAF_PFECN (default 6)
     int pf_vg;                            // the pair stream's vertical readings (line_begin), bits: 1 none from a window in a unit gap, 2 a reading a line off clears no count, 4 (test) 1 only once the lock is sure, 8 good / trusted over several fields (AAF_PFVG, default 11; 0: as before)
     int pf_iq;                           // the pair stream: each chain's I / Q balance taken off its samples (aaf_set_pair_iqbal)
     int pf_bd;                           // the default rate: B's own delay measured and taken off the steps (aaf_set_pair_bdelay)
@@ -2313,6 +2314,24 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         // AAF_WLOOP=0: as on a strong signal.)
         const int wl = d->wkv && d->wloop && !d->fast;
         const float a = d->fast ? 0.5f : wl ? 0.03f : 0.15f, b = d->fast ? 0.02f : wl ? 0.0002f : 0.002f;
+        // (The pair stream, weak: an edge counts at most pf_ecl slots off. The two-antenna stream with one antenna far
+        // under the other (bench set A: A 1.5 - 2.3 dB, B 6 - 8 dB) reads its edges as kind B does within +-2 slots
+        // (rms 0.89 against 0.83 - 0.88) but has ten times the edges 4 slots and more off (2.5 - 3.8 % of the lines
+        // against 0.2 - 0.4 %: the weak chain's clicks) - those drew its rows sideways (the picture's wobble 0.43 - 0.52 px
+        // against kind B's 0.32 - 0.37 offline, live 0.86 against 0.41). The limit is where 30 % of the edges lie
+        // further off (followed 0.02 slot an edge), at least 1 slot: on set A about 1 slot, wobble 0.33 - 0.39. A fixed
+        // 1 slot (0.31 - 0.36 there) held a stream whose edges are all far off (p25w s0: B alone at 3 - 7 dB, half of
+        // them over 2 slots) too tightly - the loop then followed its slow moves too late, wobble 0.41 -> 0.66 px; the
+        // quantile's limit there is 3 - 4 slots. A true step - more than pf_ecn lines in a row off on one side - is
+        // followed as before. Mode 59: never.)
+        if (wl && d->pf_live && d->pf_ec > 0) {
+            const float ae = fabsf(err);
+            d->pf_ecl += 0.02f * ((ae > d->pf_ecl ? 1.0f : 0.0f) - d->pf_ecq); if (d->pf_ecl < 0.25f) d->pf_ecl = 0.25f; else if (d->pf_ecl > 16.0f) d->pf_ecl = 16.0f;
+            const float lim = d->pf_ecl > d->pf_ec ? d->pf_ecl : d->pf_ec;
+            const int sg = err > lim ? 1 : err < -lim ? -1 : 0;
+            d->pf_ecr = !sg ? 0 : sg > 0 ? (d->pf_ecr > 0 ? d->pf_ecr + 1 : 1) : (d->pf_ecr < 0 ? d->pf_ecr - 1 : -1);
+            if (sg && abs(d->pf_ecr) <= d->pf_ecn) err = sg > 0 ? lim : -lim;
+        }
         d->ls += (double)(a * err); ls += (double)(a * err); d->L += (double)(b * err);
         if (d->L < d->Lnom * 0.997) d->L = d->Lnom * 0.997; else if (d->L > d->Lnom * 1.003) d->L = d->Lnom * 1.003;
         d->miss = 0; if (d->fast) d->fast--; d->st.hsyncs++; d->hits++;
@@ -3526,7 +3545,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     }
     d->fb = malloc((2 * FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->pf_vg = getenv("AAF_PFVG") ? atoi(getenv("AAF_PFVG")) : 11; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->pf_vg = getenv("AAF_PFVG") ? atoi(getenv("AAF_PFVG")) : 11; d->pf_ec = getenv("AAF_PFEC") ? (float)atof(getenv("AAF_PFEC")) : 1.0f; d->pf_ecn = getenv("AAF_PFECN") ? atoi(getenv("AAF_PFECN")) : 6; d->pf_ecq = getenv("AAF_PFECQ") ? (float)atof(getenv("AAF_PFECQ")) : 0.3f; d->pf_ecl = 1.0f; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->early = getenv("AAF_EARLY") ? atoi(getenv("AAF_EARLY")) : 1;   // (0: a count under zero waits for the next stretch, as before 2026-12-11)
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
