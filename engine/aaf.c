@@ -184,6 +184,9 @@ struct aaf {
     struct pf_pipe *pp;                  // the default rate's second stage (aaf_set_pair_pipeline): NULL when off
     void (*pp_hook)(int);                // (called on its thread as it starts, pinned: aaf_set_pair_pipeline_hook)
     int pp_spin;                         // (aaf_set_pair_spin: us, 0 none)
+    int pm_set, pm_cpu;                  // (aaf_set_pair_mid: the middle stage with the pipeline, its core)
+    int stg3_cur; uint64_t stg3_last, stg3_acc[AAF_STAGES];   // (the middle stage's thread's stage times)
+    double pf_trd;                       // (aaf_set_frame_time: the frame's read, us - its units' read -> slots done)
     struct pf *pf; int pf_mode, pf_live;  // the pair stream (aaf_pairs.inc): its state, made with its first frame; aaf_set_fusion; pair frames are coming
     int pf_iq;                           // the pair stream: each chain's I / Q balance taken off its samples (aaf_set_pair_iqbal)
     int pf_bd;                           // the default rate: B's own delay measured and taken off the steps (aaf_set_pair_bdelay)
@@ -208,6 +211,7 @@ static inline uint64_t stg_now(void) {
 static __thread int aaf_tl_back;     // (this thread is the pipeline's second: its stage marks apart)
 int aaf_stage_mark(aaf_t *d, int s) {
     const uint64_t t = stg_now();
+    if (aaf_tl_back == 2) { const int c = d->stg3_cur; d->stg3_acc[c] += t - d->stg3_last; d->stg3_last = t; d->stg3_cur = s; return c; }   // (the middle stage's thread)
     if (aaf_tl_back) { const int c = d->stg2_cur; d->stg2_acc[c] += t - d->stg2_last; d->stg2_last = t; d->stg2_cur = s; return c; }
     const int c = d->stg_cur; d->stg_acc[c] += t - d->stg_last; d->stg_last = t; d->stg_cur = s; return c;
 }
@@ -218,7 +222,7 @@ void aaf_stage_get(const aaf_t *d, double us[AAF_STAGES], uint64_t *frames) {
 #else
     const uint64_t hz = 1000000000u;
 #endif
-    for (int i = 0; i < AAF_STAGES; i++) us[i] = (double)(d->stg_acc[i] + d->stg2_acc[i]) * 1e6 / (double)hz;   // (both threads' when piped: the CPU it takes)
+    for (int i = 0; i < AAF_STAGES; i++) us[i] = (double)(d->stg_acc[i] + d->stg2_acc[i] + d->stg3_acc[i]) * 1e6 / (double)hz;   // (all threads' when piped: the CPU it takes)
     *frames = d->stg_frames;
 }
 void aaf_stage_get_back_slow(const aaf_t *d, double *us, uint64_t *n, uint64_t *fields) {
@@ -237,6 +241,14 @@ void aaf_stage_get_back(const aaf_t *d, double *us) {
     const uint64_t hz = 1000000000u;
 #endif
     for (int i = 0; i < AAF_STAGES; i++) us[i] = (double)d->stg2_acc[i] * 1e6 / (double)hz;
+}
+void aaf_stage_get_mid(const aaf_t *d, double *us) {
+#if defined(__aarch64__)
+    uint64_t hz; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+#else
+    const uint64_t hz = 1000000000u;
+#endif
+    for (int i = 0; i < AAF_STAGES; i++) us[i] = (double)d->stg3_acc[i] * 1e6 / (double)hz;
 }
 static inline double now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e9 + t.tv_nsec; }
 
@@ -788,7 +800,7 @@ static int tl_acquire(const aaf_t *d, int *cmin) {
 // the stamps (-1: unknown); what is left over is the unit change's. Returns the jumps (burst, c) and *rest.
 HOT static int tl_place(const aaf_t *d, int v0, int C, int fb, int fc, jump_t *jmp, int *rest, int32_t *cost) {
     const int S = C < 0 ? 8 : C > 8 ? 8 : C;
-    int32_t best[9], nb[9]; static uint8_t bp[NBUR][9];
+    int32_t best[9], nb[9]; static __thread uint8_t bp[NBUR][9];   // (scratch: per thread - decoders and the pipeline's stages run side by side)
     for (int s = 0; s <= S; s++) best[s] = 1 << 29;
     int ph = v0 % 125; int32_t cb[9];
     bcosts(d, 0, ph, 1, best);
@@ -820,7 +832,7 @@ HOT static int tl_place(const aaf_t *d, int v0, int C, int fb, int fc, jump_t *j
 #define PMAX 24
 static int tl_place2(const aaf_t *d, int v0, int base, int C, int exact, int start, int fb, int fc, jump_t *jmp, int *rest, int32_t *cost, int *s0) {
     const int S = C - base > PMAX ? PMAX : C - base;
-    int32_t best[PMAX + 1], nb[PMAX + 1], cb[PMAX + 1]; static uint8_t bp[NBUR][PMAX + 1];
+    int32_t best[PMAX + 1], nb[PMAX + 1], cb[PMAX + 1]; static __thread uint8_t bp[NBUR][PMAX + 1];
     int ph = (int)(((int64_t)v0 + 14 * (int64_t)base) % 125);
     bcosts(d, 0, ph, S + 1, cb);
     for (int s = 0; s <= S; s++) best[s] = base ? cb[s] + LAM : !s ? cb[0] : start ? cb[s] + LAM : 1 << 29;
@@ -1203,7 +1215,7 @@ static design_t dkeep[8]; static unsigned dkeep_i; static volatile int dkeep_loc
 static void design_calc(design_t *k) {
     const double fsc = k->pal ? 4.43361875 : 3.579545, fs = FS_SLOT * 1e-6;
     enum { NF = 256 };
-    static double R[NTL][NTL]; double W[NF], D[NF];
+    static __thread double R[NTL][NTL]; double W[NF], D[NF];   // (per thread: aaf_prepare may run on another thread while a decoder designs its own)
     // The luma filter's target: flat to pe, a raised cosine down to se, nothing at the subcarrier. 17 slots are short
     // for it, so what the fit is told to care about decides how the 64 filters (8 pixels x 8 line phases, each with
     // its own fraction of a slot) differ from each other: with all of the pass band weighted alike they differed by
@@ -2083,7 +2095,7 @@ HOT static void line_end(aaf_t *d) {
 }
 // Finds the lines in the slots from n0 on (20 lines): the stream folded at the line length, the sync its highest part.
 enum { ACQ_BW = 70, ACQ_NL = 20, ACQ_CH = 1024 };
-static int acq_cnt[2][1100], acq_cnt_ok[2]; static int32_t acq_sb[ACQ_CH + 8];   // (the folds and the clipped copy are the decoder's own, d->acq: a search in pieces spans units, and decoders run side by side)
+static int acq_cnt[2][1100], acq_cnt_ok[2]; static __thread int32_t acq_sb[ACQ_CH + 8];   // (the folds and the clipped copy are the decoder's own, d->acq: a search in pieces spans units, and decoders run side by side)
 // (begin: the weak signal's clipped copy, the two standards' folds emptied, the box's first sum)
 static void acq_begin(aaf_t *d, int64_t n0) {
     enum { BW = ACQ_BW, NL = ACQ_NL, CH = ACQ_CH };
@@ -2098,7 +2110,7 @@ static void acq_begin(aaf_t *d, int64_t n0) {
         // A weak signal (under 12 dB C/N by the envelope, which is also what an empty channel reads): the search on
         // the slots held between the 3rd and the 85th of their hundred parts, sync side first - the clicks, which
         // otherwise pull the folded line's levels together until no sync stands out, count as those edges.
-        int16_t *cb = d->acq.cb; static uint16_t hist[256]; d->acq.clip = 0;
+        int16_t *cb = d->acq.cb; static __thread uint16_t hist[256]; d->acq.clip = 0;
         d->weak = weak_now(d);
         const int nn = (int)(NL * 64.0 * US) + BW + 8;
         if (d->weak && nn <= (int)(sizeof d->acq.cb / sizeof d->acq.cb[0])) {

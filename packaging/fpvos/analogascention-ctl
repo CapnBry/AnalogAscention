@@ -188,7 +188,7 @@ conf_path() {
 pick_image() {
     # (an image given by hand, AA_IMG: the receiver as its settings say, without the fallback)
     RADIO_IRQ_DEF=8
-    [ -z "$AA_IMG" ] || { unset AA_PATH_LOADED AA_PATH_FALLBACK; case "$AA_IMG" in *dma*) RADIO_IRQ_DEF=4 ;; esac; return 0; }
+    [ -z "$AA_IMG" ] || { unset AA_PATH_LOADED AA_PATH_FALLBACK; case "$AA_IMG" in *dmafuse*) RADIO_IRQ_DEF=1 ;; *dma*) RADIO_IRQ_DEF=4 ;; esac; return 0; }
     AA_PATH_LOADED=cpu; export AA_PATH_LOADED; unset AA_PATH_FALLBACK
     sp=$AA_SAMPLE_PATH
     [ -z "$sp" ] || pick_note "sample path $sp: from the environment (AA_SAMPLE_PATH)"
@@ -227,6 +227,9 @@ pick_image() {
         IMG=$IMG_DMA_OLD; pick_note "sample path DMA: $FWDIR/$IMG_DMA missing: the older radio image $IMG (narrow filter only)"
     else pick_note "sample path DMA asked for, but no DMA radio image ($FWDIR/$IMG_DIV) is there: $IMG, the standard path"; return 0; fi
     AA_PATH_LOADED=dma; RADIO_IRQ_DEF=4     # (the interrupt follows the path actually loaded: a fallback gets core 3)
+    # (the pair stream: core 0 - its decoder's middle stage has core 2, where the interrupt took 14 % of the core: 89 % busy
+    # against 78 %, the cost governor 6.5 % of the units against 0.3 %; explore/fusionmc, 2026-12-17)
+    [ "$IMG" = "$IMG_FUSE" ] && RADIO_IRQ_DEF=1
 }
 
 # The receiver, restarted if it dies; after three quick deaths back to HD, or after three runs that found no radio

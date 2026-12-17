@@ -127,6 +127,16 @@ void aaf_pair_cheap(aaf_t *d, int on);
 // the thread has (the same numbers as threaded: the second stage.s lock, carrier and I / Q balance after the unit two
 // before). aaf_pipe_sync: the second stage.s units all done (before settings change from this thread).
 void aaf_set_pair_pipeline(aaf_t *d, int cpu);
+// with it (call this first): a middle stage between the two - the first stage then only combines the chains, takes
+// the phases and fits the grid; the middle one makes the native samples, the steps, their turns, the late-read check,
+// B's delay, the line anchor, the per-sample combining and the fill; the second the slots and after. Its own thread
+// on core cpu when the second stage has one (-1: any core), else in turn (-2, -3: as aaf_set_pair_pipeline's). The
+// first stage then takes the second's I / Q balance and carrier after the unit three before (the middle one: two).
+// Off by default (cpu < -3). Not with AA_PAIR_BD2 (B's delay on the middle stage).
+void aaf_set_pair_mid(aaf_t *d, int cpu);
+// the frame about to be given to aaf_frame was read at t_rd_us (CLOCK_MONOTONIC, us; 0 unknown): its units' read ->
+// slots done is counted (aaf_stats_t pf_e2e_*: piped units)
+void aaf_set_frame_time(aaf_t *d, double t_rd_us);
 // a function the second stage's thread calls as it starts, on its core (its priority, say); set before the pipeline
 void aaf_set_pair_pipeline_hook(aaf_t *d, void (*start)(int cpu));
 // threaded: a stage that finds no unit waits for one up to us microseconds on its core (a bounded spin, no sleep) before
@@ -135,6 +145,7 @@ void aaf_set_pair_spin(aaf_t *d, int us);
 void aaf_pipe_sync(aaf_t *d);
 // the second stage's own stage times (aaf_stage_get gives both threads' sums)
 void aaf_stage_get_back(const aaf_t *d, double *us);
+void aaf_stage_get_mid(const aaf_t *d, double *us);         // (the middle stage's, aaf_set_pair_mid)
 // its units over 200 us alone: their stages summed, how many, the fields they ended (with the stage timer on)
 void aaf_stage_get_back_slow(const aaf_t *d, double *us, uint64_t *n, uint64_t *fields);
 // What goes out while there is no picture (rows and fields at the standard's pace): 0 flat grey, 1 black, 2 the last
@@ -191,6 +202,11 @@ typedef struct {
     uint64_t pf_beat_units, pf_beat_flagged, pf_beat_refits, pf_beat_phase; int pf_beat_dl;   // (pf_beat_phase: the grid's phase moved by a bin)
     uint64_t pf_pipe_spun, pf_pipe_slept;   // (aaf_set_pair_spin: the second stage's waits for a unit ended by the spin / those that slept)
     uint64_t pf_pipe_units, pf_pipe_waits; double pf_pipe_lat_us, pf_pipe_lat_max_us, pf_pipe_back_us, pf_pipe_lat_p99_us, pf_pipe_back_p99_us, pf_pipe_back_max_us;   // (the pipeline: units through the second stage, the first stage's waits for room; enqueued -> done, mean and largest; the second stage's time a unit)
+    // (piped: read -> slots done a unit, mean / largest since the start and the last ~5 s window's p99 (aaf_set_frame_time);
+    // the second / middle stage's time a unit over the last ~5 s window: mean, p99, largest; units through the middle
+    // stage, the first stage's waits for the second's unit three before)
+    double pf_e2e_us, pf_e2e_max_us, pf_e2e_p99_us, pf_e2e_wus; uint64_t pf_e2e_n; double pf_back_wus, pf_back_wp99_us, pf_back_wmax_us;
+    uint64_t pf_mid_units, pf_mid_waits; double pf_mid_us, pf_mid_p99_us, pf_mid_max_us;
     uint64_t pf_la_units, pf_la_moves; double pf_la_rms;   // (pf_line_anchor: units with a line start's edge measured, units moved whole by native samples; the unit mean's scatter, bins)
     uint64_t pf_comb_units;              // (pf_comb: dual units whose worse chain was drawn toward the better)
     uint64_t pf_gap_bursts, pf_beat_split, pf_beat_quick, pf_beat_alias; double pf_bdel; int pf_beat_jump, pf_beat_e2;   // (quick: units the off-grid look passed without the full check)   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))   // (alias: second parts placed by the units before's shift, the header's a native sample off)

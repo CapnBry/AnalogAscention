@@ -27,6 +27,10 @@ typedef struct {
     uint64_t gov_cheap, gov_queue, gov_budget, gov_weak, skipped; double load;
     double lat_p99_us, lat_all_us, lat_all_p99_us, lat_all_max_us;   // (read -> decoded: p99 since the last call; mean, p99, largest since the start)
     uint64_t fields, nosig_fields, lock_losses;
+    // (the pair stream's pipeline: read -> slots done a unit - mean since the start, the last ~5 s window's mean and p99,
+    // largest since the start; the second and middle stages' time a unit over that window - mean, p99, largest; the
+    // middle stage on (aaf_set_pair_mid), its units, the first stage's waits for the second)
+    double e2e_us, e2e_wus, e2e_p99_us, e2e_max_us, back_us, back_p99_us, back_max_us, mid_us, mid_p99_us, mid_max_us; int mid_on; uint64_t mid_units, mid_waits, pipe_waits;
 } aa_fast_info_t;
 #ifdef AA_FAST
 // Start the decoding thread (core, real-time priority as the engine's own pin / priority calls take them). 0 = running.

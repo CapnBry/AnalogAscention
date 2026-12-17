@@ -780,7 +780,9 @@ static void case_pairs(const pcase_t *k) {
     if (pc_iq & 2) { aaf_set_pair_iqbal(r.d, 1); aaf_set_pair_iqbal(d2, 1); }
     if (pc_gov && aaf_pair_cheap) { aaf_pair_cheap(r.d, 1); if (pc_pipe) aaf_pair_cheap(d2, 1); }   // (every two-antenna unit as one chain: the governor's cheap way; the pipeline's cases: the other decoder too - the split checked)
     if (pc_pipe == 1) aaf_set_pair_pipeline(r.d, -2);            // (the two stages in turn: the other decoder serially)
-    if (pc_pipe == 2) { aaf_set_pair_pipeline(r.d, -1); aaf_set_pair_pipeline(d2, -3); }   // (a second thread; the other in turn with its lag)   // (the pair stream's I / Q balance on)                  // (the combining's gain alone: no weak-signal row filters, which one decoder would switch on and the other not)
+    if (pc_pipe == 2) { aaf_set_pair_pipeline(r.d, -1); aaf_set_pair_pipeline(d2, -3); }
+    if (pc_pipe == 3) { aaf_set_pair_mid(r.d, -2); aaf_set_pair_pipeline(r.d, -2); }   // (three stages in turn: the other decoder serially)
+    if (pc_pipe == 4) { aaf_set_pair_mid(r.d, -1); aaf_set_pair_pipeline(r.d, -1); aaf_set_pair_mid(d2, -3); aaf_set_pair_pipeline(d2, -3); }   // (three threads; the other in turn with their lags)   // (a second thread; the other in turn with its lag)   // (the pair stream's I / Q balance on)                  // (the combining's gain alone: no weak-signal row filters, which one decoder would switch on and the other not)
     { const aaf_picture_t pp = {0, -1, A.bri, A.con, A.sat, A.hue, 100, 1, 100, 0, 0, 0}; aaf_set_picture(d2, &pp); aaf_set_ref(d2, use_ref); aaf_set_fusion(d2, k->cmp); }
     if (k->m59_s > 0) prun_for(&r, d2, 0.002);                  // (mode 59's lock let go at the first pair frame: the lock's time from there)
     if (k->fresh_gap_s > 0) {                                    // (as aa_fast with a frame marked fresh: the stream asked for anew, the radio's count gone on meanwhile)
@@ -816,7 +818,12 @@ static void case_pairs(const pcase_t *k) {
         if (verbose) printf("      the pipeline: %llu units, the second stage %.1f us a unit, enqueued to done %.1f us (largest %.1f), waits %llu\n", (unsigned long long)s.pf_pipe_units, s.pf_pipe_back_us, s.pf_pipe_lat_us, s.pf_pipe_lat_max_us, (unsigned long long)s.pf_pipe_waits);
         check(s.pf_pipe_units > 1000 && r.c.sum == c2.sum, "a second thread: the same fields as its two stages in turn (%08x, %08x), %llu units through it", r.c.sum, c2.sum, (unsigned long long)s.pf_pipe_units);
     } else if (pc_pipe == 1) check(s.pf_pipe_units > 1000 && r.c.sum == c2.sum, "the two stages in turn: the same fields as serially (%08x, %08x), %llu units through the second", r.c.sum, c2.sum, (unsigned long long)s.pf_pipe_units);
-    if (pc_pipe != 2 && check(r.c.nlag > 1000, "rows were handed out one by one (%d)", r.c.nlag)) {
+    else if (pc_pipe == 3) check(s.pf_mid_units > 1000 && s.pf_pipe_units > 1000 && r.c.sum == c2.sum, "the three stages in turn: the same fields as serially (%08x, %08x), %llu units through the middle", r.c.sum, c2.sum, (unsigned long long)s.pf_mid_units);
+    else if (pc_pipe == 4) {
+        if (verbose) printf("      the pipeline: %llu units, the middle stage's waits %llu, the second's %llu\n", (unsigned long long)s.pf_mid_units, (unsigned long long)s.pf_mid_waits, (unsigned long long)s.pf_pipe_waits);
+        check(s.pf_mid_units > 1000 && r.c.sum == c2.sum, "three threads: the same fields as the three stages in turn (%08x, %08x), %llu units through the middle", r.c.sum, c2.sum, (unsigned long long)s.pf_mid_units);
+    }
+    if (pc_pipe != 2 && pc_pipe != 4 && check(r.c.nlag > 1000, "rows were handed out one by one (%d)", r.c.nlag)) {
         qsort(r.c.lag, (size_t)r.c.nlag, sizeof(double), cmpd);
         const double med = r.c.lag[r.c.nlag / 2] * 1e6, mx = r.c.lag[r.c.nlag - 1] * 1e6;
         check(med <= 330 && mx <= 480, "a row comes out %.0f us after its line's end on air (median; longest %.0f; limits 330, 480, as mode 59)", med, mx);
@@ -974,6 +981,13 @@ static void pairs_all(void) {
         // the balance, B's delay and the lowpass on, so the carrier moves and the balance and delay are measured)
         {{"default rate: the pipeline's two stages in turn, Rayleigh 20 m/s, C/N 14",                              0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   0,  4.0, 9.0, 0.25, -0.1,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 2, -200, 1, 0, 0, 1, 0},
         {{"default rate: the pipeline on a second thread, Rayleigh 20 m/s, C/N 14",                                0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   0,  4.0, 9.0, 0.25, -0.1,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 2, -200, 1, 0, 0, 2, 0},
+        // (aaf_set_pair_mid: a middle stage between the two - the steps, their checks and the fill on a third thread, aa_fast
+        // has it on. In turn the serial decoder byte for byte; on three threads the same numbers as in turn with the lags
+        // (-3): the first stage the carrier's turn after the unit three before, the I / Q balance after the unit two before's
+        // envelope; the middle stage the second's state after the unit two before)
+        {{"default rate: the pipeline's three stages in turn, Rayleigh 20 m/s, C/N 14",                            0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   0,  4.0, 9.0, 0.25, -0.1,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 2, -200, 1, 0, 0, 3, 0},
+        {{"default rate: the pipeline on three threads, Rayleigh 20 m/s, C/N 14",                                  0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,   0,  4.0, 9.0, 0.25, -0.1,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 0, 2, -200, 1, 0, 0, 4, 0},
+        {{"default rate: every unit the governor's way, Rayleigh 20 m/s, units in two parts, three threads, C/N 14", 0, 40, 14, 14,  1, 20, 0, 0, 0,     0, 0,      0,   0,  0,  4.0, 9.0, 0.25, -1.5,  300, 0, 0,   0,   2,  0.5,  0,       0,  0,   0, 0, 0, 0, 0, 0, 0, 0}, 4492, 0, 1, 2, 0, 1, 0, 0, 4, 0, 0, 1},
         // (policy sel with QUIET units as image fb31be88 sends them, 2026-12-17 - the unit's live failure, no lock in 5 s: every
         // unit one antenna on both channels (kind 1 / 2 by the levels, a unit late) with its probe tail of 32 dual pairs
         // AFTER the data and outside the payload: the header's span (32) and P (28) take its 1318 cycles (32 pairs at 40 and

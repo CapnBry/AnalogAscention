@@ -622,6 +622,16 @@ ok "DMA: the radio's USB interrupt on core 2" '[ "$(irq 45)" = 4 ]'
 $CTL stop > /dev/null 2>&1; sleep 0.3
 hd_ok
 fresh_box
+touch $H/fw/analogascention-dmadiv.img $H/fw/analogascention-dmafuse.img
+rm -f $H/etc/aa.conf
+AA_FUSION_STREAM=1 AA_CONF=$H/etc/aa.conf $CTL start > /dev/null 2>&1
+wait_for receiver_up
+ok "the pair stream (AA_FUSION_STREAM=1): its image, the radio's USB interrupt on core 0" '[ "$(cat $H/sys/module/arlink/parameters/fw_name)" = analogascention-dmafuse.img ] && [ "$(irq 45)" = 1 ]'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+ok "the pair stream: interrupts restored" '[ "$(irq 45)" = f ]'
+rm -f $H/fw/analogascention-dmafuse.img
+fresh_box
 printf 'settings_version: 7\nsample_path: 0\n' > $H/etc/aa.conf
 AA_CONF=$H/etc/aa.conf $CTL start > /dev/null 2>&1
 wait_for receiver_up

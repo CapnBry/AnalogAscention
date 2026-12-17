@@ -257,6 +257,7 @@ static inline void rows_720(int row, const uint8_t *luma, const uint8_t *chroma,
 
 // ---------------------------------------------------------------- the decoder's rows and fields
 static int f_stg;   // (AA_PAIR_STAGES: the callbacks' time as their own stage)
+static int f_mid = -9;   // (the pipeline's middle stage: its core, -9 none - aa_fast_start)
 // The pair stream: the rows (to 720 columns, the application's row call: NV12 into the screen's buffer) and the
 // fields' calls on a thread of their own, core AA_PAIR_ROWS_CORE (2: the decoder is on 1, the USB interrupts on 0 and
 // 3; -1: on the decoder's thread as before), in order behind a ring. Live they took 23 us of the decoder's 213 a frame, 2026-12-15. The rows
@@ -450,6 +451,7 @@ static inline void decode_one(fq_t *f, int *gen, int depth) {
     if (f_stg) {
         double u0[AAF_STAGES], u1[AAF_STAGES]; uint64_t fr; aaf_stage_get(fd, u0, &fr);
         const int64_t a = aa_lat_ns(), ca = th_cpu_ns(); const int dep = (int)(__atomic_load_n(&fq_head, __ATOMIC_ACQUIRE) - fq_tail);
+        aaf_set_frame_time(fd, f->t_rd ? (double)f->t_rd * 1e-3 : 0);
         aaf_frame(fd, f->buf, f->len);
         const int64_t b = aa_lat_ns(); t_fr = b - a; const double dur = (double)(b - a) * 1e-3, wait = f->t_rd ? (double)(a - f->t_rd) * 1e-3 : 0;
         if (dur > 1000) { sw_n1ms++; int i1 = 0; double u2[AAF_STAGES]; uint64_t f2; aaf_stage_get(fd, u2, &f2); for (int i = 0; i < AAF_STAGES; i++) if (u2[i] - u0[i] > u2[i1] - u0[i1]) i1 = i; ev_add('S', dur, i1, (double)(th_cpu_ns() - ca) * 1e-3); }
@@ -457,7 +459,7 @@ static inline void decode_one(fq_t *f, int *gen, int depth) {
         if (wait > sw_wait) sw_wait = wait;
         if (dep > sw_depth) sw_depth = dep;
         if (dur > sw_dur) { sw_dur = dur; aaf_stage_get(fd, u1, &fr); for (int i = 0; i < AAF_STAGES; i++) sw_st[i] = u1[i] - u0[i]; }
-    } else aaf_frame(fd, f->buf, f->len);
+    } else { aaf_set_frame_time(fd, f->t_rd ? (double)f->t_rd * 1e-3 : 0); aaf_frame(fd, f->buf, f->len); }
     const int64_t t1 = aa_lat_ns(); const double us = (double)(t1 - (f->t_rd ? f->t_rd : t0)) * 1e-3;   // (read() returned -> decoded, rows and fields handed on)
     if (pair && gv_per > 0) {                                     // (the credit: the period's share less this frame's time)
         const double per = gv_per, dur = (double)(t1 - tg0) * 1e-3;
@@ -578,6 +580,11 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     f_field = field; f_line = line; f_user = user; f_pin = pin; f_core = core; f_rt = rt; f_prio = prio;
     spin_us = getenv("AA_FAST_SPIN_US") ? atoi(getenv("AA_FAST_SPIN_US")) : 0; if (spin_us < 0) spin_us = 0; if (spin_us > 1000) spin_us = 1000; f_spun = f_slept = r_spun = r_slept = 0;
     aaf_set_pair_spin(fd, spin_us);
+    // (the pair stream: a middle stage between the two, on core 2 - its own thread (AA_FAST_MID=n its core; -9: two stages
+    // as before; -2 / -3 in turn). The rows' thread then on core 0 (AA_PAIR_ROWS_CORE) - 2026-12-17, fusion-mc: one
+    // core a stage, the first stage at 93 % of core 1 and the second at 87 % of core 3 with two)
+    f_mid = f_want_thread ? (getenv("AA_FAST_MID") ? atoi(getenv("AA_FAST_MID")) : 2) : -9;
+    aaf_set_pair_mid(fd, f_mid);
     aaf_set_pair_pipeline_hook(fd, pipe_start);                  // (the second stage's thread at the decoder's priority: on core 0 with the USB interrupts, read -> decoded 1.1 ms at most at the normal one, 2026-12-16)
     aaf_set_pair_pipeline(fd, getenv("AA_FAST_PIPE") ? atoi(getenv("AA_FAST_PIPE")) : 3);   // (the default rate in two stages, the second on core 3 alone: the engine puts the reader on core 0 then (aa_engine.c, reader_core) - on core 0 the interrupts stalled the second stage 2.5 ms, on 3 with the reader kind units dropped 1500 a second, 2026-12-16; AA_FAST_PIPE=-9 off, -2 / -3 in turn on one thread)
     fq_head = fq_tail = 0; fq_word = 0; for (int i = 0; i < FQ; i++) fq_bi[i] = (uint8_t)i; n_frames = n_dropped = 0; cpu_us = lat_us = lat_max = 0;
@@ -591,7 +598,7 @@ int aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void
     // thread of its own behind a queue (AA_FAST_THREAD=1)
     f_inline = !f_want_thread && !(getenv("AA_FAST_THREAD") && atoi(getenv("AA_FAST_THREAD"))); in_gen = 0; in_k = 0; nf_ = 0; wall_ns = 0;
     if (f_inline) { f_on = 1; return 0; }
-    r_core = getenv("AA_PAIR_ROWS_CORE") ? atoi(getenv("AA_PAIR_ROWS_CORE")) : 2; r_on = 0; rq_head = rq_tail = 0; rq_word = rq_sleep = 0; r_dropped = r_fdropped = r_wakes = 0;
+    r_core = getenv("AA_PAIR_ROWS_CORE") ? atoi(getenv("AA_PAIR_ROWS_CORE")) : f_mid >= 0 ? 0 : 2; r_on = 0; rq_head = rq_tail = 0; rq_word = rq_sleep = 0; r_dropped = r_fdropped = r_wakes = 0;
     if (f_want_thread && r_core >= 0 && (rq = calloc(RQ, sizeof *rq))) {   // (the pair stream: the rows' thread)
         r_run = 1;
         if (pthread_create(&r_th, NULL, rows_main, NULL)) { r_run = 0; free(rq); rq = NULL; } else r_on = 1;
@@ -708,4 +715,6 @@ void aa_fast_info(aa_fast_info_t *i) {
     i->gov_cheap = a.pf_gov_units; i->gov_weak = a.pf_gov_weak; i->gov_queue = gv_queue; i->gov_budget = gv_budget; i->skipped = gv_skipped; i->load = gv_ld;
     i->lat_p99_us = lh_p99(lat_h); memset(lat_h, 0, sizeof lat_h); i->lat_all_us = lat_na ? lat_sa / (double)lat_na : 0; i->lat_all_p99_us = lh_p99(lat_ha); i->lat_all_max_us = lat_mxa;
     i->fields = a.fields; i->nosig_fields = a.nosig_fields; i->lock_losses = a.lock_losses;
+    i->e2e_us = a.pf_e2e_us; i->e2e_wus = a.pf_e2e_wus; i->e2e_p99_us = a.pf_e2e_p99_us; i->e2e_max_us = a.pf_e2e_max_us; i->back_us = a.pf_back_wus; i->back_p99_us = a.pf_back_wp99_us; i->back_max_us = a.pf_back_wmax_us;
+    i->mid_us = a.pf_mid_us; i->mid_p99_us = a.pf_mid_p99_us; i->mid_max_us = a.pf_mid_max_us; i->mid_on = f_mid >= -3; i->mid_units = a.pf_mid_units; i->mid_waits = a.pf_mid_waits; i->pipe_waits = a.pf_pipe_waits;
 }
