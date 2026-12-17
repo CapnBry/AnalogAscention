@@ -96,6 +96,8 @@ struct unit { uint16_t r; uint32_t mc, seq; uint8_t ant, valid, idx; };
 
 #define FADE_GAIN_S 0.8                              // after a lost lock: how long the gain control is told "a fade" (unit_track)
 #define AU_QN 64                                     // finished sound blocks kept to a unit's end (a unit makes 28 or 29)
+#define AAF_CAP 20                                   // the pair stream's colour anchor: its classes of units (the radio's frame count mod this)
+#define AAF_CAT 10                                   // the pair stream's colour gain: its types of units (both chains, combined by weight eighths, one chain)
 struct aaf {
     aaf_field_cb cb; void *user;
     aaf_stats_t st; int prof, ref, csmooth, cnz;
@@ -175,6 +177,12 @@ struct aaf {
     int16_t fcs[AAF_MAX_FIELD_LINES / 2 + 1][2][NC + 5] AL16; uint8_t fcs_ok[AAF_MAX_FIELD_LINES / 2 + 1];   // the colour of the fields before, per row pair and cell (U, V x 64)
     int stg_on, stg_cur; uint64_t stg_last, stg_acc[AAF_STAGES], stg_frames;   // aaf_stages: the time per stage (the bench's PM sections), timer ticks
     int64_t gf_lo[4], gf_hi[4]; int gf_k;   // (the pair stream's gap fills, slots [lo, hi): the last four - no burst taken from them, chroma_begin)
+    // (the pair stream's colour anchor, aaf_pairs.inc pf_colour_anchor: the last eight units' first slots, their class and
+    // their move (native samples); per class the bursts' phase against the colour loop with the move taken off (turns,
+    // smoothed), the bursts counted, the move they ask for; the unit of the last burst taken. The colour gain: the eight
+    // units' types (-1 none), per type the bursts' amplitude (smoothed) and their count: chroma_begin)
+    int64_t ca_s0[8], ca_lb; int8_t ca_cl[8], ca_k[8]; int ca_n; float ca_x[AAF_CAP]; uint16_t ca_c[AAF_CAP]; int8_t ca_kd[AAF_CAP];
+    int8_t ca_t[8]; float ca_am[AAF_CAT]; uint16_t ca_amn[AAF_CAT];
     // (the pair stream's gap rows, gap_row: the fills' slots [lo, hi) - the last eight, the ones after each other as one;
     // the rows of the last field of each parity (luma) and the field each was written in; the row before's change
     // against its own two fields before, a sum a block of GR_B columns, its row and field; the settings (AAF_PFGR..);
@@ -1607,6 +1615,24 @@ INL void chroma_group(aaf_t *d, const int16_t (*C)[8], const int16_t (*Pv)[8], i
         for (int x = d->ln_cnext; x < first && x < NC + CM; x++) { ou[x] = ou[d->ln_cnext - 1]; ov[x] = ov[d->ln_cnext - 1]; if (oe) oe[x >> 1] = oe[(d->ln_cnext - 1) >> 1]; }
     d->ln_cnext = i1 + 16;
 }
+// (the pair stream: a burst's error against the colour loop - e, turns; PAL the two lines' - for the class of the unit it
+// lies in, the unit's move taken off: x = e - k dn, dn a native sample's turn of the subcarrier (0.198 PAL, 0.160 NTSC).
+// Smoothed per class (1/32 a burst); past 0.55 dn the class asks for a native sample's move, under 0.45 for none.
+// Only bursts wholly inside one unit, PAL's two lines in the same unit. aaf_pairs.inc pf_colour_anchor)
+static int ca_unit(const aaf_t *d, int64_t b0, int *whole) {   // (the unit a burst at b0 lies in, ca_s0's index, -1 none; whole: its 36 slots in it)
+    int u = -1, nx = -1;
+    for (int i = 0; i < 8 && i < d->ca_n; i++) { const int j = (d->ca_n - 1 - i) & 7; if (d->ca_s0[j] <= b0) { u = j; break; } nx = j; }
+    *whole = u >= 0 && !(nx >= 0 && d->ca_s0[nx] < b0 + 36);
+    return u;
+}
+static void ca_burst(aaf_t *d, int u, float e) {
+    const int64_t s0 = d->ca_s0[u], lb = d->ca_lb; d->ca_lb = s0;
+    const int c = d->ca_cl[u]; if (c < 0 || (d->pal && lb != s0)) return;
+    const float dn = (float)((125.0 / 168.0) * (double)d->f32 * (1.0 / 4294967296.0));
+    float x = e - (float)d->ca_k[u] * dn; x -= floorf(x + 0.5f);
+    d->ca_x[c] += (x - d->ca_x[c]) * (1.0f / 32.0f); if (d->ca_c[c] < 65535) d->ca_c[c]++;
+    if (d->ca_c[c] >= 48) { const float r = d->ca_x[c] / dn; d->ca_kd[c] = (int8_t)(r > 0.55f ? -1 : r < -0.55f ? 1 : r < 0.45f && r > -0.45f ? 0 : d->ca_kd[c]); }
+}
 // The line's burst against the subcarrier counted in time (a second-order loop follows the phase and its turn per
 // line; PAL: the burst's side gives the V switch), and from it the reference for the line's cells.
 HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
@@ -1629,6 +1655,7 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
     // took them; p13 kind B, burst noise 0.084 against mode 59's 0.034, 2026-12-16)
     int gfb = 0; { const int64_t b0 = n0 + d->boff, b1 = b0 + 36; for (int i = 0; i < 4; i++) gfb |= b0 < d->gf_hi[i] && b1 > d->gf_lo[i]; }
     if (gfb) d->st.pf_gap_bursts++;
+    int cu = -1, cw = 0; if (d->ca_n) cu = ca_unit(d, n0 + d->boff, &cw);   // (the pair stream: the unit the line lies in)
     if (d->cgate && picline && am > 0.05f * d->g && !gfb) {
         // (the band's energy over the burst against its tone's: what is over is noise, as a share of the tone's)
         const int16_t *f = slot(d, n0 + d->boff); int32_t eb = 0;
@@ -1659,6 +1686,11 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
             d->bz_r = zr; d->bz_i = zi; d->bz_ok = 1;
             d->pal_sw = (d->sw_q >= 0 ? 1 : -1) * d->sw_par;
         } else ce = cosf(e * (float)(2 * M_PI));
+        if (upd && cu >= 0 && cw && d->bl_n >= 60 && am > 0.4f * d->bl_amp) {
+            ca_burst(d, cu, e);
+            const int t = d->ca_t[cu];                                // (the burst's amplitude for its unit's type)
+            if (t >= 0) { const float a = am * ce; d->ca_am[t] = d->ca_amn[t] ? d->ca_am[t] + (a - d->ca_am[t]) * (1.0f / 16.0f) : a; if (d->ca_amn[t] < 65535) d->ca_amn[t]++; }
+        }
         const float g1 = d->bl_n < 60 ? 0.3f : 0.08f, g2 = d->bl_n < 60 ? 0.03f : 0.003f;
         if (upd && am > 0.4f * d->bl_amp) {
             const float c = g1 * e + g2 * e; pred += g1 * e; d->bl_dph += g2 * e; if (d->bl_n < 100000) d->bl_n++;
@@ -1685,14 +1717,20 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
     if (!(use && picline)) return;
     double t = (double)d->bl_ph - (double)d->hue_t; t -= floor(t);
     d->ln_cph = (uint32_t)(int64_t)(t * 4294967296.0) + 0x80000000u;                // (the burst lies at -U)
-    const double gq = -(double)d->cg_u * 64.0 / (double)d->bl_amp; int sh = 0;
+    // (the pair stream: the colour's gain by the bursts of the line's unit's type, not all the units' - one chain's steps
+    // keep 0.56 of the subcarrier both chains' keep, pf_comb's weight w takes about 0.43 w of it (bench B1: bursts 450 /
+    // 732, A1: 630 combined / 975 not); one gain for all gave a unit's three lines in another saturation. As the standard
+    // stream's colour, each line against its own kind of burst. Luma as it was. fusion-colour, 2026-12-17)
+    float amp = d->bl_amp;
+    if (cu >= 0) { const int t = d->ca_t[cu]; if (t >= 0 && d->ca_amn[t] >= 24 && d->ca_am[t] > 0.25f * d->bl_amp) amp = d->ca_am[t]; }
+    const double gq = -(double)d->cg_u * 64.0 / (double)amp; int sh = 0;
     while (sh < 10 && gq / (double)(1 << sh) >= 0.98) sh++;
     d->ln_csh = (int16_t)sh; d->ln_cgain = (int16_t)lrint(gq / (double)(1 << sh) * 32768.0); d->ln_kv = (int16_t)(23232 * (d->pal ? d->pal_sw : 1));
     d->ln_cuse = 1;
     if (d->cgate) {
         const float sh = d->cg_nb < 0 ? 0 : d->cg_nb, w = sh <= d->cg_n0 ? 1.0f : sh >= d->cg_n1 ? 0.0f : (d->cg_n1 - sh) / (d->cg_n1 - d->cg_n0);
         // (the cells' U, V x 64 are the tone times |cg_u| 64 / the burst's amplitude)
-        const float ku = fabsf(d->cg_u) > 1e-3f ? d->bl_amp / (64.0f * fabsf(d->cg_u)) : 0.0f, kl = d->cg_kt * ku * ku;
+        const float ku = fabsf(d->cg_u) > 1e-3f ? amp / (64.0f * fabsf(d->cg_u)) : 0.0f, kl = d->cg_kt * ku * ku;
         const float glo = d->cg_l[!d->cg_wkf], ghi = d->cg_h[!d->cg_wkf];   // (the weak signal's thresholds or the strong one's: aaf_set_colour_gates)
         d->cg_rlo = kl > 0 && ghi > glo ? glo / kl : 0; d->cg_kg = ghi > glo ? kl / (ghi - glo) : 0;
         d->ln_gw = ghi > glo && kl > 0 ? (int)(32767.0f * w) : 0; d->ce_ok[d->ln_cur] = d->ln_gw != 0;

@@ -65,13 +65,14 @@
 #define PF_ALT_EVERY 8                   // (alternating) every this many blocks the midpoint test
 #endif
 #define PF_KMAX 5                        // longer steps are holes: the rate before them held
+#define PF_CAP AAF_CAP                   // (pf_colour_anchor: the units' classes, the frame count mod this - aaf.c)
 #ifndef PF_NI
 #define PF_NI                            // (-DPF_NI='__attribute__((noinline))': each stage its own function, for a profile)
 #endif
 
 // (the line tracker's clock and levels as the steps' stage sees them - pf_line_anchor: d's serially; piped, as after the
 // unit two before)
-typedef struct { int ok; double ls, L; int c, g; } pf_lcs_t;
+typedef struct { int ok; double ls, L; int c, g; int8_t ck[PF_CAP]; } pf_lcs_t;   // (ck: pf_colour_anchor's move per class, as the bursts ask for it)
 typedef struct pf {
     int G, N, nch, bch, alt;             // cycles a pair; pairs a unit; chunks a unit; chunks a block; the alternating geometry
     double alpha;                        // smoothing per block
@@ -110,8 +111,10 @@ double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4
     int gov, gw;                         // (the cost governor's chain for this unit: 0 none, 1 A alone, 2 B alone - aaf_pair_cheap; gw: the weak class on)
     int fch;                            // (the default rate: the chain the unit's fit takes - 0 A, 1 B: the stronger, 2 dB either way)
     int lp;                              // (the default rate: the native samples' lowpass this unit - aaf_set_pair_lowpass)
+    int32_t cmbq;                        // (pf_comb's weight this unit, Q15; 0 not combined)
     int T1c;                             // (the carrier's turn a native sample the steps and fits take: d->T1 serially; piped, the first stage's own)
     int pp_own;                          // (piped: the slots' state is the second stage's pf_t's, not this one's)
+    uint32_t useq; int ca_cls;          // (the unit's frame count, its class: pf_colour_anchor; -1 none)
     pf_lcs_t sn_lc; int la_n; int64_t la_sh; double la_c, la_v, la_q, la_pk[19][5];   // (pf_line_anchor: the tracker's clock as the steps take it; the units it learned on, the unit's move (bins), the edges' offset against the clock and the units' mean's variance (bins, bins^2), how often each k came by the fit's cycles off the mean)
     int sn_lk; float sn_iq[2][2], sn_rip;   // (what the second stage found the steps take: the lock, each chain's I / Q balance, the envelope's ripple (0: none yet) - d's serially; piped, as after the unit two before)
     uint64_t pa_mc; uint32_t pa_m32; int64_t pa_bin;   // (piped: the unit's anchor, for the second stage to set)
@@ -152,6 +155,7 @@ static void pf_reset(aaf_t *d) {
     memset(f->bs, 0, sizeof f->bs); memset(f->ba, 0, sizeof f->ba);
     for (int k = 0; k < 4; k++) f->T0[k] = f->T1[k] = k ? 0 : 1 << PF_QW;   // (until the first block: chain A as it is)
     d->gr_n = 0; d->gr_mbf = 0;
+    d->ca_n = 0; d->ca_lb = -1; memset(d->ca_am, 0, sizeof d->ca_am); memset(d->ca_amn, 0, sizeof d->ca_amn); memset(d->ca_x, 0, sizeof d->ca_x); memset(d->ca_c, 0, sizeof d->ca_c); memset(d->ca_kd, 0, sizeof d->ca_kd);
     f->la_n = 0; f->la_c = 0; f->la_v = 50.0 * 50.0; f->la_q = 0; for (int c = 0; c < 19; c++) for (int q = 0; q < 5; q++) f->la_pk[c][q] = q == 2 ? 0.9 : 0.025;
     d->pf_live = 0;
 }
@@ -2226,6 +2230,7 @@ static inline int pf_cmb_k(int dt) { return dt >= 125 && dt <= 125 * PF_KMAX && 
 static inline int16_t pf_cmb_s16(int32_t v) { return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
 static void pf_comb(aaf_t *d, pf_t *f, int nw) {
     static int on = -1; if (on < 0) on = getenv("AAF_PFCOMB") ? atoi(getenv("AAF_PFCOMB")) : 1;
+    f->cmbq = 0;
     if (!on || f->alt != 2 || f->kind || f->gov || !f->x_ok || f->am >= f->N || nw != f->nz || nw < 64) return;
     for (int c = 0; c < f->nch; c++) if (f->cmode[c]) return;      // (both chains in every chunk)
     if (f->un < 256) return;
@@ -2313,7 +2318,7 @@ static void pf_comb(aaf_t *d, pf_t *f, int nw) {
         const int32_t Dn = ((k0 * a1 - k1 * a0) * PF_RQ12[ks] + 2048) >> 12, cr = (Dn * wq + 16384) >> 15;
         A[n - 1] = pf_cmb_s16(a0 + cr); A[n] = pf_cmb_s16(a1 - cr);
     }
-    d->st.pf_comb_units++;
+    d->st.pf_comb_units++; f->cmbq = wq;
 }
 // (the default rate) the native samples' rates through a lowpass, 13 taps, flat to 5 MHz (0.96 .. 1.0), 0.06 from 7.5
 // (remez, 128ths). Steps of one native sample - most at 20 M reads a second - pass the FM noise up to 11.2 MHz, which
@@ -2381,10 +2386,18 @@ static void pf_lowpass_neon(const int16_t *T, int16_t *x, int m) {   // (T: the 
 #endif
 // (A, DQ: the levels and lengths read - the second stage's are its packet's, no copy; the lengths written are f's. With the
 // lowpass (NEON) the samples go to PF_LPT first and the filter writes PF_FA - no copy between: PF_FA as before)
+// (A step of up to PF_FKMAX native samples is spread evenly over them - a hole, the straight line, as pf_slots draws it.
+// Before, one over PF_KMAX (5) failed the fill: serially the unit's slots were made from its reads instead, but the
+// pipeline's second stage has no reads, so it started the slots' count afresh and the tracker lost its lock - one-chain
+// units with the USB window's wait 6 - 7 native samples long: 3 - 4 a 15 000 units on the bench's dual records decoded
+// offline through the pipeline (0 serially), each a torn field and the colour's loop started again - colour streaks as in
+// the live dual picture, whose log counted about 2 slot restarts a second (fuselive1; the same cause there inferred, not
+// measured). fusion-colour, 2026-12-17)
+#define PF_FKMAX 32
 static int pf_fill(pf_t *f, int nw, const int16_t *A, const int16_t *DQ) {
     int m = 1;
     if (f->bq_n == nw - 1 && f->bqbn >= 0 && f->bq_bad) {   // (the others from the list: valid lengths, their samples)
-        for (int k = 0; k < f->bqbn; k++) { const int dt = DQ[f->bqb[k]]; if (dt % 125 || dt < 125 || dt > 125 * PF_KMAX) return -1; m += dt / 125 - 1; }
+        for (int k = 0; k < f->bqbn; k++) { const int dt = DQ[f->bqb[k]]; if (dt % 125 || dt < 125 || dt > 125 * PF_FKMAX) return -1; m += dt / 125 - 1; }
     }
     if (f->bq_n == nw - 1 && (!f->bq_bad || f->bqbn >= 0)) {
         int j = 0; m += nw - 1;
@@ -2395,14 +2408,14 @@ static int pf_fill(pf_t *f, int nw, const int16_t *A, const int16_t *DQ) {
     }
 #if defined(AAF_NEON) && !defined(PF_NO_NEON_K3)
     else if (f->bq_n == nw - 1 && f->bqb3n >= 0 && f->neon_ok) {   // (one chain: 125 / 250 / 375 counted, the others from pf_bq_find3's list - the same m, the same checks)
-        for (int k = 0; k < f->bqb3n; k++) { const int dt = DQ[f->bqb3[k]]; if (dt % 125 || dt < 125 || dt > 125 * PF_KMAX) return -1; m += dt / 125 - 1; }
+        for (int k = 0; k < f->bqb3n; k++) { const int dt = DQ[f->bqb3[k]]; if (dt % 125 || dt < 125 || dt > 125 * PF_FKMAX) return -1; m += dt / 125 - 1; }
         int j = 0; m += nw - 1; uint16x8_t c = vdupq_n_u16(0); const int16x8_t c250 = vdupq_n_s16(250), c375 = vdupq_n_s16(375);
         for (; j + 8 <= nw - 1; j += 8) { const int16x8_t v = vld1q_s16(DQ + j); c = vsubq_u16(vsubq_u16(c, vceqq_s16(v, c250)), vaddq_u16(vceqq_s16(v, c375), vceqq_s16(v, c375))); }
         m += (int)vaddvq_u16(c);
         for (; j < nw - 1; j++) m += DQ[j] == 250 ? 1 : DQ[j] == 375 ? 2 : 0;
     }
 #endif
-    else for (int j = 0; j < nw - 1; j++) { const int dt = DQ[j]; if (dt % 125 || dt < 125 || dt > 125 * PF_KMAX) return -1; m += dt / 125; }
+    else for (int j = 0; j < nw - 1; j++) { const int dt = DQ[j]; if (dt % 125 || dt < 125 || dt > 125 * PF_FKMAX) return -1; m += dt / 125; }
     if (m > PF_W) return -1;
     const int64_t t0 = f->ti[0]; int o = 0, j = 0;
 #if defined(AAF_NEON)
@@ -3077,6 +3090,8 @@ static void pf_groups(aaf_t *d, pf_t *f) {
 enum { PF_NPK = 3 };
 typedef struct pf_pkt {
     int64_t la_sh;                       // (pf_line_anchor's move of the unit, bins: pf_la_fix)
+    int ca_cls;                          // (pf_colour_anchor's class of the unit: pf_ca_unit)
+    int32_t cmbq;                        // (pf_comb's weight, Q15: pf_ca_type)
     uint64_t idx; int64_t twin; int nw2, N, lp, uni, bq_n, bq_bad, bqb[8], bqbn, bqb3[8], bqb3n, bq_bad3, T1, nzb; int64_t t0, t1, ua, ub; uint64_t anc_mc; uint32_t anc_m32; int64_t anc_bin; double t_enq;
     int16_t A[PF_W] AL16, dq[PF_W] AL16; int8_t z[4 * PF_MAXN + 64] AL16;
     int bd, bd_meas, bd_gate, bk_gen, sr_lo, sr_hi, bd_ok, bd_q; int32_t sr_b, sr_h, bd_F0; int32_t so[PF_W] AL16; int8_t cb[PF_W + 16] AL16;   // (B's delay on the second stage: so[] where pf_bd_cb reads it - outside sr_lo .. sr_hi)
@@ -3218,6 +3233,7 @@ static inline void pf_win_gate(aaf_t *d, const pf_t *f, int64_t tw) {
 static inline void pf_lcs_take(const aaf_t *d, pf_lcs_t *s) {
     s->ok = d->locked && d->vlock && !d->fast && d->g > 0;
     s->ls = d->ls; s->L = d->L; s->c = d->foffi - (int)lrintf(d->B); s->g = (int)lrintf(d->g);
+    memcpy(s->ck, d->ca_kd, sizeof s->ck);
 }
 static inline int32_t pf_la_sum(const int16_t *q, int n) { int32_t s = 0; for (int i = 0; i < n; i++) s += q[i]; return s; }   // (the steps' lengths: vectorised)
 typedef struct { int j; int64_t t; } pf_lac_t;                   // (a read and its start: ti[0] and the steps' lengths before it)
@@ -3288,6 +3304,40 @@ static void pf_line_anchor(aaf_t *d, pf_t *f, int nw) {
     f->ti[0] += sh;
     if (f->bfast) { f->ti[1] += sh; f->bdl += (int32_t)sh; } else for (int j = 0; j < nw; j++) { if (j) f->ti[j] += sh; f->sp[j] += sh; }
     f->la_sh = sh; d->st.pf_la_moves++;
+}
+// The colour anchor (fusion-colour, 2026-12-17). On the bench's dual records one unit in every 20 of the radio's frame
+// count comes a native sample later than its stamp says (A1 - A3 / B1 - B3 alike: its fit picks the alias 18 cycles off,
+// 2 - 3 cycles under the mean), and its picture is as far to the left: 45 ns in luma, but 71 degrees of the colour
+// subcarrier - the unit's three lines in another hue (the horizontal colour bands). pf_line_anchor finds them by their
+// sync edges on a strong signal (74 % of them on B1 - B3: its prior for their fit's cycles holds the rest); on a weak
+// one (pit mode, set A) it never moves (84 % of them 52 degrees off). The bursts tell it on any signal: per class of
+// unit (the frame count mod PF_CAP) the bursts' phase against the colour loop, the move taken off (ca_burst, aaf.c);
+// a class whose bursts lie past 0.55 of a native sample's turn is moved by a native sample, as pf_line_anchor moves
+// a unit, where pf_line_anchor left it (its edges can learn their offset a native sample off and stop: B1 after a
+// minute's first seconds, 2026-12-17 - the bursts know the hue). Measured offline: explore/fusioncolour.
+// AAF_PFCA=0: off.
+static void pf_colour_anchor(aaf_t *d, pf_t *f, int nw) {
+    static int CA = -1; if (CA < 0) CA = getenv("AAF_PFCA") ? atoi(getenv("AAF_PFCA")) : 1;
+    f->ca_cls = CA ? (int)(f->useq % PF_CAP) : -1;
+    if (!CA || f->la_sh || f->sov || !f->sn_lc.ok || nw < 64) return;
+    const int k = f->sn_lc.ck[f->ca_cls]; if (!k) return;
+    const int64_t sh = -125 * (int64_t)k;
+    f->ti[0] += sh;
+    if (f->bfast) { f->ti[1] += sh; f->bdl += (int32_t)sh; } else for (int j = 0; j < nw; j++) { if (j) f->ti[j] += sh; f->sp[j] += sh; }
+    f->la_sh = sh; d->st.pf_ca_moves++;
+}
+// (the unit whose slots come next - the first after the gap's: its class and move, for ca_burst; the stage that makes the slots)
+static void pf_ca_unit(aaf_t *d, const pf_t *f, int cls, int64_t sh) {
+    const int64_t s0 = d->fb_n0 + d->fb_n + f->nsl;
+    if (d->ca_n && s0 <= d->ca_s0[(d->ca_n - 1) & 7]) d->ca_n = 0;   // (the slots' count afresh)
+    const int j = d->ca_n & 7; d->ca_s0[j] = s0; d->ca_cl[j] = (int8_t)cls; d->ca_k[j] = (int8_t)(-sh / 125); d->ca_t[j] = -1;
+    if (++d->ca_n >= 1 << 20) d->ca_n = 8 + (d->ca_n & 7);
+}
+// (the unit's type for its colour's gain, chroma_begin: 0 both chains, 1 - 8 pf_comb's weight in eighths, 9 one chain -
+// pf_fill's native samples, m, over 1.7 a read; a failed fill none)
+static void pf_ca_type(aaf_t *d, int32_t cmbq, int m, int nw) {
+    if (!d->ca_n) return;
+    d->ca_t[(d->ca_n - 1) & 7] = (int8_t)(m <= 0 ? -1 : 10 * m > 17 * nw ? 9 : cmbq > 0 ? 1 + (cmbq >= 28672 ? 7 : cmbq >> 12) : 0);
 }
 // (a unit pf_line_anchor moved later, sh bins: the slot boundary its fill starts at (the gap's slots end there) may now lie
 // before its second native sample, and pf_slots would pass over it - the slots' count a slot off from then on. The gap's
@@ -3360,7 +3410,9 @@ static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
         pf_bdelay(d, fb, nw2, k->bd_meas, k->bd_gate, NULL, NULL); fA = fb->A; fdq = fb->dq;
     }
     pf_la_fix(d, fb, fb->tib[0], k->la_sh);
+    pf_ca_unit(d, fb, k->ca_cls, k->la_sh);
     PM(22); const int m = pf_fill(fb, nw2, fA, fdq);
+    pf_ca_type(d, k->cmbq, m, nw2);
     PM(15);
     if (m > 0) { fb->u125 = 1; pf_slots(d, fb, m, m - 2); }
     else { d->dm_init = 0; d->st.pf_gaps++; }                    // (not reached serially either: the fill's fallback wants the first stage's places - the slots start afresh)
@@ -3662,6 +3714,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
         const int bd = d->pf_bd && !f->kind && !f->gov, bd2 = piped && d->pp->bd2;   // (bd2: on the second stage - the same K, the same steps)
         if (bd && !bd2) pf_bdelay(d, f, nw2, !(d->st.pf_units & 15), pf_bd_gate(f), NULL, NULL);
         pf_line_anchor(d, f, nw2);                               // (the unit's place against the line clock: whole native samples)
+        pf_colour_anchor(d, f, nw2);                             // (... and against its class's bursts)
         pf_comb(d, f, nw2);                                      // (the chains combined per sample: pf_comb)
         f->lp = d->pf_lp;
         if (piped) {                                             // (the rest on the second stage)
@@ -3678,7 +3731,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
                 memcpy(pk->so, f->so, sizeof(int32_t) * (size_t)a); memcpy(pk->so + b, f->so + b, sizeof(int32_t) * (size_t)(nw2 - b));
             }
             pk->twin = f->bfast && f->bi2 < nw2 ? PF_TI(f, 0) + (f->so[f->bi2] - f->so[0]) + f->bj2 : -1;   // (the window's first read, bins: pf_win_gate - bfast: the places pos + so, the second part bj2 on)
-            pk->la_sh = f->la_sh; pk->nw2 = nw2; pk->N = N; pk->lp = f->lp; pk->uni = f->uni; pk->bq_n = f->bq_n; pk->bq_bad = f->bq_bad; memcpy(pk->bqb, f->bqb, sizeof pk->bqb); pk->bqbn = f->bqbn; memcpy(pk->bqb3, f->bqb3, sizeof pk->bqb3); pk->bqb3n = f->bqb3n; pk->bq_bad3 = f->bq_bad3;
+            pk->la_sh = f->la_sh; pk->ca_cls = f->ca_cls; pk->cmbq = f->cmbq; pk->nw2 = nw2; pk->N = N; pk->lp = f->lp; pk->uni = f->uni; pk->bq_n = f->bq_n; pk->bq_bad = f->bq_bad; memcpy(pk->bqb, f->bqb, sizeof pk->bqb); pk->bqbn = f->bqbn; memcpy(pk->bqb3, f->bqb3, sizeof pk->bqb3); pk->bqb3n = f->bqb3n; pk->bq_bad3 = f->bq_bad3;
             pk->t0 = f->ti[0]; pk->ua = f->ua; pk->ub = f->ub; pk->anc_mc = f->pa_mc; pk->anc_m32 = f->pa_m32; pk->anc_bin = f->pa_bin;
             memcpy(pk->A, f->A, sizeof(int16_t) * (size_t)nw2); memcpy(pk->dq, f->dq, sizeof(int16_t) * (size_t)nw2);
             pf_pipe_push(d, pk);
@@ -3689,7 +3742,9 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
         }
         pf_win_gate(d, f, f->bfast && f->bi2 < nw2 ? PF_TI(f, 0) + (f->so[f->bi2] - f->so[0]) + f->bj2 : -1);
         pf_la_fix(d, f, f->ti[0], f->la_sh);
+        pf_ca_unit(d, f, f->ca_cls, f->la_sh);
         PM(22); const int m = pf_fill(f, nw2, f->A, f->dq);
+        pf_ca_type(d, f->cmbq, m, nw2);
         PM(15);
         if (m > 0) { f->u125 = 1; pf_slots(d, f, m, m - 2); }
         else {
@@ -3806,6 +3861,7 @@ int aaf_pair_unit(aaf_t *d, const uint8_t *pairs, int n, const aaf_pair_unit_t *
     f->started = 1;
     f->kind = u->kind & 3; if (f->kind == 3) f->kind = 0;
     f->so_m = u->order_conf == 2 && u->order >= 0 && u->order <= 2 ? u->order : -1;   // (the stamps' B place, where sure)
+    f->useq = u->seq;
     pf_unit(d, f, pairs, 7 * first, gap);
     f->pos = 7 * first + 7 * (int64_t)G * N; f->seq = u->seq;
     return 0;
