@@ -92,6 +92,7 @@ double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4
     int32_t T0[4], T1[4];                // the integer weights (Q11, as the kernel takes them: z = conj(wA) a + conj(wB) b) at the block's start and end
     int64_t dsum[4], dn; int16_t dc[4];  // each chain's zero (I, Q; Q4): sums over every 4th chunk, about 256 units kept
     int64_t ua, ub;                      // the unit's |a|^2, |b|^2 (each chain's amplitude for the gain control)
+    int64_t ua4, ub4; int un;            // (alternating) the unit's |a|^4, |b|^4 and its pairs summed: each chain's C/N by M2M4 over the unit (pf_comb)
     double ga, gb;                       // this unit's gains (linear)
     int sel;                             // the chain taken alone (selection, fallback)
     double e_r0, e_rl, e_sa, e_sb, e_dl, e_sm; int e_n, fb_on, fb_cnt;   // coherence at lag 0 and +-1 pair, each chain's C/N (linear), smoothed; the lags' difference and sum, smoothed; fallback
@@ -535,7 +536,13 @@ static void pf_block_alt(aaf_t *d, pf_t *f) {
         // chains 7 times the temporal noise of B alone. AAF_PFTH / AAF_PFTR, linear; on by default (3.0, 1.41) since
         // 2026-12-17: p25w temporal noise 28.9 / 65.6 / 12.0 -> 11.5 / 8.8 / 10.8, strong records the same, r_wdual 10.31 -> 10.54;
         // TH 2 worse on s0 (19.2), 4 the same but r_wdual 10.61. AAF_PFTH=0: off)
-        static double TH = -1, TR = 1.41; if (TH < 0) { TH = getenv("AAF_PFTH") ? atof(getenv("AAF_PFTH")) : 3.0; if (getenv("AAF_PFTR")) TR = atof(getenv("AAF_PFTR")); }
+        // (TH 1.6 (2 dB on this figure) since fusion-comb, 2026-12-17: a chain from there up to 6 dB under the other is kept and
+        // drawn toward it per sample (pf_comb) - bench set A, A at 1.5 - 2.3 dB and B at 6.2 - 7.7 (this figure: A 2 - 2.9,
+        // B 4.5 - 6.4), the picture's noise on flat areas 8.8 - 10.1 -> 7.4 - 7.7 levels, its clicks as few; under 1.6 the
+        // weak chain's own steps are too far gone for the turns of the sums over it - p25w with TH 0: clicks 166 -> 384. The
+        // cost where both chains lie near or under 3 dB: p26w's noise on flat areas 0.8 -> 1.7 levels, p25w s250b's clicks
+        // 49 -> 62; TH 2 or 3 with a kept chain from 1.6 when the other is over 3 - 4 worse there and on set A)
+        static double TH = -1, TR = 1.41; if (TH < 0) { TH = getenv("AAF_PFTH") ? atof(getenv("AAF_PFTH")) : 1.6; if (getenv("AAF_PFTR")) TR = atof(getenv("AAF_PFTR")); }
 #define PF_WK(x, y) (f->beat && TH > 0 && (x) < TH && TR * (x) < (y))
 #define PF_WKS(x, y) (f->beat && TH > 0 && (x) < 1.26 * TH && TR * (x) < 1.26 * (y))
         if (m == 0) { if (dr * f->e_sb < f->e_sa && f->e_sb < CAP) m = 1; else if (dr * f->e_sa < f->e_sb && f->e_sa < CAP) m = 2; else if (PF_WK(f->e_sb, f->e_sa)) m = 1; else if (PF_WK(f->e_sa, f->e_sb)) m = 2; }
@@ -569,7 +576,7 @@ static void pf_block(aaf_t *d, pf_t *f) {
 static inline void pf_bflush(pf_t *f) {
     if (!f->bcn) return;
     f->ua += f->bs[0]; f->ub += f->bs[1];
-    if (f->alt) { for (int k = 0; k < 8; k++) f->ba[k] += (double)f->bs[k]; f->bn += f->bcn * PF_CH; f->bcn = 0; memset(f->bs, 0, sizeof f->bs); return; }   // (each chain is sized by its own power: no gains)
+    if (f->alt) { f->ua4 += f->bs[6]; f->ub4 += f->bs[7]; f->un += f->bcn * PF_CH; for (int k = 0; k < 8; k++) f->ba[k] += (double)f->bs[k]; f->bn += f->bcn * PF_CH; f->bcn = 0; memset(f->bs, 0, sizeof f->bs); return; }   // (each chain is sized by its own power: no gains)
     f->ba[0] += (double)f->bs[0] / (f->ga * f->ga); f->ba[1] += (double)f->bs[1] / (f->gb * f->gb);
     f->ba[2] += (double)f->bs[2] / (f->ga * f->gb); f->ba[3] += (double)f->bs[3] / (f->ga * f->gb);
     f->bn += f->bcn * PF_CH; f->bcn = 0; memset(f->bs, 0, sizeof f->bs);
@@ -728,7 +735,7 @@ static void pf_alt_place(aaf_t *d, pf_t *f, const uint8_t *s) {
     d->st.pf_fallback = f->fb_on; d->st.pf_am = f->am; d->st.pf_am_changes = f->am_changes; d->st.pf_rho = sc[b] / W; d->st.pf_rho_lag = f->am_ref / W;
 }
 PF_NI static void pf_alt_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
-    int64_t dt[4] = {0, 0, 0, 0}; f->ua = f->ub = 0;
+    int64_t dt[4] = {0, 0, 0, 0}; f->ua = f->ub = 0; f->ua4 = f->ub4 = 0; f->un = 0;
     int8_t dz[4]; for (int k = 0; k < 4; k++) dz[k] = (int8_t)((f->dc[k] + 8) >> 4);
     // (each chain's I / Q balance, aaf_set_pair_iqbal: mode 59's numbers, Q14 - the channels' chains: A, B; a kind unit's one)
     int16_t cqv[4]; const int16_t *cq = NULL;
@@ -783,6 +790,10 @@ PF_NI static void pf_alt_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
         d->st.pf_kind_units++;
         return;
     }
+    // (one choice of chains a unit, the one it began with - a block's new one from the next unit: pf_comb weighs a unit's
+    // chains as a whole, and a unit of both and one chain in turn was left at equal weights where both - bench set A, the
+    // noise on flat areas 8.3 - 9.2 levels against 7.6 - 7.8, clicks 2 - 4 times. fusion-comb)
+    const int um = f->x_ok ? f->amode : -1;
     for (int c = 0; c < f->nch; c++, s += 4 * PF_CH) {
         int8_t *z = f->z + 4 * PF_CH * c;
 #ifdef AAF_NEON
@@ -808,7 +819,7 @@ PF_NI static void pf_alt_unit(aaf_t *d, pf_t *f, const uint8_t *s) {
             if (f->alt == 1 && f->acb == 0 && (f->blocks & (PF_ALT_EVERY - 1)) == 0 && c + 2 <= f->nch) pf_lagtest(d, f, s);
         }
         f->psc[c] = (int16_t)(f->T0[0] + (int32_t)(int16_t)(f->T1[0] - f->T0[0]) * (2 * f->acb + 1) / (2 * f->bch));   // (32-bit: |the product| under 2^31, the same quotient)
-        f->cmode[c] = (uint8_t)(f->gov ? f->gov : f->x_ok ? f->amode : 1);   // (until the first block: A alone; the governor's unit: its chain)
+        f->cmode[c] = (uint8_t)(f->gov ? f->gov : f->x_ok ? (um >= 0 ? um : f->amode) : 1);   // (until the first block: A alone; the governor's unit: its chain; um: the unit's, above)
         if (++f->acb == f->bch) { pf_bflush(f); if (f->bn > 0) { PM(17); pf_block(d, f); PM(12); } f->acb = 0; }
     }
     pf_bflush(f);
@@ -1923,7 +1934,6 @@ static const int32_t PF_RK[3 * PF_KMAX + 1] = {0, 65536, 32768, 21845, 16384, 13
 // step. The first try took so % 280 twice and dq / 125 three times a step on every dual unit: 210 us a frame on the
 // A55, 9a9a9bb)
 static __thread int8_t PF_CB[PF_W + 16] AL16, PF_K1[PF_W + 16] AL16; static __thread int16_t PF_SG[PF_W + 16] AL16;   // (SG: CB[j + 1] - CB[j], the apply's)
-static const int32_t PF_R15[3 * PF_KMAX + 1] = {0, 32768, 16384, 10923, 8192, 6554, 5461, 4681, 4096, 3641, 3277, 2979, 2731, 2521, 2341, 2185};   // (32768 / k)
 static void pf_bd_cb_gen(const pf_t *f, int j, int j1) {        // (PF_CB for reads j .. j1 - 1 from their places)
 #if defined(AAF_NEON)
     if (f->neon_ok) {                                            // (8 reads at a time: x - 280 round(x / 280) in floats, exact for |x| < 2^22 - a unit's places)
@@ -1998,33 +2008,44 @@ static void pf_bd_sg(int nw) {                                   // (PF_SG from 
 #endif
     for (; j < nw - 1; j++) PF_SG[j] = (int16_t)(PF_CB[j + 1] - PF_CB[j]);
 }
-// (the apply pass in 16 bits, in place, one pass: F = rdmulh(ac, R) + rdmulh(hadd(am, ap), 2 R) with R = 32768 / (k0 + k1
-// + k2) - a native sample's turn there - its difference from the mean saturated, times K (rdmulh); C and NEON the same
-// integers. The 32-bit form before it, its copy and its separate flag passes: 56 us a unit on the A55, 19dc3fd)
+// (the apply pass in 16 bits, in place, one pass. The local rate it scales by K is the steps' mean weighted 1 2 1 -
+// F = rdmulh(ac, T) + rdmulh(hadd(am, ap), T), T = 65536 / (k0 + 2 k1 + k2), a native sample's turn there - not the
+// plain mean of the three: their rates alternate A to B, B to A, and the plain mean keeps a third of that alternation
+// (the two chains' independent noise at the read rate's half), which the sign of the correction, itself alternating,
+// turns into noise at the picture's low frequencies: on the bench's strong dual records (B1 - B3, both antennas at 20
+// dB) the sync tip's noise 52 against 47 levels, fusion-comb 2026-12-17. 1 2 1 has no response at that alternation and
+// more at the colour subcarrier (0.59 against 0.45). Its difference from the mean saturated, times K (rdmulh); C and
+// NEON the same integers)
 static inline int16_t pf_rdm(int a, int b) { const int32_t p = (2 * a * b + 32768) >> 16; return (int16_t)(p > 32767 ? 32767 : p < -32768 ? -32768 : p); }   // (vqrdmulh)
 static inline int pf_bd_k(int dt) { return dt > 0 && dt % 125 == 0 && dt <= 125 * PF_KMAX ? dt / 125 : 0; }
-static inline int16_t pf_bd_one(int am, int ac, int ap, int sg, int ks, int F0c, int Kq) {
-    const int R = PF_R15[ks], h = (am + ap) >> 1;
-    const int16_t F = (int16_t)(pf_rdm(ac, R) + pf_rdm(h, 2 * R));
+static const int16_t PF_T121[32] = {0, 0, 0, 0, 16384, 13107, 10923, 9362, 8192, 7282, 6554, 5958, 5461, 5041, 4681, 4369, 4096, 3855, 3641, 3449, 3277};   // (65536 / (k0 + 2 k1 + k2), rounded)
+static inline int16_t pf_bd_one(int am, int ac, int ap, int sg, int ks2, int F0c, int Kq) {
+    const int T = PF_T121[ks2], h = (am + ap) >> 1;
+    const int16_t F = (int16_t)(pf_rdm(ac, T) + pf_rdm(h, T));
     int dd = F - F0c; dd = dd > 32767 ? 32767 : dd < -32768 ? -32768 : dd;
     return (int16_t)(ac - sg * pf_rdm(dd, Kq));
 }
 #if defined(AAF_NEON)
-// (every step 125 / 250 bins - the mean's pass saw it: k = 1 + (dq == 250), no test a lane; 32768 / ks and twice it by
-// one table look-up of 16-bit lanes; the signs ready in PF_SG. The same integers as pf_bd_one)
+// (T for k0 + 2 k1 + k2 = ks2 by a byte table look-up of 16-bit lanes: bytes 2 ks2, 2 ks2 + 1 of PF_T121, three registers: ks2 up to 20)
+static inline int16x8_t pf_bd_t121(const uint8x16x3_t t, int16x8_t ks2) {
+    return vreinterpretq_s16_u8(vqtbl3q_u8(t, vreinterpretq_u8_u16(vmlaq_n_u16(vdupq_n_u16(0x100), vreinterpretq_u16_s16(ks2), 0x202))));
+}
+static inline int16x8_t pf_bd_one8(int16x8_t am, int16x8_t ac, int16x8_t ap, int16x8_t T, int16x8_t f0, int16_t Kq, int16x8_t sg) {
+    const int16x8_t F = vaddq_s16(vqrdmulhq_s16(ac, T), vqrdmulhq_s16(vhaddq_s16(am, ap), T));
+    return vmlsq_s16(ac, vqrdmulhq_n_s16(vqsubq_s16(F, f0), Kq), sg);
+}
+// (every step 125 / 250 bins - the mean's pass saw it: k = 1 + (dq == 250), no test a lane; the signs ready in PF_SG.
+// The same integers as pf_bd_one)
 static int pf_bd_apply_q(pf_t *f, int nw, int F0c, int Kq, int *prev) {
-    static const int16_t r1[8] = {0, 32767, 16384, 10923, 8192, 6554, 5461, 4681}, r2[8] = {0, 0, 0, 21846, 16384, 13108, 10922, 9362};
-    const uint8x16_t t1 = vreinterpretq_u8_s16(vld1q_s16(r1)), t2 = vreinterpretq_u8_s16(vld1q_s16(r2));
-    const int16x8_t f0 = vdupq_n_s16((int16_t)F0c), c250 = vdupq_n_s16(250), one = vdupq_n_s16(1); const uint16x8_t ib = vdupq_n_u16(0x100);
+    const uint8x16x3_t tt = vld1q_u8_x3((const uint8_t *)PF_T121);
+    const int16x8_t f0 = vdupq_n_s16((int16_t)F0c), c250 = vdupq_n_s16(250), one = vdupq_n_s16(1);
     int16x8_t pv = vdupq_n_s16(f->A[0]), kpv = vdupq_n_s16((int16_t)(1 + (f->dq[0] == 250))), kc = vsubq_s16(one, vreinterpretq_s16_u16(vceqq_s16(vld1q_s16(f->dq + 1), c250)));
     int j = 1;
     for (; j + 8 <= nw - 2 && j + 16 <= PF_W; j += 8) {
         const int16x8_t kn = vsubq_s16(one, vreinterpretq_s16_u16(vceqq_s16(vld1q_s16(f->dq + j + 8), c250)));
-        const int16x8_t ks = vaddq_s16(vaddq_s16(vextq_s16(kpv, kc, 7), kc), vextq_s16(kc, kn, 1));
-        const uint8x16_t ix = vreinterpretq_u8_u16(vmlaq_n_u16(ib, vreinterpretq_u16_s16(ks), 0x202));   // (bytes 2 ks, 2 ks + 1)
+        const int16x8_t ks2 = vaddq_s16(vaddq_s16(vextq_s16(kpv, kc, 7), vshlq_n_s16(kc, 1)), vextq_s16(kc, kn, 1));
         const int16x8_t ac = vld1q_s16(f->A + j), ap = vld1q_s16(f->A + j + 1), am = vextq_s16(pv, ac, 7);
-        const int16x8_t F = vaddq_s16(vqrdmulhq_s16(ac, vreinterpretq_s16_u8(vqtbl1q_u8(t1, ix))), vqrdmulhq_s16(vhaddq_s16(am, ap), vreinterpretq_s16_u8(vqtbl1q_u8(t2, ix))));
-        vst1q_s16(f->A + j, vmlsq_s16(ac, vqrdmulhq_n_s16(vqsubq_s16(F, f0), (int16_t)Kq), vld1q_s16(PF_SG + j)));
+        vst1q_s16(f->A + j, pf_bd_one8(am, ac, ap, pf_bd_t121(tt, ks2), f0, (int16_t)Kq, vld1q_s16(PF_SG + j)));
         pv = ac; kpv = kc; kc = kn;
     }
     *prev = vgetq_lane_s16(pv, 7); return j;
@@ -2034,13 +2055,17 @@ static int pf_bd_apply_q(pf_t *f, int nw, int F0c, int Kq, int *prev) {
 // (some steps not 125 / 250 bins, all of them in the odd steps' list: blocks whose steps j - 1 .. j + 8 are all 125 /
 // 250 by pf_bd_apply_q's arithmetic, the others by the general one - the same integers block for block. The box's
 // dual units had a few odd steps at the ends and the USB window, so the general pass ran on all: 29 us a unit, 8702a7e)
-static int pf_bd_apply_l(pf_t *f, int nw, int F0c, int Kq, int *prev) {
-    static const int16_t r1[8] = {0, 32767, 16384, 10923, 8192, 6554, 5461, 4681}, r2[8] = {0, 0, 0, 21846, 16384, 13108, 10922, 9362};
-    static const uint8_t rlo[16] = {0x00, 0x00, 0x00, 0xab, 0x00, 0x9a, 0x55, 0x49, 0x00, 0x39, 0xcd, 0xa3, 0xab, 0xd9, 0x25, 0x89};
-    static const uint8_t rhi[16] = {0x00, 0x80, 0x40, 0x2a, 0x20, 0x19, 0x15, 0x12, 0x10, 0x0e, 0x0c, 0x0b, 0x0a, 0x09, 0x09, 0x08};
-    const uint8x16_t t1 = vreinterpretq_u8_s16(vld1q_s16(r1)), t2 = vreinterpretq_u8_s16(vld1q_s16(r2)), tlo = vld1q_u8(rlo), thi = vld1q_u8(rhi);
-    const int16x8_t f0 = vdupq_n_s16((int16_t)F0c), c250 = vdupq_n_s16(250), one = vdupq_n_s16(1), kmax = vdupq_n_s16(PF_KMAX); const uint16x8_t ib = vdupq_n_u16(0x100);
 #define PF_BDK(v) ({ const int16x8_t v_ = (v), q_ = vqdmulhq_n_s16(v_, 263); vandq_s16(q_, vreinterpretq_s16_u16(vandq_u16(vceqq_s16(vmulq_n_s16(q_, 125), v_), vandq_u16(vcgeq_s16(q_, one), vcleq_s16(q_, kmax))))); })
+// (the general block: k 0 for a step of no whole native samples, then that lane's sign 0 - the step left as it is)
+static inline int16x8_t pf_bd_gen8(const uint8x16x3_t tt, int16x8_t km, int16x8_t kc, int16x8_t kp, int16x8_t am, int16x8_t ac, int16x8_t ap, int j, int16x8_t f0, int16_t Kq) {
+    const uint16x8_t ok = vandq_u16(vandq_u16(vtstq_s16(km, km), vtstq_s16(kc, kc)), vtstq_s16(kp, kp));
+    const int16x8_t sg = vandq_s16(vmovl_s8(vsub_s8(vld1_s8(PF_CB + j + 1), vld1_s8(PF_CB + j))), vreinterpretq_s16_u16(ok));
+    const int16x8_t ks2 = vaddq_s16(vaddq_s16(km, vshlq_n_s16(kc, 1)), kp);   // (0 .. 20)
+    return pf_bd_one8(am, ac, ap, pf_bd_t121(tt, ks2), f0, Kq, sg);
+}
+static int pf_bd_apply_l(pf_t *f, int nw, int F0c, int Kq, int *prev) {
+    const uint8x16x3_t tt = vld1q_u8_x3((const uint8_t *)PF_T121);
+    const int16x8_t f0 = vdupq_n_s16((int16_t)F0c), c250 = vdupq_n_s16(250), one = vdupq_n_s16(1), kmax = vdupq_n_s16(PF_KMAX);
     const int *bq = f->bqb, nbq = f->bqbn; int kb = 0;
     int16x8_t pv = vdupq_n_s16(f->A[0]), kpv = vdupq_n_s16((int16_t)pf_bd_k(f->dq[0])), kc = PF_BDK(vld1q_s16(f->dq + 1));
     int j = 1;
@@ -2049,23 +2074,13 @@ static int pf_bd_apply_l(pf_t *f, int nw, int F0c, int Kq, int *prev) {
         const int nb = kb < nbq ? bq[kb] : INT32_MAX;              // (the next odd step at j - 1 or after)
         const int16x8_t kn = nb > j + 15 ? vsubq_s16(one, vreinterpretq_s16_u16(vceqq_s16(vld1q_s16(f->dq + j + 8), c250))) : PF_BDK(vld1q_s16(f->dq + j + 8));
         const int16x8_t ac = vld1q_s16(f->A + j), ap = vld1q_s16(f->A + j + 1), am = vextq_s16(pv, ac, 7);
+        const int16x8_t km = vextq_s16(kpv, kc, 7), kp = vextq_s16(kc, kn, 1);
         if (nb > j + 8) {                                          // (steps j - 1 .. j + 8 all 125 / 250: pf_bd_apply_q's block)
-            const int16x8_t ks = vaddq_s16(vaddq_s16(vextq_s16(kpv, kc, 7), kc), vextq_s16(kc, kn, 1));
-            const uint8x16_t ix = vreinterpretq_u8_u16(vmlaq_n_u16(ib, vreinterpretq_u16_s16(ks), 0x202));
-            const int16x8_t F = vaddq_s16(vqrdmulhq_s16(ac, vreinterpretq_s16_u8(vqtbl1q_u8(t1, ix))), vqrdmulhq_s16(vhaddq_s16(am, ap), vreinterpretq_s16_u8(vqtbl1q_u8(t2, ix))));
-            vst1q_s16(f->A + j, vmlsq_s16(ac, vqrdmulhq_n_s16(vqsubq_s16(F, f0), (int16_t)Kq), vld1q_s16(PF_SG + j)));
-        } else {                                                   // (pf_bd_apply's general block)
-            const int16x8_t km = vextq_s16(kpv, kc, 7), kp = vextq_s16(kc, kn, 1);
-            const uint16x8_t ok = vandq_u16(vandq_u16(vtstq_s16(km, km), vtstq_s16(kc, kc)), vtstq_s16(kp, kp));
-            const int16x8_t sg = vandq_s16(vmovl_s8(vsub_s8(vld1_s8(PF_CB + j + 1), vld1_s8(PF_CB + j))), vreinterpretq_s16_u16(ok));
-            const uint8x8_t ks = vmovn_u16(vreinterpretq_u16_s16(vaddq_s16(vaddq_s16(km, kc), kp)));
-            const int16x8_t R = vreinterpretq_s16_u16(vorrq_u16(vmovl_u8(vqtbl1_u8(tlo, ks)), vshlq_n_u16(vmovl_u8(vqtbl1_u8(thi, ks)), 8)));
-            const int16x8_t F = vaddq_s16(vqrdmulhq_s16(ac, R), vqrdmulhq_s16(vhaddq_s16(am, ap), vshlq_n_s16(R, 1)));
-            vst1q_s16(f->A + j, vmlsq_s16(ac, vqrdmulhq_n_s16(vqsubq_s16(F, f0), (int16_t)Kq), sg));
-        }
+            const int16x8_t ks2 = vaddq_s16(vaddq_s16(km, vshlq_n_s16(kc, 1)), kp);
+            vst1q_s16(f->A + j, pf_bd_one8(am, ac, ap, pf_bd_t121(tt, ks2), f0, (int16_t)Kq, vld1q_s16(PF_SG + j)));
+        } else vst1q_s16(f->A + j, pf_bd_gen8(tt, km, kc, kp, am, ac, ap, j, f0, (int16_t)Kq));
         pv = ac; kpv = kc; kc = kn;
     }
-#undef PF_BDK
     *prev = vgetq_lane_s16(pv, 7); return j;
 }
 #endif
@@ -2075,34 +2090,28 @@ static void pf_bd_apply(pf_t *f, int nw, int F0c, int Kq, int q) {
     if (q && f->neon_ok && nw >= 24) j = pf_bd_apply_q(f, nw, F0c, Kq, &prev);
     else if (f->neon_ok && nw >= 24 && f->bq_n == nw - 1 && f->bqbn >= 0) j = pf_bd_apply_l(f, nw, F0c, Kq, &prev);
     else if (f->neon_ok && nw >= 24) {
-        static const uint8_t rlo[16] = {0x00, 0x00, 0x00, 0xab, 0x00, 0x9a, 0x55, 0x49, 0x00, 0x39, 0xcd, 0xa3, 0xab, 0xd9, 0x25, 0x89};
-        static const uint8_t rhi[16] = {0x00, 0x80, 0x40, 0x2a, 0x20, 0x19, 0x15, 0x12, 0x10, 0x0e, 0x0c, 0x0b, 0x0a, 0x09, 0x09, 0x08};
-        const uint8x16_t tlo = vld1q_u8(rlo), thi = vld1q_u8(rhi);
+        const uint8x16x3_t tt = vld1q_u8_x3((const uint8_t *)PF_T121);
         const int16x8_t one = vdupq_n_s16(1), kmax = vdupq_n_s16(PF_KMAX), f0 = vdupq_n_s16((int16_t)F0c);
-#define PF_BDK(v) ({ const int16x8_t v_ = (v), q_ = vqdmulhq_n_s16(v_, 263); vandq_s16(q_, vreinterpretq_s16_u16(vandq_u16(vceqq_s16(vmulq_n_s16(q_, 125), v_), vandq_u16(vcgeq_s16(q_, one), vcleq_s16(q_, kmax))))); })
         int16x8_t pv = vdupq_n_s16((int16_t)f->A[0]), kpv = vdupq_n_s16((int16_t)pf_bd_k(f->dq[0])), kc = PF_BDK(vld1q_s16(f->dq + 1));
         for (; j + 8 <= nw - 2 && j + 16 <= PF_W; j += 8) {
             const int16x8_t kn = PF_BDK(vld1q_s16(f->dq + j + 8));
             const int16x8_t km = vextq_s16(kpv, kc, 7), kp = vextq_s16(kc, kn, 1);
             const int16x8_t ac = vld1q_s16(f->A + j), ap = vld1q_s16(f->A + j + 1), am = vextq_s16(pv, ac, 7);
-            const uint16x8_t ok = vandq_u16(vandq_u16(vtstq_s16(km, km), vtstq_s16(kc, kc)), vtstq_s16(kp, kp));
-            const int16x8_t sg = vandq_s16(vmovl_s8(vsub_s8(vld1_s8(PF_CB + j + 1), vld1_s8(PF_CB + j))), vreinterpretq_s16_u16(ok));
-            const uint8x8_t ks = vmovn_u16(vreinterpretq_u16_s16(vaddq_s16(vaddq_s16(km, kc), kp)));
-            const int16x8_t R = vreinterpretq_s16_u16(vorrq_u16(vmovl_u8(vqtbl1_u8(tlo, ks)), vshlq_n_u16(vmovl_u8(vqtbl1_u8(thi, ks)), 8)));
-            const int16x8_t F = vaddq_s16(vqrdmulhq_s16(ac, R), vqrdmulhq_s16(vhaddq_s16(am, ap), vshlq_n_s16(R, 1)));
-            vst1q_s16(f->A + j, vmlsq_s16(ac, vqrdmulhq_n_s16(vqsubq_s16(F, f0), (int16_t)Kq), sg));
+            vst1q_s16(f->A + j, pf_bd_gen8(tt, km, kc, kp, am, ac, ap, j, f0, (int16_t)Kq));
             pv = ac; kpv = kc; kc = kn;
         }
-#undef PF_BDK
         prev = vgetq_lane_s16(pv, 7);
     }
 #endif
     for (; j < nw - 2; j++) {
         const int ac = f->A[j], sg = PF_CB[j + 1] - PF_CB[j], k0 = pf_bd_k(f->dq[j - 1]), k1 = pf_bd_k(f->dq[j]), k2 = pf_bd_k(f->dq[j + 1]);
-        if (sg && k0 && k1 && k2) f->A[j] = pf_bd_one(prev, ac, f->A[j + 1], sg, k0 + k1 + k2, F0c, Kq);
+        if (sg && k0 && k1 && k2) f->A[j] = pf_bd_one(prev, ac, f->A[j + 1], sg, k0 + 2 * k1 + k2, F0c, Kq);
         prev = ac;
     }
 }
+#if defined(AAF_NEON)
+#undef PF_BDK
+#endif
 // (the statistic's gate: only where the chains are alike - both used, both over 10 dB C/N, within 6 dB - and their powers
 // within 6 dB, both over 20 levels rms: p7/rec_fusedual, B's power a quarter of A's, moved K about -0.08 .. +0.05 and
 // left it at +0.05: video SNR 37.5 -> 33.9)
@@ -2189,6 +2198,121 @@ static void pf_bdelay(aaf_t *d, pf_t *f, int nw, int meas, int gate, const pf_bd
     if (FX != 99) { f->bk = FX; f->bk_n = f->bk_d = 0; f->bk_u = 0; d->st.pf_bdel = f->bk; return; }
     if (f->bk_d > 0) { const double e = f->bk_n / f->bk_d; f->bk += 0.5 * e; f->bk = f->bk > 0.5 ? 0.5 : f->bk < -0.5 ? -0.5 : f->bk; }
     f->bk_n = f->bk_d = 0; f->bk_u = 0; d->st.pf_bdel = f->bk;
+}
+// ---------------------------------------------------------------- the chains weighted per sample (fusion-comb)
+// The stream's samples alternate A, B, A, B (both chains in every chunk, B m pairs on: A_j at n = 2 j - m, B_j-m at n + 1 -
+// pf_alt_turn's order, m 0 too).
+// Equal weights are right for chains alike; a chain several dB under the other adds its noise and its clicks at full
+// weight (equal-weight gain 0 dB at 3.3 dB apart, p30 d1), and the rule before took it out below 4.8 dB C/N (PFTH),
+// which left the better chain at half the instants (now from 2 dB down: pf_block_alt). Here, where the chains' C/N (M2M4 over the unit's summed pairs) lie 2 dB
+// or more apart, each sample n of the worse chain is drawn toward the line through its two neighbours of the better
+// one, by w = vW / (vW + vB / 2 + 0.02): the phase variances of a worse sample (1 / (2 C/N)) and of the neighbours'
+// mean, plus 0.02 rad^2 for the picture's own bend between them (the subcarrier's: forced on two chains alike at 20 dB
+// it took the colour's saturation 7 % down without it, 3.5 % with). And the two steps' sum over it - the better chain's
+// own step from one neighbour to the next - takes the turn nearest the median of that chain's steps around it (two
+// before, two after), as its own stream would read it: the worse chain's samples move the picture's noise, never its
+// clicks. Bench (explore/fusioncomb, set A: A 1.5 - 2.3 dB, B 6.2 - 7.7): the picture's noise on flat areas 1.8 - 2.8 dB
+// under the stream without A, the sync tip's 2.3 - 2.7 dB, clicks as few. Per sample n of the worse chain, steps n - 1
+// and n (each between a worse and a better sample - no step touched twice), k0, k1 their native samples (1 .. 5):
+//   S = A[n-1] + A[n]; r = S 4096 / (k0 + k1) rounded (Q12 table, a native sample's turn) for every n;
+//   where the four around (n -+ 2, -+ 4) are whole: S' = the turn of S nearest (k0 + k1) cr_med4(r around), A[n-1] += S' - S;
+//   D = (k0 A[n] - k1 A[n-1]) 4096 / (k0 + k1) rounded (Q12); CR = D w (Q15, rounded); A[n-1] += CR, A[n] -= CR (saturated).
+// Integers; C and NEON the same. After B's delay (with AA_PAIR_BD2, B's delay on the second stage, before it). AAF_PFCOMB=0:
+// off.
+static const int16_t PF_RQ12[16] = {0, 4096, 2048, 1365, 1024, 819, 683, 585, 512, 455, 410, 0, 0, 0, 0, 0};   // (4096 / ks, rounded: Q12 keeps the products in 32 bits)
+static __thread int16_t PF_CS[PF_W / 2 + 16] AL16, PF_CK[PF_W / 2 + 16] AL16;   // (per worse sample: its pair's rate, its pair's native samples (0: not whole))
+static inline int pf_cmb_k(int dt) { return dt >= 125 && dt <= 125 * PF_KMAX && dt % 125 == 0 ? dt / 125 : 0; }
+static inline int16_t pf_cmb_s16(int32_t v) { return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
+static void pf_comb(aaf_t *d, pf_t *f, int nw) {
+    static int on = -1; if (on < 0) on = getenv("AAF_PFCOMB") ? atoi(getenv("AAF_PFCOMB")) : 1;
+    if (!on || f->alt != 2 || f->kind || f->gov || !f->x_ok || f->am >= f->N || nw != f->nz || nw < 64) return;
+    for (int c = 0; c < f->nch; c++) if (f->cmode[c]) return;      // (both chains in every chunk)
+    if (f->un < 256) return;
+    double ca, cb;                                                 // (each chain's C/N by M2M4 over the unit's summed pairs - the study's whole-unit figure; the
+    {                                                              // estimator's block figure reads a weak chain 1 - 1.5 dB high: p13 w, set A)
+        const double n = f->un, ma = 0.25 * (double)f->ua / n, mb = 0.25 * (double)f->ub / n, sa = sqrt(fmax(2 * ma * ma - (double)f->ua4 / n, 0)), sb = sqrt(fmax(2 * mb * mb - (double)f->ub4 / n, 0));
+        ca = sa / fmax(ma - sa, 0.02 * ma); cb = sb / fmax(mb - sb, 0.02 * mb);
+    }
+    const double lo = fmin(ca, cb), hi = fmax(ca, cb);
+    if (hi < 1.585 * lo) return;
+    const int W = ca < cb ? 0 : 1, m = f->am, n0 = m + W + 2, n1 = 2 * f->N - m - 1;   // (worse samples n0, n0 + 2, .. below n1: both neighbours in the alternation)
+    const int T = (n1 - n0 + 1) / 2;
+    if (T < 16) return;
+    const double vw = 0.5 / fmax(lo, 1e-3), vb = 0.5 / fmax(hi, 1e-3); const int32_t wq = (int32_t)lrint(32767.0 * vw / (vw + 0.5 * vb + 0.02));
+    int16_t *A = f->A; const int16_t *dq = f->dq;
+    int t = 0;
+#if defined(AAF_NEON)
+    if (f->neon_ok) {
+        const int16x8_t one = vdupq_n_s16(1), kmax = vdupq_n_s16(PF_KMAX); const uint8x16x2_t rq = vld1q_u8_x2((const uint8_t *)PF_RQ12);
+#define PF_CMBK(v) ({ const int16x8_t v_ = (v), q_ = vqdmulhq_n_s16(v_, 263); vandq_s16(q_, vreinterpretq_s16_u16(vandq_u16(vceqq_s16(vmulq_n_s16(q_, 125), v_), vandq_u16(vcgeq_s16(q_, one), vcleq_s16(q_, kmax))))); })
+        for (; t + 8 <= T; t += 8) {                             // (the pairs' rates)
+            const int n = n0 + 2 * t; const int16x8x2_t a = vld2q_s16(A + n - 1), q = vld2q_s16(dq + n - 1);
+            const int16x8_t k0 = PF_CMBK(q.val[0]), k1 = PF_CMBK(q.val[1]);
+            const int16x8_t ks = vandq_s16(vaddq_s16(k0, k1), vreinterpretq_s16_u16(vandq_u16(vtstq_s16(k0, k0), vtstq_s16(k1, k1))));
+            const int16x8_t R = vreinterpretq_s16_u8(vqtbl2q_u8(rq, vreinterpretq_u8_u16(vmlaq_n_u16(vdupq_n_u16(0x100), vreinterpretq_u16_s16(ks), 0x202))));
+            const int32x4_t sl = vaddl_s16(vget_low_s16(a.val[0]), vget_low_s16(a.val[1])), sh = vaddl_high_s16(a.val[0], a.val[1]);
+            vst1q_s16(PF_CS + t, vcombine_s16(vqmovn_s32(vrshrq_n_s32(vmulq_s32(sl, vmovl_s16(vget_low_s16(R))), 12)), vqmovn_s32(vrshrq_n_s32(vmulq_s32(sh, vmovl_high_s16(R)), 12))));
+            vst1q_s16(PF_CK + t, ks);
+        }
+    }
+#endif
+    for (; t < T; t++) {
+        const int n = n0 + 2 * t, k0 = pf_cmb_k(dq[n - 1]), k1 = pf_cmb_k(dq[n]), ks = k0 && k1 ? k0 + k1 : 0;
+        PF_CS[t] = pf_cmb_s16((((int32_t)A[n - 1] + A[n]) * PF_RQ12[ks] + 2048) >> 12); PF_CK[t] = (int16_t)ks;
+    }
+    t = 2;
+#if defined(AAF_NEON)
+    if (f->neon_ok) {
+        const int16x8_t one = vdupq_n_s16(1), kmax = vdupq_n_s16(PF_KMAX); const uint8x16x2_t rq = vld1q_u8_x2((const uint8_t *)PF_RQ12);
+        const int32x4_t h13 = vdupq_n_s32(8192), m14 = vdupq_n_s32(16383); const int32_t w32 = wq;
+        for (; t + 8 <= T - 2; t += 8) {
+            const int n = n0 + 2 * t; const int16x8x2_t a = vld2q_s16(A + n - 1), q = vld2q_s16(dq + n - 1);
+            const int16x8_t k0 = PF_CMBK(q.val[0]), k1 = PF_CMBK(q.val[1]), ks = vld1q_s16(PF_CK + t);
+            const int16x8_t ra = vld1q_s16(PF_CS + t - 2), rb = vld1q_s16(PF_CS + t - 1), rc = vld1q_s16(PF_CS + t + 1), re = vld1q_s16(PF_CS + t + 2);
+            const int16x8_t med = vhaddq_s16(vmaxq_s16(vminq_s16(ra, rb), vminq_s16(rc, re)), vminq_s16(vmaxq_s16(ra, rb), vmaxq_s16(rc, re)));
+            const uint16x8_t okn = vandq_u16(vandq_u16(vtstq_s16(vld1q_s16(PF_CK + t - 2), vld1q_s16(PF_CK + t - 2)), vtstq_s16(vld1q_s16(PF_CK + t - 1), vld1q_s16(PF_CK + t - 1))),
+                                             vandq_u16(vtstq_s16(vld1q_s16(PF_CK + t + 1), vld1q_s16(PF_CK + t + 1)), vtstq_s16(vld1q_s16(PF_CK + t + 2), vld1q_s16(PF_CK + t + 2))));
+            const uint16x8_t ok = vtstq_s16(ks, ks);
+            const int16x8_t R = vreinterpretq_s16_u8(vqtbl2q_u8(rq, vreinterpretq_u8_u16(vmlaq_n_u16(vdupq_n_u16(0x100), vreinterpretq_u16_s16(ks), 0x202))));
+            int16x8_t o0, o1;
+            {
+#define PF_CMBH(H, LO) ({ \
+                const int32x4_t a0 = LO(a.val[0]), a1 = LO(a.val[1]), S = vaddq_s32(a0, a1), pr = vmulq_s32(LO(med), LO(ks)); \
+                const int32x4_t e = vsubq_s32(S, pr), e2 = vsubq_s32(vandq_s32(vaddq_s32(e, h13), m14), h13); \
+                const int32x4_t dl = vandq_s32(vsubq_s32(e2, e), vreinterpretq_s32_u32(LO##U(okn))); \
+                const int32x4_t b0 = vaddq_s32(a0, dl), Dn = vrshrq_n_s32(vmulq_s32(vsubq_s32(vmulq_s32(LO(k0), a1), vmulq_s32(LO(k1), b0)), LO(R)), 12); \
+                const int32x4_t cr = vrshrq_n_s32(vmulq_n_s32(Dn, w32), 15); \
+                H##0 = vqmovn_s32(vaddq_s32(b0, cr)); H##1 = vqmovn_s32(vsubq_s32(a1, cr)); })
+                int16x4_t l0, l1, h0, h1;
+#define PF_LO(v) vmovl_s16(vget_low_s16(v))
+#define PF_HI(v) vmovl_high_s16(v)
+#define PF_LOU(v) vreinterpretq_u32_s32(vmovl_s16(vreinterpret_s16_u16(vget_low_u16(v))))
+#define PF_HIU(v) vreinterpretq_u32_s32(vmovl_high_s16(vreinterpretq_s16_u16(v)))
+                PF_CMBH(l, PF_LO); PF_CMBH(h, PF_HI);
+#undef PF_LO
+#undef PF_HI
+#undef PF_LOU
+#undef PF_HIU
+#undef PF_CMBH
+                o0 = vbslq_s16(ok, vcombine_s16(l0, h0), a.val[0]); o1 = vbslq_s16(ok, vcombine_s16(l1, h1), a.val[1]);
+            }
+            int16x8x2_t o; o.val[0] = o0; o.val[1] = o1; vst2q_s16(A + n - 1, o);
+        }
+#undef PF_CMBK
+    }
+#endif
+    for (; t < T - 2; t++) {
+        const int n = n0 + 2 * t, ks = PF_CK[t]; if (!ks) continue;
+        const int k0 = pf_cmb_k(dq[n - 1]), k1 = pf_cmb_k(dq[n]);
+        int32_t a0 = A[n - 1]; const int32_t a1 = A[n];
+        if (PF_CK[t - 2] && PF_CK[t - 1] && PF_CK[t + 1] && PF_CK[t + 2]) {
+            const int32_t S = a0 + a1, e = S - (int32_t)cr_med4(PF_CS[t - 2], PF_CS[t - 1], PF_CS[t + 1], PF_CS[t + 2]) * ks;
+            a0 += (((e + 8192) & 16383) - 8192) - e;
+        }
+        const int32_t Dn = ((k0 * a1 - k1 * a0) * PF_RQ12[ks] + 2048) >> 12, cr = (Dn * wq + 16384) >> 15;
+        A[n - 1] = pf_cmb_s16(a0 + cr); A[n] = pf_cmb_s16(a1 - cr);
+    }
+    d->st.pf_comb_units++;
 }
 // (the default rate) the native samples' rates through a lowpass, 13 taps, flat to 5 MHz (0.96 .. 1.0), 0.06 from 7.5
 // (remez, 128ths). Steps of one native sample - most at 20 M reads a second - pass the FM noise up to 11.2 MHz, which
@@ -3467,6 +3591,7 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
         const int bd = d->pf_bd && !f->kind && !f->gov, bd2 = piped && d->pp->bd2;   // (bd2: on the second stage - the same K, the same steps)
         if (bd && !bd2) pf_bdelay(d, f, nw2, !(d->st.pf_units & 15), pf_bd_gate(f), NULL, NULL);
         pf_line_anchor(d, f, nw2);                               // (the unit's place against the line clock: whole native samples)
+        pf_comb(d, f, nw2);                                      // (the chains combined per sample: pf_comb)
         f->lp = d->pf_lp;
         if (piped) {                                             // (the rest on the second stage)
             pk->bd = bd && bd2 ? d->pp->bd2 : 0;

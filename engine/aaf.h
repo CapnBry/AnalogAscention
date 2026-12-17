@@ -192,6 +192,7 @@ typedef struct {
     uint64_t pf_pipe_spun, pf_pipe_slept;   // (aaf_set_pair_spin: the second stage's waits for a unit ended by the spin / those that slept)
     uint64_t pf_pipe_units, pf_pipe_waits; double pf_pipe_lat_us, pf_pipe_lat_max_us, pf_pipe_back_us, pf_pipe_lat_p99_us, pf_pipe_back_p99_us, pf_pipe_back_max_us;   // (the pipeline: units through the second stage, the first stage's waits for room; enqueued -> done, mean and largest; the second stage's time a unit)
     uint64_t pf_la_units, pf_la_moves; double pf_la_rms;   // (pf_line_anchor: units with a line start's edge measured, units moved whole by native samples; the unit mean's scatter, bins)
+    uint64_t pf_comb_units;              // (pf_comb: dual units whose worse chain was drawn toward the better)
     uint64_t pf_gap_bursts, pf_beat_split, pf_beat_quick, pf_beat_alias; double pf_bdel; int pf_beat_jump, pf_beat_e2;   // (quick: units the off-grid look passed without the full check)   // (units read in two parts, a USB window between: their number; the last one's wait (cycles, from the header) and its second part's fit (cycles more))   // (alias: second parts placed by the units before's shift, the header's a native sample off)
     uint64_t pf_beat_kweak;              // (kind units whose off-grid check was left out: the envelope's C/N under AAF_KBMC)
     uint64_t pf_gov_units, pf_gov_weak;  // (two-antenna units decoded as one chain: by aaf_pair_cheap (the cost governor), of them by the weak-signal class)
