@@ -87,13 +87,16 @@ typedef struct {
    one-antenna units their own; the same figure in every kind: kind B and dual units give B within 0.3 dB, live
    recordings). DUAL while both are usable; the better antenna alone when the other lies under in_db and gap_db or
    more below it (held dwell_ms); back to dual when the weaker comes to out_db or within gap_out_db. While on one
-   antenna the other is watched by probes: probe_n dual units every probe_ms, and at once when the antenna in use
-   falls fade_db under its figure at the last probe. Every switch takes effect from the radio's next unit.
+   antenna the other is watched by probes: probe_n dual units every probe_ms (probe_far_ms while the last probe found
+   the other antenna under 0 dB and far_db or more below), and at once when the antenna in use falls fade_db under
+   its figure at the last probe. Every switch takes effect from the radio's next unit.
    AA_FUSION_AUTO=0: off (the stream as before: AA_FUSION_POLICY's, default dual). */
 typedef struct {
     int on;                               /* AA_FUSION_AUTO (default 1 where AA_FUSION_POLICY is not given) */
     double in_db, out_db, gap_db, gap_out_db, fade_db, alpha;   /* AA_FUSION_AUTO_IN / _OUT / _GAP / _GAPOUT / _FADE (dB), _ALPHA (smoothing a unit) */
     uint32_t probe_ms, probe_n, dwell_ms, min_n, probe_to_ms;    /* AA_FUSION_AUTO_PROBE_MS / _PROBE_N / _DWELL_MS; units before a choice; a probe's time-out */
+    uint32_t probe_far_ms; double far_db;   /* AA_FUSION_AUTO_PROBE_FAR_MS (1000; = PROBE_MS: as 6695e75) / _FAR (dB): a probe that found the other antenna under 0 dB and that far or more below: the next one after probe_far_ms */
+    uint32_t next_ms;                     /* (the wait until the next probe) */
     /* state (the reader's) */
     int want, state, ant;                 /* want: the radio policy asked (0 dual, 2 A, 3 B); state 0 dual, 1 one antenna (ant 0 A / 1 B), 2 probing */
     double r[2]; uint32_t rn[2];          /* each antenna's m4 / m2^2, smoothed; units that gave it */

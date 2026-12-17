@@ -54,6 +54,7 @@ static void run(aa_fusion_auto_t *a, cnf fa, cnf fb, double ms, int lag, int *ch
 static double c20(double t) { (void)t; return 20; }
 static double c18(double t) { (void)t; return 18; }
 static double c0(double t) { (void)t; return 0.5; }
+static double cm3(double t) { (void)t; return -3.0; }
 static double c6(double t) { (void)t; return 6.5; }
 static double c8(double t) { (void)t; return 8; }
 static double fade_b(double t) { return t < 300 ? 7 : 0.0; }          /* B fades at 300 ms */
@@ -98,7 +99,15 @@ int main(void) {
     printf("A 0.5 / B 6.5 dB, 2 s: %d changes, units dual %llu A %llu B %llu, probes %llu, to one %llu, to both %llu\n", ch, (unsigned long long)k[0], (unsigned long long)k[1], (unsigned long long)k[2], (unsigned long long)a.probes, (unsigned long long)a.to_single, (unsigned long long)a.to_dual);
     CHECK(w == 3 && a.to_single == 1 && a.to_dual == 0 && a.swaps == 0, "A far under B: B alone, once (to one %llu, to both %llu)", (unsigned long long)a.to_single, (unsigned long long)a.to_dual);
     CHECK(k[2] > 0.9 * (k[0] + k[1] + k[2]) && k[1] == 0, "B's units over 90 %% (%llu of %llu)", (unsigned long long)k[2], (unsigned long long)(k[0] + k[2]));
-    CHECK(a.probes >= 6 && a.probes <= 9 && a.probe_fail == 0, "probes every 250 ms (%llu)", (unsigned long long)a.probes);
+    CHECK(a.probes >= 2 && a.probes <= 9 && a.probe_fail == 0, "probes every 250 ms, or a second while A reads under 0 dB (%llu)", (unsigned long long)a.probes);
+    {   // (the other antenna far down - under 0 dB and 6 dB or more below: a probe a second; AA_FUSION_AUTO_PROBE_FAR_MS=250: as before)
+        double (*fa)(double) = c0; (void)fa;
+        aa_fusion_auto_init(&a); run(&a, cm3, c6, 3000, 2, &ch, k, &w, &te);
+        printf("A -3 / B 6.5 dB, 3 s: probes %llu, dual units %.1f %%\n", (unsigned long long)a.probes, 100.0 * k[0] / (k[0] + k[1] + k[2]));
+        CHECK(w == 3 && a.probes >= 2 && a.probes <= 4, "the other far down: probes a second (%llu in 3 s)", (unsigned long long)a.probes);
+        setenv("AA_FUSION_AUTO_PROBE_FAR_MS", "250", 1); aa_fusion_auto_init(&a); run(&a, cm3, c6, 3000, 2, &ch, k, &w, &te); unsetenv("AA_FUSION_AUTO_PROBE_FAR_MS");
+        CHECK(a.probes >= 10, "AA_FUSION_AUTO_PROBE_FAR_MS=250: every 250 ms (%llu)", (unsigned long long)a.probes);
+    }
     aa_fusion_auto_init(&a); run(&a, c6, c0, 1000, 2, &ch, k, &w, &te); CHECK(w == 2, "B far under A: A alone");
     aa_fusion_auto_init(&a); run(&a, c6, c8, 1000, 2, &ch, k, &w, &te); CHECK(w == 0 && ch == 0, "both usable (6.5 / 8 dB): both antennas");
     /* B fades at 300 ms with A at 6.5: from B alone (A had been weak) - a fade probe, then A */
