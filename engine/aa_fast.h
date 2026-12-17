@@ -27,6 +27,7 @@ typedef struct {
     uint64_t gov_cheap, gov_queue, gov_budget, gov_weak, skipped; double load;
     double lat_p99_us, lat_all_us, lat_all_p99_us, lat_all_max_us;   // (read -> decoded: p99 since the last call; mean, p99, largest since the start)
     uint64_t fields, nosig_fields, lock_losses;
+    uint64_t tc_wrong, tc_held, tw_rec, tw_top;   // (the pair stream's level check and watch, aaf_stats_t pf_tc_wrong .. pf_tw_top)
     // (the pair stream's pipeline: read -> slots done a unit - mean since the start, the last ~5 s window's mean and p99,
     // largest since the start; the second and middle stages' time a unit over that window - mean, p99, largest; the
     // middle stage on (aaf_set_pair_mid), its units, the first stage's waits for the second)

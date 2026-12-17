@@ -249,6 +249,7 @@ void aa_fusion_auto_init(aa_fusion_auto_t *a)
     a->dwell_ms = dw >= 0 && dw <= 5000 ? (uint32_t)dw : 20u; a->min_n = 32; a->probe_to_ms = 60;
     { const int pf = env_i("AA_FUSION_AUTO_PROBE_FAR_MS", 1000); a->probe_far_ms = pf >= (int)a->probe_ms && pf <= 10000 ? (uint32_t)pf : a->probe_ms; }
     a->far_db = env_d("AA_FUSION_AUTO_FAR", 6.0); a->next_ms = a->probe_ms; a->rise_db = env_d("AA_FUSION_AUTO_RISE", 6.0);
+    a->hold = env_i("AA_FUSION_AUTO_HOLD", 1) != 0;
     a->want = 0; a->state = 0; a->ant = 1; a->last_kind = -1;
 }
 double aa_fusion_cn_db(double r)
@@ -300,8 +301,13 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
         if (a->rn[0] < a->min_n || a->rn[1] < a->min_n) return a->want;
         const int s = cb > ca; const double x = s ? cb : ca, y = s ? ca : cb;
         const int c = y < a->in_db && x - y >= a->gap_db;
-        if (c && !a->cond) { a->cond = 1; a->t_cond = t_us; }
+        if (c && !a->cond) { a->cond = 1; a->t_cond = t_us; a->cx0 = x; a->cs = s; }
         else if (!c) a->cond = 0;
+        /* (a fast drop - pit mode coming on: both antennas fall, one a little before the other; the one still up was
+           taken alone and left 25 ms later for the other, A -> both -> B in 45 ms (fuseauto X4, 2026-12-17). So the
+           dwell starts again while the better one is falling too or the better one changes: the choice goes once,
+           straight to the antenna that stays up, or holds both. AA_FUSION_AUTO_HOLD=0: as before) */
+        if (c && a->hold && (s != a->cs || x < a->cx0 - a->fade_db)) { a->t_cond = t_us; a->cx0 = x; a->cs = s; a->holds++; }
         if (c && t_us - a->t_cond >= (int64_t)a->dwell_ms * 1000) {
             a->state = 1; a->ant = s; a->want = pol_of(s); a->ref = x; a->t_state = a->t_probe = t_us; a->cond = 0; a->to_single++; a->fade = 0;
             a->next_ms = y < 0 && x - y >= a->far_db ? a->probe_far_ms : a->probe_ms;

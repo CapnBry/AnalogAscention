@@ -215,6 +215,7 @@ typedef struct {
     uint64_t pf_beat_kweak;              // (kind units whose off-grid check was left out: the envelope's C/N under AAF_KBMC)
     uint64_t pf_gov_units, pf_gov_weak;  // (two-antenna units decoded as one chain: by aaf_pair_cheap (the cost governor), of them by the weak-signal class)
     uint64_t pf_gr_rows, pf_gr_still, pf_gr_moved;   // (gap_row: gap runs in rows drawn; their pixels taken from the row two fields before, from the row above)
+    uint64_t pf_tc_wrong, pf_tc_held, pf_tw_rec, pf_tw_top;   // (the pair stream's level check, line_begin: looks that found the signal's top off the lock's sync, window moves held for want of a passed look, windows put back to their start with the lock ended - of them by the look)
 } aaf_stats_t;
 void aaf_stats(const aaf_t *d, aaf_stats_t *st);
 

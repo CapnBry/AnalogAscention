@@ -919,6 +919,45 @@ static void case_pair_edges(const char *name, double cnA, double cnB, double jit
     aaf_free(d2);
     end(&r);
 }
+// The pair stream's level check and watch (aaf.c tk_eval, tw_watch; explore/fuserel): the start-up fault's states
+// forced once into a running lock (AAF_TWFAULT; kind 1: the windows at their floor and the levels 1.9 MHz down - the
+// picture's sync tips wrap at the windows' top and no line agrees with the levels; kind 2: the lock moved onto the back
+// porch, its levels there). The decoder finds the picture's levels again within half a second; the same decoder with
+// both off (AAF_PFTOP=0, AAF_PFTWR=0) is watched alongside and reported (verbose), not held to anything.
+static void case_pair_levels(const char *name, int kind, double cnA, double cnB) {
+    run_t r; if (!begin(name)) return;
+    char kv[8]; snprintf(kv, sizeof kv, "%d", kind);
+    setenv("AAF_TWFAULT", "1.0", 1); setenv("AAF_TWFAULTK", kv, 1);
+    run_open(&r, 0);
+    setenv("AAF_PFTOP", "0", 1); setenv("AAF_PFTWR", "0", 1);
+    memset(&c2, 0, sizeof c2); c2.last_parity = -1;
+    aaf_t *d2 = aaf_new(on_field2, &c2); c2.d = d2;
+    unsetenv("AAF_TWFAULT"); unsetenv("AAF_TWFAULTK"); unsetenv("AAF_PFTOP"); unsetenv("AAF_PFTWR");
+    r.g.pairs = 1; r.g.G = 40; r.g.NP = 2016; r.g.tau = 20; r.g.gap_lo = r.g.gap_hi = 4492; r.g.phi = 37; r.g.agc = 60; r.g.cn2[0] = cnA; r.g.cn2[1] = cnB; r.g.alt = 2; r.g.p_m1 = 0.5;
+    { const aaf_picture_t pp = {0, -1, A.bri, A.con, A.sat, A.hue, 100, 1, 100, 0, 0, 0}; aaf_set_picture(d2, &pp); aaf_set_ref(d2, use_ref); }
+    pc_pipe = 0; const double tl = prun_until_locked(&r, d2, 1.0);
+    check(tl >= 0 && tl <= 0.3, "line and vertical lock %.0f ms after the stream's start (limit 300)", tl * 1e3);
+    prun_for(&r, d2, 0.75 - r.t);
+    aaf_stats_t s, s2; aaf_stats(r.d, &s); const double S0 = s.sync_mhz, g0 = s.sync_mhz - s.blank_mhz;
+    check(s.locked && s.vlock && g0 > 1.2, "before: locked, sync %.2f MHz, depth %.2f", S0, g0);
+    double back = -1, worst = 0, tf = -1;                        // (the fault comes at the 4458th frame, ~0.95 s)
+    for (double t = 0; t < 1.75; t += 0.005) {
+        prun_for(&r, d2, 0.005); aaf_stats(r.d, &s);
+        const double e = fabs(s.sync_mhz - S0);
+        if (e > worst) worst = e;
+        if (tf < 0 && e > 0.5) tf = r.t;
+        if (back < 0 && tf >= 0 && s.locked && e < 0.3 && fabs(s.sync_mhz - s.blank_mhz - g0) < 0.3) back = r.t - tf;
+    }
+    aaf_stats(r.d, &s); aaf_stats(d2, &s2);
+    check(worst > 0.5, "the fault took: the sync read up to %.2f MHz off", worst);
+    check(back >= 0 && back <= 0.5, "the levels found again %.0f ms after the fault (limit 500)", back * 1e3);
+    check(s.locked && fabs(s.sync_mhz - S0) < 0.3, "at the end: sync %+.2f MHz (before %+.2f), %s; windows put back %llu, by the check %llu, its looks off the top %llu",
+          s.sync_mhz, S0, s.locked ? "locked" : "not locked", (unsigned long long)s.pf_tw_rec, (unsigned long long)s.pf_tw_top, (unsigned long long)s.pf_tc_wrong);
+    if (verbose) printf("      without the check and the watch: sync %+.2f MHz, depth %.2f, %s, lock losses %llu\n", s2.sync_mhz, s2.sync_mhz - s2.blank_mhz, s2.locked ? "locked" : "not locked", (unsigned long long)s2.lock_losses);
+    r.c.sum = (r.c.sum ^ c2.sum) * 16777619u;
+    aaf_free(d2);
+    end(&r);
+}
 static void pairs_all(void) {
     //                name                                                   pal G   C/N A  B   fade v   K  echo A      echo B       Hz  lagB cmp  luma hue  sat   gain  lock fb  stretch nostamp
     static const pcase_t P[] = {
@@ -1055,6 +1094,9 @@ static void pairs_all(void) {
     pc_gap = pc_kind_m = pc_split = pc_iq = pc_bd = pc_lp = pc_pol = pc_pipe = pc_tail = pc_gov = 0; pc_tip = pc_hdr = 0;
     case_pair_edges("pair stream, weak: one antenna far under the other (A 6, B 12 dB), the rows steady", 6, 12, 1.0, 1.05);
     case_pair_edges("pair stream, weak: both antennas alike (8 dB), the rows steady", 8, 8, 1.05, 1.15);
+    case_pair_levels("pair stream, levels: windows at their floor, levels off (A 3, B 9 dB) - found again", 1, 3, 9);
+    case_pair_levels("pair stream, levels: the lock on the back porch (A 3, B 9 dB) - found again", 2, 3, 9);
+    case_pair_levels("pair stream, levels: windows at their floor, levels off (A 20, B 24 dB) - found again", 1, 20, 24);
     pc_gap = pc_kind_m = pc_split = pc_iq = pc_bd = pc_lp = pc_pol = pc_pipe = pc_tail = pc_gov = 0; pc_tip = pc_hdr = 0;
 }
 

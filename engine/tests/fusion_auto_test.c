@@ -60,6 +60,10 @@ static double c8(double t) { (void)t; return 8; }
 static double fade_b(double t) { return t < 300 ? 7 : 0.0; }          /* B fades at 300 ms */
 static double rise_a(double t) { return t < 300 ? 0.5 : 6.5; }        /* A comes back at 300 ms */
 static double near3(double t) { return 2.6 + 0.5 * sin(t * 0.05); }   /* the weaker antenna about the threshold */
+/* a fast drop (pit mode coming on, fuseauto X4): B falls first and dips under 3 dB, A follows 10 ms later to -2 dB (live -10: the figure's floor; this generator's 8-bit clipping reads more there) */
+static double lin(double t, double t0, double t1, double v0, double v1) { return t <= t0 ? v0 : t >= t1 ? v1 : v0 + (v1 - v0) * (t - t0) / (t1 - t0); }
+static double drop_a(double t) { return lin(t, 320, 350, 15, -2); }
+static double drop_b(double t) { return t < 340 ? lin(t, 300, 310, 15, 2) : lin(t, 340, 360, 2, 4.6); }
 
 int main(void) {
     /* ---- the figure: synthetic units of known C/N ---- */
@@ -135,6 +139,16 @@ int main(void) {
     aa_fusion_auto_init(&a); { double (*f)(double) = near3; run(&a, f, c8, 5000, 2, &ch, k, &w, &te); }
     printf("weaker antenna 2.1 - 3.1 dB, 5 s: %d policy changes (%llu probes), to one %llu, to both %llu\n", ch, (unsigned long long)a.probes, (unsigned long long)a.to_single, (unsigned long long)a.to_dual);
     CHECK(a.to_single + a.to_dual <= 10, "no flapping about the threshold (%llu moves in 5 s)", (unsigned long long)(a.to_single + a.to_dual));
+    /* a fast drop of both, B first: straight to B (or both held), never A on the way (AA_FUSION_AUTO_HOLD); without
+       the hold the scene gives the flap seen live (A -> both -> B) */
+    for (int hold = 1; hold >= 0; hold--) {
+        setenv("AA_FUSION_AUTO_HOLD", hold ? "1" : "0", 1); aa_fusion_auto_init(&a); unsetenv("AA_FUSION_AUTO_HOLD");
+        run(&a, drop_a, drop_b, 1000, 2, &ch, k, &w, &te); const uint64_t ka = k[1];   /* (one run: the scene's time goes on through it) */
+        printf("  (figures at the end: A %.1f B %.1f dB, cond %d)\n", aa_fusion_cn_db(a.r[0]), aa_fusion_cn_db(a.r[1]), a.cond);
+        printf("fast drop, hold %d: to one %llu, to both %llu, swaps %llu, dwells started again %llu, units of A alone %llu, at the end %s\n", hold, (unsigned long long)a.to_single, (unsigned long long)a.to_dual, (unsigned long long)a.swaps, (unsigned long long)a.holds, (unsigned long long)ka, a.state == 1 ? (a.ant ? "B" : "A") : a.state ? "probing" : "both");
+        if (hold) CHECK(ka == 0 && a.to_single == 1 && a.to_dual == 0 && a.swaps == 0 && a.state == 1 && a.ant == 1, "fast drop: straight to B (to one %llu, to both %llu, swaps %llu, A's units %llu)", (unsigned long long)a.to_single, (unsigned long long)a.to_dual, (unsigned long long)a.swaps, (unsigned long long)ka);
+        else CHECK(ka > 0, "the scene without the hold: A on the way (%llu units) - the flap the hold removes", (unsigned long long)ka);
+    }
     /* a radio that never gives dual units: the probe times out, the choice stays */
     aa_fusion_auto_init(&a); run(&a, c0, c6, 400, 2, &ch, k, &w, &te);
     { int64_t t = te; for (int u = 0; u < 3000; u++, t += 225) { aa_fusion_frame_t f; double r[2]; int kd; mkunit(2, 0.5, 6.5, 1); aa_fusion_parse(frame, sizeof frame, &f); const int m = aa_fusion_mom(&f, r, &kd); w = aa_fusion_auto_step(&a, kd, r, m, t); } }

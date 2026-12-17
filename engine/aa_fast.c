@@ -714,7 +714,7 @@ void aa_fast_info(aa_fast_info_t *i) {
     for (int k = 0; k < 2; k++) { i->iq_a[k] = a.iq_a[k]; i->iq_b[k] = a.iq_b[k]; }
     i->gov_cheap = a.pf_gov_units; i->gov_weak = a.pf_gov_weak; i->gov_queue = gv_queue; i->gov_budget = gv_budget; i->skipped = gv_skipped; i->load = gv_ld;
     i->lat_p99_us = lh_p99(lat_h); memset(lat_h, 0, sizeof lat_h); i->lat_all_us = lat_na ? lat_sa / (double)lat_na : 0; i->lat_all_p99_us = lh_p99(lat_ha); i->lat_all_max_us = lat_mxa;
-    i->fields = a.fields; i->nosig_fields = a.nosig_fields; i->lock_losses = a.lock_losses;
+    i->fields = a.fields; i->nosig_fields = a.nosig_fields; i->lock_losses = a.lock_losses; i->tc_wrong = a.pf_tc_wrong; i->tc_held = a.pf_tc_held; i->tw_rec = a.pf_tw_rec; i->tw_top = a.pf_tw_top;
     i->e2e_us = a.pf_e2e_us; i->e2e_wus = a.pf_e2e_wus; i->e2e_p99_us = a.pf_e2e_p99_us; i->e2e_max_us = a.pf_e2e_max_us; i->back_us = a.pf_back_wus; i->back_p99_us = a.pf_back_wp99_us; i->back_max_us = a.pf_back_wmax_us;
     i->mid_us = a.pf_mid_us; i->mid_p99_us = a.pf_mid_p99_us; i->mid_max_us = a.pf_mid_max_us; i->mid_on = f_mid >= -3; i->mid_units = a.pf_mid_units; i->mid_waits = a.pf_mid_waits; i->pipe_waits = a.pf_pipe_waits;
 }

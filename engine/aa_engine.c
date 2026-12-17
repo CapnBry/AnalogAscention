@@ -424,6 +424,8 @@ static void *fusionctl(void *arg) {
                 fprintf(stderr, "aa: pair decoder: %llu frames taken, %llu dropped at its queue (%llu all told); %.1f us CPU a frame of %.1f us (%.0f %% of a core); read -> decoded %.0f us (most %.0f, p99 %.0f; since the start mean %.0f p99 %.0f most %.0f); C/N %.1f dB; governor: %llu units as one chain (%llu weak class), asked %llu queue / %llu budget, %llu frames skipped to catch up, load %.0f %%; fields %llu, without lock %llu, lock losses %llu\n",
                         (unsigned long long)fus_pushed, (unsigned long long)fus_dropped, (unsigned long long)fi.dropped, fi.cpu_us, fus_us, fus_us > 0 ? 100.0 * fi.cpu_us / fus_us : 0.0, fi.lat_us, fi.lat_max_us, fi.lat_p99_us, fi.lat_all_us, fi.lat_all_p99_us, fi.lat_all_max_us, fi.cn_a,
                         (unsigned long long)fi.gov_cheap, (unsigned long long)fi.gov_weak, (unsigned long long)fi.gov_queue, (unsigned long long)fi.gov_budget, (unsigned long long)fi.skipped, 100 * fi.load, (unsigned long long)fi.fields, (unsigned long long)fi.nosig_fields, (unsigned long long)fi.lock_losses);
+                fprintf(stderr, "aa: pair levels: the check's looks off the signal's top %llu, window moves held for one %llu, windows put back to their start %llu (by the check, the lock ended %llu)\n",
+                        (unsigned long long)fi.tc_wrong, (unsigned long long)fi.tc_held, (unsigned long long)fi.tw_rec, (unsigned long long)fi.tw_top);
                 if (fi.e2e_us > 0)                                       // (the pipeline: the whole way to the slots, and the stages after the first)
                     fprintf(stderr, "aa: pair pipeline: read -> slots done %.0f us (last window mean %.0f, p99 %.0f; since the start mean %.0f, most %.0f); second stage %.1f us a unit (p99 %.0f, most %.0f); middle stage %s %.1f us a unit (p99 %.0f, most %.0f), %llu units; waits: the first stage on the middle %llu, the stage before the second on it %llu\n",
                             fi.e2e_wus, fi.e2e_wus, fi.e2e_p99_us, fi.e2e_us, fi.e2e_max_us, fi.back_us, fi.back_p99_us, fi.back_max_us, fi.mid_on ? "on" : "off", fi.mid_us, fi.mid_p99_us, fi.mid_max_us,
@@ -433,12 +435,12 @@ static void *fusionctl(void *arg) {
             if (fus_auto) {   // (the automatic choice over the last 5 s: units per kind, kind changes, its moves, each antenna's C/N)
                 aa_fusion_auto_t a; aa_fusion_auto_get(&a);
                 const uint64_t ku = a.units - au0.units;
-                fprintf(stderr, "aa: pair auto: %s, C/N A %.1f B %.1f dB (M2M4); units dual %.1f %% / A %.1f %% / B %.1f %% of %llu, kind changes %llu; probes %llu (%llu at a fade, %llu without dual units), to one antenna %llu, to both %llu, swaps %llu; requests %llu (%llu refused), %.2f ms mean, %.2f most\n",
+                fprintf(stderr, "aa: pair auto: %s, C/N A %.1f B %.1f dB (M2M4); units dual %.1f %% / A %.1f %% / B %.1f %% of %llu, kind changes %llu; probes %llu (%llu at a fade, %llu without dual units), to one antenna %llu, to both %llu, swaps %llu; requests %llu (%llu refused), %.2f ms mean, %.2f most; dwells started again %llu\n",
                         a.state == 0 ? "both antennas" : a.state == 2 ? "probing" : a.ant ? "antenna B" : "antenna A", aa_fusion_cn_db(a.r[0]), aa_fusion_cn_db(a.r[1]),
                         ku ? 100.0 * (double)(a.kinds[0] - au0.kinds[0]) / (double)ku : 0.0, ku ? 100.0 * (double)(a.kinds[1] - au0.kinds[1]) / (double)ku : 0.0, ku ? 100.0 * (double)(a.kinds[2] - au0.kinds[2]) / (double)ku : 0.0, (unsigned long long)ku,
                         (unsigned long long)(a.kind_changes - au0.kind_changes), (unsigned long long)(a.probes - au0.probes), (unsigned long long)(a.fade_probes - au0.fade_probes), (unsigned long long)(a.probe_fail - au0.probe_fail),
                         (unsigned long long)(a.to_single - au0.to_single), (unsigned long long)(a.to_dual - au0.to_dual), (unsigned long long)(a.swaps - au0.swaps),
-                        (unsigned long long)ap_n, (unsigned long long)ap_fail, ap_n ? 1e3 * ap_sum / (double)ap_n : 0.0, 1e3 * ap_max);
+                        (unsigned long long)ap_n, (unsigned long long)ap_fail, ap_n ? 1e3 * ap_sum / (double)ap_n : 0.0, 1e3 * ap_max, (unsigned long long)(a.holds - au0.holds));
                 au0 = a; ap_n = ap_fail = 0; ap_sum = ap_max = 0;
             }
             s0 = s;
