@@ -104,7 +104,8 @@ fusiontest:
 	@mkdir -p build
 	python3 -I firmware/dmafuse/patchcheck.py
 	$(HOSTCC) -O1 -Wall -Wextra -Iengine -o build/fuse_test firmware/dmafuse/fuse_test.c engine/aa_fusion.c -lm && build/fuse_test
-	$(HOSTCC) -O2 -Wall -Wextra -Iengine -o build/fusion_test engine/tests/fusion_test.c engine/aa_fusion.c && build/fusion_test
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -o build/fusion_test engine/tests/fusion_test.c engine/aa_fusion.c -lm && build/fusion_test
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -DAA_FUSION -o build/fusion_auto_test engine/tests/fusion_auto_test.c engine/aa_fusion.c -lm && build/fusion_auto_test
 
 # The same built for the receiver's CPU: the NEON kernels must give the C reference's fields byte for byte. Runs
 # under qemu's user emulation (QEMU=; four cases, about 8 minutes); on the receiver itself: build/aaf_test_a64.

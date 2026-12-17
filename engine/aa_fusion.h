@@ -77,6 +77,45 @@ typedef struct {
     uint32_t hclk_reply[16]; int last_status; const char *last_step;
 } aa_fusion_ctl_t;
 
+/* ---- the automatic choice of the source (the host's, fusion-auto 2026-12-17) ----
+   The radio's own policies 1 / 4 (auto, sel) measure both antennas in every unit, but with them the radio arms each
+   quiet unit only after the one before is done: the gap between units grows from ~21 to ~45 us (unit period 225 ->
+   249 us, measured live), and at a weak signal the field's broad pulses then fall into the gap fills so often that a
+   third of the frames sit a line off (explore/fuseauto: kind B with its units cut by 30 us offline, 1 % -> 25 %).
+   So the host chooses, with the policies that keep the short gap - 0 dual, 2 A, 3 B - from each antenna's own C/N:
+   per unit the M2M4 figure m4 / m2^2 (DC off) over every 8th pair of each antenna the unit holds (dual units both,
+   one-antenna units their own; the same figure in every kind: kind B and dual units give B within 0.3 dB, live
+   recordings). DUAL while both are usable; the better antenna alone when the other lies under in_db and gap_db or
+   more below it (held dwell_ms); back to dual when the weaker comes to out_db or within gap_out_db. While on one
+   antenna the other is watched by probes: probe_n dual units every probe_ms, and at once when the antenna in use
+   falls fade_db under its figure at the last probe. Every switch takes effect from the radio's next unit.
+   AA_FUSION_AUTO=0: off (the stream as before: AA_FUSION_POLICY's, default dual). */
+typedef struct {
+    int on;                               /* AA_FUSION_AUTO (default 1 where AA_FUSION_POLICY is not given) */
+    double in_db, out_db, gap_db, gap_out_db, fade_db, alpha;   /* AA_FUSION_AUTO_IN / _OUT / _GAP / _GAPOUT / _FADE (dB), _ALPHA (smoothing a unit) */
+    uint32_t probe_ms, probe_n, dwell_ms, min_n, probe_to_ms;    /* AA_FUSION_AUTO_PROBE_MS / _PROBE_N / _DWELL_MS; units before a choice; a probe's time-out */
+    /* state (the reader's) */
+    int want, state, ant;                 /* want: the radio policy asked (0 dual, 2 A, 3 B); state 0 dual, 1 one antenna (ant 0 A / 1 B), 2 probing */
+    double r[2]; uint32_t rn[2];          /* each antenna's m4 / m2^2, smoothed; units that gave it */
+    double pr[2]; uint32_t pn[2];         /* a probe's sums */
+    double ref;                           /* the antenna in use: its C/N (dB) at the last probe / the switch */
+    int64_t t_state, t_probe, t_cond, t_last; int cond, last_kind, fade;
+    uint64_t units, kind_changes, probes, probe_fail, to_single, to_dual, swaps, fade_probes, kinds[3];
+} aa_fusion_auto_t;
+void   aa_fusion_auto_init(aa_fusion_auto_t *a);                 /* options from the environment, state anew */
+double aa_fusion_cn_db(double r);                                /* m4 / m2^2 -> C/N in dB (constant envelope in Gaussian noise) */
+/* one frame's figures: r[0] A, r[1] B where the unit holds that antenna; returns the mask (bit 0 A, bit 1 B), 0 for
+   anything but a data frame of kinds 0 - 2; *kind the unit's kind */
+int    aa_fusion_mom(const aa_fusion_frame_t *f, double r[2], int *kind);
+/* the choice, a unit at a time (t_us: monotonic): returns the policy wanted now (0 / 2 / 3) */
+int    aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int mask, int64_t t_us);
+/* the reader's instance: aa_fusion_auto_frame after aa_fusion_frame (parses, measures, steps); _want for the thread
+   that sends the policy; _get a copy for the log; _reset at a new stream */
+void   aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us);
+int    aa_fusion_auto_want(void);
+void   aa_fusion_auto_get(aa_fusion_auto_t *a);
+void   aa_fusion_auto_reset(void);
+
 /* Built in with AA_FUSION defined (the application's Makefile does); without it (the engine's other tests) the
    functions below do nothing and the engine never starts the pair stream. */
 #ifdef AA_FUSION
@@ -114,5 +153,9 @@ static inline int  aa_fusion_radio_start(aa_fusion_ctl_t *c) { (void)c; return -
 static inline int  aa_fusion_radio_renew(aa_fusion_ctl_t *c) { (void)c; return 0; }
 static inline int  aa_fusion_radio_policy(aa_fusion_ctl_t *c, int policy) { (void)c; (void)policy; return -38; }
 static inline void aa_fusion_radio_stop(aa_fusion_ctl_t *c) { (void)c; }
+static inline void aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us) { (void)p; (void)len; (void)t_us; }
+static inline int  aa_fusion_auto_want(void) { return -1; }
+static inline void aa_fusion_auto_get(aa_fusion_auto_t *a) { *a = (aa_fusion_auto_t){0}; }
+static inline void aa_fusion_auto_reset(void) {}
 #endif
 #endif

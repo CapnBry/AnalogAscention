@@ -230,3 +230,112 @@ void aa_fusion_radio_stop(aa_fusion_ctl_t *c)
     if (c->rate_set) { if (!poke(c, 0x20c, 1, &c->rate_old)) c->rate_set = 0; }
     if (c->taps_set) { if (!poke(c, 0x210, AA_FUSION_NTAPS, c->taps_old)) c->taps_set = 0; }
 }
+
+/* ---- the automatic choice of the source (host side): see aa_fusion.h ---- */
+#include <math.h>
+static double env_d(const char *n, double d) { const char *e = getenv(n); return e && *e ? atof(e) : d; }
+void aa_fusion_auto_init(aa_fusion_auto_t *a)
+{
+    memset(a, 0, sizeof *a);
+    const char *p = getenv("AA_FUSION_POLICY");
+    const int dflt = !p || !*p || !strcmp(p, "host");
+    a->on = env_i("AA_FUSION_AUTO", dflt) != 0;
+    a->in_db = env_d("AA_FUSION_AUTO_IN", 3.0); a->out_db = env_d("AA_FUSION_AUTO_OUT", 4.5);
+    a->gap_db = env_d("AA_FUSION_AUTO_GAP", 3.0); a->gap_out_db = env_d("AA_FUSION_AUTO_GAPOUT", 1.5);
+    a->fade_db = env_d("AA_FUSION_AUTO_FADE", 2.0); a->alpha = env_d("AA_FUSION_AUTO_ALPHA", 1.0 / 16);
+    if (!(a->alpha > 0 && a->alpha <= 1)) a->alpha = 1.0 / 16;
+    const int pm = env_i("AA_FUSION_AUTO_PROBE_MS", 250), pn = env_i("AA_FUSION_AUTO_PROBE_N", 8), dw = env_i("AA_FUSION_AUTO_DWELL_MS", 20);
+    a->probe_ms = pm >= 20 && pm <= 10000 ? (uint32_t)pm : 250u; a->probe_n = pn >= 2 && pn <= 256 ? (uint32_t)pn : 8u;
+    a->dwell_ms = dw >= 0 && dw <= 5000 ? (uint32_t)dw : 20u; a->min_n = 32; a->probe_to_ms = 60;
+    a->want = 0; a->state = 0; a->ant = 1; a->last_kind = -1;
+}
+double aa_fusion_cn_db(double r)
+{
+    const double s = r < 2.0 ? sqrt(2.0 - r) : 0.0;            /* S / m2 for a constant envelope: m4 = 2 m2^2 - S^2 */
+    const double c = s >= 0.999 ? 999.0 : s / (1.0 - s);
+    return c > 0.1 ? 10.0 * log10(c) : -10.0;
+}
+int aa_fusion_mom(const aa_fusion_frame_t *f, double r[2], int *kind)
+{
+    if (!f->pairs || f->error || f->kind > 2 || f->k < 64) return 0;
+    *kind = f->kind;
+    int32_t si[2] = {0, 0}, sq[2] = {0, 0}; int n = 0;
+    for (uint32_t i = 4; i < f->k; i += 8, n++) {               /* (every 8th pair: 252 of 2016) */
+        const int8_t *q = (const int8_t *)(f->pairs + 4 * i);
+        si[0] += q[0]; sq[0] += q[1]; si[1] += q[2]; sq[1] += q[3];
+    }
+    if (n < 8) return 0;
+    double m2[2] = {0, 0}, m4[2] = {0, 0}; const double mi[2] = {(double)si[0] / n, (double)si[1] / n}, mq[2] = {(double)sq[0] / n, (double)sq[1] / n};
+    for (uint32_t i = 4; i < f->k; i += 8) {
+        const int8_t *q = (const int8_t *)(f->pairs + 4 * i);
+        for (int h = 0; h < 2; h++) { const double x = q[2 * h] - mi[h], y = q[2 * h + 1] - mq[h], e = x * x + y * y; m2[h] += e; m4[h] += e * e; }
+    }
+    if (f->kind == 0) {                                          /* (dual: channel 0 A, channel 1 B) */
+        int m = 0;
+        for (int h = 0; h < 2; h++) if (m2[h] > 4.0 * n) { r[h] = m4[h] * n / (m2[h] * m2[h]); m |= 1 << h; }
+        return m;
+    }
+    const int x = f->kind == 1 ? 0 : 1; const double M2 = m2[0] + m2[1], M4 = m4[0] + m4[1];   /* (one antenna on both channels) */
+    if (!(M2 > 8.0 * n)) return 0;
+    r[x] = M4 * 2 * n / (M2 * M2);
+    return 1 << x;
+}
+static int pol_of(int ant) { return ant ? 3 : 2; }
+int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int mask, int64_t t_us)
+{
+    if (!a->on) return a->want;
+    a->units++;
+    if (kind >= 0 && kind <= 2) { a->kinds[kind]++; if (a->last_kind >= 0 && kind != a->last_kind) a->kind_changes++; a->last_kind = kind; }
+    if (!a->t_state) { a->t_state = a->t_probe = t_us; }
+    a->t_last = t_us;
+    for (int h = 0; h < 2; h++) if (mask & 1 << h) {
+        a->r[h] = a->rn[h] ? a->r[h] + a->alpha * (r[h] - a->r[h]) : r[h]; a->rn[h]++;
+        if (a->state == 2 && kind == 0) { a->pr[h] += r[h]; a->pn[h]++; }
+    }
+    const double ca = aa_fusion_cn_db(a->r[0]), cb = aa_fusion_cn_db(a->r[1]);
+    const int64_t dt_state = t_us - a->t_state;
+    if (a->state == 0) {                                         /* both antennas: one alone when the other is far down */
+        if (a->rn[0] < a->min_n || a->rn[1] < a->min_n) return a->want;
+        const int s = cb > ca; const double x = s ? cb : ca, y = s ? ca : cb;
+        const int c = y < a->in_db && x - y >= a->gap_db;
+        if (c && !a->cond) { a->cond = 1; a->t_cond = t_us; }
+        else if (!c) a->cond = 0;
+        if (c && t_us - a->t_cond >= (int64_t)a->dwell_ms * 1000) {
+            a->state = 1; a->ant = s; a->want = pol_of(s); a->ref = x; a->t_state = a->t_probe = t_us; a->cond = 0; a->to_single++; a->fade = 0;
+        }
+        return a->want;
+    }
+    if (a->state == 1) {                                         /* one antenna: probes of the other */
+        const double own = a->ant ? cb : ca;
+        const int fade = (mask & 1 << a->ant) && own < a->ref - a->fade_db && dt_state > 20000;
+        if (fade || t_us - a->t_probe >= (int64_t)a->probe_ms * 1000) {
+            a->state = 2; a->want = 0; a->t_probe = t_us; a->pr[0] = a->pr[1] = 0; a->pn[0] = a->pn[1] = 0; a->probes++; a->fade = fade; if (fade) a->fade_probes++;
+        }
+        return a->want;
+    }
+    /* probing: probe_n dual units, then the choice from their figures */
+    if (a->pn[0] >= a->probe_n && a->pn[1] >= a->probe_n) {
+        const double pa = aa_fusion_cn_db(a->pr[0] / a->pn[0]), pb = aa_fusion_cn_db(a->pr[1] / a->pn[1]);
+        a->r[0] = a->pr[0] / a->pn[0]; a->r[1] = a->pr[1] / a->pn[1];   /* (the probe's figures as they are: the other antenna's were old) */
+        const double own = a->ant ? pb : pa, oth = a->ant ? pa : pb;
+        if (oth >= a->out_db || own - oth < a->gap_out_db) { a->state = 0; a->want = 0; a->t_state = t_us; a->cond = 0; a->to_dual++; }
+        else if (oth - own >= a->gap_db && own < a->in_db) { a->ant ^= 1; a->state = 1; a->want = pol_of(a->ant); a->ref = oth; a->t_state = a->t_probe = t_us; a->swaps++; }
+        else { a->state = 1; a->want = pol_of(a->ant); a->ref = own; a->t_probe = t_us; }
+    } else if (t_us - a->t_probe >= (int64_t)a->probe_to_ms * 1000) {   /* (no dual units came: back as it was) */
+        a->state = 1; a->want = pol_of(a->ant); a->t_probe = t_us; a->probe_fail++;
+    }
+    return a->want;
+}
+static aa_fusion_auto_t au; static int au_init;
+void aa_fusion_auto_reset(void) { aa_fusion_auto_init(&au); __atomic_store_n(&au_init, 1, __ATOMIC_RELEASE); }
+void aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us)
+{
+    if (!au_init || !au.on) return;
+    aa_fusion_frame_t f; double r[2] = {0, 0}; int kind = -1;
+    if (aa_fusion_parse(p, len, &f) != 0) return;
+    const int m = aa_fusion_mom(&f, r, &kind);
+    const int w = aa_fusion_auto_step(&au, kind, r, m, t_us);
+    __atomic_store_n(&au.want, w, __ATOMIC_RELEASE);
+}
+int aa_fusion_auto_want(void) { return au_init && au.on ? __atomic_load_n(&au.want, __ATOMIC_ACQUIRE) : -1; }
+void aa_fusion_auto_get(aa_fusion_auto_t *a) { *a = au; }

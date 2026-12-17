@@ -350,7 +350,7 @@ static uint64_t fus_pushed, fus_dropped;   // (fusion_to_fast: frames into the f
 // The radio's options (HCLK op 10, sent at every start): AA_FUSION_OPT (bits: 1 no chained units, 2 the counter
 // source for the bench, 4 / 8 channel 0 / 1 priority, 16 no link check; [15:8] chain length), AA_FUSION_N0 / _N1
 // (stamp reads 1 .. 3).
-static int fusion_on; static aa_fusion_ctl_t fus; static pthread_mutex_t fus_mu = PTHREAD_MUTEX_INITIALIZER;
+static int fusion_on, fus_auto; static aa_fusion_ctl_t fus; static pthread_mutex_t fus_mu = PTHREAD_MUTEX_INITIALIZER;
 static int fus_req(void *u, uint32_t id, const void *in, uint32_t inlen, void *out, uint32_t cap, uint32_t *got) {
     (void)u; pthread_mutex_lock(&req_mu);
     const int r = arlink_request(id, in, inlen, out, cap, got, 2000);
@@ -378,14 +378,21 @@ static void *fusionctl(void *arg) {
     (void)arg; pin(3);
     const int pol0 = fus.policy; int pol_sent = fus.policy; double t_renew = now_s(), t_log = t_renew, t_rs = 0, back = 1, t_ok = t_renew;
     aa_fusion_stats_t s0; aa_fusion_stats(&s0);
+    aa_fusion_auto_t au0; aa_fusion_auto_get(&au0);
+    uint64_t ap_n = 0, ap_fail = 0; double ap_sum = 0, ap_max = 0;   // (the automatic choice's requests: count, refused, time taken)
     while (running) {
-        usleep(20000);
+        // (the automatic choice - fusion-auto, aa_fusion.h - is asked every 2 ms, its policy sent at once: a request
+        // takes ~1 - 3 ms; the reader decides per unit and never waits for the radio)
+        usleep(fus_auto ? 2000 : 20000);
         const double now = now_s();
-        {   // (the menu's antenna: A / B held = that antenna on both channels; AUTO = AA_FUSION_POLICY's, default dual)
-            const int aw = ant_want, pol = aw == 1 ? 2 : aw == 2 ? 3 : pol0;
+        {   // (the menu's antenna: A / B held = that antenna on both channels; AUTO = AA_FUSION_POLICY's, default dual - or,
+            // with the automatic choice on, the one it asks for now)
+            const int aw = ant_want, aww = fus_auto && !aw ? aa_fusion_auto_want() : -1, pol = aw == 1 ? 2 : aw == 2 ? 3 : aww >= 0 ? aww : pol0;
             if (pol != pol_sent) {
+                const double tq = now_s();
                 pthread_mutex_lock(&fus_mu); const int r = aa_fusion_radio_policy(&fus, pol); pthread_mutex_unlock(&fus_mu);
-                fprintf(stderr, "aa: pair stream: source policy %d (%s) -> %d\n", pol, pol == 0 ? "both antennas" : pol == 1 ? "the radio's choice per unit" : pol == 2 ? "antenna A on both channels" : pol == 3 ? "antenna B on both channels" : "the stronger antenna per unit (sel)", r);
+                if (aww >= 0) { const double q = now_s() - tq; ap_n++; ap_sum += q; if (q > ap_max) ap_max = q; if (r) ap_fail++; }
+                else fprintf(stderr, "aa: pair stream: source policy %d (%s) -> %d\n", pol, pol == 0 ? "both antennas" : pol == 1 ? "the radio's choice per unit" : pol == 2 ? "antenna A on both channels" : pol == 3 ? "antenna B on both channels" : "the stronger antenna per unit (sel)", r);
                 if (!r) pol_sent = pol;
             }
         }
@@ -418,6 +425,17 @@ static void *fusionctl(void *arg) {
                             (unsigned long long)fi.mid_units, (unsigned long long)fi.mid_waits, (unsigned long long)fi.pipe_waits);
             }
             { char sl[2048]; if (fast_dec && aa_fast_stage_line(sl, sizeof sl)) fprintf(stderr, "aa: pair stages (AA_PAIR_STAGES): %s\n", sl); }
+            if (fus_auto) {   // (the automatic choice over the last 5 s: units per kind, kind changes, its moves, each antenna's C/N)
+                aa_fusion_auto_t a; aa_fusion_auto_get(&a);
+                const uint64_t ku = a.units - au0.units;
+                fprintf(stderr, "aa: pair auto: %s, C/N A %.1f B %.1f dB (M2M4); units dual %.1f %% / A %.1f %% / B %.1f %% of %llu, kind changes %llu; probes %llu (%llu at a fade, %llu without dual units), to one antenna %llu, to both %llu, swaps %llu; requests %llu (%llu refused), %.2f ms mean, %.2f most\n",
+                        a.state == 0 ? "both antennas" : a.state == 2 ? "probing" : a.ant ? "antenna B" : "antenna A", aa_fusion_cn_db(a.r[0]), aa_fusion_cn_db(a.r[1]),
+                        ku ? 100.0 * (double)(a.kinds[0] - au0.kinds[0]) / (double)ku : 0.0, ku ? 100.0 * (double)(a.kinds[1] - au0.kinds[1]) / (double)ku : 0.0, ku ? 100.0 * (double)(a.kinds[2] - au0.kinds[2]) / (double)ku : 0.0, (unsigned long long)ku,
+                        (unsigned long long)(a.kind_changes - au0.kind_changes), (unsigned long long)(a.probes - au0.probes), (unsigned long long)(a.fade_probes - au0.fade_probes), (unsigned long long)(a.probe_fail - au0.probe_fail),
+                        (unsigned long long)(a.to_single - au0.to_single), (unsigned long long)(a.to_dual - au0.to_dual), (unsigned long long)(a.swaps - au0.swaps),
+                        (unsigned long long)ap_n, (unsigned long long)ap_fail, ap_n ? 1e3 * ap_sum / (double)ap_n : 0.0, 1e3 * ap_max);
+                au0 = a; ap_n = ap_fail = 0; ap_sum = ap_max = 0;
+            }
             s0 = s;
             if (df) t_ok = now; else if (now - t_ok > 5) fprintf(stderr, "aa: pair stream: no frames for %.0f s\n", now - t_ok);
         }
@@ -1190,6 +1208,7 @@ static void fusion_to_fast(void *user, const uint8_t *p, size_t len, const aa_fu
 }
 static void reader_fusion(const uint8_t *p, size_t len, int64_t t_rd) {
     aa_fusion_frame(p, len, t_rd);
+    if (fus_auto) aa_fusion_auto_frame(p, len, mono_ns() / 1000);   // (after the frame is with the decoder: its figures cost the reader ~2 us, not the picture)
     {   // (each antenna's level, as modes 53 - 59 count it: the endless step's own gain per antenna, AA_PG, and its log line)
         uint64_t s_[2] = {0, 0}, n_[2] = {0, 0}, k_[2] = {0, 0};
         if (aa_fusion_amp(p, len, s_, n_, k_)) for (int x = 0; x < 2; x++) { pa_sum[x] += s_[x]; pa_cnt[x] += n_[x]; pa_clip[x] += k_[x]; }
@@ -3015,7 +3034,7 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     }
     // (the pair stream, AA_FUSION_STREAM=1: mode 61 instead, see fusion_request; off by default)
     fusion_on = AA_FUSION_BUILT && sample_dma && getenv("AA_FUSION_STREAM") && atoi(getenv("AA_FUSION_STREAM")) == 1;
-    if (fusion_on) { dma_base = AA_FUSION_MODE; dma_grid = 0; dma_try59 = 0; dma_fixed = 1; aa_fusion_ctl_init(&fus, fus_req, NULL); aa_fusion_reset();
+    if (fusion_on) { dma_base = AA_FUSION_MODE; dma_grid = 0; dma_try59 = 0; dma_fixed = 1; aa_fusion_ctl_init(&fus, fus_req, NULL); aa_fusion_reset(); aa_fusion_auto_reset(); { aa_fusion_auto_t a; aa_fusion_auto_get(&a); fus_auto = a.on; if (a.on) fprintf(stderr, "aa: pair stream: the automatic choice of the source (AA_FUSION_AUTO=0: off): both antennas, or one alone when the other is under %.1f dB and %.1f dB or more below it (back at %.1f / within %.1f dB); probes of %u dual units every %u ms\n", a.in_db, a.gap_db, a.out_db, a.gap_out_db, a.probe_n, a.probe_ms); }
                    }
     dma_mode = dma_base; dma_b_narrow = 0; dma_b_fail = 0;
     dma_chain = dma_base == 29 && ant_want == 2; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;
