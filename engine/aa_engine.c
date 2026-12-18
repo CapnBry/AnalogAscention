@@ -398,10 +398,11 @@ static void *fusionctl(void *arg) {
         }
         if (fus_auto) {   // (the choice's moves as they happen: the reader's time, monotonic us)
             aa_fusion_auto_health_set(aa_fast_health());              // (the decoder's lock losses + re-levels for the choice's health rule: two loads)
+            aa_fast_set_pair_select(!ant_want && aa_fusion_auto_dsel());   // (its first answer: the decoder's per-block selection; never with the menu's antenna held)
             aa_fusion_auto_ev_t ev[8]; const int n = aa_fusion_auto_events(&ev_seen, ev, 8);
             for (int i = 0; i < n; i++) fprintf(stderr, "aa: pair auto: at %.3f s %s -> %s (C/N A %.1f B %.1f dB)%s\n", ev[i].t_us / 1e6, ev[i].from == 0 ? "both antennas" : "one antenna",
                                                 ev[i].to == 0 ? "both antennas" : ev[i].ant ? "antenna B" : "antenna A", ev[i].cn_a, ev[i].cn_b,
-                                                ev[i].why == 1 ? " - the decoder losing its lock on both" : ev[i].why == 2 ? " - both again, a try" : ev[i].why == 3 ? " - both again: one antenna no better, the health rule rests" : "");
+                                                ev[i].why == 1 ? " - the decoder losing its lock on both" : ev[i].why == 2 ? " - both again, a try" : ev[i].why == 3 ? " - both again: one antenna no better, the health rule rests" : ev[i].why == 4 ? " - the decoder losing its lock: one antenna per block" : "");
         }
         if (now - t_renew >= 1.0) {                                   // (the clock's dead man: renewed every second)
             t_renew = now;
@@ -437,13 +438,13 @@ static void *fusionctl(void *arg) {
             if (fus_auto) {   // (the automatic choice over the last 5 s: units per kind, kind changes, its moves, each antenna's C/N)
                 aa_fusion_auto_t a; aa_fusion_auto_get(&a);
                 const uint64_t ku = a.units - au0.units;
-                fprintf(stderr, "aa: pair auto: %s, C/N A %.1f B %.1f dB (M2M4); units dual %.1f %% / A %.1f %% / B %.1f %% of %llu, kind changes %llu; probes %llu (%llu at a fade, %llu without dual units), to one antenna %llu, to both %llu, swaps %llu; requests %llu (%llu refused), %.2f ms mean, %.2f most; dwells started again %llu; health: %s, to one antenna %llu, tries %llu, rests %llu, hold %u ms, count %.1f\n",
+                fprintf(stderr, "aa: pair auto: %s, C/N A %.1f B %.1f dB (M2M4); units dual %.1f %% / A %.1f %% / B %.1f %% of %llu, kind changes %llu; probes %llu (%llu at a fade, %llu without dual units), to one antenna %llu, to both %llu, swaps %llu; requests %llu (%llu refused), %.2f ms mean, %.2f most; dwells started again %llu; health: %s, left both %llu (per-block selection %llu, now %d), tries %llu, rests %llu, hold %u ms, count %.1f\n",
                         a.state == 0 ? "both antennas" : a.state == 2 ? "probing" : a.ant ? "antenna B" : "antenna A", aa_fusion_cn_db(a.r[0]), aa_fusion_cn_db(a.r[1]),
                         ku ? 100.0 * (double)(a.kinds[0] - au0.kinds[0]) / (double)ku : 0.0, ku ? 100.0 * (double)(a.kinds[1] - au0.kinds[1]) / (double)ku : 0.0, ku ? 100.0 * (double)(a.kinds[2] - au0.kinds[2]) / (double)ku : 0.0, (unsigned long long)ku,
                         (unsigned long long)(a.kind_changes - au0.kind_changes), (unsigned long long)(a.probes - au0.probes), (unsigned long long)(a.fade_probes - au0.fade_probes), (unsigned long long)(a.probe_fail - au0.probe_fail),
                         (unsigned long long)(a.to_single - au0.to_single), (unsigned long long)(a.to_dual - au0.to_dual), (unsigned long long)(a.swaps - au0.swaps),
                         (unsigned long long)ap_n, (unsigned long long)ap_fail, ap_n ? 1e3 * ap_sum / (double)ap_n : 0.0, 1e3 * ap_max, (unsigned long long)(a.holds - au0.holds),
-                        a.health ? "on" : "off", (unsigned long long)(a.h_exits - au0.h_exits), (unsigned long long)(a.h_tries - au0.h_tries), (unsigned long long)(a.h_mutes - au0.h_mutes), a.hold_cur, a.hs);
+                        a.health ? "on" : "off", (unsigned long long)(a.h_exits - au0.h_exits), (unsigned long long)(a.h_sels - au0.h_sels), a.dsel, (unsigned long long)(a.h_tries - au0.h_tries), (unsigned long long)(a.h_mutes - au0.h_mutes), a.hold_cur, a.hs);
                 au0 = a; ap_n = ap_fail = 0; ap_sum = ap_max = 0;
             }
             s0 = s;

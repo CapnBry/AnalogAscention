@@ -115,7 +115,12 @@ typedef struct {
        constant h_tau_ms -> the better antenna alone (by its figure), held h_hold_ms; then both again as a try, watched
        h_try_ms (half the count leaves it then): failing again doubles the hold (up to h_hold_max_ms). Where the one antenna lost its lock as often (half
        the dual's rate or more), the decoder's trouble is the signal's: both again, and the rule rests h_mute_ms.
-       AA_FUSION_AUTO_HEALTH=0: as c207236. */
+       First (hsel, AA_FUSION_AUTO_HSEL default 1) the decoder is asked to take one antenna per block of the dual
+       stream (aaf_set_fusion 3: the better chain each ~8 us block, both antennas still read - no radio change) for the
+       hold: in the simulator that held the lock under the echoes (break-ups 0 - 1 % where kind B had 0.5 - 36 % and the
+       interleaved dual 33 - 62 %) and cost next to nothing without them; only where the decoder fails as often so does
+       the rule go on to the better antenna alone (kind 2 / 3) as above. AA_FUSION_AUTO_HSEL=0: straight to one antenna
+       (de9c595). AA_FUSION_AUTO_HEALTH=0: as c207236. */
     int health;                           /* AA_FUSION_AUTO_HEALTH (default 1) */
     double h_n, h_tau_ms;                 /* _HEALTH_N (8 events), _HEALTH_TAU_MS (1000) */
     uint32_t h_hold_ms, h_hold_max_ms, h_try_ms, h_mute_ms, h_settle_ms;   /* _HEALTH_HOLD_MS 1000, _HEALTH_HOLD_MAX_MS 16000, _HEALTH_TRY_MS 2000, _HEALTH_MUTE_MS 10000; events in the first h_settle_ms (200) after a move not counted */
@@ -124,6 +129,8 @@ typedef struct {
     double hs;                            /* (the leaky count of the dual's events) */
     int hx, hpend; int64_t t_hx, t_try, t_mute, t_move; uint32_t hold_cur; double hs_x, hx_span; uint64_t hx_ev;   /* (on one antenna by the health rule since t_hx; hpend: both not yet tried since an exit (the next move to both is the try, by the figures too); the last try of both; rest until; the last move; the hold now; the dual's count at the exit, the time it was counted; events on one antenna since) */
     uint64_t h_exits, h_tries, h_mutes;   /* (to one antenna by the rule; back to both as a try; rests) */
+    int hsel, dsel, hstage, sel_bad;      /* AA_FUSION_AUTO_HSEL; the decoder's per-block selection wanted now; the rule's step (0 none, 1 selection, 2 one antenna); the selection failed too (until a dual holds a try) */
+    uint64_t h_sels;                      /* (to the decoder's selection by the rule) */
 } aa_fusion_auto_t;
 void   aa_fusion_auto_init(aa_fusion_auto_t *a);                 /* options from the environment, state anew */
 double aa_fusion_cn_db(double r);                                /* m4 / m2^2 -> C/N in dB (constant envelope in Gaussian noise) */
@@ -139,11 +146,12 @@ void   aa_fusion_auto_health(aa_fusion_auto_t *a, uint64_t events);
 void   aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us);
 void   aa_fusion_auto_health_set(uint64_t events);   /* the reader's instance: the decoder's count (the fusion thread's) */
 int    aa_fusion_auto_want(void);
+int    aa_fusion_auto_dsel(void);      /* the reader's instance: 1 = the decoder to take one antenna per block (aa_fast_set_pair_select) */
 void   aa_fusion_auto_get(aa_fusion_auto_t *a);
 void   aa_fusion_auto_reset(void);
 /* the choice's moves (to one antenna, to both, swaps; not the probes), for the log: up to 64 kept; returns how many
    were copied after *seen (which it moves on) */
-typedef struct { int64_t t_us; int from, to, ant; float cn_a, cn_b; int why; } aa_fusion_auto_ev_t;   /* why: 0 the figures, 1 the health rule (to one antenna), 2 its try of both, 3 its rest */
+typedef struct { int64_t t_us; int from, to, ant; float cn_a, cn_b; int why; } aa_fusion_auto_ev_t;   /* why: 0 the figures, 1 the health rule (to one antenna), 2 its try of both, 3 its rest, 4 the decoder's selection on (to = 0) */
 int    aa_fusion_auto_events(uint64_t *seen, aa_fusion_auto_ev_t *ev, int max);
 
 /* Built in with AA_FUSION defined (the application's Makefile does); without it (the engine's other tests) the
@@ -186,6 +194,7 @@ static inline void aa_fusion_radio_stop(aa_fusion_ctl_t *c) { (void)c; }
 static inline void aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us) { (void)p; (void)len; (void)t_us; }
 static inline void aa_fusion_auto_health_set(uint64_t events) { (void)events; }
 static inline int  aa_fusion_auto_want(void) { return -1; }
+static inline int  aa_fusion_auto_dsel(void) { return 0; }
 static inline void aa_fusion_auto_get(aa_fusion_auto_t *a) { *a = (aa_fusion_auto_t){0}; }
 static inline void aa_fusion_auto_reset(void) {}
 static inline int  aa_fusion_auto_events(uint64_t *seen, aa_fusion_auto_ev_t *ev, int max) { (void)seen; (void)ev; (void)max; return 0; }

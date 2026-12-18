@@ -428,6 +428,10 @@ void aa_fast_retune(void) { __atomic_add_fetch(&w_retune, 1, __ATOMIC_RELEASE); 
 // Sound (aa_fast_set_audio, any thread; the decoder's thread takes it before its next frame): the decoder's block
 // sums go to ardsp's sound ring and reader (dma_audio.inc), which the application plays as it does the classic's.
 static volatile int w_audio; static int f_audio;
+// (the pair stream's per-block selection - aa_fusion.h's health rule: the decoder's thread takes it before its next
+// frame; it moves only the first stage's choice of chains, nothing to wait for)
+static volatile int w_psel; static int f_psel;
+void aa_fast_set_pair_select(int on) { w_psel = on != 0; }
 static void au_block(void *ctx, int64_t blk, int32_t re, int32_t im) { (void)ctx; ardsp_audio_ext(blk, re, im); }
 #define AU_LVL_K 0.047                               // (kHz of the subcarrier's deviation a unit of the reader's level: a synthetic one of 300 kHz reads 6200 - 6450, eight recordings)
 void aa_fast_set_audio(int khz) { w_audio = khz < 0 ? 0 : khz; ardsp_audio_ext_rate(khz > 0 ? AAF_AU_RATE : 0, AU_LVL_K); }
@@ -438,6 +442,7 @@ static inline void decode_one(fq_t *f, int *gen, int depth) {
     if (f->fresh) { aaf_pipe_sync(fd); aaf_restart_soft(fd); }                          // (a stream asked for anew: the picture's rows go on where they were, if the break was short)
     const int64_t t0 = aa_lat_on || prof_on || f_inline ? aa_lat_ns() : 0;
     { const int k = w_audio; if (k != f_audio) { f_audio = k; aaf_pipe_sync(fd); aaf_set_audio(fd, k, au_block, NULL); } }
+    { const int s = w_psel; if (s != f_psel) { f_psel = s; aaf_set_fusion(fd, s ? 3 : 0); } }
     const int pair = gv_on && depth >= 0 && !memcmp(f->buf, "AAP1", 4);
     if (pair) {                                                   // (the governor: this frame the cheap way?)
         // (the queue's mark counts only when this frame has waited too - frames that came together in one USB read are not
