@@ -96,12 +96,15 @@ void aaf_restart_soft(aaf_t *d);                    // the stream starts again a
 typedef struct {
     int locked, vlock, pal, colour_locked, weak_stage;      // weak_stage: the weak-signal row filter's stage now (0 off, 1, 2)
     uint64_t frames, units, lines, fields, lock_losses, hsyncs, nosig_fields, restarts, retunes;   // hsyncs: lines whose sync edge was found; fields put out without a picture
-    uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_nostamp, seq_gaps, lost, tl_head, relevel, unconf, tl_back, tl_pair, tl_early, tl_backw;   // timeline: units searched, acquisitions, slips, drift steps, units without a stamp
+    uint64_t tl_dp, tl_acq, tl_slip, tl_drift, tl_drscr, tl_drchk, tl_nostamp, seq_gaps, lost, tl_head, relevel, unconf, tl_back, tl_pair, tl_early, tl_backw;   // timeline: units searched, acquisitions, slips, drift steps, units whose tail was looked at for a drift step, and those of them that asked for the whole unit's check, units without a stamp
     double share_b;                                // the share of the units read on antenna B, over the last 7 ms
     int fade;                                      // a lock that held is gone, for up to 5 s (what ardsp calls a fade)
     double line_us, sync_mhz, blank_mhz, tip_noise_mhz, snr_db;             // levels above the LO; noise on the sync tip (rms, a slot); video SNR from it (dB, white - black over rms)
     uint64_t holes;                                                         // receiver-off holes seen
-    uint64_t held_rows;                                                     // rows kept from the field before by the fade hold
+    uint64_t held_rows;                                                     // rows whose line ran into a fade (the fade hold)
+    uint64_t held_filled;                                                   // ... of them made again from this field's rows around them (a short run)
+    uint64_t held_px;                                                       // ... their pixels made again or kept from the field before (the fade's columns)
+    int miss_run, miss_run_line;                                            // the field handed out last (as its callback runs): the most lines in a row whose sync pulse was not found (the fade hold's lines neither count nor break a run), and the field line that run began on (-1: no run, or no vertical lock then); a run still going at the field's end counts in both fields
     double chroma_noise;                                                    // the colour cells' noise as the smoothing takes it (levels)
     double sc_hz, burst_gain, burst_noise;                                  // subcarrier against the receiver's clock; burst / half the sync height; the burst's noise over its size (rms, a line)
     double amp_a, amp_b; uint64_t units_b;                                  // carrier amplitude per antenna (running), units read from antenna B

@@ -43,7 +43,10 @@ typedef struct {
     double p_change;                     // share of unit changes stretched likewise
     int nostamp_every;                   // one unit in this many comes without a time stamp (0: none; the radio: one in 740, never two in a row)
     int ant_run;                         // 0: antenna A only; n: n units on A, n on B and so on
+    int nosync_lo, nosync_hi;            // field lines lo .. hi - 1 (both fields) have no sync pulse (0, 0: none)
     double amp[2], cph[2]; int dc[2][2]; // per antenna: carrier amplitude (counts), phase (turns), DC offset of I and Q
+    double t0;                           // the camera's time at the stream's start (s): a start in the second field
+    int mark;                            // 1: the white band in the first field only (which field is which, in the picture)
     int sound_khz; double sound_dev, sound_hz, sound_mhz;   // sound subcarrier: kHz (0 none), its deviation (Hz), the tone, its size in the video (MHz of carrier deviation)
     // state
     uint64_t rng; int64_t k; double ph, f_prev;
@@ -82,13 +85,14 @@ static void camera(const gen_t *g, double t, double *Y, double *U, double *V) {
     *Y = 0; *U = 0; *V = 0;
     if (v1 || v2) { if (th < (broad ? tbroad : teq)) *Y = sync; return; }
     if ((h & 1) && tl < H / 2) return;                                    // (the half line before the second field's first sync)
+    if (tl < tsync && g->nosync_hi > g->nosync_lo) { const int hl = pal ? (h < 625 ? h : h - 625) : (h < 525 ? h : h - 525); if (hl / 2 >= g->nosync_lo && hl / 2 < g->nosync_hi) return; }   // (a pulse the receiver cannot find)
     if (tl < tsync) { *Y = sync; return; }
     const int hf = pal ? (h < 625 ? h : h - 625) : (h < 525 ? h : h - 525);
     const int first = pal ? 46 : 42, picline = hf >= first && hf < (pal ? 620 : 520);
     const int s = pal ? ((line & 1) ? -1 : 1) : 1;
     if (tl >= bur0 && tl < bur1) { *U = -bp * (pal ? M_SQRT1_2 : 1.0); *V = pal ? s * bp * M_SQRT1_2 : 0; return; }
     if (!picline || tl < act0(pal) || tl >= act1(pal)) return;
-    if (hf < first + 2 * BAND_LINES) { *Y = setup + sc * 100.0; return; } // (the white band: 100 %)
+    if (hf < first + 2 * BAND_LINES) { if (!g->mark || h < half_lines / 2) *Y = setup + sc * 100.0; return; } // (the white band: 100 %)
     const int b = (int)((tl - act0(pal)) / (act1(pal) - act0(pal)) * 7); const double R = bars[b][0], G = bars[b][1], B = bars[b][2];
     const double y = .299 * R + .587 * G + .114 * B;
     *Y = setup + sc * 100 * y; *U = sc * 100 * 0.492111 * (B - y); *V = s * sc * 100 * 0.877283 * (R - y);
@@ -99,7 +103,7 @@ static double carrier(gen_t *g, int64_t n) {
     const double dt = 1.0 / (22.4e6 * FINE), fsc = (g->pal ? 4433618.75 : 3579545.0 + 0.0) + g->df;
     const double tip = 0.60e6, kv = 1.88e6 / (g->pal ? 300.0 / 7.0 : 40.0), sync = g->pal ? -300.0 / 7.0 : -40.0;
     while (g->k <= n * FINE) {
-        const double t = (double)g->k * dt; double p[3];
+        const double t = (double)g->k * dt + g->t0; double p[3];
         camera(g, t, &p[0], &p[1], &p[2]);
         for (int i = 0; i < 3; i++) {                                     // (two running means: the edges' shape)
             g->s1[i] += p[i] - g->r1[i][g->bi]; g->r1[i][g->bi] = p[i];
@@ -170,9 +174,17 @@ typedef struct {
     uint64_t dots, dot_px;                       // pixels of the bars' rows more than 24 levels from the row above; pixels looked at
     double lag[8192]; int nlag; double fend;     // per row handed out: its line's end on air to the end of the newest frame given to the decoder (s); that end, cycles
     int32_t (*au)[2]; int64_t au_first, au_last;   // sound: the blocks' sums by their number (a block can come in parts: they add up, as in the engine's reader)
+    // paint (case_fadehold): after each field the decoder's field buffer is painted this luma (0: off), so a row the next
+    // field does not draw stands out; per field the rows the line call had and whether they came in order
+    int paint, prow; uint8_t got[AAF_MAX_FIELD_LINES]; uint64_t stale, stale_fields, unordered, rows_missed;
+    // pchk (the field mark, gen_t.mark): per field handed out with a lock, after one that was too (a field begun before
+    // the lock is not placed by it), its parity against the field the camera sent; pseq: the first fields so, for a look
+    // (parity + 2 x the camera's first field + 4 x locked: 5 and 6 are right, 4 and 7 the fields swapped)
+    int pchk, plk; uint64_t p_n, p_bad; char pseq[64]; int npseq;
 } cap_t;
 static void on_line(void *user, int row, const uint8_t *luma, const uint8_t *chroma, int pal) {
-    cap_t *c = user; (void)row; (void)luma; (void)chroma; (void)pal;
+    cap_t *c = user; (void)luma; (void)chroma; (void)pal;
+    if (c->paint && row >= 0 && row < AAF_MAX_FIELD_LINES) { if (row <= c->prow) c->unordered++; c->prow = row; c->got[row] = 1; }
     double st, per, head;
     if (c->keep && c->fend > 0 && c->nlag < 8192 && aaf_row_time(c->d, &st, &per, &head) == 1) c->lag[c->nlag++] = (c->fend - (st + per)) * 2.5e-9;
 }
@@ -185,12 +197,31 @@ static void on_audio(void *ctx, int64_t blk, int32_t re, int32_t im) {
     c->au[k][0] += re; c->au[k][1] += im;
     if (blk > c->au_last) c->au_last = blk;
 }
-static void on_field(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) {
+static void on_field_m(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) {
     cap_t *c = user; (void)line_us; (void)no;
     c->fields++; c->pal = pal; c->lines = lines;
     for (int i = 0; i < lines * AAF_COLS; i++) c->sum = (c->sum ^ luma[i]) * 16777619u;
     for (int i = 0; i < lines * AAF_COLS; i++) c->sum = (c->sum ^ chroma[i]) * 16777619u;
     memcpy(c->y, luma, (size_t)lines * AAF_COLS); memcpy(c->c, chroma, (size_t)lines * AAF_COLS);
+    if (c->pchk) {
+        // (the band's rows 30 .. 40 in the middle: white in the first field, black in the second)
+        double m = 0; for (int r = 30; r < 40; r++) for (int x = 300; x < 480; x++) m += luma[r * AAF_COLS + x];
+        m /= 10 * 180; const int f1 = m > 128; aaf_stats_t s; aaf_stats(c->d, &s); const int lk = s.locked && s.vlock;
+        if (c->npseq < 63) { c->pseq[c->npseq++] = (char)('0' + parity + 2 * f1 + 4 * lk); c->pseq[c->npseq] = 0; }
+        if (lk && c->plk) { c->p_n++; c->p_bad += (parity ^ f1) != 1; }     // (the first field: parity 0 - as the decoder counts)
+        c->plk = lk;
+    }
+    if (c->paint) {         // (the picture's rows: the band's and the bars', clear of the vertical interval)
+        int st = 0;
+        for (int r = 30; r < lines - 6; r++) {
+            // (a row with 48 or more pixels of the paint: the fade's columns left as the field before had them)
+            int n = 0; for (int x = 100; x < 700; x++) n += luma[r * AAF_COLS + x] == c->paint;
+            if (n >= 48) st++;
+            if (c->keep && !c->got[r]) c->rows_missed++;
+        }
+        if (c->keep) { c->stale += (uint64_t)st; c->stale_fields += st > 0; }
+        memset(c->got, 0, sizeof c->got); c->prow = -1;    // (the paint itself: on_field, after the measures)
+    }
     if (!c->keep) return;
     if (lines < c->lines_min) c->lines_min = lines;
     if (lines > c->lines_max) c->lines_max = lines;
@@ -213,6 +244,13 @@ static void on_field(void *user, const uint8_t *luma, const uint8_t *chroma, int
     // colour changes the subcarrier's rest in the luma differs from row to row, in the classic decoder as here.)
     for (int r = r0 + 1; r < r1; r++)
         for (int x = pal ? 26 : 44; x < (pal ? 104 : 120); x++) { const int dv = luma[r * AAF_COLS + x] - luma[(r - 1) * AAF_COLS + x]; c->dots += dv > 24 || dv < -24; c->dot_px++; }
+}
+static void on_field(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) {
+    on_field_m(user, luma, chroma, lines, pal, line_us, parity, no);
+    const cap_t *c = user;
+    // (the callback's buffer is the decoder's own. The paint is darker than the picture's black: the fill keeps a pixel
+    // of the field before that is near white - an OSD's - and one in the range of the rows around it)
+    if (c->paint) memset((uint8_t *)(uintptr_t)luma, c->paint, (size_t)AAF_MAX_FIELD_LINES * AAF_COLS);
 }
 static void cap_reset(cap_t *c) {
     c->keep = 1; c->dots = 0; c->dot_px = 0; c->nlag = 0; c->lines_min = 9999; c->lines_max = 0; c->parity_ok = 1; c->last_parity = -1; c->nacc = 0; c->nband = 0; c->band_row = 0;
@@ -368,6 +406,37 @@ static void case_bars(const char *name, int pal, double df) {
     }
     end(&r);
 }
+// The reception log's figure for the fast decoder (aaf_stats_t.miss_run, .miss_run_line, read as each field is handed
+// out): the field's longest run of lines whose sync pulse was not found, and the field line it began on. A clean
+// signal has next to none; a stretch of 31 lines without a pulse from field line 30 on in every field (what flight logs
+// of 2026-12-14 showed, 18 - 36 lines) is counted as 31 lines from line 30 or 31 (the second field is a line longer at
+// its start), and an old lock rides it out.
+static void case_miss_run(void) {
+    run_t r; if (!begin("ntsc, the longest run of lines without a sync pulse in each field")) return;
+    run_open(&r, 0); r.g.cn_db = 30;
+    run_until_locked(&r, 1.0); run_for(&r, 0.3);
+    aaf_stats_t s; aaf_stats(r.d, &s); uint64_t f0 = s.fields; const uint64_t l0 = s.lock_losses;
+    int n = 0, cmax = -1;
+    for (int i = 0; i < 1000 && n < 12; i++) { run_for(&r, FRAME_S); aaf_stats(r.d, &s); if (s.fields != f0) { f0 = s.fields; n++; if (s.miss_run > cmax) cmax = s.miss_run; } }
+    check(n == 12 && cmax >= 0 && cmax <= 3, "a clean signal: at most %d lines in a row without a pulse in %d fields (limit 3)", cmax, n);
+    r.g.nosync_lo = 30; r.g.nosync_hi = 61; run_for(&r, 0.05);
+    aaf_stats(r.d, &s); f0 = s.fields; n = 0;
+    int rmin = 9999, rmax = -1, lmin = 9999, lmax = -1;
+    for (int i = 0; i < 1000 && n < 12; i++) {
+        run_for(&r, FRAME_S); aaf_stats(r.d, &s);
+        if (s.fields == f0) continue;
+        f0 = s.fields; n++;
+        if (s.miss_run < rmin) rmin = s.miss_run;
+        if (s.miss_run > rmax) rmax = s.miss_run;
+        if (s.miss_run_line < lmin) lmin = s.miss_run_line;
+        if (s.miss_run_line > lmax) lmax = s.miss_run_line;
+    }
+    check(n == 12 && rmin == 31 && rmax == 31, "31 lines without a pulse in every field: counted %d .. %d in %d fields", rmin, rmax, n);
+    check(lmin >= 30 && lmax <= 31, "from field line 30 or 31: %d .. %d", lmin, lmax);
+    aaf_stats(r.d, &s);
+    check(s.lock_losses == l0, "the lock rode it out (lost %llu times)", (unsigned long long)(s.lock_losses - l0));
+    end(&r);
+}
 // what the stream does to the read grid and the antenna: the picture must not show it
 static void case_stream(const char *name, int pal, double p_jump, double p_change, int nostamp_every, int ant_run, int dot_lim) {
     run_t r; if (!begin(name)) return;
@@ -439,6 +508,25 @@ static void case_dropout(const char *name, int pal) {
     check_bars(&r.c, pal, 1.5, 2.0, 0.04, 0.5);
     end(&r);
 }
+// Every field has a stretch of lines whose sync pulse is not found (flight logs of 2026-12-14: 18 to 36 lines a field
+// in half of the locked fields, at 25 - 35 dB C/N). A lock that has held rides through it; one lost there (the
+// carrier jammed for 30 ms) must come back and stay, not be lost again in every field.
+static void case_sync_stretch(void) {
+    run_t r; if (!begin("a stretch of 31 lines without sync in every field, the lock lost once")) return;
+    run_open(&r, 0); r.g.cn_db = 30;
+    run_until_locked(&r, 1.0); run_for(&r, 0.3);
+    r.g.nosync_lo = 30; r.g.nosync_hi = 61; run_for(&r, 0.2);
+    aaf_stats_t s; aaf_stats(r.d, &s); const uint64_t l0 = s.lock_losses;
+    check(l0 == 0, "the lock rides through the stretch (lost %llu times)", (unsigned long long)l0);
+    r.g.signal = 0; r.g.cn_db = 0; run_for(&r, 0.03); r.g.signal = 1; r.g.cn_db = 30;     // (noise at the carrier's power: no fade, the lock goes)
+    aaf_stats(r.d, &s); const uint64_t l1 = s.lock_losses;
+    check(l1 > l0, "the jam ends the lock (lost %llu times)", (unsigned long long)(l1 - l0));
+    run_for(&r, 0.15); aaf_stats(r.d, &s); const uint64_t l2 = s.lock_losses;
+    run_for(&r, 0.5); aaf_stats(r.d, &s);
+    check(s.locked && s.vlock, "locked again");
+    check(s.lock_losses == l2, "and kept: lost %llu times in the 0.5 s after it (every field: 30)", (unsigned long long)(s.lock_losses - l2));
+    end(&r);
+}
 // the camera's standard changed under the running receiver
 static void case_standard(int to_pal) {
     run_t r; if (!begin(to_pal ? "ntsc camera, then pal" : "pal camera, then ntsc")) return;
@@ -499,6 +587,80 @@ static void case_sound(int khz) {
     end(&r);
 }
 
+// The fade hold over short fades - an antenna change, a null: a unit or less of nothing - in a picture that changes
+// completely from field to field (the decoder's field buffer is painted after each one). A row the hold kept would
+// show the paint: each short run of kept rows has to be made again from the field's own rows around it, and the line
+// call has to have every row of the picture, in order.
+static void case_fadehold(const char *name) {
+    run_t r; if (!begin(name)) return;
+    run_open(&r, 0);
+    aaf_set_fade_hold(r.d, 1000); r.c.paint = 1; r.c.prow = -1;   // (below the picture's black, beyond the fill's range test; not near white)
+    const double tl = run_until_locked(&r, 1.5);
+    check(tl >= 0, "locked");
+    run_for(&r, 0.3); cap_reset(&r.c);
+    uint64_t rng = 99; int gap = 3, nf = 0;
+    for (int i = 0; i < (int)(0.5 / FRAME_S); i++) {
+        uint8_t *b = fbuf[r.nf++ & 1]; frame(&r.g, b);
+        if (--gap == 0) {                       // (every 2 - 6 frames, 252 .. 2016 reads)
+            rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+            static const int len[] = {252, 504, 1008, 2016};
+            // (from an eighth of a unit's start, as the hold looks at them: a fade across two eighths, half of each, is
+            // under its threshold - a known limit of the hold, not of what it does with the rows it keeps)
+            const int n = len[(rng >> 33) & 3], r0 = 252 * (int)((rng >> 40) % (uint64_t)((2 * UR - n) / 252 + 1));
+            uint8_t *q = b + 78;
+            for (int k = r0; k < r0 + n; k++) { q[2 * k] = (uint8_t)(int8_t)(r.g.dc[0][0] + (int)((k * 7) % 3) - 1); q[2 * k + 1] = (uint8_t)(int8_t)(r.g.dc[0][1] + (int)((k * 5) % 3) - 1); }
+            gap = 2 + (int)((rng >> 50) % 5); nf++;
+        }
+        const uint64_t m64 = aaf_mc64(r.d, r.g.end_mc); r.c.fend = m64 ? (double)m64 : 0;
+        if (aaf_frame(r.d, b, FLEN)) { printf("    frame refused\n"); fails++; break; }
+    }
+    aaf_stats_t s; aaf_stats(r.d, &s);
+    if (verbose) printf("      %d fades; rows in a fade %llu, made again %llu, %.0f %% of their width; stale rows %llu in %llu fields; rows not handed out %llu, out of order %llu\n", nf,
+                        (unsigned long long)s.held_rows, (unsigned long long)s.held_filled, s.held_rows ? 100.0 * (double)s.held_px / ((double)s.held_rows * AAF_COLS) : 0.0, (unsigned long long)r.c.stale, (unsigned long long)r.c.stale_fields, (unsigned long long)r.c.rows_missed, (unsigned long long)r.c.unordered);
+    check(s.lock_losses == 0, "no lock lost (%llu)", (unsigned long long)s.lock_losses);
+    check(s.held_rows >= 100, "the hold kept rows (%llu)", (unsigned long long)s.held_rows);
+    check(s.held_filled == s.held_rows, "every kept row made again (%llu of %llu)", (unsigned long long)s.held_filled, (unsigned long long)s.held_rows);
+    check(s.held_px < s.held_rows * (uint64_t)AAF_COLS * 9 / 10, "only the fades' columns made again (%.0f %% of the rows' width)", 100.0 * (double)s.held_px / ((double)s.held_rows * AAF_COLS));
+    check(r.c.stale == 0, "no row of the field before in the picture (%llu)", (unsigned long long)r.c.stale);
+    check(r.c.rows_missed == 0 && r.c.unordered == 0, "the line call had every row, in order (%llu missed, %llu out of order)", (unsigned long long)r.c.rows_missed, (unsigned long long)r.c.unordered);
+    // (the rows made again are the bars: a clean stream's tolerances, but for the hue: the fades move it 2.1 - 2.2
+    // degrees, without the fill as with it, 2026-12-15)
+    check_bars(&r.c, 0, 1.5, 3.0, 0.04, 0.5);
+    end(&r);
+}
+// The field parity (which field of the frame this is: the callback's parity, and the rows the field's lines go on) from
+// the first field the vertical lock places. The camera's first field has the white band, its second none (gen_t.mark).
+// Until 2026-12 the first field start read after a lock had no field before it to count from and kept the parity the
+// lock began with: right or wrong by chance, and wrong for about 60 ms on most recordings (corrected by the next
+// trusted readings) - and after a stream gap the readings then alternated between disagreeing and agreeing a line off,
+// the count of disagreeing ones was cleared each time, and the fields stayed swapped (a line of vertical bob) until the
+// lock ended: 48 - 55 % of the lines of recordings antA and antsw2. Now the parity of a field start with nothing to
+// count from is read from its first line's sync pulse (a line's or an equalising pulse's), and only a reading that
+// agrees in parity and place clears the count.
+static void case_parity_start(int pal) {
+    char name[96]; snprintf(name, sizeof name, "field parity from the first field, %s, a start in either field", pal ? "pal" : "ntsc"); if (!begin(name)) return;
+    const double frame = (pal ? 1250 : 1050) * line_len(pal) / 2;
+    for (int k = 0; k < 2; k++) {
+        run_t r; run_open(&r, pal); r.g.mark = 1; r.g.t0 = k * frame / 2; r.c.pchk = 1;
+        const double tl = run_until_locked(&r, 1.0); run_for(&r, 0.3);
+        check(tl >= 0 && r.c.p_n >= 12 && r.c.p_bad == 0, "start in the %s field: %llu of %llu fields with the wrong parity (fields: %s)", k ? "second" : "first", (unsigned long long)r.c.p_bad, (unsigned long long)r.c.p_n, r.c.pseq);
+        if (k) end(&r); else { aaf_free(r.d); r.d = NULL; }
+    }
+}
+// ... and after a gap in the stream (frames lost: the lock stays, the line count skips) that leaves it in the other
+// field: the first field after the gap has it inside; from the next one on the parity is right and stays so.
+static void case_parity_gap(int pal) {
+    char name[96]; snprintf(name, sizeof name, "field parity after a gap in the stream, %s", pal ? "pal" : "ntsc"); if (!begin(name)) return;
+    static const int gaps[2][2] = {{30, 40}, {80, 100}};             // (frames lost: 8 and 11 ms, 22 and 27 ms)
+    for (int k = 0; k < 2; k++) {
+        run_t r; run_open(&r, pal); r.g.mark = 1; r.c.pchk = 1;
+        run_until_locked(&r, 1.0); run_for(&r, 0.3);
+        for (int i = 0; i < gaps[pal][k]; i++) frame(&r.g, fbuf[0]);   // (made, never given to the decoder)
+        r.c.p_n = r.c.p_bad = 0; r.c.plk = 0; r.c.npseq = 0; run_for(&r, 0.4);
+        check(r.c.p_n >= 15 && r.c.p_bad == 0, "%d frames lost: %llu of %llu fields after it with the wrong parity (fields: %s)", gaps[pal][k], (unsigned long long)r.c.p_bad, (unsigned long long)r.c.p_n, r.c.pseq);
+        if (k) end(&r); else { aaf_free(r.d); r.d = NULL; }
+    }
+}
 static void all(void) {
     case_bars("ntsc bars", 0, 0);
     case_bars("pal bars", 1, 0);
@@ -512,11 +674,18 @@ static void all(void) {
     case_stream("units without a stamp", 0, 0.3, 0.1, 150, 0, 300);
     case_stream("two antennas in turn", 0, 0.05, 0.02, 0, 3, 2000);
     case_stream("two antennas, stretches, units without a stamp, pal", 1, 0.3, 0.1, 150, 5, 300);
+    case_miss_run();
     case_weak("weak signal, 10 dB", 0, 10, 4, 6, 0.15);
     case_weak("weak signal, 8 dB, pal", 1, 8, 8, 10, 0.35);    // (the colour gate takes saturation off a signal this weak)
     case_nosignal();
+    case_fadehold("fade hold: short fades, the rows made again");
     case_dropout("signal gone and back, ntsc", 0);
     case_dropout("signal gone and back, pal", 1);
+    case_parity_start(0);
+    case_parity_start(1);
+    case_parity_gap(0);
+    case_parity_gap(1);
+    case_sync_stretch();
     case_standard(1);
     case_standard(0);
     case_settings("settings: brightness +30, contrast 80 %", (adj_t){30, 80, 100, 0});

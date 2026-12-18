@@ -26,7 +26,7 @@ AAF_OBJ := build/aaf.o
 AAF_CFLAGS ?= -O3 -mcpu=cortex-a55 -Wall
 ENGINE_INC := engine/frame_dma.inc engine/dma_wide.inc engine/dma_audio.inc engine/dma_tl.h engine/dma_tl4.h
 UI      := ui/ui.c ui/ui_draw.c ui/osd.c ui/settings.c ui/chan.c ui/stbtt_impl.c
-APP     := app/main.c app/drmout.c app/modepick.c app/edid.c app/vlock.c app/dvr.c app/audio.c app/fieldout.c app/usbvideo.c app/boards/$(BOARD).c
+APP     := app/main.c app/drmout.c app/modepick.c app/edid.c app/vlock.c app/lowmargin.c app/dvr.c app/audio.c app/fieldout.c app/usbvideo.c app/boards/$(BOARD).c
 
 # Recording and playback use the box's hardware codec (Rockchip MPP). Give its headers and library to build them
 # in (the application is then linked dynamically); without, the application is static and has no DVR. The 2D engine
@@ -72,12 +72,16 @@ test:
 # narrow filter's words to the radio, OFF after ALWAYS / AUTO included (engine/tests/narrow_test.c), fields without
 # signal in every Without signal mode (engine/tests/nosignal_test.c: the engine watchdog ends a run with none for 5 s),
 # the LO AFC against the receiver's notch in a model of the loop (engine/tests/afc_test.c), and USB video's picture
-# conversion (app/tests/usbvideo_test.c: levels, geometry, mirror / flip)
+# conversion (app/tests/usbvideo_test.c: levels, geometry, mirror / flip), the Display by the screen (app/tests/byscreen_test.c:
+# LOW DELAY where Refresh Sync runs at the camera's rate, whole fields elsewhere, a menu choice kept) and LOW DELAY's
+# margin (app/tests/lowmargin_test.c: what may enter it, its window)
 apptest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -o build/modepick_test app/tests/modepick_test.c app/modepick.c app/edid.c -lm && build/modepick_test
 	$(HOSTCC) -O2 -Wall -Wextra -o build/edid_test app/tests/edid_test.c app/edid.c app/modepick.c -lm && build/edid_test app/tests/edid
 	$(HOSTCC) -O2 -Wall -Wextra -o build/vlock_sim app/tests/vlock_sim.c -lm && build/vlock_sim
+	$(HOSTCC) -O2 -Wall -Wextra -o build/byscreen_test app/tests/byscreen_test.c app/modepick.c app/edid.c -lm && build/byscreen_test app/tests/edid
+	$(HOSTCC) -O2 -Wall -Wextra -o build/lowmargin_test app/tests/lowmargin_test.c app/lowmargin.c -lm && build/lowmargin_test
 	$(HOSTCC) -O2 -Wall -Wextra -o build/fieldout_test app/tests/fieldout_test.c app/fieldout.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/fieldout_test
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/restart_test engine/tests/restart_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/restart_test $(REC) 2>build/restart_test.log
 	$(HOSTCC) -O2 -Wall -Wextra -pthread -o build/usbvideo_test app/tests/usbvideo_test.c app/usbvideo.c && build/usbvideo_test
@@ -104,10 +108,12 @@ colourtest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -o build/colourbars engine/tests/colourbars.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/colourbars
 
-# the reception log (engine/aa_rxlog.c) against 10 s of synthetic frames and fields; then tools/rxlog_stats.py reads it
+# the reception log (engine/aa_rxlog.c) against 10 s of synthetic frames and fields, and its fast-decoder columns
+# (engine/tests/rxlog_fast_test.c: totals that go back, the miss-run columns); then tools/rxlog_stats.py reads them
 rxlogtest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -pthread -o build/rxlog_test engine/tests/rxlog_test.c engine/aa_rxlog.c -lm && build/rxlog_test build/rxlog_test.csv && python3 -I tools/rxlog_stats.py build/rxlog_test.csv
+	$(HOSTCC) -O2 -Wall -Wextra -pthread -o build/rxlog_fast_test engine/tests/rxlog_fast_test.c engine/aa_rxlog.c -lm && build/rxlog_fast_test build/rxlog_fast_test.csv && python3 -I tools/rxlog_stats.py build/rxlog_fast_test.csv
 
 # the weak-signal benchmark: clean recordings under ../sessions (NTSC and PAL, the owner's camera and OSD) with noise
 # added to the radio's I/Q, 20 .. 0 dB C/N; prints lines kept, fields locked, lock losses and relock time, luma PSNR,

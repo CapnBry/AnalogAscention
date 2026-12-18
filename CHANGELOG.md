@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.1.0-beta9 (2026-12-18)
+
+The fixes for what pilots saw on beta8, less delay on screens that follow the camera's rate, and a way back to a
+working HDMI picture without seeing one. Settings version 9 as in beta7 and beta8: a card keeps its settings. Tested
+on the PC (the full test suite) and on the bench unit (VRX Pro, PAL camera, HDMI capture card) with this release's own
+receiver; not yet flown as a whole.
+
+- **Safe HDMI output**: hold ESC for 10 s and the output goes back to what every screen shows: Refresh Sync OFF,
+  Display TEAR-FREE, 1280x720 at 60 Hz (or the first of 59.94 / 50 Hz, 720x480, 640x480 and automatic the screen
+  lists). For a screen that went dark on a resolution, a refresh rate or Refresh Sync: no picture is needed.
+  The settings are stored (`AA_SAFE_HOLD_MS`: the hold in ms, 0 = never).
+- **Display by the screen**: on a fresh install (no Display picked in the menu yet; the stored setting stays
+  TEAR-FREE) the receiver uses LOW DELAY where Refresh Sync runs at the camera's rate, and TEAR-FREE everywhere else
+  (a fixed output rate such as 120 Hz, no EDID, Refresh Sync OFF, glasses with fixed rates). Measured on the bench
+  (one HDMI capture card, PAL camera, 1080p50, the fast decoder): 2.2 ms median / 2.6 ms p99 from a row on the air to
+  the HDMI port, against 22.7 ms for TEAR-FREE, with no torn frames. LOWEST DELAY (1.7 ms, a rare frame mixing two
+  fields) stays a menu choice. A Display picked in the menu is never changed. `AA_DISPLAY_AUTO=0`: as before.
+  A card from beta8 or earlier whose Display was never changed in the menu gets it too (those versions did not note a
+  Display picked by hand): to keep TEAR-FREE, pick another Display in SIGNAL > OUTPUT and then TEAR-FREE again.
+  Not yet tried: an NTSC camera, a real TV, real 120 Hz glasses.
+- **LOW DELAY's margin sized for the fast decoder** (`AA_LOW_FAST`, on; `AA_LOW_FAST=0`: as before): floor 1 ms
+  instead of 2, a start window that follows the margin, 3 ms to start from, following after 100 fields. Only a
+  steady picture's lateness counts now: a channel change, pit mode, a lost signal, a mode change or Refresh Sync
+  pulling in no longer leave the margin at up to 10 ms for 72 s, and a real stall lifts it for 30 s, not 72
+  (`AA_LOW_WIN`, `AA_LOW_HOLD`, `AA_LOW_JUMP_US`, `AA_LOW_QUIET_MS`, `AA_LOW_MIN_US`, `AA_LOW_START_US`,
+  `AA_LOW_INIT_US`, `AA_LOW_NMIN`; docs/LATENCY.md "Display by the screen, and LOW DELAY's margin").
+- **No more torn bands after a sync drop-out in flight**: the fast decoder no longer loses its lock in every field
+  after one loss when a stretch of 25 or more lines of each field has no sync pulse found: the bands of torn, shifted
+  rows that came for up to 2 s at a time.
+- **No more bursts of white sparkles twice a second** (by CapnBry, pull request #7, brought onto `develop` in #13):
+  the fast decoder follows the read phase's drift between its checks, while the picture has its vertical lock (the
+  lock condition was added in #13: without it, on a recording of pit mode coming back, the lock was lost 50 times
+  instead of 18).
+- The fast decoder takes the field parity right from the first field after a lock: the fields were swapped (a line of
+  vertical bob) for the first 60 ms after most locks, and after a gap in the stream or a lock taken again in the other
+  field for as long as the lock held. After a channel change a lock with wrong levels gets the right ones sooner.
+- **Fade hold fill** (by CapnBry, pull request #8): Do not drop entire lines where the signal fades, leaving the
+  previous frame's line and a jagged appearance. Fades now need 8dB C/N instead of -6dB relative, and the sections of
+  low signal are patched from adjacent lines to fill the gap.
+- The reception log has three more columns for the fast decoder: `held_rows` (rows the fade hold had in the
+  field), `sync_miss_run` (the field's longest run of lines without a sync pulse found) and `sync_miss_line` (where
+  that run began); `tools/rxlog_stats.py` sums them up. Its `coasted` column no longer shows 2^64 values.
+- Known limits: the stutter some pilots see at a weak signal (beta8 and earlier) has no fix of its own in this
+  release; work on it goes on. At a weak signal the fast decoder still shows more small specks than the classic one.
+  Display by the screen has not been tried with an NTSC camera, a real TV or real 120 Hz glasses. The safe HDMI
+  output was tested on the bench unit with the key hold simulated, not with a screen that really went dark. Not run
+  on the regular Ascent VRX or the goggles.
+
+The beta9 test guide (docs/TESTERS.txt): fly as usual and say what is worse or better than beta8; watch for torn bands,
+sparkles and line drops at the edge of range; say whether the delay feels lower; try ESC held for 10 s once.
+
 ## 0.1.0-beta8 (2026-12-12)
 
 A new decoder for the DMA stream, the fast decoder, is the default. It decodes the radio's frames as they are read,

@@ -24,7 +24,7 @@ reports; **on `main`** means it is merged, works on the box and is measured ther
 | Output | HDMI at the screen's native mode, 59.94 / 50 Hz by the camera, hot-plug | stable |
 | | Refresh Sync: the screen's refresh locked to the camera for a steady, lower delay | beta (0.1.0-beta5); AUTO by default since 0.1.0-beta7: on where the screen takes it (hidden in 0.1.0-beta4) |
 | | HDMI mode from the screen's EDID: the least-delay mode the screen lists (AR glasses: their own 120 / 90 / 60 Hz), Refresh Sync only where the screen takes it, SIGNAL > HDMI test | beta (0.1.0-beta7); strict screens simulated with their EDIDs, not yet tried with real glasses |
-| | Display LOW DELAY: rows put on the screen as they come, a margin ahead of the scan-out, whole fields per refresh | in 0.1.0-beta5, experimental, off by default |
+| | Display LOW DELAY: rows put on the screen as they come, a margin ahead of the scan-out, whole fields per refresh | in 0.1.0-beta5; since 0.1.0-beta9 **the default by the screen** where Refresh Sync runs at the camera's rate, while no Display was picked in the menu |
 | DVR | H.264 MP4 recording with the hardware encoder, playback on the box, reception log | stable (known issue: levels, see [limits](#safety-and-limits)) |
 | Sample path | **DMA path, "DMA wide"**: the radio's DMA engine reads the tap twice as fast, no pauses, wide filter with colour | beta (0.1.0-beta5), **the default** |
 | | **Fast decoder** for the DMA path: the frames decoded as they are read, on one thread, at about a fifth of the receiver's CPU time and with less delay ([docs/FAST.md](FAST.md)) | beta (0.1.0-beta8), **the default**; the classic decoder stays for the other stream modes and behind `AA_DECODER=classic` |
@@ -186,12 +186,13 @@ switch modes in flight.
 - **Switching modes takes about 15 s**, because the radio firmware is reloaded each way.
 - **One unit measured.** A few constants were measured on the development unit; other units are expected to behave
   the same.
-- **Known issues in 0.1.0-beta8**: some small specks remain at a medium to weak signal on the DMA path (from the FM
+- **Known issues in 0.1.0-beta9**: some small specks remain at a medium to weak signal on the DMA path (from the FM
   signal's own noise; the fast decoder, the default since 0.1.0-beta8, shows about twice as many there as the classic
-  one); the fast decoder has not been run on the regular Ascent VRX or the goggles; with an NTSC camera whose colour
+  one); the stutter some pilots see at a weak signal has no fix of its own yet; Display by the screen (0.1.0-beta9)
+  has not been tried with an NTSC camera, a real TV or real 120 Hz glasses; the fast decoder has not been run on the regular Ascent VRX or the goggles; with an NTSC camera whose colour
   crystal is off frequency the hue drifts slightly along the line;
   frames are lost at a deep CPU clock cap (1104 MHz, see Heat); PAL on the DMA path has been checked live on the
-  bench with a PAL camera, not yet in flight; Display LOW DELAY is experimental and off; DVR files are clamped to video levels
+  bench with a PAL camera, not yet in flight; DVR files are clamped to video levels
   (16 - 235) while tagged full range, so players crush blacks slightly; the radio has no watchdog of its own yet (a
   line-time guard was built and tested, but the fault it guards against has not been reproduced); USB video (SYSTEM > USB video) is experimental and off by
   default: its effect on the HDMI picture while it streams has not been measured yet; the automatic HDMI mode

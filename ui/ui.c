@@ -319,6 +319,36 @@ int ui_save_now(ui_t *ui)
     return r;
 }
 
+/* ESC held for 10 s (the application times it): the output a screen cannot refuse. A screen that shows nothing on the
+ * stored mode, rate or Refresh Sync leaves no menu to change them in, so this needs no picture: hold the key, count to
+ * ten. The modes are tried in this order; out_apply refuses the ones the screen does not list. */
+static void clock_now(ui_t *ui, unsigned now);
+static int out_apply(ui_t *ui, int w, int h, int mhz);
+void ui_safe_output(ui_t *ui, unsigned now_ms)
+{
+    static const ui_out_mode_t safe[] = {{1280, 720, 60000}, {1280, 720, 59940}, {1280, 720, 50000}, {720, 480, 59940},
+                                         {640, 480, 60000}, {640, 480, 59940}, {0, 0, 0}};
+    clock_now(ui, now_ms);
+    ui->oc_active = 0;
+    ui->ht_active = 0;
+    ui->editing = 0;
+    if (ui->state == ST_MENU || ui->state == ST_CHANNELS || ui->state == ST_START) ui->state = ST_LIVE;
+    set_value(ui, UI_SET_VSYNC_LOCK, 0);
+    set_value(ui, UI_SET_DISPLAY, 0);
+    for (unsigned i = 0; i < sizeof safe / sizeof safe[0]; i++) {
+        if (ui->ops.out_apply && out_apply(ui, safe[i].w, safe[i].h, safe[i].millihz) != 0) continue;
+        ui->val[UI_SET_OUT_W] = safe[i].w;
+        ui->val[UI_SET_OUT_H] = safe[i].h;
+        ui->val[UI_SET_OUT_MILLIHZ] = safe[i].millihz;
+        break;
+    }
+    mark_change(ui);
+    ui->save_pending = 1;
+    ui_save_now(ui);
+    if (ui->state == ST_LIVE) banner_show(ui, 1);
+    ui->dirty = 1;
+}
+
 int ui_get(const ui_t *ui, int id)
 {
     if (id < 0 || id >= UI_SET_COUNT) return 0;
