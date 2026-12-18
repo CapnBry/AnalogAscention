@@ -1445,3 +1445,8 @@ change.
 before from 0.5 s on (57 of 69 recordings identical in every field; the 12 that differ are the pit-mode, channel-change,
 antenna-switch and stream-restart ones); in the first field after the lock a field can come early instead of late.
 `make fasttest` has seven new cases (the signal gone, jammed and found at another phase; long fades).
+
+On an installed receiver the switch is a line in `analogascention.env` on the recordings card (or
+`/etc/analogascention.env`): `AAF_FLUID=7` the default, `AAF_FLUID=3` the hold look of before with the fields on
+time, `AAF_FLUID=0` as before. `analogascention-ctl` takes `AAF_` names from these files since this fix (before, only
+`AA_` and `ARDSP_` names: an `AAF_` line was left out); `desktest.sh` case 29.

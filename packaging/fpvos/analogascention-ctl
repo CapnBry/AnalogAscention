@@ -50,7 +50,8 @@ STATE=${AA_STATE:-/run/analogascention}
 # Written when analog mode has come up, removed by stop. S75analogascention reads it at boot.
 MARK=${AA_MARK:-/etc/analogascention.mode}
 # Test settings for the receiver (expert switches, docs/TESTERS.txt): lines NAME=VALUE in these files, read at each
-# start of the receiver; only names that begin with AA_ or ARDSP_ and plain values (letters, digits, . , : + -) are
+# start of the receiver; only names that begin with AA_, AAF_ (the fast decoder's switches, e.g. AAF_FLUID) or ARDSP_
+# and plain values (letters, digits, . , : + -) are
 # taken, everything else is ignored. The second one is on the recordings card, so it can be edited on a PC.
 TESTENV=${AA_TESTENV:-/etc/analogascention.env}
 DVRENV=${AA_DVRENV:-/media/dvr/analogascention.env}
@@ -152,7 +153,7 @@ load_testenv() {
             line=$(printf '%s' "$line" | tr -d '\r')
             case $line in '#'*|'') continue ;; esac
             k=${line%%=*}; v=${line#*=}
-            case $k in AA_*|ARDSP_*) ;; *) continue ;; esac
+            case $k in AA_*|AAF_*|ARDSP_*) ;; *) continue ;; esac
             case $k in *[!A-Z0-9_]*) continue ;; esac
             case $v in *[!A-Za-z0-9.,:+-]*) continue ;; esac
             export "$k=$v"
