@@ -66,6 +66,7 @@ void aa_fast_set_detail(int mode);
 void aa_fast_set_chroma_gates(int lo, int hi, int slo, int shi);   // ... the weak signal's (20, 35) and the strong one's (5, 15): aa_set_dma_chroma_gates
 void aa_fast_set_chroma_gate(int lo, int hi);   // the colour gate's thresholds (aa_set_dma_chroma_gate: hundredths, 20 and 35; hi <= lo: off)
 void aa_fast_info(aa_fast_info_t *i);
+uint64_t aa_fast_health(void);                     // the decoder's lock losses + re-levels, a running count (aaf_health_events; no side effects)
 #else
 // (a build without the lean decoder, as the engine's own tests are: nothing starts, every frame goes the usual way)
 static inline int  aa_fast_start(aa_fast_field_fn field, aa_fast_line_fn line, void *user, void (*pin)(int), int core, void (*rt)(int), int prio) { (void)field; (void)line; (void)user; (void)pin; (void)core; (void)rt; (void)prio; return -1; }
@@ -95,5 +96,6 @@ static inline void aa_fast_set_detail(int mode) { (void)mode; }
 static inline void aa_fast_set_chroma_gate(int lo, int hi) { (void)lo; (void)hi; }
 static inline void aa_fast_set_chroma_gates(int lo, int hi, int slo, int shi) { (void)lo; (void)hi; (void)slo; (void)shi; }
 static inline void aa_fast_info(aa_fast_info_t *i) { (void)i; }
+static inline uint64_t aa_fast_health(void) { return 0; }
 #endif
 #endif

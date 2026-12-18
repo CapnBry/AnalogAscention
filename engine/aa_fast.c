@@ -703,6 +703,7 @@ int aa_fast_hole(float *field_line, int *valid, int *pal, double *pos) {
     const int n = aaf_hole(fd, field_line, valid, pal, pos); *pos *= SLOT_TO_OUT; return n;
 }
 int64_t aa_fast_head(void) { return f_on && fd ? (int64_t)(aaf_head(fd) * SLOT_TO_OUT) : 0; }
+uint64_t aa_fast_health(void) { return f_on && fd ? aaf_health_events(fd) : 0; }
 void aa_fast_info(aa_fast_info_t *i) {
     memset(i, 0, sizeof *i);
     if (!f_on || !fd) return;

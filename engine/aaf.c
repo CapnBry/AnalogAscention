@@ -3764,6 +3764,7 @@ int aaf_row_time(const aaf_t *d, double *start, double *per, double *head) {
     return d->locked ? 1 : 2;
 }
 uint64_t aaf_mc64(const aaf_t *d, uint32_t mc) { return d->anc_ok ? d->anc_mc + (uint64_t)(int64_t)(int32_t)(mc - d->anc_m32) : 0; }
+uint64_t aaf_health_events(const aaf_t *d) { return __atomic_load_n(&d->st.lock_losses, __ATOMIC_RELAXED) + __atomic_load_n(&d->st.relevel, __ATOMIC_RELAXED); }
 void aaf_stats(const aaf_t *d, aaf_stats_t *st) {
     *st = d->st;
     st->locked = d->locked; st->vlock = d->vlock; st->pal = d->pal; st->line_us = d->L / US;

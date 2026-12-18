@@ -108,6 +108,22 @@ typedef struct {
     double ref;                           /* the antenna in use: its C/N (dB) at the last probe / the switch */
     int64_t t_state, t_probe, t_cond, t_last; int cond, last_kind, fade;
     uint64_t units, kind_changes, probes, probe_fail, to_single, to_dual, swaps, fade_probes, kinds[3];
+    /* The decoder's health (fusion-gain, 2026-12-18). Its figures say nothing of a dual the decoder cannot hold: with a
+       strong echo on each antenna (one at -6 dB, 150 ns on) the dual lost its lock 7 - 28 times a second where kind B lost
+       it none, both antennas reading 14 - 25 dB (explore/simenv, synthetic). So the decoder's lock losses and re-levels,
+       a running count (aa_fusion_auto_health), counted while both antennas are read: h_n of them in a leaky count of time
+       constant h_tau_ms -> the better antenna alone (by its figure), held h_hold_ms; then both again as a try, watched
+       h_try_ms (half the count leaves it then): failing again doubles the hold (up to h_hold_max_ms). Where the one antenna lost its lock as often (half
+       the dual's rate or more), the decoder's trouble is the signal's: both again, and the rule rests h_mute_ms.
+       AA_FUSION_AUTO_HEALTH=0: as c207236. */
+    int health;                           /* AA_FUSION_AUTO_HEALTH (default 1) */
+    double h_n, h_tau_ms;                 /* _HEALTH_N (8 events), _HEALTH_TAU_MS (1000) */
+    uint32_t h_hold_ms, h_hold_max_ms, h_try_ms, h_mute_ms, h_settle_ms;   /* _HEALTH_HOLD_MS 1000, _HEALTH_HOLD_MAX_MS 16000, _HEALTH_TRY_MS 2000, _HEALTH_MUTE_MS 10000; events in the first h_settle_ms (200) after a move not counted */
+    uint64_t hev;                         /* (the decoder's count as last given: written by another thread, read atomically) */
+    uint64_t hev_seen; int hev_ok; int64_t t_hs;   /* (the count taken; the last step's time) */
+    double hs;                            /* (the leaky count of the dual's events) */
+    int hx, hpend; int64_t t_hx, t_try, t_mute, t_move; uint32_t hold_cur; double hs_x, hx_span; uint64_t hx_ev;   /* (on one antenna by the health rule since t_hx; hpend: both not yet tried since an exit (the next move to both is the try, by the figures too); the last try of both; rest until; the last move; the hold now; the dual's count at the exit, the time it was counted; events on one antenna since) */
+    uint64_t h_exits, h_tries, h_mutes;   /* (to one antenna by the rule; back to both as a try; rests) */
 } aa_fusion_auto_t;
 void   aa_fusion_auto_init(aa_fusion_auto_t *a);                 /* options from the environment, state anew */
 double aa_fusion_cn_db(double r);                                /* m4 / m2^2 -> C/N in dB (constant envelope in Gaussian noise) */
@@ -116,15 +132,18 @@ double aa_fusion_cn_db(double r);                                /* m4 / m2^2 ->
 int    aa_fusion_mom(const aa_fusion_frame_t *f, double r[2], int *kind);
 /* the choice, a unit at a time (t_us: monotonic): returns the policy wanted now (0 / 2 / 3) */
 int    aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int mask, int64_t t_us);
+/* the decoder's health events (lock losses + re-levels), a running count: any thread, any time; taken at the next step */
+void   aa_fusion_auto_health(aa_fusion_auto_t *a, uint64_t events);
 /* the reader's instance: aa_fusion_auto_frame after aa_fusion_frame (parses, measures, steps); _want for the thread
    that sends the policy; _get a copy for the log; _reset at a new stream */
 void   aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us);
+void   aa_fusion_auto_health_set(uint64_t events);   /* the reader's instance: the decoder's count (the fusion thread's) */
 int    aa_fusion_auto_want(void);
 void   aa_fusion_auto_get(aa_fusion_auto_t *a);
 void   aa_fusion_auto_reset(void);
 /* the choice's moves (to one antenna, to both, swaps; not the probes), for the log: up to 64 kept; returns how many
    were copied after *seen (which it moves on) */
-typedef struct { int64_t t_us; int from, to, ant; float cn_a, cn_b; } aa_fusion_auto_ev_t;
+typedef struct { int64_t t_us; int from, to, ant; float cn_a, cn_b; int why; } aa_fusion_auto_ev_t;   /* why: 0 the figures, 1 the health rule (to one antenna), 2 its try of both, 3 its rest */
 int    aa_fusion_auto_events(uint64_t *seen, aa_fusion_auto_ev_t *ev, int max);
 
 /* Built in with AA_FUSION defined (the application's Makefile does); without it (the engine's other tests) the
@@ -165,6 +184,7 @@ static inline int  aa_fusion_radio_renew(aa_fusion_ctl_t *c) { (void)c; return 0
 static inline int  aa_fusion_radio_policy(aa_fusion_ctl_t *c, int policy) { (void)c; (void)policy; return -38; }
 static inline void aa_fusion_radio_stop(aa_fusion_ctl_t *c) { (void)c; }
 static inline void aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us) { (void)p; (void)len; (void)t_us; }
+static inline void aa_fusion_auto_health_set(uint64_t events) { (void)events; }
 static inline int  aa_fusion_auto_want(void) { return -1; }
 static inline void aa_fusion_auto_get(aa_fusion_auto_t *a) { *a = (aa_fusion_auto_t){0}; }
 static inline void aa_fusion_auto_reset(void) {}

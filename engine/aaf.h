@@ -218,6 +218,9 @@ typedef struct {
     uint64_t pf_tc_wrong, pf_tc_held, pf_tw_rec, pf_tw_top;   // (the pair stream's level check, line_begin: looks that found the signal's top off the lock's sync, window moves held for want of a passed look, windows put back to their start with the lock ended - of them by the look)
 } aaf_stats_t;
 void aaf_stats(const aaf_t *d, aaf_stats_t *st);
+// the decoder's health events, a running count: lock losses + re-levels (two loads, any thread - the pair stream's
+// automatic choice reads it every 2 ms, aa_fusion.h)
+uint64_t aaf_health_events(const aaf_t *d);
 
 #ifdef __cplusplus
 }

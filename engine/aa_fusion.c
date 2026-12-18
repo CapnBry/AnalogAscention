@@ -251,6 +251,32 @@ void aa_fusion_auto_init(aa_fusion_auto_t *a)
     a->far_db = env_d("AA_FUSION_AUTO_FAR", 6.0); a->next_ms = a->probe_ms; a->rise_db = env_d("AA_FUSION_AUTO_RISE", 6.0);
     a->hold = env_i("AA_FUSION_AUTO_HOLD", 1) != 0;
     a->want = 0; a->state = 0; a->ant = 1; a->last_kind = -1;
+    a->health = env_i("AA_FUSION_AUTO_HEALTH", 1) != 0;
+    a->h_n = env_d("AA_FUSION_AUTO_HEALTH_N", 8.0); if (!(a->h_n >= 1 && a->h_n <= 1000)) a->h_n = 8.0;
+    a->h_tau_ms = env_d("AA_FUSION_AUTO_HEALTH_TAU_MS", 1000.0); if (!(a->h_tau_ms >= 20 && a->h_tau_ms <= 60000)) a->h_tau_ms = 1000.0;
+    { const int h = env_i("AA_FUSION_AUTO_HEALTH_HOLD_MS", 1000), hm = env_i("AA_FUSION_AUTO_HEALTH_HOLD_MAX_MS", 16000), tr = env_i("AA_FUSION_AUTO_HEALTH_TRY_MS", 2000), mu = env_i("AA_FUSION_AUTO_HEALTH_MUTE_MS", 10000);
+      a->h_hold_ms = h >= 100 && h <= 600000 ? (uint32_t)h : 1000u; a->h_hold_max_ms = hm >= (int)a->h_hold_ms && hm <= 600000 ? (uint32_t)hm : a->h_hold_ms * 16u;
+      a->h_try_ms = tr >= 100 && tr <= 600000 ? (uint32_t)tr : 2000u; a->h_mute_ms = mu >= 0 && mu <= 600000 ? (uint32_t)mu : 10000u; }
+    a->h_settle_ms = 200; a->hold_cur = a->h_hold_ms;
+}
+void aa_fusion_auto_health(aa_fusion_auto_t *a, uint64_t events) { __atomic_store_n(&a->hev, events, __ATOMIC_RELAXED); }
+/* (the decoder's health, a step: the events since the last taken - counted while both antennas are read and the last
+   move is h_settle_ms past, and while on one antenna by the rule; the dual's count leaks with h_tau_ms. Returns 1 when
+   the dual is to be left now) */
+static int health_step(aa_fusion_auto_t *a, int64_t t_us)
+{
+    const uint64_t ev = __atomic_load_n(&a->hev, __ATOMIC_RELAXED);
+    if (!a->hev_ok) { a->hev_ok = 1; a->hev_seen = ev; a->t_hs = t_us; a->t_move = t_us + 800000; return 0; }   /* (the start: the first lock's own losses not counted, 1 s) */
+    const uint64_t de = ev >= a->hev_seen ? ev - a->hev_seen : 0;   /* (a count that went back: the decoder anew - nothing) */
+    a->hev_seen = ev;
+    const double dt = (double)(t_us - a->t_hs) * 1e-3; a->t_hs = t_us;
+    if (dt > 0) a->hs *= dt < 8 * a->h_tau_ms ? exp(-dt / a->h_tau_ms) : 0.0;
+    const int settled = t_us - a->t_move >= (int64_t)a->h_settle_ms * 1000;
+    if (a->state == 0) { if (settled) a->hs += (double)de; }
+    else if (a->hx && settled) a->hx_ev += de;
+    const int trying = a->t_try && t_us - a->t_try < (int64_t)a->h_try_ms * 1000;   /* (a try of both after a failure: half the count is enough, 3 at least) */
+    const double n = trying ? (a->h_n * 0.5 > 3 ? a->h_n * 0.5 : 3) : a->h_n;
+    return a->state == 0 && t_us >= a->t_mute && a->hs >= n && a->rn[0] >= a->min_n && a->rn[1] >= a->min_n;
 }
 double aa_fusion_cn_db(double r)
 {
@@ -296,6 +322,29 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
         if (a->state == 2 && kind == 0) { a->pr[h] += r[h]; a->pn[h]++; }
     }
     const double ca = aa_fusion_cn_db(a->r[0]), cb = aa_fusion_cn_db(a->r[1]);
+    if (a->health) {                                             /* the decoder's health (aa_fusion.h) */
+        if (a->hpend && a->state == 0) { a->hpend = 0; a->t_try = t_us; a->h_tries++; }   /* (both again after an exit, by whatever path: a try) */
+        if (health_step(a, t_us)) {                              /* the dual failing: the better antenna alone */
+            const int s = cb > ca;
+            const uint32_t h2 = a->hold_cur * 2 > a->h_hold_max_ms ? a->h_hold_max_ms : a->hold_cur * 2;
+            a->hold_cur = a->t_try && t_us - a->t_try < (int64_t)a->h_try_ms * 1000 ? h2 : a->h_hold_ms;   /* (failing a try again: the hold doubled) */
+            { const double cs = (double)(t_us - a->t_move) * 1e-6 - a->h_settle_ms * 1e-3; a->hx_span = cs < a->h_tau_ms * 1e-3 ? (cs > 0.05 ? cs : 0.05) : a->h_tau_ms * 1e-3; }   /* (the dual's rate: its count over the time it was counted, at most tau) */
+            a->state = 1; a->ant = s; a->want = pol_of(s); a->ref = s ? cb : ca; a->t_state = a->t_probe = a->t_move = a->t_hx = t_us; a->cond = 0; a->fade = 0;
+            a->hx = 1; a->hpend = 1; a->hs_x = a->hs; a->hx_ev = 0; a->hs = 0; a->t_try = 0; a->next_ms = a->probe_ms; a->h_exits++; a->to_single++;
+            return a->want;
+        }
+        if (a->hx && a->state == 1 && t_us - a->t_hx >= (int64_t)a->hold_cur * 1000) {   /* the hold over */
+            const double hold_s = a->hold_cur * 1e-3 - a->h_settle_ms * 1e-3, rs = (double)a->hx_ev / (hold_s > 0.1 ? hold_s : 0.1), rd = a->hs_x / a->hx_span;
+            const double own = a->ant ? cb : ca, oth = a->ant ? ca : cb;
+            a->hx = 0;
+            if (!(oth < a->in_db && own - oth >= a->gap_db)) {   /* (else the figures alone keep this antenna: as without the rule) */
+                a->state = 0; a->want = 0; a->t_state = a->t_move = t_us; a->cond = 0; a->to_dual++;
+                if (2 * rs >= rd) { a->t_mute = t_us + (int64_t)a->h_mute_ms * 1000; a->hold_cur = a->h_hold_ms; a->h_mutes++; a->hpend = 0; }   /* (one antenna no better: the signal's trouble) */
+                else { a->hpend = 0; a->t_try = t_us; a->h_tries++; }
+                return a->want;
+            }
+        }
+    }
     const int64_t dt_state = t_us - a->t_state;
     if (a->state == 0) {                                         /* both antennas: one alone when the other is far down */
         if (a->rn[0] < a->min_n || a->rn[1] < a->min_n) return a->want;
@@ -309,7 +358,7 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
            straight to the antenna that stays up, or holds both. AA_FUSION_AUTO_HOLD=0: as before) */
         if (c && a->hold && (s != a->cs || x < a->cx0 - a->fade_db)) { a->t_cond = t_us; a->cx0 = x; a->cs = s; a->holds++; }
         if (c && t_us - a->t_cond >= (int64_t)a->dwell_ms * 1000) {
-            a->state = 1; a->ant = s; a->want = pol_of(s); a->ref = x; a->t_state = a->t_probe = t_us; a->cond = 0; a->to_single++; a->fade = 0;
+            a->state = 1; a->ant = s; a->want = pol_of(s); a->ref = x; a->t_state = a->t_probe = t_us; a->cond = 0; a->to_single++; a->fade = 0; a->t_move = t_us;
             a->next_ms = y < 0 && x - y >= a->far_db ? a->probe_far_ms : a->probe_ms;
         }
         return a->want;
@@ -328,8 +377,8 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
         const double pa = aa_fusion_cn_db(a->pr[0] / a->pn[0]), pb = aa_fusion_cn_db(a->pr[1] / a->pn[1]);
         a->r[0] = a->pr[0] / a->pn[0]; a->r[1] = a->pr[1] / a->pn[1];   /* (the probe's figures as they are: the other antenna's were old) */
         const double own = a->ant ? pb : pa, oth = a->ant ? pa : pb;
-        if (oth >= a->out_db || own - oth < a->gap_out_db) { a->state = 0; a->want = 0; a->t_state = t_us; a->cond = 0; a->to_dual++; }
-        else if (oth - own >= a->gap_db && own < a->in_db) { a->ant ^= 1; a->state = 1; a->want = pol_of(a->ant); a->ref = oth; a->t_state = a->t_probe = t_us; a->swaps++; a->next_ms = own < 0 && oth - own >= a->far_db ? a->probe_far_ms : a->probe_ms; }
+        if ((oth >= a->out_db || own - oth < a->gap_out_db) && !a->hx) { a->state = 0; a->want = 0; a->t_state = t_us; a->cond = 0; a->to_dual++; a->t_move = t_us; }   /* (hx: not before the health rule's hold is over) */
+        else if (oth - own >= a->gap_db && own < a->in_db) { a->ant ^= 1; a->state = 1; a->want = pol_of(a->ant); a->ref = oth; a->t_state = a->t_probe = t_us; a->swaps++; a->next_ms = own < 0 && oth - own >= a->far_db ? a->probe_far_ms : a->probe_ms; a->t_move = t_us; }
         else { a->state = 1; a->want = pol_of(a->ant); a->ref = own; a->t_probe = t_us; a->next_ms = oth < 0 && own - oth >= a->far_db ? a->probe_far_ms : a->probe_ms; }
     } else if (t_us - a->t_probe >= (int64_t)a->probe_to_ms * 1000) {   /* (no dual units came: back as it was) */
         a->state = 1; a->want = pol_of(a->ant); a->t_probe = t_us; a->probe_fail++;
@@ -345,15 +394,17 @@ void aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us)
     aa_fusion_frame_t f; double r[2] = {0, 0}; int kind = -1;
     if (aa_fusion_parse(p, len, &f) != 0) return;
     const int m = aa_fusion_mom(&f, r, &kind);
-    const int s0 = au.state, a0 = au.ant;
+    const int s0 = au.state, a0 = au.ant; const uint64_t hx0 = au.h_exits, ht0 = au.h_tries, hm0 = au.h_mutes;
     const int w = aa_fusion_auto_step(&au, kind, r, m, t_us);
     if ((au.state != s0 || au.ant != a0) && au.state != 2 && !(s0 == 2 && au.state == 1 && au.ant == a0)) {   /* (a move, not a probe's start or end) */
         aa_fusion_auto_ev_t *e = &au_ev[au_evn & 63]; e->t_us = t_us; e->from = s0 == 2 ? 1 : s0; e->to = au.state; e->ant = au.ant;
+        e->why = au.h_exits != hx0 ? 1 : au.h_tries != ht0 ? 2 : au.h_mutes != hm0 ? 3 : 0;
         e->cn_a = (float)aa_fusion_cn_db(au.r[0]); e->cn_b = (float)aa_fusion_cn_db(au.r[1]);
         __atomic_store_n(&au_evn, au_evn + 1, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&au.want, w, __ATOMIC_RELEASE);
 }
+void aa_fusion_auto_health_set(uint64_t events) { aa_fusion_auto_health(&au, events); }
 int aa_fusion_auto_want(void) { return au_init && au.on ? __atomic_load_n(&au.want, __ATOMIC_ACQUIRE) : -1; }
 void aa_fusion_auto_get(aa_fusion_auto_t *a) { *a = au; }
 int aa_fusion_auto_events(uint64_t *seen, aa_fusion_auto_ev_t *ev, int max)
