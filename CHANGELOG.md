@@ -7,6 +7,13 @@ working HDMI picture without seeing one. Settings version 9 as in beta7 and beta
 on the PC (the full test suite) and on the bench unit (VRX Pro, PAL camera, HDMI capture card) with this release's own
 receiver; not yet flown as a whole.
 
+- **No more stutter on a weak signal** (fast decoder): the picture keeps the camera's pace and keeps moving when the
+  signal is low. Fields are no longer handed out late when the picture's vertical sync is found again (up to 105 ms in
+  testers' beta8 flights, 2 - 3 a second on a weak signal, each one a repeated picture on screen), and the Fade hold
+  no longer freezes the picture: a fade longer than 12 rows and the moment after a lost lock show the signal as it
+  comes (noise, the picture in black and white) instead of the last picture, which stood still for up to the hold
+  time (on the bench: half a second at every drop of the signal). Short fades are still made again from the rows
+  around them. `AAF_FLUID=0` in `analogascention.env`: as before.
 - **Safe HDMI output**: hold ESC for 10 s and the output goes back to what every screen shows: Refresh Sync OFF,
   Display TEAR-FREE, 1280x720 at 60 Hz (or the first of 59.94 / 50 Hz, 720x480, 640x480 and automatic the screen
   lists). For a screen that went dark on a resolution, a refresh rate or Refresh Sync: no picture is needed.

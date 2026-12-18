@@ -181,9 +181,14 @@ typedef struct {
     // the lock is not placed by it), its parity against the field the camera sent; pseq: the first fields so, for a look
     // (parity + 2 x the camera's first field + 4 x locked: 5 and 6 are right, 4 and 7 the fields swapped)
     int pchk, plk; uint64_t p_n, p_bad; char pseq[64]; int npseq;
+    // pace (case_pace): the stream frame each field is handed out at (fno: the frame being decoded), the longest and
+    // shortest gap between two fields in frames; held: per field the picture's rows the same as at the field before's
+    // call (the application's copy of the rows, as the line call gives them)
+    int pace; int64_t fno, flast; int fmax, fmin; uint64_t pf; uint8_t app[AAF_MAX_FIELD_LINES][AAF_COLS], snap[AAF_MAX_FIELD_LINES][AAF_COLS]; int hmax; uint64_t hsum;
 } cap_t;
 static void on_line(void *user, int row, const uint8_t *luma, const uint8_t *chroma, int pal) {
     cap_t *c = user; (void)luma; (void)chroma; (void)pal;
+    if (c->pace && row >= 0 && row < AAF_MAX_FIELD_LINES) memcpy(c->app[row], luma, AAF_COLS);
     if (c->paint && row >= 0 && row < AAF_MAX_FIELD_LINES) { if (row <= c->prow) c->unordered++; c->prow = row; c->got[row] = 1; }
     double st, per, head;
     if (c->keep && c->fend > 0 && c->nlag < 8192 && aaf_row_time(c->d, &st, &per, &head) == 1) c->lag[c->nlag++] = (c->fend - (st + per)) * 2.5e-9;
@@ -200,6 +205,12 @@ static void on_audio(void *ctx, int64_t blk, int32_t re, int32_t im) {
 static void on_field_m(void *user, const uint8_t *luma, const uint8_t *chroma, int lines, int pal, double line_us, int parity, uint64_t no) {
     cap_t *c = user; (void)line_us; (void)no;
     c->fields++; c->pal = pal; c->lines = lines;
+    if (c->pace) {
+        if (c->flast >= 0) { const int g = (int)(c->fno - c->flast); if (g > c->fmax) c->fmax = g; if (g < c->fmin) c->fmin = g; c->pf++; }
+        c->flast = c->fno;
+        int h = 0; for (int r = 30; r < lines - 6; r++) { h += !memcmp(c->app[r], c->snap[r], AAF_COLS); memcpy(c->snap[r], c->app[r], AAF_COLS); }
+        if (c->pf) { if (h > c->hmax) c->hmax = h; c->hsum += (uint64_t)h; }
+    }
     for (int i = 0; i < lines * AAF_COLS; i++) c->sum = (c->sum ^ luma[i]) * 16777619u;
     for (int i = 0; i < lines * AAF_COLS; i++) c->sum = (c->sum ^ chroma[i]) * 16777619u;
     memcpy(c->y, luma, (size_t)lines * AAF_COLS); memcpy(c->c, chroma, (size_t)lines * AAF_COLS);
@@ -317,7 +328,7 @@ static void run_open(run_t *r, int pal) {
 static void run_for(run_t *r, double seconds) {
     const int n = (int)(seconds / FRAME_S);
     for (int i = 0; i < n; i++) {
-        uint8_t *b = fbuf[r->nf++ & 1]; frame(&r->g, b);
+        uint8_t *b = fbuf[r->nf & 1]; r->c.fno = r->nf++; frame(&r->g, b);
         const uint64_t m64 = aaf_mc64(r->d, r->g.end_mc); r->c.fend = m64 ? (double)m64 : 0;   // (this frame's end, on the decoder's 64-bit count of the stamps)
         if (aaf_frame(r->d, b, FLEN)) { printf("    frame refused\n"); fails++; return; }
     }
@@ -661,6 +672,84 @@ static void case_parity_gap(int pal) {
         if (k) end(&r); else { aaf_free(r.d); r.d = NULL; }
     }
 }
+// A weak signal that comes and goes (a quad flying low behind things): the fields keep the camera's pace - none handed
+// out later than 1.25 fields after the one before - and none of them is a frozen picture: the rows show the signal as
+// it comes (the picture, black and white without a lock, or the snow), never the field before's rows kept. The Fade hold
+// as the menu sets it (1 s). The beta8 build handed out fields of up to 82 - 105 ms there (a tester's flight logs,
+// 2026-12-14: 2 - 3 a second on the weak signal, the screen repeating the field before 5.6 - 6 times a second), each a
+// vertical move that went on with the field in hand instead of ending it, or a young lock's loss that started the
+// raster without a lock again at row 0; and after a lock lost it kept the last picture's rows for up to the hold time.
+static void case_pace(const char *name, int pal, double cn, double off_s, int nloss, int jam) {
+    run_t r; if (!begin(name)) return;
+    run_open(&r, pal); r.g.cn_db = cn; aaf_set_fade_hold(r.d, 1000);
+    run_until_locked(&r, 1.5); run_for(&r, 0.4);
+    r.c.pace = 1; r.c.flast = -1; r.c.fmax = 0; r.c.fmin = 1 << 30; r.c.pf = 0; r.c.hmax = 0; r.c.hsum = 0;
+    uint64_t rng = 7 + (uint64_t)pal;
+    for (int k = 0; k < nloss; k++) {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        // (gone: the receiver's noise only - a fade, the lock rides it out on the hold - or jammed: noise at the
+        // carrier's power, no fade, the lock goes)
+        r.g.signal = 0; if (jam) r.g.cn_db = 0;
+        run_for(&r, off_s * (0.5 + (double)((rng >> 33) % 1000) / 1000.0));
+        r.g.signal = 1; r.g.cn_db = cn; run_for(&r, 0.08 + (double)((rng >> 43) % 1000) / 1000.0 * 0.3);
+    }
+    aaf_stats_t s; aaf_stats(r.d, &s);
+    const double per = (pal ? 0.02 : 1001.0 / 60000.0) / FRAME_S;
+    if (verbose) printf("      %llu fields, gaps %d .. %d frames (a field %.1f), lock losses %llu, fields handed out early %llu, rows held from the field before at most %d (%.1f a field)\n",
+                        (unsigned long long)r.c.pf, r.c.fmin, r.c.fmax, per, (unsigned long long)s.lock_losses, (unsigned long long)s.early_fields, r.c.hmax, r.c.pf ? (double)r.c.hsum / (double)r.c.pf : 0.0);
+    if (jam) check(s.lock_losses >= 2, "the lock was lost and found again (%llu losses)", (unsigned long long)s.lock_losses);
+    check(r.c.pf > 0 && r.c.fmax <= (int)ceil(1.25 * per), "no field later than 1.25 fields after the one before: the longest gap %d frames (a field: %.1f, limit %d)", r.c.fmax, per, (int)ceil(1.25 * per));
+    check(r.c.fmin >= (int)floor(0.25 * per), "none sooner than a quarter field after the one before: the shortest %d frames", r.c.fmin);
+    check(r.c.hmax <= 12, "no field keeps the field before's rows: at most %d rows the same (limit 12; a frozen field: all)", r.c.hmax);
+    end(&r);
+}
+// A signal too weak for its levels to hold from the start (pit mode on the bench: 2 - 7 dB C/N): the lock comes and goes
+// without a vertical lock while the raster without one keeps the fields coming, and the vertical lock, when a field start
+// is read, takes over the field in hand. Before, the raster started again at row 0 at each such lock's end and the field
+// it had been drawing was never handed out; a field start read while it drew went on from there - each a field late
+// by up to a field (the bench's pit-mode recording same_a: 14 % of its fields late, up to 48 ms).
+static void case_pace_start(const char *name, int pal, double cn) {
+    run_t r; if (!begin(name)) return;
+    run_open(&r, pal); r.g.cn_db = cn; aaf_set_fade_hold(r.d, 1000);
+    r.g.signal = 0; run_for(&r, 0.1);
+    r.c.pace = 1; r.c.flast = -1; r.c.fmax = 0; r.c.fmin = 1 << 30; r.c.pf = 0; r.c.hmax = 0; r.c.hsum = 0;
+    // (the picture comes, goes and comes back at another phase of the raster - a transmitter switched on, a channel
+    // come back to: the raster without a lock is at no particular place of the camera's field)
+    const double frame = (pal ? 1250 : 1050) * line_len(pal) / 2;
+    for (int k = 0; k < 6; k++) { r.g.signal = 0; run_for(&r, 0.13); r.g.t0 += frame * (0.13 + 0.29 * k); r.g.signal = 1; run_for(&r, 0.25); }
+    aaf_stats_t s; aaf_stats(r.d, &s);
+    const double per = (pal ? 0.02 : 1001.0 / 60000.0) / FRAME_S;
+    if (verbose) printf("      %llu fields, gaps %d .. %d frames (a field %.1f), lock losses %llu, fields handed out early %llu, rows held from the field before at most %d (%.1f a field), locked %d vlock %d\n",
+                        (unsigned long long)r.c.pf, r.c.fmin, r.c.fmax, per, (unsigned long long)s.lock_losses, (unsigned long long)s.early_fields, r.c.hmax, r.c.pf ? (double)r.c.hsum / (double)r.c.pf : 0.0, s.locked, s.vlock);
+    check(r.c.pf > 0 && r.c.fmax <= (int)ceil(1.25 * per), "no field later than 1.25 fields after the one before: the longest gap %d frames (a field: %.1f, limit %d)", r.c.fmax, per, (int)ceil(1.25 * per));
+    end(&r);
+}
+// A long fade inside a lock (20 lines and more of nothing, the carrier at its noise for 1.3 ms - a null as a quad turns):
+// the hold makes a run of up to 12 rows again from the rows around it; a longer one shows its lines as received (the
+// fade's noise), not the field before's rows - an old band of picture, kept for as long as the fade lasts.
+static void case_longfade(void) {
+    run_t r; if (!begin("fade hold: long fades show the signal, not the field before")) return;
+    run_open(&r, 0);
+    aaf_set_fade_hold(r.d, 1000); r.c.paint = 1; r.c.prow = -1;
+    run_until_locked(&r, 1.5); run_for(&r, 0.3); cap_reset(&r.c);
+    uint64_t rng = 5; int gap = 9;
+    for (int i = 0; i < (int)(0.5 / FRAME_S); i++) {
+        uint8_t *b = fbuf[r.nf++ & 1]; frame(&r.g, b);
+        if (--gap <= 0) {                       // (four frames in a row: 1.1 ms, about 17 lines)
+            uint8_t *q = b + 78;
+            for (int k = 0; k < 2 * UR; k++) { q[2 * k] = (uint8_t)(int8_t)(r.g.dc[0][0] + (int)((k * 7) % 3) - 1); q[2 * k + 1] = (uint8_t)(int8_t)(r.g.dc[0][1] + (int)((k * 5) % 3) - 1); }
+            if (gap <= -3) { rng = rng * 6364136223846793005ull + 1442695040888963407ull; gap = 14 + (int)((rng >> 50) % 9); }
+        }
+        const uint64_t m64 = aaf_mc64(r.d, r.g.end_mc); r.c.fend = m64 ? (double)m64 : 0;
+        if (aaf_frame(r.d, b, FLEN)) { printf("    frame refused\n"); fails++; break; }
+    }
+    aaf_stats_t s; aaf_stats(r.d, &s);
+    if (verbose) printf("      rows in a fade %llu, made again %llu, shown as received %llu; stale rows %llu in %llu fields\n", (unsigned long long)s.held_rows, (unsigned long long)s.held_filled, (unsigned long long)s.held_live, (unsigned long long)r.c.stale, (unsigned long long)r.c.stale_fields);
+    check(s.lock_losses == 0, "no lock lost (%llu)", (unsigned long long)s.lock_losses);
+    check(s.held_live >= 100, "runs too long to make again: shown as received (%llu rows)", (unsigned long long)s.held_live);
+    check(r.c.stale == 0, "no row of the field before in the picture (%llu)", (unsigned long long)r.c.stale);
+    end(&r);
+}
 static void all(void) {
     case_bars("ntsc bars", 0, 0);
     case_bars("pal bars", 1, 0);
@@ -686,6 +775,14 @@ static void all(void) {
     case_parity_gap(0);
     case_parity_gap(1);
     case_sync_stretch();
+    case_pace("weak signal gone and back, ntsc: the fields' pace, no frozen field", 0, 8, 0.25, 8, 0);
+    case_pace("weak signal jammed and back, ntsc: the fields' pace, no frozen field", 0, 8, 0.25, 8, 1);
+    case_pace("weak signal jammed and back, pal: the fields' pace, no frozen field", 1, 8, 0.25, 8, 1);
+    case_pace("signal jammed for moments, ntsc", 0, 12, 0.04, 12, 1);
+    case_pace_start("a picture found at another phase than the raster's, pal: the fields' pace", 1, 30);
+    case_pace_start("a picture found at another phase than the raster's, ntsc: the fields' pace", 0, 30);
+    case_pace_start("a weak picture found at another phase than the raster's, pal: the fields' pace", 1, 6);
+    case_longfade();
     case_standard(1);
     case_standard(0);
     case_settings("settings: brightness +30, contrast 80 %", (adj_t){30, 80, 100, 0});
