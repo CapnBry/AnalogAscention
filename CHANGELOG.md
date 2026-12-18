@@ -2,18 +2,25 @@
 
 ## 0.1.0-beta9 (2026-12-18)
 
+**Re-issued on 2026-12-18 with the fix for the stutter at a weak signal** (below). The first beta9 of the same day
+did not have it: if you downloaded beta9 before, download it again (SYSTEM > About says 0.1.0-beta9 for both; the
+files of the re-issue have new checksums).
+
 The fixes for what pilots saw on beta8, less delay on screens that follow the camera's rate, and a way back to a
 working HDMI picture without seeing one. Settings version 9 as in beta7 and beta8: a card keeps its settings. Tested
 on the PC (the full test suite) and on the bench unit (VRX Pro, PAL camera, HDMI capture card) with this release's own
 receiver; not yet flown as a whole.
 
 - **No more stutter on a weak signal** (fast decoder): the picture keeps the camera's pace and keeps moving when the
-  signal is low. Fields are no longer handed out late when the picture's vertical sync is found again (up to 105 ms in
-  testers' beta8 flights, 2 - 3 a second on a weak signal, each one a repeated picture on screen), and the Fade hold
-  no longer freezes the picture: a fade longer than 12 rows and the moment after a lost lock show the signal as it
-  comes (noise, the picture in black and white) instead of the last picture, which stood still for up to the hold
-  time (on the bench: half a second at every drop of the signal). Short fades are still made again from the rows
-  around them. `AAF_FLUID=0` in `analogascention.env`: as before.
+  signal is low. The Fade hold no longer freezes the picture: a long fade (more than 12 rows) and the moment after a
+  lost lock show the live, noisy picture (in black and white) instead of the last picture, which stood still for up
+  to the hold time (on the bench: up to 0.6 s at a drop of the signal). Fields are no longer late at a weak signal:
+  when the picture's vertical sync was found again a field came up to 105 ms late (2 - 3 a second in testers' beta8
+  flights, each one a repeated picture on screen). Short fades are still made again from the rows around them, and
+  the lock still rides through a drop-out for the Fade hold time. The switch `AAF_FLUID`, a line in
+  `analogascention.env` on the recordings card: 7 the default, 3 the old hold look with the timing fix, 0 the old
+  behaviour (`analogascention-ctl` now takes `AAF_` names from that file). On the bench unit, pit mode switched on
+  and off every 5 s: no picture stood still for 100 ms or more (before: 2 to 9 times in 24 s, up to 0.6 s).
 - **Safe HDMI output**: hold ESC for 10 s and the output goes back to what every screen shows: Refresh Sync OFF,
   Display TEAR-FREE, 1280x720 at 60 Hz (or the first of 59.94 / 50 Hz, 720x480, 640x480 and automatic the screen
   lists). For a screen that went dark on a resolution, a refresh rate or Refresh Sync: no picture is needed.
@@ -49,14 +56,15 @@ receiver; not yet flown as a whole.
 - The reception log has three more columns for the fast decoder: `held_rows` (rows the fade hold had in the
   field), `sync_miss_run` (the field's longest run of lines without a sync pulse found) and `sync_miss_line` (where
   that run began); `tools/rxlog_stats.py` sums them up. Its `coasted` column no longer shows 2^64 values.
-- Known limits: the stutter some pilots see at a weak signal (beta8 and earlier) has no fix of its own in this
-  release; work on it goes on. At a weak signal the fast decoder still shows more small specks than the classic one.
-  Display by the screen has not been tried with an NTSC camera, a real TV or real 120 Hz glasses. The safe HDMI
-  output was tested on the bench unit with the key hold simulated, not with a screen that really went dark. Not run
-  on the regular Ascent VRX or the goggles.
+- Known limits: the stutter fix was measured on the bench unit and on recordings, not yet in flight; a long fade now
+  shows noise where the old Fade hold showed the last picture (`AAF_FLUID=3` for the old look). At a weak signal the
+  fast decoder still shows more small specks than the classic one. Display by the screen has not been tried with an
+  NTSC camera, a real TV or real 120 Hz glasses. The safe HDMI output was tested on the bench unit with the key hold
+  simulated, not with a screen that really went dark. Not run on the regular Ascent VRX or the goggles.
 
-The beta9 test guide (docs/TESTERS.txt): fly as usual and say what is worse or better than beta8; watch for torn bands,
-sparkles and line drops at the edge of range; say whether the delay feels lower; try ESC held for 10 s once.
+The beta9 test guide (docs/TESTERS.txt): fly as usual and say what is worse or better than beta8; watch for stutter,
+frozen pictures, torn bands, sparkles and line drops at the edge of range; say whether the delay feels lower; try ESC
+held for 10 s once.
 
 ## 0.1.0-beta8 (2026-12-12)
 

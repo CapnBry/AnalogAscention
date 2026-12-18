@@ -1,9 +1,16 @@
 AnalogAscention 0.1.0-beta9 - test guide for pilots
 ===================================================
 
+RE-ISSUED on 2026-12-18 with the stutter fix below. If you downloaded beta9 before, download it again
+(SYSTEM > About says 0.1.0-beta9 for both; the new files have new checksums).
+
 WHAT THIS IS
 A beta of the analog receiver for the Caddx Ascent VRX Pro (fpvOS). 0.1.0-beta9 is 0.1.0-beta8 with fixes for what
 pilots saw on it, less delay on most screens, and a way out of a dark screen:
+- Stutter at a weak signal: fixed. Fields are no longer late when the signal is low, and the Fade hold no longer
+  freezes the picture: a long fade shows the live, noisy picture (black and white) instead of the last picture
+  standing still. To get the old look back: a line AAF_FLUID=3 in analogascention.env on the card's "dvr" drive
+  (AAF_FLUID=0: exactly as before; no line or AAF_FLUID=7: the fix).
 - Torn bands: after a short loss of the sync pulses in flight, bands of torn, shifted rows could come for up to 2
   seconds. Fixed.
 - White sparkles: short bursts of white dashes, twice a second. Fixed (by CapnBry).
@@ -99,8 +106,8 @@ S1  Safe HDMI output (once, on the bench)
 
 
 KNOWN ISSUES
-- Stutter at a weak signal (reported on beta8 and earlier) has no fix of its own in this release; we are working on
-  it. Recordings of it help us a lot.
+- The stutter fix has been tested on our bench box (pit mode switched on and off) and on recordings, not yet in
+  flight. Recordings of any stutter or frozen picture you still see help us a lot.
 - At a weak signal the fast decoder still shows more small specks than the classic one.
 - Display by the screen (LOW DELAY) has not been tried with an NTSC camera, a real TV or real 120 Hz glasses.
 - The safe HDMI output was tested on our bench box with the key hold simulated, not with a screen that really went
