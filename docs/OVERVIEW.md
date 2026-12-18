@@ -188,7 +188,7 @@ switch modes in flight.
   the same.
 - **Known issues in 0.1.0-beta9**: some small specks remain at a medium to weak signal on the DMA path (from the FM
   signal's own noise; the fast decoder, the default since 0.1.0-beta8, shows about twice as many there as the classic
-  one); the stutter some pilots see at a weak signal has no fix of its own yet; Display by the screen (0.1.0-beta9)
+  one); the stutter fix (0.1.0-beta9, re-issued) has not been flown yet; Display by the screen (0.1.0-beta9)
   has not been tried with an NTSC camera, a real TV or real 120 Hz glasses; the fast decoder has not been run on the regular Ascent VRX or the goggles; with an NTSC camera whose colour
   crystal is off frequency the hue drifts slightly along the line;
   frames are lost at a deep CPU clock cap (1104 MHz, see Heat); PAL on the DMA path has been checked live on the
