@@ -104,6 +104,8 @@ typedef struct {
     uint64_t held_rows;                                                     // rows whose line ran into a fade (the fade hold)
     uint64_t held_filled;                                                   // ... of them made again from this field's rows around them (a short run)
     uint64_t held_px;                                                       // ... their pixels made again or kept from the field before (the fade's columns)
+    uint64_t early_fields;                                                  // fields handed out early at a vertical move, rather than late (AAF_FLUID)
+    uint64_t held_live;                                                     // rows of a fade's run too long to make again, shown as received (AAF_FLUID; else the field before's)
     int miss_run, miss_run_line;                                            // the field handed out last (as its callback runs): the most lines in a row whose sync pulse was not found (the fade hold's lines neither count nor break a run), and the field line that run began on (-1: no run, or no vertical lock then); a run still going at the field's end counts in both fields
     double chroma_noise;                                                    // the colour cells' noise as the smoothing takes it (levels)
     double sc_hz, burst_gain, burst_noise;                                  // subcarrier against the receiver's clock; burst / half the sync height; the burst's noise over its size (rms, a line)
