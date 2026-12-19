@@ -1200,12 +1200,15 @@ static void lf_build(aaf_t *d) {
         const double v = 32.0 * o + 16.0, h1 = w1, h2 = w2 - c1 * (w2 - w1);    // (the knee undone: its two corners as drawn)
         const double vi = v <= h1 ? v : v <= h2 || w2 <= w1 ? w1 + (v - h1) / a1 : w2 + (v - h2) / a2;
         double gr, gi; lf_eval(d, (double)d->lf_fblk - vi / 32.0 * (double)d->lf_mpl, &gr, &gi);
-        const double qr = gr * br + gi * bi, qi = gi * br - gr * bi, qm = br * br + bi * bi;   // G(f) conj(G(f_burst))
-        double g, rot = 0;
-        if (d->pal) { const double re = qr / (qm > 1e-12 ? qm : 1e-12); g = re > 1.0 / LF_GMAX ? 1.0 / re : LF_GMAX; }
-        else { const double m = sqrt(qr * qr + qi * qi); g = m > 1e-12 ? qm / m : LF_GMAX; rot = -atan2(qi, qr); }   // (G(f_burst) / G(f))
-        g = g < 0.25 ? 0.25 : g > LF_GMAX ? LF_GMAX : g;
-        d->lf_c[b] = (int16_t)lrint(4096.0 * g * cos(rot)); d->lf_s1[b] = (int16_t)lrint(4096.0 * g * sin(rot) / r); d->lf_s2[b] = (int16_t)lrint(4096.0 * g * sin(rot) * r);
+        // (the multiplier k = G(f_burst) / G(f) = conj(q) |G_b|^2 / (|q|^2) with q = G(f) conj(G(f_burst)); PAL: 1 / Re(q / |G_b|^2))
+        const double qr = gr * br + gi * bi, qi = gi * br - gr * bi, qm = br * br + bi * bi > 1e-12 ? br * br + bi * bi : 1e-12;
+        double kr, ki = 0;
+        if (d->pal) kr = qr > qm / LF_GMAX ? qm / qr : LF_GMAX;
+        else { const double q2 = qr * qr + qi * qi > 1e-24 ? qr * qr + qi * qi : 1e-24; kr = qr * qm / q2; ki = -qi * qm / q2; }
+        const double k2 = kr * kr + ki * ki;
+        if (k2 > LF_GMAX * LF_GMAX) { const double s = LF_GMAX / sqrt(k2); kr *= s; ki *= s; }
+        else if (k2 < 0.0625) { const double s = 0.25 / sqrt(k2 > 1e-12 ? k2 : 1e-12); kr *= s; ki *= s; }
+        d->lf_c[b] = (int16_t)lrint(4096.0 * kr); d->lf_s1[b] = (int16_t)lrint(4096.0 * ki / r); d->lf_s2[b] = (int16_t)lrint(4096.0 * ki * r);
     }
     d->lf_tb = d->lf_fblk; d->lf_tm = d->lf_mpl; d->lf_tfb = d->lf_fb; d->lf_tpal = d->pal; d->lf_builds++;
 }
