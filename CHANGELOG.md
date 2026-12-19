@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Enable 'Color level fix' for fast decoder, new calibration
+- Level colour fix (fast decoder): worked out from the radio's measured response instead of a fitted table; PAL as
+  well as NTSC; fades out on a weak signal (no boosted colour noise). Still OFF by default (PICTURE > Level colour fix).
 
 ## 0.1.0-beta9 (2026-12-18)
 

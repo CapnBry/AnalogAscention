@@ -32,7 +32,7 @@ static const ui_row_t rows_picture[] = {
     { ROW_SET,    UI_SET_HIGHLIGHTS,      "Highlights",      "Above white: ROLL OFF keeps detail in bright parts and OSD text, CUT AT 100 clips them." },
     { ROW_SET,    UI_SET_COLOUR_TEMP,     "Colour temp",     "White balance: - warmer (amber), + cooler (blue)." },
     { ROW_SET,    UI_SET_TINT,            "Tint",            "White balance: - greener, + more magenta." },
-    { ROW_SET,    UI_SET_LEVEL_FIX,       "Level colour fix", "ON corrects the colour shift the radio gives bright parts (pink walls). NTSC only." },
+    { ROW_SET,    UI_SET_LEVEL_FIX,       "Level colour fix", "ON corrects the colour the radio loses and turns in bright parts (pale or pink walls)." },
     { ROW_SET,    UI_SET_SHARPNESS,       "Sharpness",       "Sharpens edges; PEAK 1 to 4 boost them further and show more noise." },
     { ROW_SET,    UI_SET_DMA_DETAIL,      "DMA detail",      "DMA only. FINE: less dot crawl on colour edges. CRISP: sharper as well (FINE when the signal is weak)." },
     { ROW_SET,    UI_SET_NOISE_REDUCTION, "Noise reduction", "Smooths the grain of a weak picture at the cost of some detail." },

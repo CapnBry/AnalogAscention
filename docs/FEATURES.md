@@ -77,7 +77,7 @@ else ([COLOUR.md](COLOUR.md)).
 | Highlights | CUT AT 100, ROLL OFF, STRONG | ROLL OFF | `highlights` | Above white: ROLL OFF keeps detail in bright parts and OSD text, CUT AT 100 clips them. |
 | Colour temp *new* | -50 to +50 | 0 | `colour_temp` | White balance: minus warmer (amber), plus cooler (blue). |
 | Tint *new* | -50 to +50 | 0 | `tint` | White balance: minus greener, plus more magenta. |
-| Level colour fix *new* | OFF, ON | OFF | `level_colour_fix` | Corrects the colour shift the radio gives bright parts (pink walls). NTSC only. |
+| Level colour fix *new* | OFF, ON | OFF | `level_colour_fix` | Corrects the colour the radio loses and turns in bright parts (pale or pink walls). NTSC and PAL in the fast decoder, NTSC only in the classic one. |
 | Sharpness | OFF, LOW, MEDIUM, HIGH, PEAK 1 to 4 | MEDIUM | `sharpness` | Sharpens edges; PEAK 1 to 4 boost them further and show more noise. |
 | Noise reduction | OFF, ON | ON | `noise_reduction` | Smooths the grain of a weak picture at the cost of some detail. |
 | Colour | OFF, ON | ON | `colour` | OFF shows black and white, which can look cleaner on a weak signal. |
