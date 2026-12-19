@@ -103,6 +103,11 @@ levelfixtest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_levelfix_test engine/tests/aaf_levelfix_test.c -lm && build/aaf_levelfix_test
 
+# The level colour fix's model 2 (levelfix 2, the refit on the known-source bench) on its own
+levelfix2test:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_levelfix2_test engine/tests/aaf_levelfix2_test.c -lm && build/aaf_levelfix2_test
+
 # The same built for the receiver's CPU: the NEON kernels must give the C reference's fields byte for byte. Runs
 # under qemu's user emulation (QEMU=; four cases, about 8 minutes); on the receiver itself: build/aaf_test_a64.
 QEMU ?= qemu-aarch64-static
@@ -167,4 +172,4 @@ whooptest: build/rxfile
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest fasttest fasttest-a64 levelfixtest rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean
+.PHONY: all splice tools test apptest colourtest fasttest fasttest-a64 levelfixtest levelfix2test rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean

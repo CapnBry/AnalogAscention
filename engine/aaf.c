@@ -143,7 +143,8 @@ struct aaf {
     // the level colour fix (levelfix; lf_row): the levels of the line drawn last as frequencies (black, MHz per
     // output level, the burst's blanking), those the table was made for, the table per output byte (Q12); the radio's
     // colour gain G(f) on a grid for the standard lf_gpal (lf_model)
-    int lf_on, lf_tpal, lf_gpal; float lf_fblk, lf_mpl, lf_fb, lf_tb, lf_tm, lf_tfb; int16_t lf_c[256], lf_s1[256], lf_s2[256];
+    // (lf_ver: the model, 1 = colourfix-lf's, 2 = refitted on the known-source bench (explore/picolour); lf_gver the grid's)
+    int lf_on, lf_ver, lf_gver, lf_tpal, lf_gpal; float lf_fblk, lf_mpl, lf_fb, lf_tb, lf_tm, lf_tfb; int16_t lf_c[256], lf_s1[256], lf_s2[256];
     float lf_G[241][2]; uint64_t lf_builds; int lf_wq;   // (lf_wq: how much of the fix this line takes, Q15: the colour gate's weight)
     int16_t lco[NPH][8][24] AL16;       // luma filter per grid position and pixel of the burst, Q15
     int tab_pal, tab_colour, tab_sharp, tab_detail;
@@ -1138,7 +1139,7 @@ static void pic_apply(aaf_t *d) {
     d->cg_u = (float)(-cg / (1.772 * 0.492111)); d->cg_v = (float)(-cg / (1.402 * 0.877283));
     d->hue_t = d->pal ? 0.0f : (float)(uh / 360.0);
     d->off_u = 0.30f * (float)ut + 0.20f * (float)un; d->off_v = -0.26f * (float)ut + 0.25f * (float)un;
-    d->lf_on = p->levelfix != 0; d->lf_tm = 0;                  // (the table is made again for the new curve)
+    d->lf_on = p->levelfix != 0; d->lf_ver = p->levelfix >= 2 ? 2 : 1; d->lf_tm = 0;   // (the table is made again for the new curve)
     d->pic_dirty = 0; d->pic_pal = d->pal;
 }
 // The level colour fix. The radio's gain and phase for the colour subcarrier depend on the carrier's frequency
@@ -1158,8 +1159,18 @@ static void pic_apply(aaf_t *d) {
 #define LF_NG 241
 #define LF_F0 1.0                       // MHz from the LO of the grid's first point; the points 0.05 MHz apart, downwards
 #define LF_GMAX 4.0
-static void lf_h(double f, const double *ch, double *hr, double *hi) {
-    const double fc = 0.24, q = 0.5, eps = 0.15, x = f - 0.03;           // (the notch, in MHz)
+// Model 2 (levelfix 2; explore/picolour/REPORT.md): the same structure refitted to the decoded colour of a known source
+// (a Raspberry Pi's composite test patterns through the bench VTX: 1000+ patches, PAL and NTSC, both antennas, the
+// carrier's frequency of each patch and of its line's burst from the decoder's own level map): the notch fc 0.28 MHz,
+// Q 0.54, no leak, centred 0.06 MHz below the LO; the channel filter's colour edge at 10.13 MHz, steep (Kaiser beta
+// 25). Against model 1 its bright parts (beyond -4.9 MHz) take ~1.5x less gain - model 1 over-corrected them 1.4-1.6x
+// on the bench - and NTSC's turn there is ~10 deg larger. And the burst's own place is taken no nearer to the LO
+// than -1.0 MHz: with the burst in the notch the line's colour reference is unreliable whatever the table does.
+static const double lf_par[3][6] = {{0.24, 0.5, 0.15, 0.03, 8.85, 5.0}, {0.24, 0.5, 0.15, 0.03, 8.85, 5.0}, {0.2819, 0.5404, 0.0, -0.0611, 10.133, 25.0}};
+#define LF_FBMAX (-1.0)
+static void lf_h(double f, const double *ch, double *hr, double *hi, int ver) {
+    const double *pp = lf_par[ver == 2 ? 2 : 1];
+    const double fc = pp[0], q = pp[1], eps = pp[2], x = f - pp[3];      // (the notch, in MHz)
     const double nr = -x * x, dr = fc * fc - x * x, di = fc / q * x, dd = dr * dr + di * di;
     double r = (1 - eps) * nr * dr / dd + eps, i = -(1 - eps) * nr * di / dd;
     double a = ch[0]; for (int m = 1; m <= 16; m++) a += 2.0 * ch[m] * cos(2 * M_PI * f * m / 22.4);   // (the channel filter, linear phase)
@@ -1167,21 +1178,22 @@ static void lf_h(double f, const double *ch, double *hr, double *hi) {
 }
 static void lf_model(aaf_t *d, int pal) {
     double ch[17], s = 0;                                       // (the Kaiser filter's taps, centre first)
+    const int ver = d->lf_ver == 2 ? 2 : 1;
     for (int m = 0; m <= 16; m++) {
-        const double x = m / 16.0, fc = 8.85 / 22.4, be = 5.0; double i0a = 0, i0b = 0, ta = 1, tb = 1;
-        for (int k = 0; k < 30; k++) { if (k) { ta *= be * sqrt(1 - x * x) / 2 / k; tb *= be / 2 / k; } i0a += ta * ta; i0b += tb * tb; }
+        const double x = m / 16.0, fc = lf_par[ver][4] / 22.4, be = lf_par[ver][5]; double i0a = 0, i0b = 0, ta = 1, tb = 1;
+        for (int k = 0; k < 60; k++) { if (k) { ta *= be * sqrt(1 - x * x) / 2 / k; tb *= be / 2 / k; } i0a += ta * ta; i0b += tb * tb; }
         ch[m] = (m ? sin(2 * M_PI * fc * m) / (M_PI * m) : 2 * fc) * i0a / i0b; s += m ? 2 * ch[m] : ch[m];
     }
     for (int m = 0; m <= 16; m++) ch[m] /= s;
     const double fsc = pal ? 4.43361875 : 3.579545;
     for (int k = 0; k < LF_NG; k++) {
         const double f = LF_F0 - 0.05 * k; double ar, ai, br, bi, cr, ci;
-        lf_h(f + fsc, ch, &ar, &ai); lf_h(f, ch, &br, &bi); lf_h(f - fsc, ch, &cr, &ci);
+        lf_h(f + fsc, ch, &ar, &ai, ver); lf_h(f, ch, &br, &bi, ver); lf_h(f - fsc, ch, &cr, &ci, ver);
         const double m0 = br * br + bi * bi > 1e-12 ? br * br + bi * bi : 1e-12;
         const double ur = (ar * br + ai * bi) / m0, ui = (ai * br - ar * bi) / m0, lr = (cr * br + ci * bi) / m0, li = (ci * br - cr * bi) / m0;
         d->lf_G[k][0] = (float)(0.5 * (ur + lr)); d->lf_G[k][1] = (float)(0.5 * (ui - li));      // (a + conj(b)) / 2
     }
-    d->lf_gpal = pal;
+    d->lf_gpal = pal; d->lf_gver = ver;
 }
 static void lf_eval(const aaf_t *d, double f, double *gr, double *gi) {
     double x = (LF_F0 - f) / 0.05; x = x < 0 ? 0 : x > LF_NG - 1 ? LF_NG - 1 : x;
@@ -1189,8 +1201,8 @@ static void lf_eval(const aaf_t *d, double f, double *gr, double *gi) {
     *gr = d->lf_G[i][0] + u * (d->lf_G[i + 1][0] - d->lf_G[i][0]); *gi = d->lf_G[i][1] + u * (d->lf_G[i + 1][1] - d->lf_G[i][1]);
 }
 static void lf_build(aaf_t *d) {
-    if (d->lf_gpal != d->pal) lf_model(d, d->pal);
-    double br, bi; lf_eval(d, d->lf_fb, &br, &bi);
+    if (d->lf_gpal != d->pal || d->lf_gver != (d->lf_ver == 2 ? 2 : 1)) lf_model(d, d->pal);
+    double br, bi; lf_eval(d, d->lf_ver == 2 && d->lf_fb > LF_FBMAX ? LF_FBMAX : d->lf_fb, &br, &bi);
     // (U and V as sent: V is made smaller by cg_v / cg_u, so a turn of the subcarrier is a turn of (Cb, Cr / r))
     const double r = fabs((double)d->cg_v / (double)(fabsf(d->cg_u) > 1e-6f ? d->cg_u : -1e-6f)), w1 = d->kn_w1, w2 = d->kn_w2;
     const double c1 = d->kn_c1 / 32768.0, c2 = d->kn_c2 / 32768.0, a1 = 1 - c1, a2 = 1 - c1 - c2 > 0.02 ? 1 - c1 - c2 : 0.02;
