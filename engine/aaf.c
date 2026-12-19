@@ -144,7 +144,7 @@ struct aaf {
     // output level, the burst's blanking), those the table was made for, the table per output byte (Q12); the radio's
     // colour gain G(f) on a grid for the standard lf_gpal (lf_model)
     int lf_on, lf_tpal, lf_gpal; float lf_fblk, lf_mpl, lf_fb, lf_tb, lf_tm, lf_tfb; int16_t lf_c[256], lf_s1[256], lf_s2[256];
-    float lf_G[241][2]; uint64_t lf_builds;
+    float lf_G[241][2]; uint64_t lf_builds; int lf_wq;   // (lf_wq: how much of the fix this line takes, Q15: the colour gate's weight)
     int16_t lco[NPH][8][24] AL16;       // luma filter per grid position and pixel of the burst, Q15
     int tab_pal, tab_colour, tab_sharp, tab_detail;
     // colour
@@ -1213,12 +1213,15 @@ static void lf_build(aaf_t *d) {
 static void lf_row(aaf_t *d, int row, uint8_t *pc, int ou, int ov) {
     if (!(d->lf_mpl > 0)) return;
     if (fabsf(d->lf_fblk - d->lf_tb) > 0.03f || fabsf(d->lf_mpl - d->lf_tm) > 0.01f * d->lf_mpl || fabsf(d->lf_fb - d->lf_tfb) > 0.03f || d->lf_tpal != d->pal) lf_build(d);
-    const uint8_t *y = d->field[row];
+    const uint8_t *y = d->field[row]; const int wq = d->lf_wq;
+    if (wq <= 0) return;
     for (int i = 0; i < NC; i++) {
         const uint8_t *p = y + 4 * i;
         const int32_t C = d->lf_c[p[0]] + d->lf_c[p[1]] + d->lf_c[p[2]] + d->lf_c[p[3]], S1 = d->lf_s1[p[0]] + d->lf_s1[p[1]] + d->lf_s1[p[2]] + d->lf_s1[p[3]];
         const int32_t S2 = d->lf_s2[p[0]] + d->lf_s2[p[1]] + d->lf_s2[p[2]] + d->lf_s2[p[3]], u = pc[4 * i] - ou, v = pc[4 * i + 1] - ov;
-        int nu = ((C * u - S1 * v + 8192) >> 14) + ou, nv = ((S2 * u + C * v + 8192) >> 14) + ov;
+        int nu = (C * u - S1 * v + 8192) >> 14, nv = (S2 * u + C * v + 8192) >> 14;
+        if (wq < 32767) { nu = u + (((nu - u) * wq + 16384) >> 15); nv = v + (((nv - v) * wq + 16384) >> 15); }   // (a noisy burst: less of the fix)
+        nu += ou; nv += ov;
         nu = nu < 0 ? 0 : nu > 255 ? 255 : nu; nv = nv < 0 ? 0 : nv > 255 ? 255 : nv;
         pc[4 * i] = pc[4 * i + 2] = (uint8_t)nu; pc[4 * i + 1] = pc[4 * i + 3] = (uint8_t)nv;
     }
@@ -1721,9 +1724,10 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
     const double gq = -(double)d->cg_u * 64.0 / (double)d->bl_amp; int sh = 0;
     while (sh < 10 && gq / (double)(1 << sh) >= 0.98) sh++;
     d->ln_csh = (int16_t)sh; d->ln_cgain = (int16_t)lrint(gq / (double)(1 << sh) * 32768.0); d->ln_kv = (int16_t)(23232 * (d->pal ? d->pal_sw : 1));
-    d->ln_cuse = 1;
+    d->ln_cuse = 1; d->lf_wq = 32767;
     if (d->cgate) {
         const float sh = d->cg_nb < 0 ? 0 : d->cg_nb, w = sh <= d->cg_n0 ? 1.0f : sh >= d->cg_n1 ? 0.0f : (d->cg_n1 - sh) / (d->cg_n1 - d->cg_n0);
+        d->lf_wq = (int)(32767.0f * w);                              // (the level colour fix fades out with it: no boosted colour noise)
         // (the cells' U, V x 64 are the tone times |cg_u| 64 / the burst's amplitude)
         const float ku = fabsf(d->cg_u) > 1e-3f ? d->bl_amp / (64.0f * fabsf(d->cg_u)) : 0.0f, kl = d->cg_kt * ku * ku;
         const float glo = d->cg_l[!d->cg_wkf], ghi = d->cg_h[!d->cg_wkf];   // (the weak signal's thresholds or the strong one's: aaf_set_colour_gates)
