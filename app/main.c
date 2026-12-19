@@ -1802,7 +1802,10 @@ static void *uithread(void *arg) {
         usleep(25000);
         const unsigned t = now_ms();
         int nkeys = 0;
-        if (!g_ui && out.oplane && !getenv("AA_NOMENU")) g_ui = ui_new(ops, NULL, conf_path);   // (also when a screen comes later)
+        if (!g_ui && out.oplane && !getenv("AA_NOMENU")) {             // (also when a screen comes later)
+            g_ui = ui_new(ops, NULL, conf_path);
+            if (g_ui) ui_set_advanced_toggle(g_ui, 1);   // SYSTEM > Advanced settings (OFF by default): the everyday rows only
+        }
         if (g_ui && seen_osd != osd_gen) {             // the menu buffers' size (new after a mode change)
             seen_osd = osd_gen;
             pthread_mutex_lock(&osd_m); const int w = out.oplane ? out.ow : 0, h = out.oplane ? out.oh : 0; pthread_mutex_unlock(&osd_m);

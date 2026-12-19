@@ -14,6 +14,7 @@ Settings are kept on the card in `/etc/analogascention.conf` (one `key: value` l
 are saved a moment after each change and survive a power cut. A key missing from the file takes its default.
 
 - [Keys](#keys)
+- [Basic and advanced menu](#basic-and-advanced-menu)
 - [CHANNEL](#channel)
 - [PICTURE](#picture)
 - [SIGNAL](#signal)
@@ -40,6 +41,31 @@ The Caddx Ascent VRX Pro has seven front keys: UP, DOWN, LEFT, RIGHT, OK, ESC an
 
 When the menu opens, the cursor is never left on a row where a single OK would change the picture or the channel
 (Auto search, Reset picture, the presets).
+
+## Basic and advanced menu
+
+*On `develop`, after 0.1.0-beta9.* The menu starts with the everyday rows only. **SYSTEM > Advanced settings** (OFF,
+ON; default OFF; key `advanced_settings`) shows every row below: the radio, decoder and picture fine-tuning and the
+test tools, in the same places as before. Hiding a row changes nothing about it: a hidden setting keeps its value
+and keeps acting (a Fade hold or a Gamma set before still applies), and Reset picture still resets every picture
+row, hidden ones included. A settings file without the key (0.1.0-beta9 and older) starts with Advanced settings OFF
+and keeps all its values.
+
+| Tab | Rows of the basic menu (Advanced settings OFF) |
+|---|---|
+| CHANNEL | Band, Channel, Frequency, *SEARCH* Auto search, Search bands, *VIDEO* Standard |
+| PICTURE | Brightness, Contrast, Saturation, Sharpness, *SCREEN* Aspect, *PRESETS* Goggle look, Reset picture |
+| SIGNAL | *ON SCREEN* Banner, Signal readout, Without signal, *OUTPUT* Display, Resolution, Refresh rate |
+| DVR | Record, Recordings, Quality, When signal is lost, Space left, Recording mark |
+| SYSTEM | Back to HD, Start-up, Menu side, Advanced settings, *INFO* About, Temperature |
+
+Every other row is an advanced row: Fine tune; Hue, Gamma, Black level, White level, Highlights, Colour temp, Tint,
+Level colour fix, DMA detail, Noise reduction, Colour, Mirror, Flip, Negative, Field display, Preset slot, Save to
+slot, Load slot; Antenna, Gain, HDMI test, Refresh Sync, Signal details, the whole RECEPTION section (Diversity, Weak
+signal assist, Narrow filter, Fade hold, Audio, Sample path); Format, Reception log; Look, Debug log, USB video,
+Diagnostic capture, Radio image, Screen. A section header with no row left under it is hidden too (SIGNAL's
+RECEPTION). The rows' own conditions still apply in both menus (Antenna only with a radio that can hold one, Hue
+only off PAL, and so on). The safe HDMI output (ESC held for 10 s) works the same in both.
 
 ## CHANNEL
 
@@ -190,6 +216,7 @@ test images and the fpvOS add-on have.
 | Debug log | OFF, ON | OFF | `debug_log` | Meant to write a log file for reporting problems. In this version the receiver writes `/var/log/analogascention.log` whatever this row says. |
 | USB video (experimental) | OFF, ON | OFF | `usb_video` | Sends the picture as a USB webcam over the box's USB-C port, next to its USB network, for a phone or a PC. See below. |
 | Diagnostic capture | action | | | Saves 1 s of the raw radio signal and the receiver's state to the card as one .zip, for a bug report. |
+| Advanced settings (on `develop`) | OFF, ON | OFF | `advanced_settings` | OFF shows the everyday rows only; ON shows every row ([Basic and advanced menu](#basic-and-advanced-menu)). Hidden rows keep their values and their effect. |
 | *INFO* | | | | |
 | About | info | | | AnalogAscention and its version. Free software, GPL-3.0. |
 | Radio image | info | | | The radio firmware in use; it is loaded into memory only, nothing is flashed. |
