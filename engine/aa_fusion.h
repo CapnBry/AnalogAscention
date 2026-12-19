@@ -143,16 +143,20 @@ int    aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int
 void   aa_fusion_auto_health(aa_fusion_auto_t *a, uint64_t events);
 /* the reader's instance: aa_fusion_auto_frame after aa_fusion_frame (parses, measures, steps); _want for the thread
    that sends the policy; _get a copy for the log; _reset at a new stream */
+#ifdef AA_FUSION   /* (without it: the do-nothing versions below - the engine's tests that take aa_engine.c in, make apptest) */
 void   aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us);
 void   aa_fusion_auto_health_set(uint64_t events);   /* the reader's instance: the decoder's count (the fusion thread's) */
 int    aa_fusion_auto_want(void);
 int    aa_fusion_auto_dsel(void);      /* the reader's instance: 1 = the decoder to take one antenna per block (aa_fast_set_pair_select) */
 void   aa_fusion_auto_get(aa_fusion_auto_t *a);
 void   aa_fusion_auto_reset(void);
+#endif
 /* the choice's moves (to one antenna, to both, swaps; not the probes), for the log: up to 64 kept; returns how many
    were copied after *seen (which it moves on) */
 typedef struct { int64_t t_us; int from, to, ant; float cn_a, cn_b; int why; } aa_fusion_auto_ev_t;   /* why: 0 the figures, 1 the health rule (to one antenna), 2 its try of both, 3 its rest, 4 the decoder's selection on (to = 0) */
+#ifdef AA_FUSION   /* (without it: the do-nothing versions below) */
 int    aa_fusion_auto_events(uint64_t *seen, aa_fusion_auto_ev_t *ev, int max);
+#endif
 
 /* Built in with AA_FUSION defined (the application's Makefile does); without it (the engine's other tests) the
    functions below do nothing and the engine never starts the pair stream. */
