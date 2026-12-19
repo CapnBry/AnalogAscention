@@ -131,8 +131,23 @@ typedef struct {
     uint64_t h_exits, h_tries, h_mutes;   /* (to one antenna by the rule; back to both as a try; rests) */
     int hsel, dsel, hstage, sel_bad;      /* AA_FUSION_AUTO_HSEL; the decoder's per-block selection wanted now; the rule's step (0 none, 1 selection, 2 one antenna); the selection failed too (until a dual holds a try) */
     uint64_t h_sels;                      /* (to the decoder's selection by the rule) */
+    /* Through the dips (rule 1, fuseprod 2026-12-20; the default of the engine's reader instance). The 20 ms rule
+       (rule 0, fusion-auto) left both antennas 20 ms after one fell far down and broke the picture 1 - 2 frames each
+       time the antenna then in use faded in turn (bench1219, emulated per-antenna fades at a weak signal: break-ups
+       wrand 3.1 - 4.9 % against forced dual 1.3 - 2.0 %, walt 1.1 - 1.3 % against 0 %); both antennas read through a
+       dip carried the picture (forced dual: 0 % in walt, ~0.6x the noise). So under rule 1 both antennas stay through a
+       dip and one alone is taken only for an antenna persistently unusable: far down (in_db, gap_db as above) for
+       dip_ms, or for dip_min_ms while the dual itself is failing (dip_ev of the decoder's lock losses + re-levels since
+       the dip began). After such a move the other antenna is probed every fast_ms for fast_for_ms (back quickly when
+       it was a long dip after all), then as before. Health / echo exits, the fade probe, the hold: unchanged.
+       AA_FUSION_AUTO_RULE=0 (or an AA_FUSION_AUTO_DWELL_MS given without a rule): the 20 ms rule as before. */
+    int rule;                             /* AA_FUSION_AUTO_RULE (aa_fusion_auto_init: 0; the reader instance: 1) */
+    uint32_t dip_ms, dip_min_ms, dip_ev, fast_ms, fast_for_ms;   /* AA_FUSION_AUTO_DIP_MS 2000, _DIP_MIN_MS 300, _DIP_EV 2, _FAST_MS 100, _FAST_FOR_MS 2000 */
+    uint64_t ev_c; int64_t t_left, t_dip; int dead;   /* (the decoder's count as the dip began; the last move to one antenna by rule 1; the dip's start; antennas found persistently unusable (bit 0 A, 1 B), until one reads in_db or more) */
+    uint64_t dip_long, dip_fail;          /* (moves to one antenna by rule 1: the dip outlasting dip_ms; the dual failing in it) */
 } aa_fusion_auto_t;
-void   aa_fusion_auto_init(aa_fusion_auto_t *a);                 /* options from the environment, state anew */
+void   aa_fusion_auto_init(aa_fusion_auto_t *a);                 /* options from the environment, state anew (rule 0 unless AA_FUSION_AUTO_RULE) */
+void   aa_fusion_auto_init_rule(aa_fusion_auto_t *a, int rule);  /* the same with another default rule (AA_FUSION_AUTO_RULE still wins) */
 double aa_fusion_cn_db(double r);                                /* m4 / m2^2 -> C/N in dB (constant envelope in Gaussian noise) */
 /* one frame's figures: r[0] A, r[1] B where the unit holds that antenna; returns the mask (bit 0 A, bit 1 B), 0 for
    anything but a data frame of kinds 0 - 2; *kind the unit's kind */

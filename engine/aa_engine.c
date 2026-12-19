@@ -445,6 +445,9 @@ static void *fusionctl(void *arg) {
                         (unsigned long long)(a.to_single - au0.to_single), (unsigned long long)(a.to_dual - au0.to_dual), (unsigned long long)(a.swaps - au0.swaps),
                         (unsigned long long)ap_n, (unsigned long long)ap_fail, ap_n ? 1e3 * ap_sum / (double)ap_n : 0.0, 1e3 * ap_max, (unsigned long long)(a.holds - au0.holds),
                         a.health ? "on" : "off", (unsigned long long)(a.h_exits - au0.h_exits), (unsigned long long)(a.h_sels - au0.h_sels), a.dsel, (unsigned long long)(a.h_tries - au0.h_tries), (unsigned long long)(a.h_mutes - au0.h_mutes), a.hold_cur, a.hs);
+                if (a.rule == 1)   // (rule 1, through the dips: its moves to one antenna over the last 5 s, and the antennas found unusable)
+                    fprintf(stderr, "aa: pair auto: rule 1 (through the dips): to one antenna after a dip of %u ms %llu, the dual failing in a dip %llu; unusable now: %s\n", a.dip_ms,
+                            (unsigned long long)(a.dip_long - au0.dip_long), (unsigned long long)(a.dip_fail - au0.dip_fail), a.dead == 3 ? "A and B" : a.dead == 1 ? "A" : a.dead == 2 ? "B" : "none");
                 au0 = a; ap_n = ap_fail = 0; ap_sum = ap_max = 0;
             }
             s0 = s;
@@ -3045,7 +3048,8 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     }
     // (the pair stream, AA_FUSION_STREAM=1: mode 61 instead, see fusion_request; off by default)
     fusion_on = AA_FUSION_BUILT && sample_dma && getenv("AA_FUSION_STREAM") && atoi(getenv("AA_FUSION_STREAM")) == 1;
-    if (fusion_on) { dma_base = AA_FUSION_MODE; dma_grid = 0; dma_try59 = 0; dma_fixed = 1; aa_fusion_ctl_init(&fus, fus_req, NULL); aa_fusion_reset(); aa_fusion_auto_reset(); { aa_fusion_auto_t a; aa_fusion_auto_get(&a); fus_auto = a.on; if (a.on) fprintf(stderr, "aa: pair stream: the automatic choice of the source (AA_FUSION_AUTO=0: off): both antennas, or one alone when the other is under %.1f dB and %.1f dB or more below it (back at %.1f / within %.1f dB); probes of %u dual units every %u ms\n", a.in_db, a.gap_db, a.out_db, a.gap_out_db, a.probe_n, a.probe_ms); }
+    if (fusion_on) { dma_base = AA_FUSION_MODE; dma_grid = 0; dma_try59 = 0; dma_fixed = 1; aa_fusion_ctl_init(&fus, fus_req, NULL); aa_fusion_reset(); aa_fusion_auto_reset(); { aa_fusion_auto_t a; aa_fusion_auto_get(&a); fus_auto = a.on; if (a.on) fprintf(stderr, "aa: pair stream: the automatic choice of the source (AA_FUSION_AUTO=0: off): both antennas, or one alone when the other is under %.1f dB and %.1f dB or more below it (back at %.1f / within %.1f dB); probes of %u dual units every %u ms; %s\n", a.in_db, a.gap_db, a.out_db, a.gap_out_db, a.probe_n, a.probe_ms,
+                a.rule == 1 ? "rule 1 (AA_FUSION_AUTO_RULE=0: the 20 ms rule): both antennas through a dip, one alone only after the other is down that far for AA_FUSION_AUTO_DIP_MS or the dual fails in the dip" : "rule 0: one alone 20 ms after the other is down that far (AA_FUSION_AUTO_DWELL_MS)"); }
                    }
     dma_mode = dma_base; dma_b_narrow = 0; dma_b_fail = 0;
     dma_chain = dma_base == 29 && ant_want == 2; sweep_dur = cfg.sweep_ticks ? cfg.sweep_ticks : 25912; sweep_lock = cfg.sweep_lock;

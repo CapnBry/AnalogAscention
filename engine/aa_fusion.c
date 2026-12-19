@@ -234,9 +234,20 @@ void aa_fusion_radio_stop(aa_fusion_ctl_t *c)
 /* ---- the automatic choice of the source (host side): see aa_fusion.h ---- */
 #include <math.h>
 static double env_d(const char *n, double d) { const char *e = getenv(n); return e && *e ? atof(e) : d; }
-void aa_fusion_auto_init(aa_fusion_auto_t *a)
+void aa_fusion_auto_init(aa_fusion_auto_t *a) { aa_fusion_auto_init_rule(a, 0); }
+void aa_fusion_auto_init_rule(aa_fusion_auto_t *a, int rule)
 {
     memset(a, 0, sizeof *a);
+    {   /* (the rule: AA_FUSION_AUTO_RULE; an AA_FUSION_AUTO_DWELL_MS without it keeps its old meaning, rule 0) */
+        const char *r = getenv("AA_FUSION_AUTO_RULE"), *d = getenv("AA_FUSION_AUTO_DWELL_MS");
+        a->rule = r && *r ? atoi(r) == 1 : d && *d ? 0 : rule == 1;
+        const int dm = env_i("AA_FUSION_AUTO_DIP_MS", 2000), dn = env_i("AA_FUSION_AUTO_DIP_MIN_MS", 300), de = env_i("AA_FUSION_AUTO_DIP_EV", 2);
+        const int fm = env_i("AA_FUSION_AUTO_FAST_MS", 100), ff = env_i("AA_FUSION_AUTO_FAST_FOR_MS", 2000);
+        a->dip_ms = dm >= 0 && dm <= 60000 ? (uint32_t)dm : 2000u;
+        a->dip_min_ms = dn >= 0 && dn <= (int)a->dip_ms ? (uint32_t)dn : (a->dip_ms < 300u ? a->dip_ms : 300u);
+        a->dip_ev = de >= 0 && de <= 1000 ? (uint32_t)de : 2u;
+        a->fast_ms = fm >= 20 && fm <= 10000 ? (uint32_t)fm : 100u; a->fast_for_ms = ff >= 0 && ff <= 60000 ? (uint32_t)ff : 2000u;
+    }
     const char *p = getenv("AA_FUSION_POLICY");
     const int dflt = !p || !*p || !strcmp(p, "host");
     a->on = env_i("AA_FUSION_AUTO", dflt) != 0;
@@ -323,6 +334,7 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
         if (a->state == 2 && kind == 0) { a->pr[h] += r[h]; a->pn[h]++; }
     }
     const double ca = aa_fusion_cn_db(a->r[0]), cb = aa_fusion_cn_db(a->r[1]);
+    if (a->dead) { if ((mask & 1) && ca >= a->in_db) a->dead &= ~1; if ((mask & 2) && cb >= a->in_db) a->dead &= ~2; }   /* (rule 1: an antenna found unusable, usable again) */
     if (a->health) {                                             /* the decoder's health (aa_fusion.h) */
         if (a->hpend && a->state == 0) { a->hpend = 0; a->t_try = t_us; a->h_tries++; }   /* (both again after an exit to one antenna, by whatever path: a try) */
         if (health_step(a, t_us)) {                              /* the dual failing: the decoder's selection first, or the better antenna alone */
@@ -365,14 +377,24 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
         if (a->rn[0] < a->min_n || a->rn[1] < a->min_n) return a->want;
         const int s = cb > ca; const double x = s ? cb : ca, y = s ? ca : cb;
         const int c = y < a->in_db && x - y >= a->gap_db;
-        if (c && !a->cond) { a->cond = 1; a->t_cond = t_us; a->cx0 = x; a->cs = s; }
+        if (c && !a->cond) { a->cond = 1; a->t_cond = a->t_dip = t_us; a->cx0 = x; a->cs = s; a->ev_c = __atomic_load_n(&a->hev, __ATOMIC_RELAXED); }
         else if (!c) a->cond = 0;
         /* (a fast drop - pit mode coming on: both antennas fall, one a little before the other; the one still up was
            taken alone and left 25 ms later for the other, A -> both -> B in 45 ms (fuseauto X4, 2026-12-17). So the
            dwell starts again while the better one is falling too or the better one changes: the choice goes once,
            straight to the antenna that stays up, or holds both. AA_FUSION_AUTO_HOLD=0: as before) */
+        if (c && s != a->cs) { a->t_dip = t_us; a->ev_c = __atomic_load_n(&a->hev, __ATOMIC_RELAXED); }   /* (rule 1: the other antenna changed - a new dip) */
         if (c && a->hold && (s != a->cs || x < a->cx0 - a->fade_db)) { a->t_cond = t_us; a->cx0 = x; a->cs = s; a->holds++; }
-        if (c && t_us - a->t_cond >= (int64_t)a->dwell_ms * 1000) {
+        int go = c && t_us - a->t_cond >= (int64_t)a->dwell_ms * 1000;
+        if (a->rule == 1 && !(a->dead >> (s ^ 1) & 1)) {        /* (through the dips: one antenna alone only for one persistently unusable; one
+                                                                     already found so, not usable since, goes by the 20 ms rule: a dip of the other is not a new wait) */
+            const int64_t held = t_us - a->t_dip; const uint64_t ev = __atomic_load_n(&a->hev, __ATOMIC_RELAXED);
+            const int fail = a->dip_ev > 0 && held >= (int64_t)a->dip_min_ms * 1000 && ev >= a->ev_c && ev - a->ev_c >= a->dip_ev;
+            go = c && (held >= (int64_t)a->dip_ms * 1000 || fail);
+            if (go) { if (held >= (int64_t)a->dip_ms * 1000) a->dip_long++; else a->dip_fail++; a->dead |= 1 << (s ^ 1); }
+        }
+        if (go && a->rule == 1) a->t_left = t_us;
+        if (go) {
             a->state = 1; a->ant = s; a->want = pol_of(s); a->ref = x; a->t_state = a->t_probe = t_us; a->cond = 0; a->to_single++; a->fade = 0; a->t_move = t_us;
             a->next_ms = y < 0 && x - y >= a->far_db ? a->probe_far_ms : a->probe_ms;
         }
@@ -382,7 +404,8 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
         const double own = a->ant ? cb : ca;
         const int fade = (mask & 1 << a->ant) && own < a->ref - a->fade_db && dt_state > 20000;
         const int rise = (mask & 1 << a->ant) && a->rise_db > 0 && own > a->ref + a->rise_db && dt_state > 20000;   /* (the signal has changed: the other antenna may have too) */
-        if (fade || rise || t_us - a->t_probe >= (int64_t)a->next_ms * 1000) {
+        const uint32_t nm = a->rule == 1 && a->t_left && t_us - a->t_left < (int64_t)a->fast_for_ms * 1000 && a->fast_ms < a->next_ms ? a->fast_ms : a->next_ms;   /* (rule 1: back quickly after a long dip) */
+        if (fade || rise || t_us - a->t_probe >= (int64_t)nm * 1000) {
             a->state = 2; a->want = 0; a->t_probe = t_us; a->pr[0] = a->pr[1] = 0; a->pn[0] = a->pn[1] = 0; a->probes++; a->fade = fade; if (fade) a->fade_probes++;
         }
         return a->want;
@@ -402,7 +425,7 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
 }
 static aa_fusion_auto_t au; static int au_init, au_dsel;
 static aa_fusion_auto_ev_t au_ev[64]; static uint64_t au_evn;
-void aa_fusion_auto_reset(void) { aa_fusion_auto_init(&au); __atomic_store_n(&au_dsel, 0, __ATOMIC_RELEASE); __atomic_store_n(&au_init, 1, __ATOMIC_RELEASE); }
+void aa_fusion_auto_reset(void) { aa_fusion_auto_init_rule(&au, 1); __atomic_store_n(&au_dsel, 0, __ATOMIC_RELEASE); __atomic_store_n(&au_init, 1, __ATOMIC_RELEASE); }
 void aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us)
 {
     if (!au_init || !au.on) return;
