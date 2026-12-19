@@ -101,6 +101,7 @@ enum ui_setting_id {
     UI_SET_AUDIO,           /* the transmitter's sound over HDMI (SIGNAL row, shown with Sample path DMA): 0 off, 1 the 6.5 MHz
                                sound subcarrier, 2 the 6.0 MHz one. Decoded on DMA with the wide filter only  0 */
     UI_SET_USB_VIDEO,       /* the picture as a USB webcam on the USB-C port, next to its USB network (app/usbvideo.h): 0 off, 1 on  0 */
+    UI_SET_FUSION,          /* SIGNAL > Antennas: 0 SELECT (the standard decoder's antenna choice), 1 FUSION (both antennas decoded together: the pair stream and its radio image)  0 */
     UI_SET_COUNT
 };
 
@@ -181,6 +182,7 @@ typedef struct {                       /* live state from the receiver, passed t
     int can_vsync_lock;                /* 1 shows the Refresh Sync row */
     int can_diag;                      /* 1 shows SYSTEM > Diagnostic capture */
     int can_diversity;                 /* 1 shows SIGNAL > Diversity (a radio image that can switch per line) */
+    int can_fusion;                    /* 1 shows SIGNAL > Antennas (the DMA path, a build with the pair stream, its radio image installed) */
     int diag;                          /* its progress: 0 not asked, 1 capturing, 2 writing to the card, 3 saved, -1 failed */
     const char *diag_msg;              /* with 3: the file's name; with -1: why, a few words; NULL = none */
     const char *screen_name;           /* SYSTEM > Screen: the screen's name from its EDID ("no EDID", "none"); NULL hides the row */

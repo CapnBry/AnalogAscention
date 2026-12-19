@@ -67,6 +67,7 @@ static const ui_row_t rows_signal[] = {
     { ROW_ACTION, ACT_DETAILS,      "Signal details", "Shows the signal level, the lock, how much each antenna is used, and the drops." },
     { ROW_HEADER, 0,                "RECEPTION",      NULL },
     { ROW_SET,    UI_SET_DIVERSITY, "Diversity",      "How AUTO picks the antenna. FRAME as before, LAST-LINE PROBE decides later, PER LINE every line." },
+    { ROW_SET,    UI_SET_FUSION,    "Antennas",       "SELECT: the better antenna. FUSION: both decoded together, rides through a fade of one. Restarts, ~30 s." },
     { ROW_SET,    UI_SET_WEAK_ASSIST, "Weak signal assist", "AUTO smooths noise and sparkles on a weak signal; a strong picture is unchanged." },
     { ROW_SET,    UI_SET_NARROW,    "Narrow filter",  "AUTO narrows the receive filter while the wide one fails and goes back for colour at once; ALWAYS keeps it." },
     { ROW_SET,    UI_SET_FADE_HOLD, "Fade hold",      "Keeps the last picture through a short fade instead of noise or static." },
@@ -113,6 +114,7 @@ int ui_row_visible(const ui_t *ui, const ui_row_t *r)
     if (r->kind == ROW_ACTION && r->id == ACT_RECORDINGS) return ui->ops.rec_count && ui->ops.rec_info;
     if (r->kind == ROW_SET && r->id == UI_SET_ANTENNA) return ui->st.can_force_antenna;  /* needs radio support */
     if (r->kind == ROW_SET && r->id == UI_SET_DIVERSITY) return ui->st.can_diversity;
+    if (r->kind == ROW_SET && r->id == UI_SET_FUSION) return ui->st.can_fusion;     /* the DMA path, the pair stream built in, its radio image there */
     if (r->kind == ROW_SET && r->id == UI_SET_VSYNC_LOCK) return ui->st.can_vsync_lock;
     if (r->kind == ROW_SET && (r->id == UI_SET_HUE || r->id == UI_SET_LEVEL_FIX))
         return !(ui->st.pal && ui->st.locked);          /* PAL: no hue (phase errors cancel), no level table (NTSC's) */

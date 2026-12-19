@@ -3046,8 +3046,11 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (sample_dma && !dma_fixed && (getenv("AA_DMA_DIV59") ? atoi(getenv("AA_DMA_DIV59")) != 0 : 1) && !(cfg.bwcode >= 0 && cfg.bwcode <= 5 && cfg.bwcode != 4) && !getenv("AA_DMA_RATE")) {
         dma_base = 53; dma_grid = 59; dma_try59 = 1;
     }
-    // (the pair stream, AA_FUSION_STREAM=1: mode 61 instead, see fusion_request; off by default)
-    fusion_on = AA_FUSION_BUILT && sample_dma && getenv("AA_FUSION_STREAM") && atoi(getenv("AA_FUSION_STREAM")) == 1;
+    // (the pair stream - mode 61 instead, see fusion_request; off by default - where the mode switch loaded its radio
+    // image for it, AA_FUSION_LOADED=1 (the menu's SIGNAL > Antennas FUSION, analogascention-ctl pick_image); without the
+    // mode switch's word, AA_FUSION_STREAM=1 (a test setting, by hand). AA_FUSION_LOADED=0: never, whatever else asks)
+    {   const char *fl = getenv("AA_FUSION_LOADED"), *fs = getenv("AA_FUSION_STREAM");
+        fusion_on = AA_FUSION_BUILT && sample_dma && (fl && *fl ? atoi(fl) == 1 : fs && atoi(fs) == 1); }
     if (fusion_on) { dma_base = AA_FUSION_MODE; dma_grid = 0; dma_try59 = 0; dma_fixed = 1; aa_fusion_ctl_init(&fus, fus_req, NULL); aa_fusion_reset(); aa_fusion_auto_reset(); { aa_fusion_auto_t a; aa_fusion_auto_get(&a); fus_auto = a.on; if (a.on) fprintf(stderr, "aa: pair stream: the automatic choice of the source (AA_FUSION_AUTO=0: off): both antennas, or one alone when the other is under %.1f dB and %.1f dB or more below it (back at %.1f / within %.1f dB); probes of %u dual units every %u ms; %s\n", a.in_db, a.gap_db, a.out_db, a.gap_out_db, a.probe_n, a.probe_ms,
                 a.rule == 1 ? "rule 1 (AA_FUSION_AUTO_RULE=0: the 20 ms rule): both antennas through a dip, one alone only after the other is down that far for AA_FUSION_AUTO_DIP_MS or the dual fails in the dip" : "rule 0: one alone 20 ms after the other is down that far (AA_FUSION_AUTO_DWELL_MS)"); }
                    }
@@ -3371,6 +3374,7 @@ void aa_set_standard(int mode) { if (dsp) ardsp_set_standard(dsp, mode); aa_fast
 void aa_set_antenna(int mode) { ant_want = mode >= 0 && mode <= 2 ? mode : 0; rxl_options_changed(); }
 void aa_set_diversity(int scheme) { div_want = scheme >= 0 && scheme <= 2 ? scheme : 0; rxl_options_changed(); }
 int  aa_can_diversity_scheme(void) { return fw_level >= 2 && have_lsync_th; }
+int  aa_fusion_active(void) { return fusion_on && sample_dma; }
 void aa_set_weak_assist(int mode) { weak_want = mode != 0; if (dsp) ardsp_set_weak_assist(dsp, weak_want); aa_fast_set_weak_assist(weak_want); rxl_options_changed(); }
 void aa_set_fade_hold(int ms) { hold_want = ms; if (dsp) ardsp_set_fade_hold(dsp, ms); aa_fast_set_fade_hold(ms); rxl_options_changed(); }
 void aa_set_dma_track(int mode) { dma_trk_force = mode; if (mode >= 0) ardsp_set_dma_track(mode); }   // (a test's or the cmd hook's choice holds; -1: back to the Narrow filter setting, rx_tick)
