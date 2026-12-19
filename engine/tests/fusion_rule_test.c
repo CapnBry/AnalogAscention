@@ -49,6 +49,7 @@ static double dip_a(double t) { return t >= 1000 && t < 2500 ? -12 : 5; }       
 static double alt_a(double t) { const double p = fmod(t, 3000); return p < 1500 ? -12 : 5; }   /* A and B down by turns, 1.5 s each, no overlap (bench1219 walt-like) */
 static double alt_b(double t) { const double p = fmod(t, 3000); return p < 1500 ? 10 : -12; }
 static double back_a(double t) { return t < 3000 ? -12 : 10; }                       /* A dead, back at 3 s */
+static double bflick(double t) { return fmod(t, 150) < 30 ? -12 : 10; }                  /* B down 30 ms in every 150 (fast fading of the one left) */
 static double bfade(double t) { return t >= 4000 && t < 4100 ? -12 : 10; }            /* B fades 100 ms at 4 s */
 static double ev_dip(double t) { return t < 1150 ? 0 : t < 1250 ? 1 : 2; }            /* two decoder events in the dip (the dual failing) */
 static double lin(double t, double t0, double t1, double v0, double v1) { return t <= t0 ? v0 : t >= t1 ? v1 : v0 + (v1 - v0) * (t - t0) / (t1 - t0); }
@@ -94,6 +95,11 @@ int main(void) {
       CHECK(t1 >= 2000 && t1 < 2100 && a.state != 0 && a.ant == 1 && a.dip_long == 1, "A dead: B alone 2.0 - 2.1 s in (%.0f ms)", t1);
       CHECK(s.kinds[2] > 0.6 * s.units && s.kinds[1] == 0, "A dead: B over 60 %% of the units of 6 s (%.1f %%)", 100.0 * s.kinds[2] / s.units);
       CHECK(a.dead == 1, "A dead: A marked unusable"); }
+    /* ... the same with B fading 30 ms in every 150 (both down then): the dip of A goes on through B's fades */
+    memset(&s, 0, sizeof s); aa_fusion_auto_init_rule(&a, 1); run(&a, &s, dead, bflick, 0, 4000);
+    { const double t1 = s.t_first_single ? (s.t_first_single - 1000000) / 1e3 : -1;
+      printf("A dead, B fading 30 ms in 150: B alone first at %.0f ms, dip_long %llu\n", t1, (unsigned long long)a.dip_long);
+      CHECK(t1 >= 2000 && t1 < 2300 && a.dip_long == 1 && a.dead == 1, "A dead, B fading: B alone 2.0 - 2.3 s in (%.0f ms), B's fades do not start A's dip again", t1); }
     /* ... B then fades 100 ms (both down: both antennas read); after it B alone again at once, no new 2 s wait */
     { sim_t s2; memset(&s2, 0, sizeof s2); aa_fusion_auto_init_rule(&a, 1); run(&a, &s2, dead, bfade, 0, 3900);
       const uint64_t td0 = a.to_dual; run(&a, &s2, dead, bfade, 3900, 200); const uint64_t to1 = a.to_single; int64_t tback = 0;

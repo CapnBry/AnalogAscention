@@ -138,12 +138,14 @@ typedef struct {
        dip carried the picture (forced dual: 0 % in walt, ~0.6x the noise). So under rule 1 both antennas stay through a
        dip and one alone is taken only for an antenna persistently unusable: far down (in_db, gap_db as above) for
        dip_ms, or for dip_min_ms while the dual itself is failing (dip_ev of the decoder's lock losses + re-levels since
-       the dip began). After such a move the other antenna is probed every fast_ms for fast_for_ms (back quickly when
+       the dip began). The dip is that antenna's time under in_db: a moment with both down (a fade of the better one) does
+       not end it. After such a move the other antenna is probed every fast_ms for fast_for_ms (back quickly when
        it was a long dip after all), then as before. Health / echo exits, the fade probe, the hold: unchanged.
        AA_FUSION_AUTO_RULE=0 (or an AA_FUSION_AUTO_DWELL_MS given without a rule): the 20 ms rule as before. */
     int rule;                             /* AA_FUSION_AUTO_RULE (aa_fusion_auto_init: 0; the reader instance: 1) */
     uint32_t dip_ms, dip_min_ms, dip_ev, fast_ms, fast_for_ms;   /* AA_FUSION_AUTO_DIP_MS 2000, _DIP_MIN_MS 300, _DIP_EV 2, _FAST_MS 100, _FAST_FOR_MS 2000 */
-    uint64_t ev_c; int64_t t_left, t_dip; int dead;   /* (the decoder's count as the dip began; the last move to one antenna by rule 1; the dip's start; antennas found persistently unusable (bit 0 A, 1 B), until one reads in_db or more) */
+    int64_t dn_t[2]; uint64_t ev_dn[2];   /* (each antenna under in_db since (0: not), by its smoothed figure; the decoder's count then) */
+    int64_t t_left; int dead;             /* (the last move to one antenna by rule 1; antennas found persistently unusable, bit 0 A / 1 B, until one reads in_db or more) */
     uint64_t dip_long, dip_fail;          /* (moves to one antenna by rule 1: the dip outlasting dip_ms; the dual failing in it) */
 } aa_fusion_auto_t;
 void   aa_fusion_auto_init(aa_fusion_auto_t *a);                 /* options from the environment, state anew (rule 0 unless AA_FUSION_AUTO_RULE) */

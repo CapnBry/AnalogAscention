@@ -334,7 +334,10 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
         if (a->state == 2 && kind == 0) { a->pr[h] += r[h]; a->pn[h]++; }
     }
     const double ca = aa_fusion_cn_db(a->r[0]), cb = aa_fusion_cn_db(a->r[1]);
-    if (a->dead) { if ((mask & 1) && ca >= a->in_db) a->dead &= ~1; if ((mask & 2) && cb >= a->in_db) a->dead &= ~2; }   /* (rule 1: an antenna found unusable, usable again) */
+    for (int h = 0; h < 2; h++) if (mask & 1 << h) {             /* (rule 1: each antenna's time under in_db - a moment of both down does not end the other's dip -, the mark of one found unusable) */
+        if ((h ? cb : ca) < a->in_db) { if (!a->dn_t[h]) { a->dn_t[h] = t_us; a->ev_dn[h] = __atomic_load_n(&a->hev, __ATOMIC_RELAXED); } }
+        else { a->dn_t[h] = 0; a->dead &= ~(1 << h); }
+    }
     if (a->health) {                                             /* the decoder's health (aa_fusion.h) */
         if (a->hpend && a->state == 0) { a->hpend = 0; a->t_try = t_us; a->h_tries++; }   /* (both again after an exit to one antenna, by whatever path: a try) */
         if (health_step(a, t_us)) {                              /* the dual failing: the decoder's selection first, or the better antenna alone */
@@ -377,19 +380,18 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
         if (a->rn[0] < a->min_n || a->rn[1] < a->min_n) return a->want;
         const int s = cb > ca; const double x = s ? cb : ca, y = s ? ca : cb;
         const int c = y < a->in_db && x - y >= a->gap_db;
-        if (c && !a->cond) { a->cond = 1; a->t_cond = a->t_dip = t_us; a->cx0 = x; a->cs = s; a->ev_c = __atomic_load_n(&a->hev, __ATOMIC_RELAXED); }
+        if (c && !a->cond) { a->cond = 1; a->t_cond = t_us; a->cx0 = x; a->cs = s; }
         else if (!c) a->cond = 0;
         /* (a fast drop - pit mode coming on: both antennas fall, one a little before the other; the one still up was
            taken alone and left 25 ms later for the other, A -> both -> B in 45 ms (fuseauto X4, 2026-12-17). So the
            dwell starts again while the better one is falling too or the better one changes: the choice goes once,
            straight to the antenna that stays up, or holds both. AA_FUSION_AUTO_HOLD=0: as before) */
-        if (c && s != a->cs) { a->t_dip = t_us; a->ev_c = __atomic_load_n(&a->hev, __ATOMIC_RELAXED); }   /* (rule 1: the other antenna changed - a new dip) */
         if (c && a->hold && (s != a->cs || x < a->cx0 - a->fade_db)) { a->t_cond = t_us; a->cx0 = x; a->cs = s; a->holds++; }
         int go = c && t_us - a->t_cond >= (int64_t)a->dwell_ms * 1000;
         if (a->rule == 1 && !(a->dead >> (s ^ 1) & 1)) {        /* (through the dips: one antenna alone only for one persistently unusable; one
                                                                      already found so, not usable since, goes by the 20 ms rule: a dip of the other is not a new wait) */
-            const int64_t held = t_us - a->t_dip; const uint64_t ev = __atomic_load_n(&a->hev, __ATOMIC_RELAXED);
-            const int fail = a->dip_ev > 0 && held >= (int64_t)a->dip_min_ms * 1000 && ev >= a->ev_c && ev - a->ev_c >= a->dip_ev;
+            const int o = s ^ 1; const int64_t held = a->dn_t[o] ? t_us - a->dn_t[o] : 0; const uint64_t ev = __atomic_load_n(&a->hev, __ATOMIC_RELAXED);
+            const int fail = a->dip_ev > 0 && held >= (int64_t)a->dip_min_ms * 1000 && ev >= a->ev_dn[o] && ev - a->ev_dn[o] >= a->dip_ev;
             go = c && (held >= (int64_t)a->dip_ms * 1000 || fail);
             if (go) { if (held >= (int64_t)a->dip_ms * 1000) a->dip_long++; else a->dip_fail++; a->dead |= 1 << (s ^ 1); }
         }
