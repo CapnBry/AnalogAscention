@@ -111,6 +111,7 @@ struct aaf {
       // the weak-signal row filter: setting, stage wanted, stage of this field, the last row filtered, rows of history, which is the newest
     int64_t fade_end; int nosig, ns_row, ns_tog, ns_on, ns_pal, ns_lev, vprov, hits, levbad, v_conf, v_altn, v_off, v_offn; int64_t v_alt; double ns_t, ns_L; int64_t ns_lev_end; float rip[2], envm[2], clipq, levq;   // rows; the raster without a picture; the envelope per antenna
     int rhist[2][64], rtot[2], rip_ok[2];
+    int env_sw;                          // (dc_take: the pair stream's samples given chain B first - its I / Q balance not learned into antenna 0's)
     float iq[2][2]; int16_t iqq[2][2]; double iq_r[2], iq_x[2]; int iq_mode, iq_n[2];   // I / Q balance per antenna: Q' = Q + a Q + b I (and x 32768); measured power ratio, correlation
     // phase
     // the reads' zero, per antenna (the two receive chains have their own): sums of I and Q over units, x 256 in steps
@@ -668,7 +669,7 @@ static void dc_take(aaf_t *d, int ant, const uint8_t *raw) {
             memset(d->rhist[ant], 0, sizeof d->rhist[ant]); d->rtot[ant] = 0;
         }
         // (the balance follows what is measured on a clean carrier, slowly, and stays near the built-in numbers)
-        if (sn >= 150 && sqq > 0 && sii > 0 && d->rip_ok[ant] && d->rip[ant] < 0.06f) {
+        if (sn >= 150 && sqq > 0 && sii > 0 && d->rip_ok[ant] && d->rip[ant] < 0.06f && !d->env_sw) {
             const double r = sii / sqq, x = sxy / sqrt(sii * sqq);
             if (r > 0.8 && r < 1.3 && x > -0.2 && x < 0.2) {
                 d->iq_r[ant] += 0.004 * (r - d->iq_r[ant]); d->iq_x[ant] += 0.004 * (x - d->iq_x[ant]);
