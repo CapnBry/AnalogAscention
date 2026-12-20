@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **SIGNAL > Antennas: FUSION (experimental, off by default)**: both antennas read and decoded together (the two-antenna
+  pair stream). Shown on Sample path DMA when the pair-stream radio image `analogascention-dmafuse.img` is in
+  `/lib/firmware` (built from `firmware/open8030-analog-dmafuse.patch`, not installed by the package). A change restarts
+  the receiver (about 16 s to the picture); where the pair stream does not start, the receiver goes on as SELECT. On the
+  unit with emulated fades: about 0.65 times SELECT's frame-to-frame noise with both antennas up, but more break-ups
+  than SELECT in every fade test, and a known fault (the combined picture breaks while antenna A is faded on a bright
+  picture; the 20 ms rule avoids most of it). About 3.5 times the CPU, +0.02-0.04 ms decode delay. Not flown.
+  docs/FAST.md has what it does and does not do.
+- **The pair stream's choice of what to read**: rule 0 (one antenna 20 ms after the other falls far down) stays the
+  default; rule 1 (both antennas through a dip) is there by `AA_FUSION_AUTO_RULE=1` - better offline, worse on the unit.
+
 ## 0.1.0-beta9 (2026-12-18)
 
 **Re-issued on 2026-12-18 with the fix for the stutter at a weak signal** (below). The first beta9 of the same day

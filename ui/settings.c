@@ -38,6 +38,7 @@ static const ui_choice_t c_spath[]     = { { 0, "STANDARD" }, { 1, "DMA" } };
 static const ui_choice_t c_dmadet[]    = { { 0, "STANDARD" }, { 1, "FINE" }, { 2, "CRISP" } };
 static const ui_choice_t c_rsync[]     = { { 2, "AUTO" }, { 1, "ON" }, { 0, "OFF" } };
 static const ui_choice_t c_audio[]     = { { 0, "OFF" }, { 1, "ON (6.5 MHz)" }, { 2, "ON (6.0 MHz)" } };
+static const ui_choice_t c_fusion[]    = { { 0, "SELECT" }, { 1, "FUSION" } };
 
 #define CH(arr) arr, (int)(sizeof arr / sizeof arr[0])
 #define NUM(min, max) min, max, NULL, 0
@@ -108,6 +109,9 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     [UI_SET_AUDIO]           = { "audio",           "Audio",           0, 0, 0, CH(c_audio),    1, 0, NULL, 0, 0 },
     /* (USB video: new after 0.1.0-beta5; a file without it starts at OFF) */
     [UI_SET_USB_VIDEO]       = { "usb_video",       "USB video",       0, 0, 0, CH(c_offon),    1, 0, NULL, 0, 0 },
+    /* (Antennas: new after 0.1.0-beta9; a file without it starts at SELECT, as before. analogascention-ctl reads it to
+        load the pair stream's radio image, by the same rule) */
+    [UI_SET_FUSION]          = { "fusion",          "Antennas",        0, 0, 0, CH(c_fusion),   1, 0, NULL, 0, 0 },
 };
 
 const char *ui_setting_key(int id)
