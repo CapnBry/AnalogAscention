@@ -80,6 +80,8 @@ void aaf_set_fade_hold(aaf_t *d, int ms);              // the longest fade (ms) 
 // an LO move (MHz, the levels' way: vt = LO - f) about to land (field_line: where it is aimed, not relied on): the levels
 // and the sync windows move with it where the lines show it, as ardsp's rf_apply (the receiver's carrier placement, AA_PLACE; nothing else calls it)
 void aaf_lo_shift(aaf_t *d, double mhz, int field_line);
+// the tells read by the decoder line by line: a count bumped (release) after each move is added to the sum (MHz)
+void aaf_set_lo_tell(aaf_t *d, const volatile int *gen, const volatile double *sum);
 void aaf_set_click_repair(aaf_t *d, int on);         // the click repair of a weak signal (under 15 dB C/N): 1 (default) on, 0 off
 void aaf_set_weak(aaf_t *d, int mode);                // the weak-signal stages: 0 never, 1 by the signal (default)
 // Sound: the FM sound subcarrier (khz: 6500, 6000 ...; 0 off, the default). The decoder's frequency samples (one a

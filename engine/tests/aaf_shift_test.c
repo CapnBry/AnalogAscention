@@ -11,7 +11,8 @@
 #include "aaf_test.c"
 #undef main
 
-static double sh_mhz, sh_t = 1e30;         // the carrier sh_mhz higher from the native sample at sh_t (s) on
+static double sh_mhz, sh_t = 1e30;
+static volatile int tl_gen; static volatile double tl_sum;   // (tell 6: the receiver's way)         // the carrier sh_mhz higher from the native sample at sh_t (s) on
 // frame() with the move: the reads' times as frame() lays them out (no stretches: p_jump = p_change = 0, every unit stamped)
 static void frame_sh(gen_t *g, uint8_t *p) {
     const int64_t pos0 = g->started ? g->pos : 7 * 1000;
@@ -39,10 +40,12 @@ static void feed(run_t *r) {
 static double gen_t_now(const gen_t *g) { return (double)(g->pos / 125) / 22.4e6; }
 
 // tell: 0 untold, 1 at the field's start, 2 early (lead_ms before the move), 3 told and the write lost (told back),
-// 4 told and no move at all (the tell dropped after 700 lines), 5 told late (lead_ms after the move: negative lead)
+// 4 told and no move at all (the tell dropped after 700 lines), 5 told late (lead_ms after the move: negative lead),
+// 6 at the field's start through the count and sum the decoder reads line by line (aaf_set_lo_tell, as the receiver)
 static void case_shift(const char *name, int pal, double mhz, int tell, double lead_ms) {
     if (!begin(name)) return;
     run_t r; run_open(&r, pal);
+    if (tell == 6) { tl_gen = 0; tl_sum = 0; aaf_set_lo_tell(r.d, &tl_gen, &tl_sum); }
     const double tl = run_until_locked(&r, 1.0);
     check(tl >= 0, "locked (%.2f s)", tl);
     run_for(&r, 0.6);
@@ -55,7 +58,8 @@ static void case_shift(const char *name, int pal, double mhz, int tell, double l
     int told = 0;
     while (gen_t_now(&r.g) < sh_t + 0.3) {
         if (!told && tell && gen_t_now(&r.g) >= t_tell) {
-            told = 1; aaf_lo_shift(r.d, mhz, 15);
+            told = 1;
+            if (tell == 6) { tl_sum += mhz; __atomic_add_fetch(&tl_gen, 1, __ATOMIC_RELEASE); } else aaf_lo_shift(r.d, mhz, 15);
             if (tell == 3) aaf_lo_shift(r.d, -mhz, -1);                    // (the write failed: the receiver tells it back)
         }
         feed(&r);
@@ -94,6 +98,7 @@ int main(int argc, char **argv) {
     case_shift("PAL +1.0 MHz, told and the write lost", 1, 1.0, 3, 0);
     case_shift("PAL +1.0 MHz, told and no move at all", 1, 1.0, 4, 0);
     case_shift("PAL +1.5 MHz, told 1.5 ms late (the move at line ~38)", 1, 1.5, 5, -1.5);
+    case_shift("PAL -1.5 MHz, told through the count the decoder reads", 1, -1.5, 6, 0);
     case_shift("NTSC +1.5 MHz, told", 0, 1.5, 1, 0);
     case_shift("NTSC -1.0 MHz, told", 0, -1.0, 1, 0);
     case_shift("PAL +1.5 MHz, untold", 1, 1.5, 0, 0);

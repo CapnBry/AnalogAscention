@@ -1394,6 +1394,7 @@ static int es_lo_direct(int lo_khz, double shift_mhz) {
     const int timed = !vbi_wait(es_line, es_lead_us);
     ardsp_set_rxfilter_line(dsp, rx_narrow, shift_mhz, timed ? (int)lrint(es_line) : -1);
     if (place_tell && fast_live()) aa_fast_lo_shift(shift_mhz, timed ? (int)ceil(es_line) : -1);
+    if (place_tell && getenv("AA_PLACE_DEBUG")) { double lt, lp; int fl = -1, pl = 0; eng_line_timing(&lt, &lp, &fl, &pl); fprintf(stderr, "aa: LO write %+.3f MHz: timed %d, decoder field line %d, at %.4f\n", shift_mhz, timed, fl, now_s()); }
     const int r = poke(0, 2, t, NULL);
     vbi_done();
     if (!r) { lo_word_khz = lo_khz; es_lo_moves++; }
@@ -2060,16 +2061,19 @@ static double afc_db_hi = -1, afc_db_lo = -1; static int afc_n_hi, afc_n_lo;
 // sync depth, where the bench's camera has 1.88 and the Pi 2.16).
 //  AA_PLACE=1: the last field's MEAN tracked tip (the decoder's own levels over the picture rows, not one row's reading)
 //    held at place_tgt1 (+0.65; AA_PLACE_K > 0: k sync depths, place_lo .. place_hi): a move after place_nup ticks
-//    (100 ms) more than place_db1 away, on readings that agree within place_stab (the ringing); at most place_step a
-//    move (the fast decoder is not told of a move: its levels follow up to 0.3 depths a line by line), the whole way
-//    at once across the LO or off the notch. Every VTX ends above the LO (one jump for one that starts below).
+//    (200 ms) more than place_db1 away, on readings that agree within place_stab (the VTX rings ~8 fields after a
+//    brightness step), the whole way at once (place_step > 0: in steps of that much, but for a move across the LO or
+//    off the notch - the bench: many small moves during the ringing cost more locks than one). Every VTX ends above
+//    the LO (one jump for one that starts below).
 //  AA_PLACE=2: below the LO - the field's HIGHEST tip held at place_tgt (-1.2), toward the LO after place_nup ticks
 //    more than place_dbup, away after place_ndn (1 s) more than place_dbdn with the picture flag. Nothing of the sync
 //    or the burst near the notch, but the colour-bearing levels' lower chroma sidebands past the channel's edge: the
 //    bench's colour 0.44 - 0.66 of the straddle's. For comparison only.
+//  With either, the fast decoder is told of each direct LO write (place_tell, aa_fast_lo_shift -> aaf_lo_shift): untold,
+//    its levels stayed put and the move's field lost the lock (the bench: 180 - 240 rows a move). AA_PLACE_TELL=0: not.
 // AA_PLACE_TGT1, AA_PLACE_K / _LO / _HI, AA_PLACE_DB, AA_PLACE_STAB, AA_PLACE_STEP (MHz); AA_PLACE_TGT, AA_PLACE_DBUP /
 // _DBDN (MHz), AA_PLACE_NUP / _NDN (50 ms ticks); AA_PLACE_MAX (kHz); AA_PLACE_REF=0: the tracked tip of the moment.
-static int place_on, place_nup = 2, place_ndn = 20, place_max = 3500, place_ref = 1, place_moves; static double place_tgt = -1.2, place_dbup = 0.10, place_dbdn = 0.35, place_k = 0, place_tgt1 = 0.65, place_db1 = 0.10, place_lo = 0.35, place_hi = 1.2, place_stab = 0.15, place_step = 0.5;
+static int place_on, place_nup = 4, place_ndn = 20, place_max = 3500, place_ref = 1, place_moves; static double place_tgt = -1.2, place_dbup = 0.10, place_dbdn = 0.35, place_k = 0, place_tgt1 = 0.65, place_db1 = 0.10, place_lo = 0.35, place_hi = 1.2, place_stab = 0.15, place_step = 0;
 static void place_tick(const ardsp_stats_t *st, int pic);
 static void afc_tick(const ardsp_stats_t *st, int pic);
 static int rx_lo_off(void) { return lo_off_khz + (rx_narrow ? narrow_lo_khz + 3000 : 0) + afc_khz; }

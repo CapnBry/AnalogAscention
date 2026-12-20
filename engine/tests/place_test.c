@@ -6,8 +6,8 @@
 // shift = brightness step, MHz, settling within a field) and tilted within the field (the bottom rows' tip higher by
 // tilt); the decoder's figures are the field's mean and highest tracked tip. Checked:
 //  - AA_PLACE=1 (above the LO): the field's mean tip at place_tgt1 (+0.65), the owner's VTX (+0.6 at AFC 0)
-//    and the testers' (-0.85: one move across the LO); brightness steps of +-1.4 MHz followed within 0.5 s (moves of
-//    0.5 MHz at most, a jump across the notch at once), 3.2 MHz steps that ring (the bench's Pi) within 1 s, against
+//    and the testers' (-0.85: one move across the LO); brightness steps of +-1.4 MHz followed within 0.5 s (the whole
+//    way once 4 ticks agree), 3.2 MHz steps that ring (the bench's Pi) within 1 s, against
 //    the AFC's rules (AA_PLACE=0) on the same picture: printed, and the time out of place (a tip or the bottom row's
 //    blanking level within 0.35 MHz of the LO, or the field's mean 0.4 MHz off) at most a quarter of the AFC's;
 //  - AA_PLACE=2 (below): the field's highest tip held at -1.2, brightness steps up followed within 0.2 s;
@@ -106,7 +106,7 @@ int main(void) {
     show("owner's VTX (+0.60 at AFC 0), tilt 0.25", a0); show("owner's VTX, brightness steps +1.4 MHz every 3 s", a1);
     show("tester's VTX (-0.85)", a2); show("tester's VTX, brightness steps +1.4 MHz", a3);
 
-    printf("place_test: AA_PLACE=1 (the field's mean tip at %+.2f MHz, followed in moves of %.1f MHz):\n", place_tgt1, place_step);
+    printf("place_test: AA_PLACE=1 (the field's mean tip at %+.2f MHz, followed after %d agreeing ticks, %s):\n", place_tgt1, place_nup, place_step > 0 ? "in steps" : "the whole way at once");
     place_on = 1;
     res_t r = run_r(own); show("owner's VTX (+0.60 at AFC 0), tilt 0.25", r);
     CHECK(NEAR(r.end_mean, place_tgt1, 0.09) && r.moves <= 2, "owner's VTX: end %+.2f (want %+.2f), %d moves", r.end_mean, place_tgt1, r.moves);

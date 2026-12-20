@@ -259,12 +259,17 @@ void aa_fast_set_audio(int khz) { w_audio = khz < 0 ? 0 : khz; ardsp_audio_ext_r
 // (AA_PLACE: an LO move by the direct write, told to the decoder - its levels move with the LO at that field line; see
 // aaf_lo_shift. Nothing calls it unless the carrier placement is on.)
 // (the moves summed: two told before the decoder's next frame - a move and its taking back - are one, their sum)
-static volatile int w_shift_gen, w_shift_line; static volatile double w_shift_sum; static double f_shift_done;
-void aa_fast_lo_shift(double mhz, int field_line) { w_shift_sum += mhz; w_shift_line = field_line; __atomic_add_fetch(&w_shift_gen, 1, __ATOMIC_RELEASE); }
+static volatile int w_shift_gen, w_shift_line; static volatile double w_shift_sum;
+void aa_fast_lo_shift(double mhz, int field_line) { w_shift_sum += mhz; w_shift_line = field_line; __atomic_add_fetch(&w_shift_gen, 1, __ATOMIC_RELEASE); }   // (the engine's thread, es_mu held: one writer)
 static inline void decode_one(fq_t *f, int *gen) {
     take_settings(gen);
     { static int seen; const int r = __atomic_load_n(&w_retune, __ATOMIC_ACQUIRE); if (r != seen) { seen = r; aaf_retune(fd); lw_test_done = 1; } }
-    { static int seen; const int r = __atomic_load_n(&w_shift_gen, __ATOMIC_ACQUIRE); if (r != seen) { seen = r; const double s = w_shift_sum; aaf_lo_shift(fd, s - f_shift_done, w_shift_line); f_shift_done = s; } }
+    { static aaf_t *on; if (on != fd && __atomic_load_n(&w_shift_gen, __ATOMIC_ACQUIRE)) { on = fd; aaf_set_lo_tell(fd, &w_shift_gen, &w_shift_sum); } }   // (from the first tell on: the decoder reads them line by line)
+    { static int seen, dbg = -1; const int r = __atomic_load_n(&w_shift_gen, __ATOMIC_ACQUIRE);
+      if (r != seen) {
+          seen = r; if (dbg < 0) dbg = getenv("AA_PLACE_DEBUG") != NULL;
+          if (dbg) { double lt, lp; int fl = -1, pl = 0; aaf_line_timing(fd, &lt, &lp, &fl, &pl); aaf_stats_t a; aaf_stats(fd, &a); fprintf(stderr, "aa_fast: LO move told (sum %+.3f MHz), the decoder at field line %d before this frame (applied so far %llu, dropped %llu)\n", w_shift_sum, fl, (unsigned long long)a.lo_shifts, (unsigned long long)a.lo_dropped); }
+      } }
     if (f->fresh) aaf_restart_soft(fd);                          // (a stream asked for anew: the picture's rows go on where they were, if the break was short)
     const int64_t t0 = aa_lat_on || prof_on || f_inline ? aa_lat_ns() : 0;
     { const int k = w_audio; if (k != f_audio) { f_audio = k; aaf_set_audio(fd, k, au_block, NULL); } }

@@ -93,7 +93,7 @@ struct unit { uint16_t r; uint32_t mc, seq; uint8_t ant, valid, idx; };
 struct aaf {
     aaf_field_cb cb; void *user;
     aaf_stats_t st; int prof, ref, csmooth, cnz;
-    aaf_line_cb lcb; float levSc, levBc; int fade, levgood, weak; float fs_hi, fs_sum; int fs_n; int sh_on, sh_wait, sh_n; float sh_m, sh_s0;   // (sh_: a told LO move, aaf_lo_shift; fs_: the field's tracked sync tip over its picture rows, for aaf_stats' fs_tip_*)
+    aaf_line_cb lcb; float levSc, levBc; int fade, levgood, weak; float fs_hi, fs_sum; int fs_n; int sh_on, sh_wait, sh_n; float sh_m, sh_s0; const volatile int *tl_gen; const volatile double *tl_sum; int tl_seen; double tl_done;   // (tl_: where the tells come from, aaf_set_lo_tell; sh_: a told LO move, aaf_lo_shift; fs_: the field's tracked sync tip over its picture rows, for aaf_stats' fs_tip_*)
     float g_hold;                           // the sync's depth while the signal was strong (0: not seen on this channel)
     int wk_mode, wk_sig, wk_want, wk_st, wk_row, wk_n, wk_h, wkv, wv_n; float wv_e[64], wv_c1, wv_c2, wv_m1, hq; int64_t wv_seen; uint64_t wv_cnt, wv_F, wv_last; uint8_t wk_hm[3][AAF_COLS + 32];
     int cr_mode, cr_on; int16_t cr_p[2];       // click repair (weak signal): the rates of the two steps before the group's first
@@ -1788,6 +1788,9 @@ static void lo_shift_line(aaf_t *d, float St) {
     d->sh_n = nearer ? d->sh_n + 1 : 0;
     if (d->sh_n >= 2) lo_shift_apply(d);
 }
+// (the tells read line by line: a frame of the stream can hold many lines, and a tell read only between frames came
+// after the move's lines had gone by)
+void aaf_set_lo_tell(aaf_t *d, const volatile int *gen, const volatile double *sum) { d->tl_gen = gen; d->tl_sum = sum; d->tl_seen = 0; d->tl_done = 0; }
 void aaf_lo_shift(aaf_t *d, double mhz, int field_line) {
     (void)field_line;
     if (d->sh_on) { d->sh_m += (float)MHZ(mhz); d->sh_wait = 0; d->sh_on = fabsf(d->sh_m) > MHZ(0.01); return; }   // (one still waiting: the two as one - a move told back, none)
@@ -2286,6 +2289,10 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     const int64_t a = (int64_t)floor(ls);
     // levels: sync tip, back porch (not on the vertical interval's lines, whose porch is at sync level)
     const float St = fmean(d, a + 18, a + 66), Bp = fmean(d, a + 95, a + 135);
+    if (d->tl_gen) {                                                    // (a told LO move: aaf_set_lo_tell)
+        const int tg = __atomic_load_n(d->tl_gen, __ATOMIC_ACQUIRE);
+        if (tg != d->tl_seen) { d->tl_seen = tg; const double ts = *d->tl_sum; aaf_lo_shift(d, ts - d->tl_done, -1); d->tl_done = ts; }
+    }
     if (d->sh_on) lo_shift_line(d, St);                                 // (a told LO move: where the samples show it)
     int levok = found && fabsf(Bp - d->B) < 0.3f * g && fabsf(St - d->S) < 0.3f * g;
     const int levupd = levok;
