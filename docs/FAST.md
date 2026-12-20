@@ -1512,11 +1512,26 @@ is faded on a bright picture** (a pastel ladder: 86-89 % of those frames, the pi
 fade (forced dual, rule 1) does not. Cause not found (not the weak-signal stage: capping it changed nothing). The
 fades are the emulator's (one depth, one antenna at a time, a 10 ms grid); real fading has not been flown with it.
 
-**The choice of what to read.** Rule 0 (the default): one antenna alone 20 ms after the other is under 3 dB and 3 dB
-below it, back to both at 4.5 dB / within 1.5 dB, with probes; the decoder-health rule (a dual the decoder cannot hold
-under echoes: the decoder's per-block selection, then one antenna). Rule 1 (`AA_FUSION_AUTO_RULE=1`, fuseprod): both
+**The choice of what to read.** Rule 0 (`AA_FUSION_AUTO_RULE=0`; the default until 2026-12-20): one antenna alone 20 ms
+after the other is under 3 dB and 3 dB below it, back to both at 4.5 dB / within 1.5 dB, with probes; the
+decoder-health rule (a dual the decoder cannot hold under echoes: the decoder's per-block selection, then one
+antenna). Rule 1 (the default since the owner's decision of 2026-12-20; fuseprod): both
 antennas through a dip, one antenna only for an antenna under 3 dB for 2 s (`AA_FUSION_AUTO_DIP_MS`) or for 0.3 s while
 the dual fails (two lock losses or re-levels), then probes every 100 ms for 2 s. Offline (the bench1219 fade scripts
 replayed through the real choice code, and the closed-loop simulator) rule 1 matched forced dual and beat rule 0
 (e.g. a 12 dB weaker antenna with fading: 1.5-1.9 % against 8.6-9.5 %); on the unit it lost to rule 0 (walt, pastel:
-45.9 % against 1.3 %) because of the fault above. It is kept for the day the dual holds with one antenna down.
+45.9 % against 1.3 %) because of the fault above. After the weak-stage fixes below (explore/weakstage, 3 rounds x 2
+pictures x 2 scripts on the unit) rule 1 beat rule 0 in every script on both pictures (break-ups pastel wrand 2.3 against
+5.3 %, walt 0.0 against 1.6 %; bars 1.6 against 4.5 %, 0.0 against 0.9 %) and matched SELECT except on the pastel
+picture's random fades (2.3 against SELECT's 1.3 %): rule 1 is the default since then, FUSION itself stays OFF.
+
+**The weak stages without a step, and the pair stream's figures (fusion-weakstage, 2026-12-20).** (1) Stage 2's
+vertical median took this row and the two above it: every edge moved two frame rows down whenever the C/N crossed
+stage 2's 9.8 / 10.8 dB (after a deep dip). Now (`AAF_WKC`, default 1 since the owner's decision of 2026-12-20; 0 =
+the old median) its third row is the field before's row just below this one, a centred median: on the unit the frames
+after a dip at the 2-row offset went from 7.2 % to 0.0 %; weak_now gets a hysteresis (on under 12 dB, off over 13).
+It changes the fields of every synthetic weak-signal case that runs stage 2 (aaf_test checksums; thin OSD strokes in
+stage-2 frames a little rougher in the simulator, 0.241 -> 0.303 share off). (2) The weak level rule follows a carrier
+that moves with the picture's brightness (`AAF_WKLF` 12 sigma, default; 0 = the old rule). (3) The pair stream rates
+its stages by each chain's own envelope figure, the better chain's (`AAF_PFENV` 2), and its gain control follows the
+larger chain (chain B off the rail at 25 mW).

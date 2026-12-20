@@ -86,7 +86,7 @@ default the output is byte for byte that of 0.1.0-beta3 (`ls12`, `ls8`, `ls9`, x
 | Highlights | CUT AT 100, ROLL OFF, STRONG | ROLL OFF | |
 | Colour temp | -50 (amber) .. +50 (blue): a Cb / Cr offset | 0 | 1 (10) |
 | Tint | -50 (green) .. +50 (magenta): a Cb / Cr offset | 0 | 1 (10) |
-| Level colour fix | OFF / ON (below; the classic decoder: NTSC only) | OFF | |
+| Level colour fix | OFF / ON (below; the fast decoder only, NTSC and PAL; an advanced row) | ON (settings version 10; OFF up to 0.1.0-beta9) | |
 | Sharpness | OFF, LOW, MEDIUM, HIGH, PEAK 1 .. 4: the luma filter's gain at 2 MHz 0.70 / 0.78 / 0.85 / 1.0 / 1.15 / 1.3 / 1.45 / 1.6 | MEDIUM | |
 | Noise reduction, Colour | as before | ON, ON | |
 | SCREEN: Aspect, Mirror, Flip, Negative | as before | | |
@@ -110,7 +110,21 @@ UP / DOWN goes over to the big step after five repeats (the receiver repeats a h
   against the burst's G(f_burst). The notch cannot be turned off or moved (no register, the vendor SDK has none), and
   no LO placement keeps both sidebands clear of the notch and the band edge (PAL: fsc is half the band; NTSC: a
   0.24 MHz window for a 3 - 5 MHz sweep).
-  - Fast decoder (the default decoder): G(f) is made from a model of the radio (notch = 2nd-order high-pass 0.24 MHz,
+  - Fast decoder (the default decoder), **ON by default since 2026-12-20 (the owner's decision) with model 2**: the same
+    structure refitted on a known source (a Raspberry Pi's composite output through the FC's OSD chip into the VTX,
+    PAL and NTSC, 25 mW, both antennas; explore/picolour): notch fc 0.28 MHz, Q 0.54, no leak, centred 0.06 MHz below
+    the LO; an effective colour edge of the channel filter at 10.1 MHz (steep); the burst's place taken no nearer the
+    LO than -1.0 MHz. Against the reference (decoder output, ladder patches with the burst clear of the LO): PAL
+    saturation within 10 % from black to about -5.9 MHz except the dead zone around -4.4 .. -4.6 MHz (0.81 - 0.83;
+    antenna A deeper than B), NTSC hue error cut from -21 .. -38 deg to 0 .. -13 deg, saturation pass rate 51 - 75 %
+    (fix off 27 - 39 %, model 1 26 - 59 %). Model 1 (below, ON up to 2026-12-20) over-saturated everything brighter than
+    about -4.9 MHz 1.4 - 1.7 times; it stays reachable by `AAF_LFMODEL=1` for comparison. The fix now fades out on its
+    own, sooner and steeper than the colour gate (the burst's noise share 0.08 .. 0.30, `AAF_LFF`): at pit-mode level
+    (17 dB C/N) the colour noise with the fix ON is within 7 % of OFF (it was 1.3 - 1.4 times with model 2 and the
+    gate's fade, 1.6 - 1.8 times with model 1), at 25 mW the fix keeps all but 1 - 2 % of its gain. Lines whose burst
+    sits within about 1 MHz of the LO (the bottom of a bright picture: the carrier follows the picture's brightness)
+    are not repaired by any table.
+  - Model 1 (fast decoder, ON up to 2026-12-20): G(f) is made from a model of the radio (notch = 2nd-order high-pass 0.24 MHz,
     Q 0.5, 0.15 leak, centred 0.03 MHz above the LO; channel filter code 4's), fitted to the colour turns that PAL's
     line pairs show on real recordings of both antennas (2.8 / 3.4 deg rms) and to the sync-tip tone levels. Each
     colour cell is multiplied by G(f_burst) / G(f) from its pixels' levels; PAL, whose two-line mean takes the turn
@@ -122,11 +136,12 @@ UP / DOWN goes over to the big step after five repeats (the receiver repeats a h
     still about half (the cap and the model). Hue unchanged in PAL; colour grain in the restored bright parts grows
     with their colour. Decoder +12 us a frame (of ~175) at 25 mW; no delay added. NTSC: the simulator and the 0.1.0
     table (fitted against a reference receiver) agree with the model; not yet confirmed with a real NTSC camera.
-  - Classic decoder: the level table of 0.1.0 (`ARDSP_CLUT=1` before), NTSC only.
+  - Classic decoder: the level table of 0.1.0, NTSC only, by `ARDSP_CLUT=1` only since 2026-12-20 (the row is the fast
+    decoder's: with the row ON by default, the classic decoder keeps its default of before, OFF).
   - The tester's side-by-side (2026-11-30, ImmersionRC rapidFIRE and RX5808 EVO, another camera and VTX) shows the
     same effect at the same size: one surface's colour turning by 50 - 60 degrees and losing up to 2.3x of its
-    strength from the mid-tones to the bright parts. Default OFF for now (explore/colourfix/REPORT.md, research tree:
-    what is left to prove).
+    strength from the mid-tones to the bright parts (explore/colourfix/REPORT.md). Not yet checked with a real NTSC
+    camera.
 - **Goggle look** (PRESETS): Level colour fix ON, Saturation 115 %, Sharpness HIGH, White level 110 IRE, Gamma 0.95,
   the rest at the standard. From the same comparison: the other receivers' edges 270 - 290 ns (ours at MEDIUM 330),
   their bright parts not blown out, their mid-tones a little darker, their colour 1.0 - 1.2x ours where our colour is
