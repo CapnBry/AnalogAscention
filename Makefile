@@ -123,6 +123,17 @@ fusiontest:
 	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -pthread -o build/pair_env_test engine/tests/pair_env_test.c -lm && build/pair_env_test
 	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -pthread -o build/pair_rate_test engine/tests/pair_rate_test.c -lm && build/pair_rate_test
 
+# The fast decoder's level colour fix on its own: the radio's colour gain of the model against values worked out
+# independently, the per-level table and the cell multiply, the bounds and the fade (engine/tests/aaf_levelfix_test.c)
+levelfixtest:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_levelfix_test engine/tests/aaf_levelfix_test.c -lm && build/aaf_levelfix_test
+
+# The level colour fix's model 2 (levelfix 2, the refit on the known-source bench) on its own
+levelfix2test:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_levelfix2_test engine/tests/aaf_levelfix2_test.c -lm && build/aaf_levelfix2_test
+
 # The same built for the receiver's CPU: the NEON kernels must give the C reference's fields byte for byte. Runs
 # under qemu's user emulation (QEMU=; four cases, about 8 minutes); on the receiver itself: build/aaf_test_a64.
 QEMU ?= qemu-aarch64-static
@@ -187,4 +198,4 @@ whooptest: build/rxfile
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest fasttest fasttest-a64 rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean
+.PHONY: all splice tools test apptest colourtest fasttest fasttest-a64 levelfixtest levelfix2test rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean

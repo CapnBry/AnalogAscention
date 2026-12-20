@@ -156,6 +156,12 @@ struct aaf {
     aaf_picture_t pic; int pic_dirty, pic_pal, colour, sharp, detail, half;
     double black_g, span_g, ygain, ybias; float cg_u, cg_v, off_u, off_v, hue_t;
     uint16_t kn_w1, kn_w2; int16_t kn_c1, kn_c2; int lut_on; uint8_t lut[256];
+    // the level colour fix (levelfix; lf_row): the levels of the line drawn last as frequencies (black, MHz per
+    // output level, the burst's blanking), those the table was made for, the table per output byte (Q12); the radio's
+    // colour gain G(f) on a grid for the standard lf_gpal (lf_model)
+    // (lf_ver: the model, 1 = colourfix-lf's, 2 = refitted on the known-source bench (explore/picolour); lf_gver the grid's)
+    int lf_on, lf_ver, lf_gver, lf_tpal, lf_gpal; float lf_fblk, lf_mpl, lf_fb, lf_tb, lf_tm, lf_tfb; int16_t lf_c[256], lf_s1[256], lf_s2[256];
+    float lf_G[241][2]; uint64_t lf_builds; int lf_wq;   // (lf_wq: how much of the fix this line takes, Q15: the colour gate's weight)
     int16_t lco[NPH][8][24] AL16;       // luma filter per grid position and pixel of the burst, Q15
     int tab_pal, tab_colour, tab_sharp, tab_detail;
     // colour
@@ -1240,7 +1246,107 @@ static void pic_apply(aaf_t *d) {
     d->cg_u = (float)(-cg / (1.772 * 0.492111)); d->cg_v = (float)(-cg / (1.402 * 0.877283));
     d->hue_t = d->pal ? 0.0f : (float)(uh / 360.0);
     d->off_u = 0.30f * (float)ut + 0.20f * (float)un; d->off_v = -0.26f * (float)ut + 0.25f * (float)un;
+    d->lf_on = p->levelfix != 0; d->lf_ver = p->levelfix >= 2 ? 2 : 1; d->lf_tm = 0;   // (the table is made again for the new curve)
     d->pic_dirty = 0; d->pic_pal = d->pal;
+}
+// The level colour fix. The radio's gain and phase for the colour subcarrier depend on the carrier's frequency
+// against the LO, which the picture's level moves by several MHz, so bright colours come out turned and scaled
+// against the burst's (yellow as orange, green as pink; in PAL, where the two lines' mean takes the turn out, pale).
+// The cause is the radio's DC notch at the LO and, for bright parts, its channel filter's edge: a carrier at f carries
+// the subcarrier as two FM sidebands at f + fsc and f - fsc; where one of them meets the notch (f = -fsc) or leaves
+// the band (f - fsc beyond -8.85 MHz), the colour loses up to half its strength and turns. For a small subcarrier
+// the colour comes out of a response H with the gain G(f) = (H(f + fsc) / H(f) + conj(H(f - fsc) / H(f))) / 2
+// (the discriminator drops the AM part). H = the notch x the channel filter, measured (explore/colourfix/REPORT.md):
+// the notch a 2nd-order high-pass (fc 0.24 MHz, Q 0.5) with a 0.15 leak, centred 0.03 MHz above the LO (fitted to
+// the turns PAL's line pairs show on real recordings, both antennas, and to the sync-tip tone levels); the channel
+// filter code 4's (-6 dB at +-8.85 MHz, ~2 MHz transition: 33 taps of a Kaiser window, beta 5, at 22.4 MS/s). The
+// burst goes through the same path, so each cell's colour is multiplied by G(f_burst) / G(f), f taken from its
+// pixels' levels; PAL's two lines' mean has the real gain Re(G(f) / G(f_burst)) and no turn, so PAL takes 1 / that.
+// The gain is held to 0.25 .. 4 (where the colour is nearly gone, PAL's -4.4 .. -4.8 MHz, it is not all brought back).
+#define LF_NG 241
+#define LF_F0 1.0                       // MHz from the LO of the grid's first point; the points 0.05 MHz apart, downwards
+#define LF_GMAX 4.0
+// Model 2 (levelfix 2; explore/picolour/REPORT.md): the same structure refitted to the decoded colour of a known source
+// (a Raspberry Pi's composite test patterns through the bench VTX: 1000+ patches, PAL and NTSC, both antennas, the
+// carrier's frequency of each patch and of its line's burst from the decoder's own level map): the notch fc 0.28 MHz,
+// Q 0.54, no leak, centred 0.06 MHz below the LO; the channel filter's colour edge at 10.13 MHz, steep (Kaiser beta
+// 25). Against model 1 its bright parts (beyond -4.9 MHz) take ~1.5x less gain - model 1 over-corrected them 1.4-1.6x
+// on the bench - and NTSC's turn there is ~10 deg larger. And the burst's own place is taken no nearer to the LO
+// than -1.0 MHz: with the burst in the notch the line's colour reference is unreliable whatever the table does.
+static const double lf_par[3][6] = {{0.24, 0.5, 0.15, 0.03, 8.85, 5.0}, {0.24, 0.5, 0.15, 0.03, 8.85, 5.0}, {0.2819, 0.5404, 0.0, -0.0611, 10.133, 25.0}};
+#define LF_FBMAX (-1.0)
+static void lf_h(double f, const double *ch, double *hr, double *hi, int ver) {
+    const double *pp = lf_par[ver == 2 ? 2 : 1];
+    const double fc = pp[0], q = pp[1], eps = pp[2], x = f - pp[3];      // (the notch, in MHz)
+    const double nr = -x * x, dr = fc * fc - x * x, di = fc / q * x, dd = dr * dr + di * di;
+    double r = (1 - eps) * nr * dr / dd + eps, i = -(1 - eps) * nr * di / dd;
+    double a = ch[0]; for (int m = 1; m <= 16; m++) a += 2.0 * ch[m] * cos(2 * M_PI * f * m / 22.4);   // (the channel filter, linear phase)
+    *hr = r * a; *hi = i * a;
+}
+static void lf_model(aaf_t *d, int pal) {
+    double ch[17], s = 0;                                       // (the Kaiser filter's taps, centre first)
+    const int ver = d->lf_ver == 2 ? 2 : 1;
+    for (int m = 0; m <= 16; m++) {
+        const double x = m / 16.0, fc = lf_par[ver][4] / 22.4, be = lf_par[ver][5]; double i0a = 0, i0b = 0, ta = 1, tb = 1;
+        for (int k = 0; k < 60; k++) { if (k) { ta *= be * sqrt(1 - x * x) / 2 / k; tb *= be / 2 / k; } i0a += ta * ta; i0b += tb * tb; }
+        ch[m] = (m ? sin(2 * M_PI * fc * m) / (M_PI * m) : 2 * fc) * i0a / i0b; s += m ? 2 * ch[m] : ch[m];
+    }
+    for (int m = 0; m <= 16; m++) ch[m] /= s;
+    const double fsc = pal ? 4.43361875 : 3.579545;
+    for (int k = 0; k < LF_NG; k++) {
+        const double f = LF_F0 - 0.05 * k; double ar, ai, br, bi, cr, ci;
+        lf_h(f + fsc, ch, &ar, &ai, ver); lf_h(f, ch, &br, &bi, ver); lf_h(f - fsc, ch, &cr, &ci, ver);
+        const double m0 = br * br + bi * bi > 1e-12 ? br * br + bi * bi : 1e-12;
+        const double ur = (ar * br + ai * bi) / m0, ui = (ai * br - ar * bi) / m0, lr = (cr * br + ci * bi) / m0, li = (ci * br - cr * bi) / m0;
+        d->lf_G[k][0] = (float)(0.5 * (ur + lr)); d->lf_G[k][1] = (float)(0.5 * (ui - li));      // (a + conj(b)) / 2
+    }
+    d->lf_gpal = pal; d->lf_gver = ver;
+}
+static void lf_eval(const aaf_t *d, double f, double *gr, double *gi) {
+    double x = (LF_F0 - f) / 0.05; x = x < 0 ? 0 : x > LF_NG - 1 ? LF_NG - 1 : x;
+    int i = (int)x; if (i > LF_NG - 2) i = LF_NG - 2; const double u = x - i;
+    *gr = d->lf_G[i][0] + u * (d->lf_G[i + 1][0] - d->lf_G[i][0]); *gi = d->lf_G[i][1] + u * (d->lf_G[i + 1][1] - d->lf_G[i][1]);
+}
+static void lf_build(aaf_t *d) {
+    if (d->lf_gpal != d->pal || d->lf_gver != (d->lf_ver == 2 ? 2 : 1)) lf_model(d, d->pal);
+    double br, bi; lf_eval(d, d->lf_ver == 2 && d->lf_fb > LF_FBMAX ? LF_FBMAX : d->lf_fb, &br, &bi);
+    // (U and V as sent: V is made smaller by cg_v / cg_u, so a turn of the subcarrier is a turn of (Cb, Cr / r))
+    const double r = fabs((double)d->cg_v / (double)(fabsf(d->cg_u) > 1e-6f ? d->cg_u : -1e-6f)), w1 = d->kn_w1, w2 = d->kn_w2;
+    const double c1 = d->kn_c1 / 32768.0, c2 = d->kn_c2 / 32768.0, a1 = 1 - c1, a2 = 1 - c1 - c2 > 0.02 ? 1 - c1 - c2 : 0.02;
+    for (int b = 0; b < 256; b++) {
+        double o = b;
+        if (d->lut_on) { int lo = 0, hi = 255; while (lo < 255 && d->lut[lo + 1] <= b) lo++; while (hi > 0 && d->lut[hi - 1] >= b) hi--; o = 0.5 * (lo + hi); }
+        const double v = 32.0 * o + 16.0, h1 = w1, h2 = w2 - c1 * (w2 - w1);    // (the knee undone: its two corners as drawn)
+        const double vi = v <= h1 ? v : v <= h2 || w2 <= w1 ? w1 + (v - h1) / a1 : w2 + (v - h2) / a2;
+        double gr, gi; lf_eval(d, (double)d->lf_fblk - vi / 32.0 * (double)d->lf_mpl, &gr, &gi);
+        // (the multiplier k = G(f_burst) / G(f) = conj(q) |G_b|^2 / (|q|^2) with q = G(f) conj(G(f_burst)); PAL: 1 / Re(q / |G_b|^2))
+        const double qr = gr * br + gi * bi, qi = gi * br - gr * bi, qm = br * br + bi * bi > 1e-12 ? br * br + bi * bi : 1e-12;
+        double kr, ki = 0;
+        if (d->pal) kr = qr > qm / LF_GMAX ? qm / qr : LF_GMAX;
+        else { const double q2 = qr * qr + qi * qi > 1e-24 ? qr * qr + qi * qi : 1e-24; kr = qr * qm / q2; ki = -qi * qm / q2; }
+        const double k2 = kr * kr + ki * ki;
+        if (k2 > LF_GMAX * LF_GMAX) { const double s = LF_GMAX / sqrt(k2); kr *= s; ki *= s; }
+        else if (k2 < 0.0625) { const double s = 0.25 / sqrt(k2 > 1e-12 ? k2 : 1e-12); kr *= s; ki *= s; }
+        d->lf_c[b] = (int16_t)lrint(4096.0 * kr); d->lf_s1[b] = (int16_t)lrint(4096.0 * ki / r); d->lf_s2[b] = (int16_t)lrint(4096.0 * ki * r);
+    }
+    d->lf_tb = d->lf_fblk; d->lf_tm = d->lf_mpl; d->lf_tfb = d->lf_fb; d->lf_tpal = d->pal; d->lf_builds++;
+}
+// A row's colour, the table's mean over each cell's four pixels divided out (around the colour's zero, ou / ov)
+static void lf_row(aaf_t *d, int row, uint8_t *pc, int ou, int ov) {
+    if (!(d->lf_mpl > 0)) return;
+    if (fabsf(d->lf_fblk - d->lf_tb) > 0.03f || fabsf(d->lf_mpl - d->lf_tm) > 0.01f * d->lf_mpl || fabsf(d->lf_fb - d->lf_tfb) > 0.03f || d->lf_tpal != d->pal) lf_build(d);
+    const uint8_t *y = d->field[row]; const int wq = d->lf_wq;
+    if (wq <= 0) return;
+    for (int i = 0; i < NC; i++) {
+        const uint8_t *p = y + 4 * i;
+        const int32_t C = d->lf_c[p[0]] + d->lf_c[p[1]] + d->lf_c[p[2]] + d->lf_c[p[3]], S1 = d->lf_s1[p[0]] + d->lf_s1[p[1]] + d->lf_s1[p[2]] + d->lf_s1[p[3]];
+        const int32_t S2 = d->lf_s2[p[0]] + d->lf_s2[p[1]] + d->lf_s2[p[2]] + d->lf_s2[p[3]], u = pc[4 * i] - ou, v = pc[4 * i + 1] - ov;
+        int nu = (C * u - S1 * v + 8192) >> 14, nv = (S2 * u + C * v + 8192) >> 14;
+        if (wq < 32767) { nu = u + (((nu - u) * wq + 16384) >> 15); nv = v + (((nv - v) * wq + 16384) >> 15); }   // (a noisy burst: less of the fix)
+        nu += ou; nv += ov;
+        nu = nu < 0 ? 0 : nu > 255 ? 255 : nu; nv = nv < 0 ? 0 : nv > 255 ? 255 : nv;
+        pc[4 * i] = pc[4 * i + 2] = (uint8_t)nu; pc[4 * i + 1] = pc[4 * i + 3] = (uint8_t)nv;
+    }
 }
 // The line filters, made for the standard, colour on / off and the sharpness.
 // Luma: a pixel is 9/8 slot; pixel j of a burst at grid position ph lies PC0 + 9/8 (j + ph / 8) slots after the
@@ -1775,9 +1881,10 @@ HOT static void chroma_begin(aaf_t *d, int64_t n0, int row) {
     const double gq = -(double)d->cg_u * 64.0 / (double)amp; int sh = 0;
     while (sh < 10 && gq / (double)(1 << sh) >= 0.98) sh++;
     d->ln_csh = (int16_t)sh; d->ln_cgain = (int16_t)lrint(gq / (double)(1 << sh) * 32768.0); d->ln_kv = (int16_t)(23232 * (d->pal ? d->pal_sw : 1));
-    d->ln_cuse = 1;
+    d->ln_cuse = 1; d->lf_wq = 32767;
     if (d->cgate) {
         const float sh = d->cg_nb < 0 ? 0 : d->cg_nb, w = sh <= d->cg_n0 ? 1.0f : sh >= d->cg_n1 ? 0.0f : (d->cg_n1 - sh) / (d->cg_n1 - d->cg_n0);
+        d->lf_wq = (int)(32767.0f * w);                              // (the level colour fix fades out with it: no boosted colour noise)
         // (the cells' U, V x 64 are the tone times |cg_u| 64 / the burst's amplitude)
         const float ku = fabsf(d->cg_u) > 1e-3f ? amp / (64.0f * fabsf(d->cg_u)) : 0.0f, kl = d->cg_kt * ku * ku;
         const float glo = d->cg_l[!d->cg_wkf], ghi = d->cg_h[!d->cg_wkf];   // (the weak signal's thresholds or the strong one's: aaf_set_colour_gates)
@@ -1911,6 +2018,7 @@ HOT static void chroma_pack(aaf_t *d, int row, int have_prev, const uint8_t *kp,
         pc[4 * i] = pc[4 * i + 2] = (uint8_t)u; pc[4 * i + 1] = pc[4 * i + 3] = (uint8_t)v;
     }
     if (!fresh) d->cnz += (16 * nsum / NC - d->cnz) / 32;       // (the cells' usual change, levels x 16)
+    if (d->lf_on) lf_row(d, row, pc, ou, ov);
 }
 
 // ---------------------------------------------------------------- tracker
@@ -2905,6 +3013,8 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         int sh = 0; while (sh < 8 && 383.0 / K * (double)(2 << sh) <= 32767.0) sh++;
         const double gq = K * 32.0 / (double)(1 << sh) * 32768.0;
         d->ln_black = sat16((int64_t)lrint(black)); d->ln_sh = (int16_t)sh; d->ln_gain = (int16_t)(gq > 32767.0 ? 32767 : lrint(gq));
+        // (for the level colour fix: an output level o lies at lf_fblk - o lf_mpl MHz, the burst at lf_fb)
+        d->lf_fblk = (float)(KF * ((double)d->Bv - d->black_g * gd + (d->ybias + 0.5) / K)); d->lf_mpl = (float)(KF / K); d->lf_fb = (float)(KF * d->Bv);
     }
     chroma_begin(d, n0, row);
     if (held) d->ln_cuse = 0;                                    // (nor is its colour the next line's partner)
@@ -3942,7 +4052,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     if (!d->fb) { aaf_free(d); return NULL; }
     d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->fluid = getenv("AAF_FLUID") ? atoi(getenv("AAF_FLUID")) : 7; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->wkc = getenv("AAF_WKC") ? atoi(getenv("AAF_WKC")) : 0; d->lvf = getenv("AAF_WKLF") ? atoi(getenv("AAF_WKLF")) : 12; d->pf_envm = getenv("AAF_PFENV") ? atoi(getenv("AAF_PFENV")) : 2; d->wk_pvr = -1; d->pf_vg = getenv("AAF_PFVG") ? atoi(getenv("AAF_PFVG")) : 11; d->pf_tw = getenv("AAF_PFTW") ? atoi(getenv("AAF_PFTW")) : 1; d->pf_top = getenv("AAF_PFTOP") ? atoi(getenv("AAF_PFTOP")) : 1; d->pf_twr = getenv("AAF_PFTWR") ? atoi(getenv("AAF_PFTWR")) : 1; d->tw_need = 3; d->tk_need = 3; d->tw_fault = getenv("AAF_TWFAULT") ? atof(getenv("AAF_TWFAULT")) : -1; d->tw_fault_k = getenv("AAF_TWFAULTK") ? atoi(getenv("AAF_TWFAULTK")) : 1; d->pf_ec = getenv("AAF_PFEC") ? (float)atof(getenv("AAF_PFEC")) : 1.0f; d->pf_ecn = getenv("AAF_PFECN") ? atoi(getenv("AAF_PFECN")) : 6; d->pf_ecq = getenv("AAF_PFECQ") ? (float)atof(getenv("AAF_PFECQ")) : 0.3f; d->pf_ecl = 1.0f; d->pf_eas = getenv("AAF_PFEAS") ? (float)atof(getenv("AAF_PFEAS")) : 1.5f; d->pf_eage = getenv("AAF_PFEAGE") ? atoi(getenv("AAF_PFEAGE")) : 8000; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->early = getenv("AAF_EARLY") ? atoi(getenv("AAF_EARLY")) : 1;   // (0: a count under zero waits for the next stretch, as before 2026-12-11)
-    d->em_row = -1;
+    d->em_row = -1; d->lf_gpal = d->lf_tpal = -1;                 // (the level colour fix's model and table: none yet)
     d->drift = getenv("AAF_DRIFT") ? atoi(getenv("AAF_DRIFT")) : 2;   // (units between the tail's drift checks; 0: none, every CHECK units only, as before 2026-12-15)
     d->T1 = d->T1w = (int)(2.0 / 22.4 * 65536.0) & ~3; t1_tables(d);
     d->pic = (aaf_picture_t){0, -1, 0, 100, 100, 0, 100, 1, 100, 0, 0, 0};
