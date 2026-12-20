@@ -97,10 +97,12 @@ apptest:
 # the colour decoder against the standard: synthetic 75 % colour bars (NTSC with and without setup, PAL; the camera's
 # subcarrier off by up to 300 Hz) through the tracker, measured against full-range BT.601 (engine/tests/colourbars.c)
 # The fast decoder (engine/aaf.c) against a synthetic radio stream: lock, standard, levels, colour, geometry, the
-# stream's stretches and antenna changes, weak and no signal, sound, how soon a row comes out (engine/tests/aaf_test.c).
+# stream's stretches and antenna changes, weak and no signal, sound, how soon a row comes out (engine/tests/aaf_test.c);
+# the weak-signal stages without a step: the same row, the levels of a bright picture (engine/tests/weakstage_test.c).
 fasttest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -pthread -o build/aaf_test engine/tests/aaf_test.c engine/aaf.c -lm && build/aaf_test
+	$(HOSTCC) -O2 -Wall -Wno-unused-function -Iengine -pthread -o build/weakstage_test engine/tests/weakstage_test.c engine/aaf.c -lm && build/weakstage_test
 
 # The two-antenna pair stream (AA_FUSION_STREAM=1, radio image analogascention-dmafuse.img): the radio's own code
 # (firmware/dmafuse/fuse.inc: STREAM mode 61, the guarded bus clock, the per-unit sources) against a simulated DMA
@@ -108,7 +110,8 @@ fasttest:
 # code: patchcheck.py); then the engine's side
 # (engine/aa_fusion.c: the requests of a run against a simulated radio, the parser, the counters, the hook; the
 # automatic choice, and its decoder-health rule against a simulated decoder: fusion_health_test; rule 1, through the
-# dips: fusion_rule_test; the decoder's envelope figures of the chain in use: pair_env_test)
+# dips: fusion_rule_test; the decoder's envelope figures of the chain in use: pair_env_test; each chain's figures, the
+# stages' chain and the gain control's: pair_rate_test)
 fusiontest:
 	@mkdir -p build
 	python3 -I firmware/dmafuse/patchcheck.py
@@ -118,6 +121,7 @@ fusiontest:
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -DAA_FUSION -o build/fusion_health_test engine/tests/fusion_health_test.c engine/aa_fusion.c -lm && build/fusion_health_test
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -DAA_FUSION -o build/fusion_rule_test engine/tests/fusion_rule_test.c engine/aa_fusion.c -lm && build/fusion_rule_test
 	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -pthread -o build/pair_env_test engine/tests/pair_env_test.c -lm && build/pair_env_test
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -pthread -o build/pair_rate_test engine/tests/pair_rate_test.c -lm && build/pair_rate_test
 
 # The same built for the receiver's CPU: the NEON kernels must give the C reference's fields byte for byte. Runs
 # under qemu's user emulation (QEMU=; four cases, about 8 minutes); on the receiver itself: build/aaf_test_a64.

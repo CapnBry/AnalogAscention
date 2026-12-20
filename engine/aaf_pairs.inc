@@ -137,10 +137,42 @@ double am_sc[3], am_ref; uint64_t slips, am_changes; int16_t lastv; int8_t zal[4
     struct { int set, dp, d, dn; int16_t *t; } wc[64]; int nwc, lwc; int8_t wh[256];
     struct { int set, dp, d, dn, n; unsigned last; int16_t *t; } wp; int wbud; unsigned wu; uint64_t nwb, nwu;   // (a table being made, n bins of d done; the bins left to make in this unit: pf_wget)   // boundary weights per (set, step before, step, step after (bins)): Q14 x 3 per bin of the step
     int16_t *atab;                       // the reference's phase table (the combined stream has no zero and no I / Q balance to take off)
-    int8_t env[2 * U]; int nenv, esw;    // combined samples for the envelope figures (dc_take's unit of 2016); esw: some of them chain B's first (pf_unit)
+    int8_t env[2 * U]; int nenv, esw, erm;   // combined samples for the envelope figures (dc_take's unit of 2016); esw: some of them chain B's first (pf_unit); erm: the newest unit's chains (PFE_, AAF_PFENV 2)
 } pf_t;
 
-#define PF_RIP(d) ((d)->rip_ok[0] ? (d)->rip[0] : 0.0f)      // (the envelope's ripple: the pair stream's samples go in as antenna 0 - its C/N -20 log10(rip) - 3 dB)
+#define PF_RIP(d) ((d)->rip_ok[pf_rch(d)] ? (d)->rip[pf_rch(d)] : 0.0f)      // (the envelope's ripple: the pair stream's samples go in as antenna 0 - its C/N -20 log10(rip) - 3 dB; AAF_PFENV 2: of the chain rating the picture, pf_rate)
+static inline int pf_rch(const aaf_t *d) { return d->pf_envm >= 2 && d->st.share_b > 0.5; }
+// (AAF_PFENV 2: what a unit's picture is made of - its envelope's samples and the chain rating it)
+enum { PFE_COMB = 0, PFE_A, PFE_B, PFE_AB, PFE_KA, PFE_KB };
+static inline int pf_one_chain(const pf_t *f);
+static int pf_erm(const pf_t *f) { return !f->alt ? PFE_COMB : f->kind ? (f->kind == 2 ? PFE_KB : PFE_KA) : pf_one_chain(f) ? (f->cmode[0] == 2 ? PFE_B : PFE_A) : PFE_AB; }
+// The envelope figures of a buffer of U samples as they come (A, B, A, B - or one antenna on both channels): AAF_PFENV
+// 2 measures each chain on its own samples - A's as before (every second read: the pairs' first sample), B's the
+// samples one on (dc_take's windows only: env_only) - with the I / Q balance not taken off a second time (env_nq: the
+// pairs' is off already). The chain rating the picture (d->st.share_b, the chain wk_eval, weak_now, the colour gate and
+// the reception figures read as mode 59's antenna read now): the one chain of a unit made of one, the better one of a
+// unit of both (1 dB to change). Before, every unit was rated by chain A's samples - and B's for units of B alone since
+// fusion-fault: the weak-signal stages came on by the weaker antenna while the picture was made of both (live: the pair
+// stream's stage figure 12 dB where mode 59's antenna read now had 15, the stages on 3 dB too early; explore/weakstage).
+static void pf_env_take(aaf_t *d, const int8_t *env, int erm, int esw) {
+    if (d->pf_envm < 2 || erm == PFE_COMB) { d->env_sw = esw; dc_take(d, 0, (const uint8_t *)env); d->env_sw = 0; return; }
+    d->env_nq = d->pf_iq && d->iq_mode;
+    if (erm == PFE_KB) { d->env_only = 1; dc_take(d, 1, (const uint8_t *)env); d->env_only = 0; }
+    else {
+        dc_take(d, 0, (const uint8_t *)env);
+        if (erm != PFE_KA) { d->env_only = 1; dc_take(d, 1, (const uint8_t *)env + 2); d->env_only = 0; }
+    }
+    d->env_nq = 0;
+}
+static void pf_rate_ch(aaf_t *d, int erm) {
+    if (d->pf_envm < 2) { d->st.share_b = 0; return; }
+    int r = d->pf_rate;
+    if (erm == PFE_A || erm == PFE_KA || erm == PFE_COMB) r = 0;
+    else if (erm == PFE_B || erm == PFE_KB) r = 1;
+    else if (d->rip_ok[0] && d->rip_ok[1]) { if (r == 0 && d->rip[1] < 0.891f * d->rip[0]) r = 1; else if (r == 1 && d->rip[0] < 0.891f * d->rip[1]) r = 0; }
+    else r = d->rip_ok[1] && !d->rip_ok[0];
+    d->pf_rate = r; d->st.share_b = r;
+}
 static void pf_free(aaf_t *d) {
     pf_t *f = d->pf; if (!f) return;
     for (int i = 0; i < f->nwc; i++) free(f->wc[i].t);
@@ -3104,7 +3136,7 @@ typedef struct pf_pkt {
     int64_t la_sh;                       // (pf_line_anchor's move of the unit, bins: pf_la_fix)
     int ca_cls;                          // (pf_colour_anchor's class of the unit: pf_ca_unit)
     int32_t cmbq;                        // (pf_comb's weight, Q15: pf_ca_type)
-    uint64_t idx; int64_t twin; int nw2, N, lp, uni, bq_n, bq_bad, bqb[8], bqbn, bqb3[8], bqb3n, bq_bad3, T1, nzb, esw; int64_t t0, t1, ua, ub; uint64_t anc_mc; uint32_t anc_m32; int64_t anc_bin; double t_enq;
+    uint64_t idx; int64_t twin; int nw2, N, lp, uni, bq_n, bq_bad, bqb[8], bqbn, bqb3[8], bqb3n, bq_bad3, T1, nzb, esw, erm; int64_t t0, t1, ua, ub; uint64_t anc_mc; uint32_t anc_m32; int64_t anc_bin; double t_enq;
     int16_t A[PF_W] AL16, dq[PF_W] AL16; int8_t z[4 * PF_MAXN + 64] AL16;
     int bd, bd_meas, bd_gate, bk_gen, sr_lo, sr_hi, bd_ok, bd_q; int32_t sr_b, sr_h, bd_F0; int32_t so[PF_W] AL16; int8_t cb[PF_W + 16] AL16;   // (B's delay on the second stage: so[] where pf_bd_cb reads it - outside sr_lo .. sr_hi)
     // (m > 0: the fill made before this stage, its samples fa - the middle stage's; fbk: the fill does not take the unit - its
@@ -3146,7 +3178,7 @@ static int pf_spin_ne(const uint64_t *w, uint64_t v, const int *run, int us) {
 static void pf_slotstate(pf_t *to, const pf_t *fr) {
     memcpy(to->ring, fr->ring, sizeof to->ring); to->rn = fr->rn; to->rn0 = fr->rn0; to->nb = fr->nb; to->jb = fr->jb; to->e_ok = fr->e_ok; to->eb = fr->eb;
     memcpy(to->sl, fr->sl, sizeof(int16_t) * (size_t)fr->nsl); to->nsl = fr->nsl; to->lastv = fr->lastv; to->pend_fill = fr->pend_fill;
-    memcpy(to->env, fr->env, sizeof to->env); to->nenv = fr->nenv; to->esw = fr->esw;
+    memcpy(to->env, fr->env, sizeof to->env); to->nenv = fr->nenv; to->esw = fr->esw; to->erm = fr->erm;
 }
 static void pf_bkstate(pf_t *to, const pf_t *fr) {               // (B's delay's state: the second stage's while piped with bd2)
     to->bk = fr->bk; to->bk_n = fr->bk_n; to->bk_d = fr->bk_d; to->bk_u = fr->bk_u; to->bk_gen = fr->bk_gen;
@@ -3379,10 +3411,10 @@ static void pf_back_unit(aaf_t *d, pf_t *fb, const pf_pkt_t *k) {
     {   const int N = k->nzb / 2; int i = 0;                     // (the envelope figures, as pf_unit has them)
         while (i < N) {
             const int m = N - i < U - fb->nenv ? N - i : U - fb->nenv;
-            memcpy(fb->env + 2 * fb->nenv, k->z + 2 * i, (size_t)(2 * m)); fb->nenv += m; i += m; fb->esw |= k->esw;
-            if (fb->nenv == U) { d->env_sw = fb->esw; dc_take(d, 0, (const uint8_t *)fb->env); d->env_sw = 0; fb->nenv = 0; fb->esw = 0; }
+            memcpy(fb->env + 2 * fb->nenv, k->z + 2 * i, (size_t)(2 * m)); fb->nenv += m; i += m; fb->esw |= k->esw; fb->erm = k->erm;
+            if (fb->nenv == U) { pf_env_take(d, fb->env, fb->erm, fb->esw); fb->nenv = 0; fb->esw = 0; }
         }
-        d->st.share_b = 0;
+        pf_rate_ch(d, k->erm);
     }
     {   // (the I / Q balance is final for this unit now - only the envelope moves it: the first stage may go on, aaf_set_pair_mid)
         struct pf_pipe *pq = d->pp; const int i = (int)(k->idx & 3); memcpy(pq->snap_iq[i], d->iq, sizeof pq->snap_iq[i]);
@@ -3797,22 +3829,20 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     // measured, no fault. Units of both chains keep chain A's figures, as before (realcheck: every score the same on
     // the 38 real recordings; the stronger chain's or the weaker one's were tried - within tolerance, open). B's I / Q
     // balance is not learned into A's (d->env_sw). AAF_PFENV=0: chain A's always, as before)
-    int sw = 0;
-    {   static int EV = -1; if (EV < 0) EV = getenv("AAF_PFENV") ? atoi(getenv("AAF_PFENV")) : 1;
-        sw = EV && f->alt && !f->kind && pf_one_chain(f) && f->cmode[0] == 2;
-    }
+    // (AAF_PFENV 2, the default since weakstage: each chain's figures from its own samples, no swap - pf_env_take, pf_rate)
+    const int erm = pf_erm(f), sw = d->pf_envm == 1 && f->alt && !f->kind && pf_one_chain(f) && f->cmode[0] == 2;
     static __thread int8_t ZE[4 * PF_MAXN] AL16;
     const int8_t *ez = f->z;
     if (sw) { int8_t *o = piped ? pk->z : ZE; pf_swap_pairs(f->z, o, 4 * f->N); ez = o; }
-    if (piped) { pk->nzb = 4 * f->N; pk->esw = sw; if (!sw) memcpy(pk->z, f->z, (size_t)pk->nzb); }   // (the envelope's samples: the second stage's)
+    if (piped) { pk->nzb = 4 * f->N; pk->esw = sw; pk->erm = erm; if (!sw) memcpy(pk->z, f->z, (size_t)pk->nzb); }   // (the envelope's samples: the second stage's)
     else {   // the envelope figures (C/N, the weak-signal stages, the colour gate) as for a mode 59 unit, on the combined samples
         const int N = f->alt ? 2 * f->N : f->nz; int i = 0;   // (alternating: both chains' samples as they come)
         while (i < N) {
             const int m = N - i < U - f->nenv ? N - i : U - f->nenv;
-            memcpy(f->env + 2 * f->nenv, ez + 2 * i, (size_t)(2 * m)); f->nenv += m; i += m; f->esw |= sw;
-            if (f->nenv == U) { d->env_sw = f->esw; dc_take(d, 0, (const uint8_t *)f->env); d->env_sw = 0; f->nenv = 0; f->esw = 0; }
+            memcpy(f->env + 2 * f->nenv, ez + 2 * i, (size_t)(2 * m)); f->nenv += m; i += m; f->esw |= sw; f->erm = erm;
+            if (f->nenv == U) { pf_env_take(d, f->env, f->erm, f->esw); f->nenv = 0; f->esw = 0; }
         }
-        d->st.share_b = 0;
+        pf_rate_ch(d, erm);
     }
     // samples: what was carried, then this unit's; a gap of more than 64 native samples starts the slots afresh
     // (alt 2: the radio's units come with a gap between them, about 1000 cycles: the samples carried are finished,

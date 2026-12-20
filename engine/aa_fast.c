@@ -695,6 +695,7 @@ void aa_fast_stats(ardsp_stats_t *st) {
     st->solid = st->locked && a.lev_ok; st->line_us = a.line_us; st->sync_mhz = a.sync_mhz; st->gap_mhz = a.sync_mhz - a.blank_mhz;
     st->wrap_mhz = 11.2; st->burst_mhz = a.burst_gain * 0.5 * (a.sync_mhz - a.blank_mhz); st->cn_db = a.cn_db;
     st->amp = (1.0 - sb) * a.env_a + sb * a.env_b; st->fade = a.fade; st->clip_pct = a.clip_pct; st->amp_ch[0] = a.env_a; st->amp_ch[1] = a.env_b;
+    if (a.pf_on && a.pf_units) st->amp = a.agc_ch ? a.env_b : a.env_a;   // (the pair stream: the larger chain's read size - aaf_stats' agc_ch, AAF_PFENV 2 - as clip_pct is the larger chain's share at a rail)
     st->stage = a.locked ? 3 : 2; st->vlock = a.vlock; st->syncq = st->edgeq = a.lines ? (float)((double)a.hsyncs / (double)a.lines) : 0;
     st->sync32 = st->locked ? 32 : 0; st->syncq_n = a.lines; st->dma_restarts = a.restarts;
     st->held_rows = a.held_rows; st->miss_run = a.miss_run; st->miss_run_line = a.miss_run_line;    // (the reception log's fast-decoder columns)

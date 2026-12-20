@@ -221,6 +221,10 @@ typedef struct {
     uint64_t pf_gov_units, pf_gov_weak;  // (two-antenna units decoded as one chain: by aaf_pair_cheap (the cost governor), of them by the weak-signal class)
     uint64_t pf_gr_rows, pf_gr_still, pf_gr_moved;   // (gap_row: gap runs in rows drawn; their pixels taken from the row two fields before, from the row above)
     uint64_t pf_tc_wrong, pf_tc_held, pf_tw_rec, pf_tw_top;   // (the pair stream's level check, line_begin: looks that found the signal's top off the lock's sync, window moves held for want of a passed look, windows put back to their start with the lock ended - of them by the look)
+    uint64_t wk_lvmove;                  // (the weak level rule: lines on which both levels were moved by more than the lines' noise makes - AAF_WKLF)
+    double clip_a, clip_b;               // (the pair stream, AAF_PFENV 2: % of each chain's reads at a rail - clip_pct is the larger; mode 59: both the same as clip_pct)
+    int agc_ch;                          // (the chain the receiver's gain control takes its read size from: the pair stream's larger one; mode 59 the antenna read now)
+    double pf_m2m4_a, pf_m2m4_b;         // (the pair stream: each chain's C/N by M2M4 from the pairs - what cn_db_a / cn_db_b held before AAF_PFENV 2; the envelope's figures there now, as mode 59's)
 } aaf_stats_t;
 void aaf_stats(const aaf_t *d, aaf_stats_t *st);
 // the decoder's health events, a running count: lock losses + re-levels (two loads, any thread - the pair stream's
