@@ -73,7 +73,8 @@ test:
 # engine started and stopped again and again (engine/tests/restart_test.c; REC=raw recording for real pictures), and the
 # narrow filter's words to the radio, OFF after ALWAYS / AUTO included (engine/tests/narrow_test.c), fields without
 # signal in every Without signal mode (engine/tests/nosignal_test.c: the engine watchdog ends a run with none for 5 s),
-# the LO AFC against the receiver's notch in a model of the loop (engine/tests/afc_test.c), and USB video's picture
+# the LO AFC against the receiver's notch in a model of the loop (engine/tests/afc_test.c), the carrier placement
+# (AA_PLACE, engine/tests/place_test.c: the same model with the picture's brightness steps and field tilt), and USB video's picture
 # conversion (app/tests/usbvideo_test.c: levels, geometry, mirror / flip), the Display by the screen (app/tests/byscreen_test.c:
 # LOW DELAY where Refresh Sync runs at the camera's rate, whole fields elsewhere, a menu choice kept) and LOW DELAY's
 # margin (app/tests/lowmargin_test.c: what may enter it, its window), SIGNAL > Antennas (app/tests/fusionsel_test.c: the
@@ -93,6 +94,7 @@ apptest:
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/narrow_test engine/tests/narrow_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/narrow_test 2>build/narrow_test.log
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/nosignal_test engine/tests/nosignal_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/nosignal_test 2>build/nosignal_test.log
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/afc_test engine/tests/afc_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/afc_test
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/place_test engine/tests/place_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/place_test
 
 # the colour decoder against the standard: synthetic 75 % colour bars (NTSC with and without setup, PAL; the camera's
 # subcarrier off by up to 300 Hz) through the tracker, measured against full-range BT.601 (engine/tests/colourbars.c)
@@ -133,6 +135,12 @@ levelfixtest:
 levelfix2test:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_levelfix2_test engine/tests/aaf_levelfix2_test.c -lm && build/aaf_levelfix2_test
+
+# The fast decoder told of an LO move (aaf_lo_shift, the carrier placement AA_PLACE): the levels move with it at the
+# field line it lands at (engine/tests/aaf_shift_test.c, its stream from aaf_test.c's generator).
+shifttest:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_shift_test engine/tests/aaf_shift_test.c engine/aaf.c -lm && build/aaf_shift_test
 
 # The same built for the receiver's CPU: the NEON kernels must give the C reference's fields byte for byte. Runs
 # under qemu's user emulation (QEMU=; four cases, about 8 minutes); on the receiver itself: build/aaf_test_a64.
@@ -198,4 +206,4 @@ whooptest: build/rxfile
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest fasttest fasttest-a64 levelfixtest levelfix2test rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean
+.PHONY: all splice tools test apptest colourtest fasttest shifttest fasttest-a64 levelfixtest levelfix2test rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean

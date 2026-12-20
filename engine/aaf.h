@@ -159,6 +159,11 @@ const uint8_t *aaf_nr_table(int rest);                // its rule: 0: the step t
 int aaf_nr_strong(const aaf_t *d);                    // inside the line callback: 1 while the row at hand takes the weak signal's table
 void aaf_set_nosignal(aaf_t *d, int mode);
 void aaf_set_fade_hold(aaf_t *d, int ms);              // the longest fade (ms) through which the last picture's rows stay; 0 (default): off
+// an LO move (MHz, the levels' way: vt = LO - f) about to land (field_line: where it is aimed, not relied on): the levels
+// and the sync windows move with it where the lines show it, as ardsp's rf_apply (the receiver's carrier placement, AA_PLACE; nothing else calls it)
+void aaf_lo_shift(aaf_t *d, double mhz, int field_line);
+// the tells read by the decoder line by line: a count bumped (release) after each move is added to the sum (MHz)
+void aaf_set_lo_tell(aaf_t *d, const volatile int *gen, const volatile double *sum);
 void aaf_set_click_repair(aaf_t *d, int on);         // the click repair of a weak signal (under 15 dB C/N): 1 (default) on, 0 off
 void aaf_set_weak(aaf_t *d, int mode);                // the weak-signal stages: 0 never, 1 by the signal (default)
 // Sound: the FM sound subcarrier (khz: 6500, 6000 ...; 0 off, the default). The decoder's frequency samples (one a
@@ -188,6 +193,7 @@ typedef struct {
     uint64_t held_px;                                                       // ... their pixels made again or kept from the field before (the fade's columns)
     uint64_t early_fields;                                                  // fields handed out early at a vertical move, rather than late (AAF_FLUID)
     uint64_t held_live;                                                     // rows of a fade's run too long to make again, shown as received (AAF_FLUID; else the field before's)
+    double fs_tip_hi, fs_tip_mean; uint64_t fs_no, lo_shifts, lo_dropped;                          // the field handed out last: its highest and its mean tracked sync tip over the picture's rows (MHz from the LO, the levels' own track), and a count of the fields with them (the carrier placement: aa_engine.c, AA_PLACE)
     int miss_run, miss_run_line;                                            // the field handed out last (as its callback runs): the most lines in a row whose sync pulse was not found (the fade hold's lines neither count nor break a run), and the field line that run began on (-1: no run, or no vertical lock then); a run still going at the field's end counts in both fields
     double chroma_noise;                                                    // the colour cells' noise as the smoothing takes it (levels)
     double sc_hz, burst_gain, burst_noise;                                  // subcarrier against the receiver's clock; burst / half the sync height; the burst's noise over its size (rms, a line)

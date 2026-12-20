@@ -61,6 +61,7 @@ void aa_fast_set_weak_assist(int mode);              // the menu's Weak signal a
 void aa_fast_set_click_repair(int on);               // the menu's Click repair
 void aa_fast_set_noise_reduction(int on);
 void aa_fast_set_audio(int khz);                    // the sound subcarrier (kHz; 0 off): its blocks into ardsp's sound reader (ardsp_audio_ext)
+void aa_fast_lo_shift(double mhz, int field_line);  // an LO move that lands at that field line (-1 now): the decoder's levels move with it there (aaf_lo_shift; the carrier placement)
 void aa_fast_retune(void);                          // the picture lock afresh (the engine's lock watchdog), done by the decoder's thread before its next frame
 void aa_fast_set_detail(int mode);
 void aa_fast_set_chroma_gates(int lo, int hi, int slo, int shi);   // ... the weak signal's (20, 35) and the strong one's (5, 15): aa_set_dma_chroma_gates
@@ -92,6 +93,7 @@ static inline void aa_fast_set_click_repair(int on) { (void)on; }
 static inline void aa_fast_set_fade_hold(int ms) { (void)ms; }
 static inline void aa_fast_set_noise_reduction(int on) { (void)on; }
 static inline void aa_fast_retune(void) {}
+static inline void aa_fast_lo_shift(double mhz, int field_line) { (void)mhz; (void)field_line; }
 static inline void aa_fast_set_audio(int khz) { (void)khz; }
 static inline void aa_fast_set_detail(int mode) { (void)mode; }
 static inline void aa_fast_set_chroma_gate(int lo, int hi) { (void)lo; (void)hi; }

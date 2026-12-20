@@ -435,10 +435,21 @@ void aa_fast_set_pair_select(int on) { w_psel = on != 0; }
 static void au_block(void *ctx, int64_t blk, int32_t re, int32_t im) { (void)ctx; ardsp_audio_ext(blk, re, im); }
 #define AU_LVL_K 0.047                               // (kHz of the subcarrier's deviation a unit of the reader's level: a synthetic one of 300 kHz reads 6200 - 6450, eight recordings)
 void aa_fast_set_audio(int khz) { w_audio = khz < 0 ? 0 : khz; ardsp_audio_ext_rate(khz > 0 ? AAF_AU_RATE : 0, AU_LVL_K); }
+// (AA_PLACE: an LO move by the direct write, told to the decoder - its levels move with the LO at that field line; see
+// aaf_lo_shift. Nothing calls it unless the carrier placement is on.)
+// (the moves summed: two told before the decoder's next frame - a move and its taking back - are one, their sum)
+static volatile int w_shift_gen, w_shift_line; static volatile double w_shift_sum;
+void aa_fast_lo_shift(double mhz, int field_line) { w_shift_sum += mhz; w_shift_line = field_line; __atomic_add_fetch(&w_shift_gen, 1, __ATOMIC_RELEASE); }   // (the engine's thread, es_mu held: one writer)
 static inline void decode_one(fq_t *f, int *gen, int depth) {
     const int64_t t_in = f_stg ? aa_lat_ns() : 0; int64_t t_fr = 0;
     take_settings(gen);
     { static int seen; const int r = __atomic_load_n(&w_retune, __ATOMIC_ACQUIRE); if (r != seen) { seen = r; aaf_pipe_sync(fd); aaf_retune(fd); lw_test_done = 1; } }
+    { static aaf_t *on; if (on != fd && __atomic_load_n(&w_shift_gen, __ATOMIC_ACQUIRE)) { on = fd; aaf_set_lo_tell(fd, &w_shift_gen, &w_shift_sum); } }   // (from the first tell on: the decoder reads them line by line)
+    { static int seen, dbg = -1; const int r = __atomic_load_n(&w_shift_gen, __ATOMIC_ACQUIRE);
+      if (r != seen) {
+          seen = r; if (dbg < 0) dbg = getenv("AA_PLACE_DEBUG") != NULL;
+          if (dbg) { double lt, lp; int fl = -1, pl = 0; aaf_line_timing(fd, &lt, &lp, &fl, &pl); aaf_stats_t a; aaf_stats(fd, &a); fprintf(stderr, "aa_fast: LO move told (sum %+.3f MHz), the decoder at field line %d before this frame (applied so far %llu, dropped %llu)\n", w_shift_sum, fl, (unsigned long long)a.lo_shifts, (unsigned long long)a.lo_dropped); }
+      } }
     if (f->fresh) { aaf_pipe_sync(fd); aaf_restart_soft(fd); }                          // (a stream asked for anew: the picture's rows go on where they were, if the break was short)
     const int64_t t0 = aa_lat_on || prof_on || f_inline ? aa_lat_ns() : 0;
     { const int k = w_audio; if (k != f_audio) { f_audio = k; aaf_pipe_sync(fd); aaf_set_audio(fd, k, au_block, NULL); } }
@@ -699,6 +710,7 @@ void aa_fast_stats(ardsp_stats_t *st) {
     st->stage = a.locked ? 3 : 2; st->vlock = a.vlock; st->syncq = st->edgeq = a.lines ? (float)((double)a.hsyncs / (double)a.lines) : 0;
     st->sync32 = st->locked ? 32 : 0; st->syncq_n = a.lines; st->dma_restarts = a.restarts;
     st->held_rows = a.held_rows; st->miss_run = a.miss_run; st->miss_run_line = a.miss_run_line;    // (the reception log's fast-decoder columns)
+    st->tip_field_hi = a.fs_tip_hi; st->tip_field_mean = a.fs_tip_mean; st->tip_field_no = a.fs_no; st->lo_told = a.lo_shifts;   // (the carrier placement, AA_PLACE)
     if (lw_test_s > 0 && !lw_test_done && (double)aa_lat_ns() * 1e-9 - lw_test_t0 >= lw_test_s) { st->locked = 0; st->solid = 0; st->vlock = 0; }
 }
 // As ardsp_line_timing / ardsp_hole / ardsp_ring_head give them to the engine (the line's time is on the radio's own
