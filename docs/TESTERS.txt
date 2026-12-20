@@ -52,11 +52,20 @@ air: it should not sit in the sun or in a closed bag while it runs.
 HOW TO USE THE MENU
 In live view press OK, choose MENU, then LEFT / RIGHT for the tabs, UP / DOWN for the rows, OK to change, OK to keep.
 "SIGNAL > Audio" means: tab SIGNAL, row Audio.
+From the build after beta9 the menu shows the everyday rows only (with PICTURE > Mirror and Flip and SIGNAL > Signal
+details among them). For a row this sheet names that you cannot find (Narrow filter, Fade hold, Refresh Sync, Audio,
+Diagnostic capture, Level colour fix ...), set SYSTEM > Advanced settings to ON: every row shows again where it was.
+Hidden rows keep their values and keep working either way.
 
 THE SETTINGS, AS THEY COME
 Leave them as they are unless a session below says otherwise: Sample path DMA, Narrow filter AUTO, Fade hold 1 s,
 Audio OFF, USB video OFF, and in SIGNAL > OUTPUT Resolution AUTO, Refresh rate AUTO, Refresh Sync AUTO, Display
 TEAR-FREE (the receiver then goes by the screen, see above).
+From the build after beta9: PICTURE > Level colour fix is ON by default (an advanced row), also on a card that had it
+OFF from beta9 or older: bright colours (pale walls, pink skin, yellow) come out closer to the camera's; on a weak
+signal it fades out by itself. If colours look too strong or wrong on your camera, tell us and try it OFF.
+SIGNAL > RECEPTION > Antennas stays SELECT (FUSION is experimental and needs a radio image the package does not
+install).
 
 
 WHAT MATTERS MOST TO US
