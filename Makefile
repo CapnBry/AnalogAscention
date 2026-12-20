@@ -108,7 +108,7 @@ fasttest:
 # code: patchcheck.py); then the engine's side
 # (engine/aa_fusion.c: the requests of a run against a simulated radio, the parser, the counters, the hook; the
 # automatic choice, and its decoder-health rule against a simulated decoder: fusion_health_test; rule 1, through the
-# dips: fusion_rule_test)
+# dips: fusion_rule_test; the decoder's envelope figures of the chain in use: pair_env_test)
 fusiontest:
 	@mkdir -p build
 	python3 -I firmware/dmafuse/patchcheck.py
@@ -117,6 +117,7 @@ fusiontest:
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -DAA_FUSION -o build/fusion_auto_test engine/tests/fusion_auto_test.c engine/aa_fusion.c -lm && build/fusion_auto_test
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -DAA_FUSION -o build/fusion_health_test engine/tests/fusion_health_test.c engine/aa_fusion.c -lm && build/fusion_health_test
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -DAA_FUSION -o build/fusion_rule_test engine/tests/fusion_rule_test.c engine/aa_fusion.c -lm && build/fusion_rule_test
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -pthread -o build/pair_env_test engine/tests/pair_env_test.c -lm && build/pair_env_test
 
 # The same built for the receiver's CPU: the NEON kernels must give the C reference's fields byte for byte. Runs
 # under qemu's user emulation (QEMU=; four cases, about 8 minutes); on the receiver itself: build/aaf_test_a64.
