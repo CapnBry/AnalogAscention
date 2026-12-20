@@ -121,7 +121,9 @@ UP / DOWN goes over to the big step after five repeats (the receiver repeats a h
     about -4.9 MHz 1.4 - 1.7 times; it stays reachable by `AAF_LFMODEL=1` for comparison. The fix now fades out on its
     own, sooner and steeper than the colour gate (the burst's noise share 0.08 .. 0.30, `AAF_LFF`): at pit-mode level
     (17 dB C/N) the colour noise with the fix ON is within 7 % of OFF (it was 1.3 - 1.4 times with model 2 and the
-    gate's fade, 1.6 - 1.8 times with model 1), at 25 mW the fix keeps all but 1 - 2 % of its gain. Lines whose burst
+    gate's fade, 1.6 - 1.8 times with model 1), at 25 mW the fix keeps all but 1 - 2 % of its gain. On the unit
+    (2026-12-20, PAL bars, 25 mW) the decoder takes 15 - 20 us a frame more with it ON (171 - 177 against 156 us), no
+    display delay; at pit-mode level it is faded out and costs nothing. Lines whose burst
     sits within about 1 MHz of the LO (the bottom of a bright picture: the carrier follows the picture's brightness)
     are not repaired by any table.
   - Model 1 (fast decoder, ON up to 2026-12-20): G(f) is made from a model of the radio (notch = 2nd-order high-pass 0.24 MHz,

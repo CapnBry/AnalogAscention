@@ -11,8 +11,9 @@ then, in every file) becomes ON.
   patterns PAL saturation within 10 % from black to the brightest parts but one narrow band, NTSC hue errors cut from
   21 - 38 to 0 - 13 degrees; the first model's over-saturated bright parts (1.4 - 1.7 times) are gone. On a weak
   signal it fades out by itself sooner than before: at pit-mode level the colour noise with it ON is within 7 % of
-  OFF. The classic decoder no longer takes the row (its own NTSC table stays OFF as before). Built on CapnBry's level
-  colour fix for the fast decoder (PR #16).
+  OFF. It costs the decoder 15-20 us a frame at a strong signal (about +12 % of a core; no display delay), none at
+  pit-mode level. The classic decoder no longer takes the row (its own NTSC table stays OFF as before). Built on
+  CapnBry's level colour fix for the fast decoder (PR #16).
 - **A shorter menu: SYSTEM > Advanced settings** (OFF by default, key `advanced_settings`). The menu shows the everyday
   rows only: channel, search and standard; Brightness, Contrast, Saturation, Sharpness, Aspect, Mirror, Flip, Goggle
   look, Reset picture; Banner, Signal readout, Without signal, Display, Resolution, Refresh rate, Signal details; the
