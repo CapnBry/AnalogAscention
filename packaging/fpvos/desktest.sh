@@ -394,6 +394,10 @@ touch $H/kit/analogascention-dmadiv.img
 AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
 ok "with the diversity DMA image in the kit: installed too" '[ $rc = 0 ] && [ -f $R/lib/firmware/analogascention-dmadiv.img ]'
 rm -f $H/kit/analogascention-dmadiv.img $R/lib/firmware/analogascention-dmadiv.img
+touch $H/kit/analogascention-dmafuse.img
+AA_ROOT=$R sh $H/kit/install-addon.sh > $H/out 2>&1; rc=$?
+ok "with the pair-stream image in the kit: installed too" '[ $rc = 0 ] && [ -f $R/lib/firmware/analogascention-dmafuse.img ]'
+rm -f $H/kit/analogascention-dmafuse.img
 ok "the old radio config removed" '[ ! -e $R/lib/firmware/analogascention.json ]'
 ok "it checked the radio config can be made" 'grep -q "radio config OK" $H/out'
 ok "no temporary files" '[ -z "$(find $R -name "*.new")" ]'

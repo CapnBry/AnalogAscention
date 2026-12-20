@@ -302,7 +302,7 @@ bash /tmp/dmv/build.sh            # -> /tmp/dmv/analogascention.img; install it 
 (mode 59 and everything else as there; only hooks added: `ar_aa_dms` hands mode 61 on, main's loop calls the mode-61
 gate and the dead man, STREAM lowers a raised clock for any other mode, the HCLK request) plus
 `dmafuse/fuse.inc`, appended to `src/rf_device.c` by `dmafuse/mkfuse.py` (`dmafuse/mkfuse.sh` makes the patch). Its
-image, installed by hand as `analogascention-dmafuse.img` (the package does not ship it):
+image, `analogascention-dmafuse.img` (a release asset since 0.1.0-beta10; the package and the add-on install it):
 
     fb31be88a8bf07b5461d7e66e2e26166ddd97c01153822b549acf30f1efd9327  analogascention.img   (pair-stream variant)
 

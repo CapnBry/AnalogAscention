@@ -33,7 +33,7 @@ IMG_DMA_OLD=${AA_IMG_DMA_OLD:-analogascention-dmastream.img}
 # The two-antenna pair stream (the menu's SIGNAL > Antennas FUSION, "fusion: 1" in the settings file; off by default;
 # or AA_FUSION_STREAM=1 in the environment or a test-settings file below, which win over the menu): IMG_FUSE
 # (firmware/open8030-analog-dmafuse.patch: the dmadiv image plus STREAM mode 61 and the guarded bus clock) on the DMA
-# path instead of IMG_DIV, when it is there; not installed by the package (copy it into AA_FWDIR by hand). Without the
+# path instead of IMG_DIV, when it is there (a release asset since 0.1.0-beta10, installed with the others). Without the
 # setting, or without the file, nothing changes. The receiver is told AA_FUSION_LOADED=1 / 0. Where the pair stream
 # does not start (the receiver's exit 6) or its runs fail twice, the supervisor goes on with IMG_DIV ($STATE/nofusion,
 # "fusionoff") until the next stop or restart: today's path, not the standard one.

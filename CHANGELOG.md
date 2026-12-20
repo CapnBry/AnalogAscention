@@ -28,8 +28,8 @@ then, in every file) becomes ON.
   (bright pictures at a weak signal no longer banded).
 - **SIGNAL > RECEPTION > Antennas: FUSION (experimental, off by default; advanced)**: both antennas read and decoded
   together (the two-antenna pair stream). Shown on Sample path DMA when the pair-stream radio image
-  `analogascention-dmafuse.img` is in `/lib/firmware` (built from `firmware/open8030-analog-dmafuse.patch`, not
-  installed by the package). A change restarts the receiver (about 16 s to the picture); where the pair stream does
+  `analogascention-dmafuse.img` is in `/lib/firmware` (built from `firmware/open8030-analog-dmafuse.patch`; from
+  this release on a release asset, in the add-on bundle and installed by the package). A change restarts the receiver (about 16 s to the picture); where the pair stream does
   not start, the receiver goes on as SELECT. Its automatic choice stays on both antennas through a dip of one (rule 1;
   `AA_FUSION_AUTO_RULE=0` gives the old rule that leaves for one antenna after 20 ms). Each antenna's figures are its
   own, the gain control follows the stronger chain (no chain at a rail at 25 mW). On the unit with emulated fades:

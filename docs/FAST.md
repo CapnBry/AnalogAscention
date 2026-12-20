@@ -1487,7 +1487,8 @@ time, `AAF_FLUID=0` as before. `analogascention-ctl` takes `AAF_` names from the
 
 **What it is.** A menu row, SIGNAL > RECEPTION > Antennas: SELECT (the default, today's path: the radio picks the better
 antenna before every line, mode 59) or FUSION. FUSION loads a second radio image, `analogascention-dmafuse.img`
-(`firmware/open8030-analog-dmafuse.patch`, sha256 `fb31be88...`, not installed by the package), which streams both
+(`firmware/open8030-analog-dmafuse.patch`, sha256 `fb31be88...`; a release asset since 0.1.0-beta10, installed by
+the package and the add-on), which streams both
 antennas' samples to the box (stream mode 61, the "pair stream"); the fast decoder's pair branch combines them
 (`engine/aaf_pairs.inc`), and the host chooses per 225 us unit what the radio reads (`engine/aa_fusion.c`). The row
 shows only on the DMA path with that image installed; a change restarts the receiver (on the unit: the picture back
