@@ -93,7 +93,7 @@ struct unit { uint16_t r; uint32_t mc, seq; uint8_t ant, valid, idx; };
 struct aaf {
     aaf_field_cb cb; void *user;
     aaf_stats_t st; int prof, ref, csmooth, cnz;
-    aaf_line_cb lcb; float levSc, levBc; int fade, levgood, weak;
+    aaf_line_cb lcb; float levSc, levBc; int fade, levgood, weak; float fs_hi, fs_sum; int fs_n;   // (fs_: the field's tracked sync tip over its picture rows, for aaf_stats' fs_tip_*)
     float g_hold;                           // the sync's depth while the signal was strong (0: not seen on this channel)
     int wk_mode, wk_sig, wk_want, wk_st, wk_row, wk_n, wk_h, wkv, wv_n; float wv_e[64], wv_c1, wv_c2, wv_m1, hq; int64_t wv_seen; uint64_t wv_cnt, wv_F, wv_last; uint8_t wk_hm[3][AAF_COLS + 32];
     int cr_mode, cr_on; int16_t cr_p[2];       // click repair (weak signal): the rates of the two steps before the group's first
@@ -1774,10 +1774,12 @@ static void finish_field(aaf_t *d) {
         if (lines > AAF_MAX_FIELD_LINES) lines = AAF_MAX_FIELD_LINES;
         PM(11);
         d->st.miss_run = d->fr_run; d->st.miss_run_line = d->fr_run ? d->fr_at : -1;     // (for the field callback: the reception log)
+        if (d->fs_n >= 50) { d->st.fs_tip_hi = d->fs_hi * KF; d->st.fs_tip_mean = d->fs_sum / d->fs_n * KF; d->st.fs_no++; }   // (50 of the picture's rows or more with their levels: else no figure for this field)
         if (d->cb) d->cb(d->user, &d->field[0][0], &d->fieldc[0][0], lines, d->pal, d->avg_line_us, d->toggle, d->fields);
         PM(8);
         d->fr_run = 0; d->emit_at = d->ls; d->emit_ok = 1;
     }
+    d->fs_n = 0; d->fs_sum = 0;
     d->field_line = 0;
 }
 // A vertical move (a field start read somewhere other than where the lock had it) ends the field in hand only when it
@@ -2462,6 +2464,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         const double gq = K * 32.0 / (double)(1 << sh) * 32768.0;
         d->ln_black = sat16((int64_t)lrint(black)); d->ln_sh = (int16_t)sh; d->ln_gain = (int16_t)(gq > 32767.0 ? 32767 : lrint(gq));
     }
+    if (levok && row >= (d->pal ? 23 : 21)) { const float s = d->S; if (!d->fs_n || s > d->fs_hi) d->fs_hi = s; d->fs_sum += s; d->fs_n++; }   // (the field's tip figures: the picture's rows whose levels held)
     chroma_begin(d, n0, row);
     if (held) d->ln_cuse = 0;                                    // (nor is its colour the next line's partner)
     d->ls += d->L;

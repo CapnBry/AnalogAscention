@@ -394,6 +394,7 @@ void aa_fast_stats(ardsp_stats_t *st) {
     st->stage = a.locked ? 3 : 2; st->vlock = a.vlock; st->syncq = st->edgeq = a.lines ? (float)((double)a.hsyncs / (double)a.lines) : 0;
     st->sync32 = st->locked ? 32 : 0; st->syncq_n = a.lines; st->dma_restarts = a.restarts;
     st->held_rows = a.held_rows; st->miss_run = a.miss_run; st->miss_run_line = a.miss_run_line;    // (the reception log's fast-decoder columns)
+    st->tip_field_hi = a.fs_tip_hi; st->tip_field_mean = a.fs_tip_mean; st->tip_field_no = a.fs_no;   // (the carrier placement, AA_PLACE)
     if (lw_test_s > 0 && !lw_test_done && (double)aa_lat_ns() * 1e-9 - lw_test_t0 >= lw_test_s) { st->locked = 0; st->solid = 0; st->vlock = 0; }
 }
 // As ardsp_line_timing / ardsp_hole / ardsp_ring_head give them to the engine (the line's time is on the radio's own

@@ -71,7 +71,8 @@ test:
 # engine started and stopped again and again (engine/tests/restart_test.c; REC=raw recording for real pictures), and the
 # narrow filter's words to the radio, OFF after ALWAYS / AUTO included (engine/tests/narrow_test.c), fields without
 # signal in every Without signal mode (engine/tests/nosignal_test.c: the engine watchdog ends a run with none for 5 s),
-# the LO AFC against the receiver's notch in a model of the loop (engine/tests/afc_test.c), and USB video's picture
+# the LO AFC against the receiver's notch in a model of the loop (engine/tests/afc_test.c), the carrier placement
+# (AA_PLACE, engine/tests/place_test.c: the same model with the picture's brightness steps and field tilt), and USB video's picture
 # conversion (app/tests/usbvideo_test.c: levels, geometry, mirror / flip), the Display by the screen (app/tests/byscreen_test.c:
 # LOW DELAY where Refresh Sync runs at the camera's rate, whole fields elsewhere, a menu choice kept) and LOW DELAY's
 # margin (app/tests/lowmargin_test.c: what may enter it, its window)
@@ -88,6 +89,7 @@ apptest:
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/narrow_test engine/tests/narrow_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/narrow_test 2>build/narrow_test.log
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/nosignal_test engine/tests/nosignal_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c -lm && build/nosignal_test 2>build/nosignal_test.log
 	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/afc_test engine/tests/afc_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/afc_test
+	$(HOSTCC) -O2 -Wall -Wextra -Iengine -pthread -o build/place_test engine/tests/place_test.c engine/ardsp.c engine/dma_tl.c engine/dma_tl4.c engine/aa_latdbg.c engine/aa_rxlog.c -lm && build/place_test
 
 # the colour decoder against the standard: synthetic 75 % colour bars (NTSC with and without setup, PAL; the camera's
 # subcarrier off by up to 300 Hz) through the tracker, measured against full-range BT.601 (engine/tests/colourbars.c)

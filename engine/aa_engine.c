@@ -2040,11 +2040,34 @@ static int narrow_switches, afc_moves, g1_kicks;
 //    trap, back to the target, without the picture flag (its step needed 2 s of flag, which that picture breaks).
 static int afc_on = 1, afc_khz, afc_max = 2500, afc_trap_ticks = 20, afc_jumps; static double afc_err, afc_wide = 0.65, afc_narrow = 2.65, afc_zone = 0.35;
 static int afc_side_on = 1, afc_side, afc_dn, afc_bzone = 1, afc_flips; static double afc_below = -0.8, afc_blank = 1.31, afc_fade_db = 3.0, afc_cnref = -99;
-static void afc_reside(void) { afc_side = 0; afc_dn = 0; afc_cnref = -99; }   // (a start, a tune, back from narrow: decide the side again)
+static int pl_nup, pl_ndn, pl_hold; static uint64_t pl_fno; static double pl_cnref = -99, pl_g, pl_prev = 99;   // (place_tick's state: AA_PLACE, below)
+static void afc_reside(void) { afc_side = 0; afc_dn = 0; afc_cnref = -99; pl_nup = pl_ndn = pl_hold = 0; pl_fno = 0; pl_cnref = -99; pl_g = 0; pl_prev = 99; }   // (a start, a tune, back from narrow: decide the side again)
 // The dead band and the time outside it before a step, per side of the target (sessions/2026-12-08/afcsag): the high
 // side (away from the LO) and the low side (toward the LO's notch). Negative / 0: as before (0.15 MHz over 40 ticks with
 // the endless step, else 0.05 over 10). AA_AFC_DBHI, AA_AFC_DBLO (MHz), AA_AFC_NHI, AA_AFC_NLO (50 ms ticks).
 static double afc_db_hi = -1, afc_db_lo = -1; static int afc_n_hi, afc_n_lo;
+// Carrier placement (AA_PLACE; 0, the default: the rules above, unchanged). Study 2026-12-20 (explore/placement): an
+// FPV VTX's video input is AC coupled, so its carrier moves with the picture's brightness - on the bench (Pi -> FC OSD
+// chip -> VTX, LO fixed) the sync tip -0.99 MHz on black, +2.22 on white, in one field and then ringing +-1.5 MHz for
+// ~8 fields; a bright field's bottom rows another 0.2 - 0.7 MHz higher than its top. The straddle these rules hold
+// (tip +0.65: tip above the notch, blanking and burst below it) is the right place for the colour (the colour-bearing
+// levels' chroma sidebands inside the channel filter), but its window is narrow: a brighter picture puts the blanking
+// and the burst on the notch (hue flips, colour gone at the bottom of bright pictures), a darker one the tip; and the
+// rules above take seconds to follow (2 s of picture flag for a 300 kHz step; a blanking zone placed for a 1.31 MHz
+// sync depth, where the bench's camera has 1.88 and the Pi 2.16).
+//  AA_PLACE=1: the last field's MEAN tracked tip (the decoder's own levels over the picture rows, not one row's reading)
+//    held at place_tgt1 (+0.65; AA_PLACE_K > 0: k sync depths, place_lo .. place_hi): a move after place_nup ticks
+//    (100 ms) more than place_db1 away, on readings that agree within place_stab (the ringing); at most place_step a
+//    move (the fast decoder is not told of a move: its levels follow up to 0.3 depths a line by line), the whole way
+//    at once across the LO or off the notch. Every VTX ends above the LO (one jump for one that starts below).
+//  AA_PLACE=2: below the LO - the field's HIGHEST tip held at place_tgt (-1.2), toward the LO after place_nup ticks
+//    more than place_dbup, away after place_ndn (1 s) more than place_dbdn with the picture flag. Nothing of the sync
+//    or the burst near the notch, but the colour-bearing levels' lower chroma sidebands past the channel's edge: the
+//    bench's colour 0.44 - 0.66 of the straddle's. For comparison only.
+// AA_PLACE_TGT1, AA_PLACE_K / _LO / _HI, AA_PLACE_DB, AA_PLACE_STAB, AA_PLACE_STEP (MHz); AA_PLACE_TGT, AA_PLACE_DBUP /
+// _DBDN (MHz), AA_PLACE_NUP / _NDN (50 ms ticks); AA_PLACE_MAX (kHz); AA_PLACE_REF=0: the tracked tip of the moment.
+static int place_on, place_nup = 2, place_ndn = 20, place_max = 3500, place_ref = 1, place_moves; static double place_tgt = -1.2, place_dbup = 0.10, place_dbdn = 0.35, place_k = 0, place_tgt1 = 0.65, place_db1 = 0.10, place_lo = 0.35, place_hi = 1.2, place_stab = 0.15, place_step = 0.5;
+static void place_tick(const ardsp_stats_t *st, int pic);
 static void afc_tick(const ardsp_stats_t *st, int pic);
 static int rx_lo_off(void) { return lo_off_khz + (rx_narrow ? narrow_lo_khz + 3000 : 0) + afc_khz; }
 static int rx_tune_code(int khz) {
@@ -2269,6 +2292,7 @@ static double afc_median(const float *x, int n) {
 }
 static void afc_tick(const ardsp_stats_t *st, int pic) {
     static int afc_n, afc_hold, afc_tn, afc_tall, afc_bn, afc_other, zri, zrn; static float zr[20], dv[10];
+    if (place_on && fast_live() && !rx_narrow) { place_tick(st, pic); return; }   // (AA_PLACE: the placement rule below instead)
     // (The lean decoder shows a weak signal's picture and says so, lev_ok with weak_active: its levels are then the
     // demodulator's under the FM threshold, 1 to 2 MHz off the carrier's - not for the AFC. Live, 2026-12-10: after pit
     // mode the AFC had taken the tip for the other side of the LO and held it at -0.97 MHz for the strong signal.)
@@ -2354,6 +2378,58 @@ static void afc_tick(const ardsp_stats_t *st, int pic) {
         }
         afc_n = 0; afc_err = 0; afc_hold = 10;
     }
+}
+// The carrier placement (AA_PLACE, "Carrier placement" above): every 50 ms tick, on the last field's figures
+static void place_tick(const ardsp_stats_t *st, int pic) {
+    if (!afc_on) return;
+    if (pl_hold > 0) pl_hold--;
+    // (as the AFC: no levels, or the weak-signal decoder's levels - 1 to 2 MHz off under the FM threshold: nothing)
+    if (!st->lev_ok || st->weak_active) { pl_nup = pl_ndn = 0; return; }
+    double s = st->sync_mhz;
+    if (place_ref) {                                                  // (the last field's figure; only a new field's)
+        if (!st->tip_field_no || st->tip_field_no == pl_fno) return;
+        pl_fno = st->tip_field_no; s = place_on == 1 ? st->tip_field_mean : st->tip_field_hi;
+    }
+    // (a fade's dip of the C/N: its readings do not count, as the AFC's afc_fade_db)
+    if (pic) pl_cnref = pl_cnref < -90 ? st->cn_db : pl_cnref + 0.02 * (st->cn_db - pl_cnref);
+    if (afc_fade_db > 0 && pl_cnref > -90 && st->cn_db < pl_cnref - afc_fade_db) { pl_nup = pl_ndn = 0; return; }
+    double tgt = place_tgt, up = place_dbup, dn = place_dbdn; int nu = place_nup, nd = place_ndn;
+    if (place_on == 1) {                                              // (above the LO: place_tgt1, or k sync depths)
+        tgt = place_tgt1;
+        if (place_k > 0) {
+            const double g = st->gap_mhz > 0.8 && st->gap_mhz < 4.0 ? st->gap_mhz : 1.9;
+            pl_g = pl_g > 0 ? pl_g + 0.1 * (g - pl_g) : g;
+            tgt = place_k * pl_g; tgt = tgt < place_lo ? place_lo : tgt > place_hi ? place_hi : tgt;
+        }
+        up = dn = place_db1; nu = nd = place_nup;
+    }
+    const double e = s - tgt;                                         // (> 0: the tip higher than the target)
+    // (A reading counts only when it agrees with the one before within place_stab: after a brightness step the VTX's
+    // carrier rings for ~8 fields, +-1.5 MHz about where it ends (bench 2026-12-20, black <-> white, LO fixed); a move
+    // on one of those readings was off by that much, and the next step's undid it: hunting, up to 3.6 MHz a move.)
+    const int stable = fabs(s - pl_prev) < place_stab; pl_prev = s;
+    // (mode 2, below the LO: e > 0 is toward the notch. Mode 1: either way equally)
+    pl_nup = e > up && stable ? pl_nup + 1 : 0;
+    pl_ndn = e < -dn && stable && (pic || place_on == 1) ? pl_ndn + 1 : 0;   // (mode 2: away from the notch only with the picture flag)
+    if (pl_hold > 0 || (pl_nup < nu && pl_ndn < nd)) return;
+    // (at most place_step a move: the fast decoder is not told of an LO move, and its levels follow a step of up to 0.3
+    // sync depths line by line, a larger one only after 12 lines without levels - at the bench's black <-> white steps
+    // the 3.6 MHz moves came with lock losses. A move that would leave the tip on the notch or take it across the LO
+    // goes the whole way at once, as the AFC's.)
+    const double kf = -e; double k = kf;
+    if (place_step > 0 && fabs(kf) > place_step) {
+        k = kf > 0 ? place_step : -place_step;
+        const double tip = s, tip_k = tip + k;
+        if (fabs(tip_k) < afc_zone || (tip < 0) != (tip_k < 0)) k = kf;
+    }
+    int na = afc_khz + (int)lrint(k * 1000.0);                        // (vt = LO - f: the LO moves by -error)
+    na = na > place_max ? place_max : na < -place_max ? -place_max : na;
+    if (na != afc_khz) {
+        place_moves++; pl_prev = s + (na - afc_khz) / 1000.0;           // (the reading the move should bring)
+        if (cfg.verbose || fabs(e) >= 0.3) fprintf(stderr, "aa: placement: field's %s sync tip %+.2f MHz (target %+.2f), LO %+d kHz (now %+d)\n", place_on == 1 ? "mean" : "highest", s, tgt, na - afc_khz, na);
+        rx_move(rx_narrow, na);
+    }
+    pl_nup = pl_ndn = 0; pl_hold = 2;                                 // (the move is taken at the next field's vertical blanking)
 }
 // AUTO, every 10 ms in the gain thread (2026-12-04, owner: "we need the narrow mode switching be a lot faster"). Before,
 // on the 50 ms tick: no picture flag for 0.2 s, then the switch; and every gain change stopped the tick for 150 ms (the
@@ -2970,6 +3046,24 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_AFC_NLO")) afc_n_lo = atoi(getenv("AA_AFC_NLO"));
     if (afc_db_hi >= 0 || afc_db_lo >= 0 || afc_n_hi > 0 || afc_n_lo > 0) fprintf(stderr, "aa: AFC dead band high %.3f MHz / %d ticks, low %.3f MHz / %d ticks (-1/0: the default), target wide %+.2f MHz\n", afc_db_hi, afc_n_hi, afc_db_lo, afc_n_lo, afc_wide);
     if (getenv("AA_AFC_TRAP")) afc_trap_ticks = atoi(getenv("AA_AFC_TRAP")) > 0 ? atoi(getenv("AA_AFC_TRAP")) : 1;
+    place_on = getenv("AA_PLACE") ? atoi(getenv("AA_PLACE")) : 0; if (place_on < 0 || place_on > 2) place_on = 0;
+    if (getenv("AA_PLACE_K")) place_k = atof(getenv("AA_PLACE_K"));
+    if (getenv("AA_PLACE_TGT1")) place_tgt1 = atof(getenv("AA_PLACE_TGT1"));
+    if (getenv("AA_PLACE_DB")) place_db1 = atof(getenv("AA_PLACE_DB"));
+    if (getenv("AA_PLACE_LO")) place_lo = atof(getenv("AA_PLACE_LO"));
+    if (getenv("AA_PLACE_HI")) place_hi = atof(getenv("AA_PLACE_HI"));
+    if (getenv("AA_PLACE_TGT")) place_tgt = atof(getenv("AA_PLACE_TGT"));
+    if (getenv("AA_PLACE_DBUP")) place_dbup = atof(getenv("AA_PLACE_DBUP"));
+    if (getenv("AA_PLACE_DBDN")) place_dbdn = atof(getenv("AA_PLACE_DBDN"));
+    if (getenv("AA_PLACE_NUP")) place_nup = atoi(getenv("AA_PLACE_NUP")) > 0 ? atoi(getenv("AA_PLACE_NUP")) : 1;
+    if (getenv("AA_PLACE_NDN")) place_ndn = atoi(getenv("AA_PLACE_NDN")) > 0 ? atoi(getenv("AA_PLACE_NDN")) : 1;
+    if (getenv("AA_PLACE_MAX")) place_max = atoi(getenv("AA_PLACE_MAX"));
+    if (getenv("AA_PLACE_STAB")) place_stab = atof(getenv("AA_PLACE_STAB"));
+    if (getenv("AA_PLACE_STEP")) place_step = atof(getenv("AA_PLACE_STEP"));
+    if (getenv("AA_PLACE_REF")) place_ref = atoi(getenv("AA_PLACE_REF")) != 0;
+    if (place_on == 1) fprintf(stderr, "aa: carrier placement (AA_PLACE=1): the field's mean sync tip held at %+.2f MHz (k %.2f sync depths, %.2f .. %.2f, when k > 0), dead band %.2f MHz over %d ticks, at most %d kHz (fast decoder, wide filter)\n", place_tgt1, place_k, place_lo, place_hi, place_db1, place_nup, place_max);
+    if (place_on == 2) fprintf(stderr, "aa: carrier placement (AA_PLACE=2): the field's %s sync tip held at %+.2f MHz from the LO (dead band %.2f toward the LO over %d ticks, %.2f away over %d), at most %d kHz (fast decoder, wide filter)\n",
+                          place_ref ? "highest" : "tracked", place_tgt, place_dbup, place_nup, place_dbdn, place_ndn, place_max);
     g1_on = !getenv("AA_G1GUARD") || atoi(getenv("AA_G1GUARD")) != 0;
     if (narrow_env >= 0 || narrow_want) fprintf(stderr, "aa: narrow filter %s (code %d, LO %d kHz from the channel, AUTO%s: narrow below %.1f dB%s, wide above %.1f dB)\n",
         narrow_env >= 0 ? (narrow_env == 1 ? "ALWAYS (AA_NARROW)" : narrow_env == 2 ? "AUTO (AA_NARROW)" : "off (AA_NARROW)") : narrow_want == 2 ? "ALWAYS" : "AUTO",
