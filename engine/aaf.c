@@ -3195,18 +3195,7 @@ static void wk_eval(aaf_t *d) {
     // Live, 2026-12-10: after pit mode A still read 9 dB with the radio on B at 32, every unit the radio then
     // took from A switched the stage on for the rest of the field, and the strong picture came out filtered.)
     const int au = d->st.share_b > 0.5;
-    float r = d->rip_ok[au] ? d->rip[au] : 0.0f; int st = d->wk_sig;
-    // (the pair stream: the envelope is the combined samples', and with one antenna faded in a dual unit half of them
-    // are that antenna's noise - the figure then reads the dead antenna, not the picture: the stage went to 2 and the
-    // vertical sync by the broad pulses put every field off (bench 2026-12-20, A down 0.5 - 2 s: 86 % of the frames
-    // broken, B down 1 - 3 %; simulator, A dead: every frame off the vertical). The better chain's own C/N (M2M4, the
-    // pair figures) caps it: the stage is never weaker than that chain alone says. AAF_WKPF=0: the envelope alone.)
-    static int wkpf = -1; if (wkpf < 0) wkpf = getenv("AAF_WKPF") ? atoi(getenv("AAF_WKPF")) : 1;
-    if (wkpf && d->pf_live && d->st.pf_blocks > 0) {
-        const double cn = fmax(d->st.pf_snr_a, d->st.pf_snr_b);
-        const float rp = (float)pow(10.0, -(cn + 3.0) / 20.0);
-        if (rp < r) r = rp;
-    }
+    const float r = d->rip_ok[au] ? d->rip[au] : 0.0f; int st = d->wk_sig;
     if (r > 0.229f) st = 2; else if (r > 0.158f) st = st == 2 && r > 0.204f ? 2 : 1; else if (r > 0.133f) st = st ? 1 : 0; else st = 0;
     d->wk_sig = st; d->wkv = st >= 1;                         // (wkv: the vertical sync by its broad pulses, line_begin; all slots out)
     d->wk_want = d->wk_mode == 1 ? st : d->wk_mode >= 2 ? d->wk_mode - 1 : 0;
