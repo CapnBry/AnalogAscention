@@ -3788,16 +3788,18 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     f->neon_ok = !d->ref;
     PM(12); pf_fuse_unit(d, f, s);   // (PM: the bench's stages - 12 fusion, 13 phases and places, 14 steps and turns, 15 slots, 7 groups; the default rate's own: 20 unwrap, 21 the check, 22 fill, 23 native samples, 24 phase fit, 25 refit)
     if (d->prof) { const double tn = now_ns(); d->st.pf_ns_fuse += tn - tp; tp = tn; }
-    // (alternating: the envelope figures - dc_take's windows, every second read: the pairs' first sample, chain A's -
-    // are of the chain the picture is made of: a unit of chain B alone, or of both with B the stronger (fch), gives
-    // them B's samples first (each pair's two samples swapped; the zero's sums the same). Before, they were always
-    // chain A's: A faded with B strong, the decoder took the picture for one at A's C/N (7 against 16 dB) - the
-    // weak-signal stages, the vertical sync by its broad pulses and the weak level and tracker rules on a strong
-    // picture, the whole picture 2 - 3 rows off and broken on a bright one (explore/fusefault, 2026-12-20). B faded:
-    // A measured, no fault. B's I / Q balance is not learned into A's (d->env_sw). AAF_PFENV=0: chain A's always, as before)
+    // (alternating: the envelope figures - dc_take's windows take every second read: the pairs' first sample, chain A's -
+    // are those of chain B where a unit is of chain B alone: its pairs go to dc_take swapped (B first; the zero's sums
+    // the same). Before, they were chain A's for every unit: A faded with B strong (B alone in the units), the decoder
+    // took the picture for one at A's C/N (7 against 16 dB) - the weak-signal stages, the vertical sync by its broad
+    // pulses and weak_now's level and tracker rules on a strong picture: the whole picture 2 - 3 rows off and, on a
+    // bright one, broken (the unit's 86 - 89 % of frames with A faded; explore/fusefault, 2026-12-20). B faded: A
+    // measured, no fault. Units of both chains keep chain A's figures, as before (byte-identical on every recording with
+    // both: realcheck 38 of 38; the stronger chain's or the weaker one's were tried - within tolerance, open). B's I / Q
+    // balance is not learned into A's (d->env_sw). AAF_PFENV=0: chain A's always, as before)
     int sw = 0;
     {   static int EV = -1; if (EV < 0) EV = getenv("AAF_PFENV") ? atoi(getenv("AAF_PFENV")) : 1;
-        sw = EV && f->alt && !f->kind && (pf_one_chain(f) ? f->cmode[0] == 2 : f->fch == 1);
+        sw = EV && f->alt && !f->kind && pf_one_chain(f) && f->cmode[0] == 2;
     }
     static __thread int8_t ZE[4 * PF_MAXN] AL16;
     const int8_t *ez = f->z;
