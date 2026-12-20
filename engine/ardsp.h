@@ -234,7 +234,7 @@ typedef struct {
     float syncq, edgeq; int sync32; uint64_t syncq_n;
     uint64_t dma_restarts;                       // sample path DMA: the plan's watchdog restarts (reads and no sample kept for ~0.5 s)
     double tip_field_hi, tip_field_mean;         // the fast decoder: the last field's highest and mean tracked sync tip over its picture rows (MHz from the LO; 0 here)
-    uint64_t tip_field_no;                       // ... and a count of the fields with them (0 here: none)
+    uint64_t tip_field_no, lo_told;                       // ... and a count of the fields with them (0 here: none)
 } ardsp_stats_t;
 void ardsp_stats(const ardsp_t *d, ardsp_stats_t *st);
 // Sweep mode: number of receiver-off holes seen so far (one per restart of the radio's measurement step); for the

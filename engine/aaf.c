@@ -93,7 +93,7 @@ struct unit { uint16_t r; uint32_t mc, seq; uint8_t ant, valid, idx; };
 struct aaf {
     aaf_field_cb cb; void *user;
     aaf_stats_t st; int prof, ref, csmooth, cnz;
-    aaf_line_cb lcb; float levSc, levBc; int fade, levgood, weak; float fs_hi, fs_sum; int fs_n;   // (fs_: the field's tracked sync tip over its picture rows, for aaf_stats' fs_tip_*)
+    aaf_line_cb lcb; float levSc, levBc; int fade, levgood, weak; float fs_hi, fs_sum; int fs_n; int sh_on, sh_wait, sh_n; float sh_m, sh_s0;   // (sh_: a told LO move, aaf_lo_shift; fs_: the field's tracked sync tip over its picture rows, for aaf_stats' fs_tip_*)
     float g_hold;                           // the sync's depth while the signal was strong (0: not seen on this channel)
     int wk_mode, wk_sig, wk_want, wk_st, wk_row, wk_n, wk_h, wkv, wv_n; float wv_e[64], wv_c1, wv_c2, wv_m1, hq; int64_t wv_seen; uint64_t wv_cnt, wv_F, wv_last; uint8_t wk_hm[3][AAF_COLS + 32];
     int cr_mode, cr_on; int16_t cr_p[2];       // click repair (weak signal): the rates of the two steps before the group's first
@@ -1765,6 +1765,35 @@ HOT static void chroma_pack(aaf_t *d, int row, int have_prev) {
 
 // ---------------------------------------------------------------- tracker
 static void held_fill(aaf_t *d, int below);
+// A told LO move (aaf_lo_shift: the receiver's carrier placement moves the LO by a direct write in the vertical blanking):
+// the levels, the re-levelling's candidates and the sync window move by the step where the samples show it - the first
+// of two lines in a row whose own sync tip (its slots' mean, read where the line lock puts the pulse, found or not) lies
+// nearer the levels as they were when told plus the step than as they were. The write lands anywhere from the field's
+// line ~10 to ~45 (bench 2026-12-20: the move's rows), and the decoder may be ahead of or behind the radio when told,
+// so no field line is assumed. Not seen within 700 lines: the tell is dropped (the levels follow by themselves).
+// Without a line lock: at once (an acquisition reads its own levels). A move in the wait: the waiting one first.
+// Untold, the levels stood where they were and the move's field lost its sync pulses from the move on (bench: every
+// move of 0.5 MHz or more, 180 - 240 rows, the lock with them).
+static void lo_shift_apply(aaf_t *d) {
+    const float m = d->sh_s0 + d->sh_m - d->S;                          // (to where the step puts the levels as told)
+    d->S += m; d->B += m; d->Bv += m; d->levSc += m; d->levBc += m;
+    double wtop = ((double)d->S * KF + 1.4) / 22.4; wtop = wtop < 0.03 ? 0.03 : wtop > 0.2 ? 0.2 : wtop;
+    d->T1w = (int)(wtop * 65536.0) & ~3;
+    d->sh_on = 0; d->st.lo_shifts++;
+}
+static void lo_shift_line(aaf_t *d, float St) {
+    if (!d->locked) { lo_shift_apply(d); return; }
+    if (++d->sh_wait > 700) { d->sh_on = 0; d->st.lo_dropped++; return; }
+    const int nearer = fabsf(St - (d->sh_s0 + d->sh_m)) < fabsf(St - d->sh_s0);
+    d->sh_n = nearer ? d->sh_n + 1 : 0;
+    if (d->sh_n >= 2) lo_shift_apply(d);
+}
+void aaf_lo_shift(aaf_t *d, double mhz, int field_line) {
+    (void)field_line;
+    if (d->sh_on) { d->sh_m += (float)MHZ(mhz); d->sh_wait = 0; d->sh_on = fabsf(d->sh_m) > MHZ(0.01); return; }   // (one still waiting: the two as one - a move told back, none)
+    d->sh_m = (float)MHZ(mhz); d->sh_s0 = d->S; d->sh_wait = 0; d->sh_n = 0;
+    d->sh_on = d->sh_m != 0;
+}
 static void finish_field(aaf_t *d) {
     if (d->hr_n) held_fill(d, -1);                               // (kept rows down to the field's end)
     d->em_row = -1;
@@ -2257,6 +2286,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
     const int64_t a = (int64_t)floor(ls);
     // levels: sync tip, back porch (not on the vertical interval's lines, whose porch is at sync level)
     const float St = fmean(d, a + 18, a + 66), Bp = fmean(d, a + 95, a + 135);
+    if (d->sh_on) lo_shift_line(d, St);                                 // (a told LO move: where the samples show it)
     int levok = found && fabsf(Bp - d->B) < 0.3f * g && fabsf(St - d->S) < 0.3f * g;
     const int levupd = levok;
     if (found && !levok) {

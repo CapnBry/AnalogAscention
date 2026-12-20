@@ -99,6 +99,12 @@ fasttest:
 	@mkdir -p build
 	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_test engine/tests/aaf_test.c engine/aaf.c -lm && build/aaf_test
 
+# The fast decoder told of an LO move (aaf_lo_shift, the carrier placement AA_PLACE): the levels move with it at the
+# field line it lands at (engine/tests/aaf_shift_test.c, its stream from aaf_test.c's generator).
+shifttest:
+	@mkdir -p build
+	$(HOSTCC) -O2 -Wall -Wextra -Wno-unused-function -Iengine -o build/aaf_shift_test engine/tests/aaf_shift_test.c engine/aaf.c -lm && build/aaf_shift_test
+
 # The same built for the receiver's CPU: the NEON kernels must give the C reference's fields byte for byte. Runs
 # under qemu's user emulation (QEMU=; four cases, about 8 minutes); on the receiver itself: build/aaf_test_a64.
 QEMU ?= qemu-aarch64-static
@@ -163,4 +169,4 @@ whooptest: build/rxfile
 clean:
 	rm -rf build
 
-.PHONY: all splice tools test apptest colourtest fasttest fasttest-a64 rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean
+.PHONY: all splice tools test apptest colourtest fasttest shifttest fasttest-a64 rxlogtest rxbench acqbench acqtest snowtest whooptest dmaperf clean

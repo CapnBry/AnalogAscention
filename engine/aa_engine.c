@@ -1383,6 +1383,7 @@ static void es_enter(const char *why) {
 static int rx_narrow, wide_code;
 // An LO move by a direct write (above), timed to field line es_line like a restart; the demodulator's levels move at
 // that line (ardsp_set_rxfilter_line). 0 = written; -1 = not possible here (the caller restarts).
+static int place_tell;   // (AA_PLACE: the fast decoder told of each direct LO move, aa_fast_lo_shift; AA_PLACE_TELL=0 not)
 static int es_lo_direct(int lo_khz, double shift_mhz) {
     if (!es_on || !es_lo_on || es_band_khz < 0 || lo_khz < 4900000 || lo_khz > 6100000) return -1;
     const uint64_t n = (uint64_t)lo_khz * 16777216ull / 20000ull, nb = (uint64_t)es_band_khz * 16777216ull / 20000ull;
@@ -1392,9 +1393,11 @@ static int es_lo_direct(int lo_khz, double shift_mhz) {
     pthread_mutex_lock(&es_mu);
     const int timed = !vbi_wait(es_line, es_lead_us);
     ardsp_set_rxfilter_line(dsp, rx_narrow, shift_mhz, timed ? (int)lrint(es_line) : -1);
+    if (place_tell && fast_live()) aa_fast_lo_shift(shift_mhz, timed ? (int)ceil(es_line) : -1);
     const int r = poke(0, 2, t, NULL);
     vbi_done();
     if (!r) { lo_word_khz = lo_khz; es_lo_moves++; }
+    else if (place_tell && fast_live()) aa_fast_lo_shift(-shift_mhz, -1);   // (the write failed: the decoder told back at once)
     pthread_mutex_unlock(&es_mu);
     if (r) fprintf(stderr, "aa: endless step: direct LO write -> %d\n", r);
     return r ? -1 : 0;
@@ -2426,7 +2429,7 @@ static void place_tick(const ardsp_stats_t *st, int pic) {
     na = na > place_max ? place_max : na < -place_max ? -place_max : na;
     if (na != afc_khz) {
         place_moves++; pl_prev = s + (na - afc_khz) / 1000.0;           // (the reading the move should bring)
-        if (cfg.verbose || fabs(e) >= 0.3) fprintf(stderr, "aa: placement: field's %s sync tip %+.2f MHz (target %+.2f), LO %+d kHz (now %+d)\n", place_on == 1 ? "mean" : "highest", s, tgt, na - afc_khz, na);
+        if (cfg.verbose || fabs(e) >= 0.3) fprintf(stderr, "aa: placement: field's %s sync tip %+.2f MHz (target %+.2f), LO %+d kHz (now %+d), decoder told %llu\n", place_on == 1 ? "mean" : "highest", s, tgt, na - afc_khz, na, (unsigned long long)st->lo_told);
         rx_move(rx_narrow, na);
     }
     pl_nup = pl_ndn = 0; pl_hold = 2;                                 // (the move is taken at the next field's vertical blanking)
@@ -3061,6 +3064,8 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_PLACE_STAB")) place_stab = atof(getenv("AA_PLACE_STAB"));
     if (getenv("AA_PLACE_STEP")) place_step = atof(getenv("AA_PLACE_STEP"));
     if (getenv("AA_PLACE_REF")) place_ref = atoi(getenv("AA_PLACE_REF")) != 0;
+    place_tell = getenv("AA_PLACE_TELL") ? atoi(getenv("AA_PLACE_TELL")) != 0 : place_on != 0;
+    if (place_tell) fprintf(stderr, "aa: carrier placement: the fast decoder told of each direct LO move (AA_PLACE_TELL)\n");
     if (place_on == 1) fprintf(stderr, "aa: carrier placement (AA_PLACE=1): the field's mean sync tip held at %+.2f MHz (k %.2f sync depths, %.2f .. %.2f, when k > 0), dead band %.2f MHz over %d ticks, at most %d kHz (fast decoder, wide filter)\n", place_tgt1, place_k, place_lo, place_hi, place_db1, place_nup, place_max);
     if (place_on == 2) fprintf(stderr, "aa: carrier placement (AA_PLACE=2): the field's %s sync tip held at %+.2f MHz from the LO (dead band %.2f toward the LO over %d ticks, %.2f away over %d), at most %d kHz (fast decoder, wide filter)\n",
                           place_ref ? "highest" : "tracked", place_tgt, place_dbup, place_nup, place_dbdn, place_ndn, place_max);
