@@ -1482,3 +1482,41 @@ On an installed receiver the switch is a line in `analogascention.env` on the re
 `/etc/analogascention.env`): `AAF_FLUID=7` the default, `AAF_FLUID=3` the hold look of before with the fields on
 time, `AAF_FLUID=0` as before. `analogascention-ctl` takes `AAF_` names from these files since this fix (before, only
 `AA_` and `ARDSP_` names: an `AAF_` line was left out); `desktest.sh` case 29.
+
+## Two antennas decoded together: SIGNAL > Antennas FUSION (2026-12-20, experimental)
+
+**What it is.** A menu row, SIGNAL > RECEPTION > Antennas: SELECT (the default, today's path: the radio picks the better
+antenna before every line, mode 59) or FUSION. FUSION loads a second radio image, `analogascention-dmafuse.img`
+(`firmware/open8030-analog-dmafuse.patch`, sha256 `fb31be88...`, not installed by the package), which streams both
+antennas' samples to the box (stream mode 61, the "pair stream"); the fast decoder's pair branch combines them
+(`engine/aaf_pairs.inc`), and the host chooses per 225 us unit what the radio reads (`engine/aa_fusion.c`). The row
+shows only on the DMA path with that image installed; a change restarts the receiver (on the unit: the picture back
+16.0-16.4 s after the confirming OK, 15 switches, none stuck; no reboot, no HD in between). Where the pair stream does
+not start, or fails twice, the mode switch goes on with today's image (SELECT) until the next stop or restart; the
+menu still says FUSION.
+
+**What it does (measured on the unit, 2026-12-20, capture card at 60/s, the fade emulator, pit mode, both antennas
+about 12.5 dB C/N).** With both antennas up it has less frame-to-frame noise than SELECT: 1.9 against 3.0 levels on a
+static picture (0.65x), err 2.3 against 3.2. With one antenna held down for 9 s it goes to the other antenna (after
+20 ms) and is as clean as SELECT. Short single-antenna dips of 20-120 ms (script wrand): break-ups 5.2 % of the frames
+in the dips (4.4-6.0, 4 rounds, pastel picture) and 3.8 % (75 % bars, one round), against SELECT's 2.0 % (1.6-2.4) and
+1.8 %. Antennas down by turns for 0.5-2 s (walt): 1.3 % (0.7-2.2) and 0.2 %, against SELECT's 0.1 % and 0 %.
+
+**What it does not do.** It does not beat SELECT on break-ups in any fade test of that night: SELECT's per-line choice
+is quicker than the host's. It does not make a steady signal better than the better antenna alone (the radio reads
+the two antennas in turn, each at half rate, about 1.2 dB). It does not help when both antennas fade at once. It
+costs CPU and delay: on the unit about 2.4-2.8 cores against 0.7 for SELECT, decode delay 170-196 us mean against
+145-156 us (+0.02-0.04 ms). **Known fault: the dual itself (both antennas combined) breaks the picture while antenna A
+is faded on a bright picture** (a pastel ladder: 86-89 % of those frames, the picture bent; antenna B faded: 1-3 %;
+75 % bars: 0 %). Rule 0 escapes it by leaving for B within 20 ms; anything that stays on both antennas through such a
+fade (forced dual, rule 1) does not. Cause not found (not the weak-signal stage: capping it changed nothing). The
+fades are the emulator's (one depth, one antenna at a time, a 10 ms grid); real fading has not been flown with it.
+
+**The choice of what to read.** Rule 0 (the default): one antenna alone 20 ms after the other is under 3 dB and 3 dB
+below it, back to both at 4.5 dB / within 1.5 dB, with probes; the decoder-health rule (a dual the decoder cannot hold
+under echoes: the decoder's per-block selection, then one antenna). Rule 1 (`AA_FUSION_AUTO_RULE=1`, fuseprod): both
+antennas through a dip, one antenna only for an antenna under 3 dB for 2 s (`AA_FUSION_AUTO_DIP_MS`) or for 0.3 s while
+the dual fails (two lock losses or re-levels), then probes every 100 ms for 2 s. Offline (the bench1219 fade scripts
+replayed through the real choice code, and the closed-loop simulator) rule 1 matched forced dual and beat rule 0
+(e.g. a 12 dB weaker antenna with fading: 1.5-1.9 % against 8.6-9.5 %); on the unit it lost to rule 0 (walt, pastel:
+45.9 % against 1.3 %) because of the fault above. It is kept for the day the dual holds with one antenna down.

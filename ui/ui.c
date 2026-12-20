@@ -67,7 +67,7 @@ static const ui_row_t rows_signal[] = {
     { ROW_ACTION, ACT_DETAILS,      "Signal details", "Shows the signal level, the lock, how much each antenna is used, and the drops." },
     { ROW_HEADER, 0,                "RECEPTION",      NULL },
     { ROW_SET,    UI_SET_DIVERSITY, "Diversity",      "How AUTO picks the antenna. FRAME as before, LAST-LINE PROBE decides later, PER LINE every line." },
-    { ROW_SET,    UI_SET_FUSION,    "Antennas",       "SELECT: the better antenna. FUSION: both decoded together, rides through a fade of one. Restarts, ~30 s." },
+    { ROW_SET,    UI_SET_FUSION,    "Antennas",       "SELECT: the better antenna. FUSION: both decoded together (experimental, more CPU). Restarts, ~30 s." },
     { ROW_SET,    UI_SET_WEAK_ASSIST, "Weak signal assist", "AUTO smooths noise and sparkles on a weak signal; a strong picture is unchanged." },
     { ROW_SET,    UI_SET_NARROW,    "Narrow filter",  "AUTO narrows the receive filter while the wide one fails and goes back for colour at once; ALWAYS keeps it." },
     { ROW_SET,    UI_SET_FADE_HOLD, "Fade hold",      "Keeps the last picture through a short fade instead of noise or static." },
