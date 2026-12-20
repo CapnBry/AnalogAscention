@@ -15,6 +15,15 @@
 - Enable 'Color level fix' for fast decoder, new calibration
 - Level colour fix (fast decoder): worked out from the radio's measured response instead of a fitted table; PAL as
   well as NTSC; fades out on a weak signal (no boosted colour noise). Still OFF by default (PICTURE > Level colour fix).
+- **A shorter menu: SYSTEM > Advanced settings** (OFF by default, settings key `advanced_settings`). The menu now
+  shows the everyday rows only: channel, search and standard; Brightness, Contrast, Saturation, Sharpness, Aspect,
+  Goggle look, Reset picture; Banner, Signal readout, Without signal, Display, Resolution, Refresh rate; the DVR rows
+  but Format and Reception log; Back to HD, Start-up, Menu side, About, Temperature. ON shows every row again, where
+  it was: the radio, decoder and picture fine-tuning (Sample path, Diversity, Narrow filter, Fade hold, Gamma, levels,
+  white balance ...) and the test tools (HDMI test, Signal details, Diagnostic capture ...). A hidden setting keeps its
+  value and keeps acting; Reset picture still resets every picture row. No setting's default changed, and a card from
+  beta9 or earlier keeps all its settings (Advanced settings starts OFF). The list is in
+  [docs/FEATURES.md](docs/FEATURES.md#basic-and-advanced-menu).
 
 ## 0.1.0-beta9 (2026-12-18)
 

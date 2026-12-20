@@ -112,6 +112,9 @@ const ui_setdesc_t ui_setdesc[UI_SET_COUNT] = {
     /* (Antennas: new after 0.1.0-beta9; a file without it starts at SELECT, as before. analogascention-ctl reads it to
         load the pair stream's radio image, by the same rule) */
     [UI_SET_FUSION]          = { "fusion",          "Antennas",        0, 0, 0, CH(c_fusion),   1, 0, NULL, 0, 0 },
+    /* (Advanced settings: new after 0.1.0-beta9; a file without it starts at OFF, the everyday menu. No new settings
+        version: every other value of an older file is read as before) */
+    [UI_SET_ADVANCED]        = { "advanced_settings", "Advanced settings", 0, 0, 0, CH(c_offon), 1, 0, NULL, 0, 0 },
 };
 
 const char *ui_setting_key(int id)
