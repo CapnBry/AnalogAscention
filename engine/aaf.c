@@ -160,6 +160,7 @@ struct aaf {
     int rs_quiet; double rs_until;       // (after aaf_restart_soft: the raster without a lock counts its rows and draws none)
     int rs_pend, rs_pal, rs_row, rs_tog, fmc_ok; double rs_ls, rs_L; uint32_t fmc_prev; uint64_t ns_hist;
     int chk_due;   // (the check every CHECK units: its turn, or one asked for, waits for a unit without a count of its own)
+    int dr_ev;     // running total of evidence that the read timing has drifted: positive = move later, negative = move earlier
     int drift, dr_dir, dr_P; uint32_t dr_last;   // (the read phase's drift looked for on a unit's tail every drift units: AAF_DRIFT; 0 only every CHECK units, as before. dr_*: its steps' way and spacing, so as to look only where the next is due)
     int pair, pair_acq, pr_on, pr_rest, early, prl_on, prl_found, tc_n[2]; int32_t tc_avg[2]; int bk_on, bk_C[2], bk_rest[2], bk_b[2], bk_agree[2], bk_try[2]; uint64_t bk_u[2]; struct unit prl_un; struct unit hu; const uint8_t *hraw;   // (one unit without a stamp: the pair's stretch from the stamps around it, AAF_PAIR=0 as before; hu: a unit held for the stamp two on)
     // (the fade hold, aaf_set_fade_hold: fd_ref the running level (power), fd_us the fade so far, fd_s / fd_q the held
@@ -3239,6 +3240,16 @@ HOT static void process_unit(aaf_t *d, const struct unit *un, const struct unit 
             const int c0 = tl_cost(d, d->tl_v), cm = tl_cost(d, d->tl_v - 1), cp = tl_cost(d, d->tl_v + 1);
             const int th = c0 / 128 > 300 ? c0 / 128 : 300;
             dv = cm + th < c0 && cm <= cp ? -1 : cp + th < c0 && cp < cm ? 1 : 0;
+            // On a weak signal, real drift is often too small to pass the threshold in any single check, so it was ignored
+            // and the timing error kept growing. Keep a running total instead: if several checks in a row say to move
+            // the same way, move once the total passes the threshold. Noise keeps changing direction, and the total
+            // starts over each time it does.
+            if (!dv) {
+                const int g = cm < c0 && cm <= cp ? cm - c0 : cp < c0 ? c0 - cp : 0;
+                d->dr_ev = g && (g > 0) == (d->dr_ev > 0) ? d->dr_ev + g : g;
+                if (abs(d->dr_ev) > th) dv = d->dr_ev > 0 ? 1 : -1;
+            }
+            if (dv) d->dr_ev = 0;
         }
         if (dv) {
             d->pos0 += dv; d->tl_v = (int)(d->pos0 % 125); d->st.tl_drift++; drift_seen(d, dv);
