@@ -67,7 +67,7 @@ int main(void)
     ui_free(ui);
     {   int v[UI_SET_COUNT]; for (int i = 0; i < UI_SET_COUNT; i++) v[i] = ui_setdesc[i].def;
         v[UI_SET_FUSION] = 1;
-        CHECK(set_save(path, v, NULL) == 0 && file_has(path, "fusion: 1") && file_has(path, "settings_version: 9"), "saved as fusion: 1, settings version 9 as before");
+        CHECK(set_save(path, v, NULL) == 0 && file_has(path, "fusion: 1") && file_has(path, "settings_version: 10"), "saved as fusion: 1, settings version 10 (the Level colour fix's default)");
         int w[UI_SET_COUNT]; for (int i = 0; i < UI_SET_COUNT; i++) w[i] = ui_setdesc[i].def;
         CHECK(set_load(path, w, NULL) == 0 && w[UI_SET_FUSION] == 1, "and read back"); }
     unlink(path);

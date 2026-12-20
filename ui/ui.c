@@ -39,8 +39,8 @@ static const ui_row_t rows_picture[] = {
     { ROW_SET,    UI_SET_COLOUR,          "Colour",          "OFF shows black and white, which can look cleaner on a weak signal.", LV_ADV },
     { ROW_HEADER, 0,                      "SCREEN",          NULL, LV_BASIC },
     { ROW_SET,    UI_SET_ASPECT,          "Aspect",          NULL /* per value, see aspect_help */, LV_BASIC },
-    { ROW_SET,    UI_SET_MIRROR,          "Mirror",          "Swaps left and right, for a camera that is mounted mirrored.", LV_ADV },
-    { ROW_SET,    UI_SET_FLIP,            "Flip",            "Turns the picture upside down.", LV_ADV },
+    { ROW_SET,    UI_SET_MIRROR,          "Mirror",          "Swaps left and right, for a camera that is mounted mirrored.", LV_BASIC },
+    { ROW_SET,    UI_SET_FLIP,            "Flip",            "Turns the picture upside down.", LV_BASIC },
     { ROW_SET,    UI_SET_NEGATIVE,        "Negative",        "Swaps light and dark.", LV_ADV },
     { ROW_SET,    UI_SET_FIELD_DISPLAY,   "Field display",   "STEADY keeps picture and OSD still. STEADY OSD / STEADY PICTURE show one field at a time.", LV_ADV },
     { ROW_HEADER, 0,                      "PRESETS",         NULL, LV_BASIC },
@@ -64,7 +64,7 @@ static const ui_row_t rows_signal[] = {
     { ROW_RATE,   UI_SET_OUT_MILLIHZ, "Refresh rate", "Frames per second sent to the screen; AUTO: the least delay the screen takes. Undone after 10 s without OK.", LV_BASIC },
     { ROW_ACTION, ACT_HDMI_TEST,    "HDMI test",      "Tries the modes that suit this screen, best first, 10 s each. Press OK on one you can see to keep it.", LV_ADV },
     { ROW_SET,    UI_SET_VSYNC_LOCK, "Refresh Sync",  "Screen in step with the camera: less delay. AUTO: where the screen takes it. OFF if it flickers or goes dark.", LV_ADV },
-    { ROW_ACTION, ACT_DETAILS,      "Signal details", "Shows the signal level, the lock, how much each antenna is used, and the drops.", LV_ADV },
+    { ROW_ACTION, ACT_DETAILS,      "Signal details", "Shows the signal level, the lock, how much each antenna is used, and the drops.", LV_BASIC },
     { ROW_HEADER, 0,                "RECEPTION",      NULL, LV_BASIC },
     { ROW_SET,    UI_SET_DIVERSITY, "Diversity",      "How AUTO picks the antenna. FRAME as before, LAST-LINE PROBE decides later, PER LINE every line.", LV_ADV },
     { ROW_SET,    UI_SET_FUSION,    "Antennas",       "SELECT: the better antenna. FUSION: both decoded together (experimental, more CPU). Restarts, ~30 s.", LV_ADV },
@@ -158,8 +158,10 @@ int ui_row_visible(const ui_t *ui, const ui_row_t *r)
     if (r->kind == ROW_SET && r->id == UI_SET_DIVERSITY) return ui->st.can_diversity;
     if (r->kind == ROW_SET && r->id == UI_SET_FUSION) return ui->st.can_fusion;     /* the DMA path, the pair stream built in, its radio image there */
     if (r->kind == ROW_SET && r->id == UI_SET_VSYNC_LOCK) return ui->st.can_vsync_lock;
-    if (r->kind == ROW_SET && (r->id == UI_SET_HUE || r->id == UI_SET_LEVEL_FIX))
-        return !(ui->st.pal && ui->st.locked);          /* PAL: no hue (phase errors cancel), no level table (NTSC's) */
+    if (r->kind == ROW_SET && r->id == UI_SET_HUE)
+        return !(ui->st.pal && ui->st.locked);          /* PAL: no hue (phase errors cancel) */
+    /* (Level colour fix: shown with PAL too - the fast decoder's fix is PAL's and NTSC's and ON by default, so it must
+        be reachable to turn it off on a PAL picture) */
     if (r->kind == ROW_ACTION && r->id == ACT_DIAG) return ui->st.can_diag;
     if (r->kind == ROW_ACTION && r->id == ACT_HDMI_TEST) return ui->ops.out_modes && ui->ops.out_apply && ui->ops.out_candidates;
     if (r->kind == ROW_INFO && r->id == INFO_SCREEN) return ui->st.screen_name != NULL;

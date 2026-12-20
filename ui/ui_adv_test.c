@@ -142,8 +142,8 @@ static void shown(const ui_t *ui, int tab, char *buf, size_t n, int headers)
 
 static const char *const basic_rows[UI_NTABS] = {
     "Band|Channel|Frequency|[SEARCH]|Auto search|Search bands|[VIDEO]|Standard",
-    "Brightness|Contrast|Saturation|Sharpness|[SCREEN]|Aspect|[PRESETS]|Goggle look|Reset picture",
-    "[ON SCREEN]|Banner|Signal readout|Without signal|[OUTPUT]|Display|Resolution|Refresh rate",
+    "Brightness|Contrast|Saturation|Sharpness|[SCREEN]|Aspect|Mirror|Flip|[PRESETS]|Goggle look|Reset picture",
+    "[ON SCREEN]|Banner|Signal readout|Without signal|[OUTPUT]|Display|Resolution|Refresh rate|Signal details",
     "Record|Recordings|Quality|When signal is lost|Space left|Recording mark",
     "Back to HD|Start-up|Menu side|Advanced settings|[INFO]|About|Temperature",
 };
@@ -171,7 +171,7 @@ static void test_rows(void)
         CHECK(!strcmp(a, basic_rows[t]), "basic %s: %s (want %s)", ui_tabs[t].name, a, basic_rows[t]);
         shown(ui, t, a, sizeof a, 0);
         int n = 1; for (const char *p = a; *p; p++) n += *p == '|';
-        CHECK(n >= 5 && n <= 8, "basic %s: %d rows (5 to 8)", ui_tabs[t].name, n);
+        CHECK(n >= 5 && n <= 9, "basic %s: %d rows (5 to 9)", ui_tabs[t].name, n);
         CHECK(ui_tab_visible(ui, t), "basic: tab %s shown", ui_tabs[t].name);
         for (int i = 0; i < ui_tabs[t].nrows; i++) {        /* hidden: the advanced rows and nothing else */
             const ui_row_t *r = &ui_tabs[t].rows[i];
@@ -197,10 +197,10 @@ static void test_rows(void)
     ui->val[UI_SET_ADVANCED] = 0;
     ui->ops.out_modes = NULL; ui->ops.rec_count = NULL;
     shown(ui, 2, a, sizeof a, 1); shown(ui, 3, b, sizeof b, 1);
-    CHECK(!strcmp(a, "[ON SCREEN]|Banner|Signal readout|Without signal|Display"), "basic SIGNAL without display modes: %s", a);
+    CHECK(!strcmp(a, "[ON SCREEN]|Banner|Signal readout|Without signal|Display|Signal details"), "basic SIGNAL without display modes: %s", a);
     CHECK(!strcmp(b, "Record|Quality|When signal is lost|Space left|Recording mark"), "basic DVR without recordings: %s", b);
     ui->ops = ops_all;
-    /* PAL locked: no Hue / Level colour fix either way (they are advanced rows anyway) */
+    /* PAL locked: no Hue either way (an advanced row anyway); Level colour fix is advanced too */
     st.pal = 1; tick(ui);
     shown(ui, 1, a, sizeof a, 1);
     CHECK(!strcmp(a, basic_rows[1]), "basic PICTURE on PAL: %s", a);
@@ -328,7 +328,7 @@ static void test_values(const char *dir)
         FILE *f = fopen(path, "r");
         char buf[8192]; size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0; buf[n] = 0;
         if (f) fclose(f);
-        CHECK(strstr(buf, "settings_version: 9\n") && strstr(buf, "fade_hold_ms: 250\n") && strstr(buf, "gamma: 120\n") &&
+        CHECK(strstr(buf, "settings_version: 10\n") && strstr(buf, "fade_hold_ms: 250\n") && strstr(buf, "gamma: 120\n") &&
               strstr(buf, "narrow_filter: 2\n") && strstr(buf, "advanced_settings: 0\n"), "the file keeps the hidden values, Advanced OFF");
     }
     ui_free(ui);
@@ -382,7 +382,7 @@ static void test_file(const char *dir)
             i != UI_SET_WEAK_ASSIST && i != UI_SET_DIVERSITY && i != UI_SET_SAMPLE_PATH && i != UI_SET_VSYNC_LOCK && i != UI_SET_DISPLAY &&
             i != UI_SET_USB_VIDEO && i != UI_SET_LEVEL_FIX) other += v[i] != d[i];
     CHECK(other == 0, "beta9 file: the rest at the defaults (%d differ)", other);
-    /* the defaults of every setting: unchanged by this work (the values of 0.1.0-beta9) */
+    /* the defaults of every setting: the values of 0.1.0-beta9, but Level colour fix ON (settings version 10) */
     static const struct { int id, def; } defs[] = {
         { UI_SET_FREQ_MHZ, 5740 }, { UI_SET_FINE_TUNE, UI_AUTO }, { UI_SET_SEARCH_BANDS, 0 }, { UI_SET_STANDARD, 0 }, { UI_SET_BRIGHTNESS, 0 },
         { UI_SET_CONTRAST, 100 }, { UI_SET_SATURATION, 100 }, { UI_SET_HUE, 0 }, { UI_SET_SHARPNESS, 2 }, { UI_SET_NOISE_REDUCTION, 1 },
@@ -391,12 +391,22 @@ static void test_file(const char *dir)
         { UI_SET_DVR_QUALITY, 6 }, { UI_SET_DVR_ON_LOSS, 0 }, { UI_SET_STARTUP, 0 }, { UI_SET_LOOK, 0 }, { UI_SET_MENU_SIDE, 0 },
         { UI_SET_DEBUG_LOG, 0 }, { UI_SET_REC_MARK, 1 }, { UI_SET_OUT_W, 0 }, { UI_SET_OUT_H, 0 }, { UI_SET_OUT_MILLIHZ, 0 },
         { UI_SET_VSYNC_LOCK, 2 }, { UI_SET_BLACK_LEVEL, UI_AUTO }, { UI_SET_GAMMA, 100 }, { UI_SET_HIGHLIGHTS, 1 }, { UI_SET_PIC_SLOT, 1 },
-        { UI_SET_WHITE_LEVEL, 100 }, { UI_SET_COLOUR_TEMP, 0 }, { UI_SET_TINT, 0 }, { UI_SET_LEVEL_FIX, 0 }, { UI_SET_FIELD_DISPLAY, 2 },
+        { UI_SET_WHITE_LEVEL, 100 }, { UI_SET_COLOUR_TEMP, 0 }, { UI_SET_TINT, 0 }, { UI_SET_LEVEL_FIX, 1 }, { UI_SET_FIELD_DISPLAY, 2 },
         { UI_SET_DIVERSITY, 2 }, { UI_SET_WEAK_ASSIST, 1 }, { UI_SET_FADE_HOLD, 1000 }, { UI_SET_RXLOG, 1 }, { UI_SET_NARROW, 1 },
         { UI_SET_SAMPLE_PATH, 1 }, { UI_SET_DMA_DETAIL, 0 }, { UI_SET_AUDIO, 0 }, { UI_SET_USB_VIDEO, 0 }, { UI_SET_ADVANCED, 0 } };
     int wrong = 0;
     for (unsigned i = 0; i < sizeof defs / sizeof defs[0]; i++) if (d[defs[i].id] != defs[i].def) { wrong++; printf("  default of %s: %d\n", ui_setdesc[defs[i].id].name, d[defs[i].id]); }
-    CHECK(wrong == 0, "every default as in 0.1.0-beta9, Advanced settings OFF");
+    CHECK(wrong == 0, "every default as in 0.1.0-beta9 but Level colour fix ON, Advanced settings OFF");
+    /* a beta9 file's level_colour_fix: 0 (the default then, in every file) moves to ON; a version 10 file's OFF is kept */
+    {
+        FILE *g = fopen(path, "w"); if (g) { fputs("settings_version: 9\nlevel_colour_fix: 0\nslot1_used: 1\nslot1_level_colour_fix: 0\n", g); fclose(g); }
+        int w[UI_SET_COUNT]; ui_slots_t s2; memset(&s2, 0, sizeof s2); set_defaults(w);
+        for (int k = 0; k < UI_SLOTS; k++) for (int i = 0; i < UI_SET_COUNT; i++) s2.val[k][i] = w[i];
+        CHECK(set_load(path, w, &s2) == 0 && w[UI_SET_LEVEL_FIX] == 1 && s2.val[0][UI_SET_LEVEL_FIX] == 1, "version 9 file, level_colour_fix 0: ON now (%d, slot %d)", w[UI_SET_LEVEL_FIX], s2.val[0][UI_SET_LEVEL_FIX]);
+        g = fopen(path, "w"); if (g) { fputs("settings_version: 10\nlevel_colour_fix: 0\n", g); fclose(g); }
+        set_defaults(w);
+        CHECK(set_load(path, w, NULL) == 0 && w[UI_SET_LEVEL_FIX] == 0, "version 10 file, level_colour_fix 0: OFF kept (%d)", w[UI_SET_LEVEL_FIX]);
+    }
     /* round trip: ON saved and read back; a value the row does not have is not taken */
     v[UI_SET_ADVANCED] = 1;
     snprintf(path, sizeof path, "%s/adv_roundtrip.txt", dir);
