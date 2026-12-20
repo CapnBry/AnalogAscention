@@ -3794,8 +3794,8 @@ static void pf_unit(aaf_t *d, pf_t *f, const uint8_t *s, int64_t pos, int gapped
     // took the picture for one at A's C/N (7 against 16 dB) - the weak-signal stages, the vertical sync by its broad
     // pulses and weak_now's level and tracker rules on a strong picture: the whole picture 2 - 3 rows off and, on a
     // bright one, broken (the unit's 86 - 89 % of frames with A faded; explore/fusefault, 2026-12-20). B faded: A
-    // measured, no fault. Units of both chains keep chain A's figures, as before (byte-identical on every recording with
-    // both: realcheck 38 of 38; the stronger chain's or the weaker one's were tried - within tolerance, open). B's I / Q
+    // measured, no fault. Units of both chains keep chain A's figures, as before (realcheck: every score the same on
+    // the 38 real recordings; the stronger chain's or the weaker one's were tried - within tolerance, open). B's I / Q
     // balance is not learned into A's (d->env_sw). AAF_PFENV=0: chain A's always, as before)
     int sw = 0;
     {   static int EV = -1; if (EV < 0) EV = getenv("AAF_PFENV") ? atoi(getenv("AAF_PFENV")) : 1;
