@@ -427,7 +427,7 @@ int aa_fusion_auto_step(aa_fusion_auto_t *a, int kind, const double r[2], int ma
 }
 static aa_fusion_auto_t au; static int au_init, au_dsel;
 static aa_fusion_auto_ev_t au_ev[64]; static uint64_t au_evn;
-void aa_fusion_auto_reset(void) { aa_fusion_auto_init_rule(&au, 0);   /* (rule 0 by default since the unit bench of 2026-12-20: aa_fusion.h) */ __atomic_store_n(&au_dsel, 0, __ATOMIC_RELEASE); __atomic_store_n(&au_init, 1, __ATOMIC_RELEASE); }
+void aa_fusion_auto_reset(void) { aa_fusion_auto_init_rule(&au, 1);   /* (rule 1 by default: the owner's decision after the weak-stage fixes, 2026-12-20; aa_fusion.h) */ __atomic_store_n(&au_dsel, 0, __ATOMIC_RELEASE); __atomic_store_n(&au_init, 1, __ATOMIC_RELEASE); }
 void aa_fusion_auto_frame(const uint8_t *p, size_t len, int64_t t_us)
 {
     if (!au_init || !au.on) return;

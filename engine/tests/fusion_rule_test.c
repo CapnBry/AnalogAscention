@@ -63,8 +63,8 @@ int main(void) {
     aa_fusion_auto_init(&a); CHECK(a.rule == 0 && a.dwell_ms == 20, "aa_fusion_auto_init: the 20 ms rule as before (rule %d)", a.rule);
     aa_fusion_auto_init_rule(&a, 1); CHECK(a.rule == 1 && a.dip_ms == 2000 && a.dip_min_ms == 300 && a.dip_ev == 2 && a.fast_ms == 100 && a.fast_for_ms == 2000, "rule 1 and its defaults (dip %u ms, %u ms with %u events, probes %u ms for %u ms)", a.dip_ms, a.dip_min_ms, a.dip_ev, a.fast_ms, a.fast_for_ms);
 #ifdef AA_FUSION
-    aa_fusion_auto_reset(); aa_fusion_auto_get(&a); CHECK(a.on && a.rule == 0, "the reader instance (the engine's): rule 0 by default (rule 1 lost on the unit, 2026-12-20)");
-    setenv("AA_FUSION_AUTO_RULE", "1", 1); aa_fusion_auto_reset(); aa_fusion_auto_get(&a); CHECK(a.on && a.rule == 1, "the reader instance: rule 1 by AA_FUSION_AUTO_RULE=1"); unsetenv("AA_FUSION_AUTO_RULE");
+    aa_fusion_auto_reset(); aa_fusion_auto_get(&a); CHECK(a.on && a.rule == 1, "the reader instance (the engine's): rule 1 by default (the owner's decision, 2026-12-20)");
+    setenv("AA_FUSION_AUTO_RULE", "0", 1); aa_fusion_auto_reset(); aa_fusion_auto_get(&a); CHECK(a.on && a.rule == 0, "the reader instance: rule 0 by AA_FUSION_AUTO_RULE=0"); unsetenv("AA_FUSION_AUTO_RULE");
 #endif
     setenv("AA_FUSION_AUTO_RULE", "0", 1); aa_fusion_auto_init_rule(&a, 1); CHECK(a.rule == 0, "AA_FUSION_AUTO_RULE=0: the 20 ms rule");
     setenv("AA_FUSION_AUTO_RULE", "1", 1); aa_fusion_auto_init(&a); CHECK(a.rule == 1, "AA_FUSION_AUTO_RULE=1: rule 1 for aa_fusion_auto_init too");

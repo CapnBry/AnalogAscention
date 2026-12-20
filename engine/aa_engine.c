@@ -3460,10 +3460,13 @@ void aa_set_dma_chroma_gates(int lo, int hi, int slo, int shi) { ardsp_set_dma_c
 // application sets them after it, and not while aa_stop runs)
 void aa_set_noise_reduction(int on) { if (dsp) ardsp_set_noise_reduction(dsp, on); aa_fast_set_noise_reduction(on); }
 void aa_set_colour(int on) { if (dsp) ardsp_set_colour(dsp, on); aa_fast_set_colour(on); }
+// (levelfix - PICTURE > Level colour fix - is the fast decoder's only, ON by default since 2026-12-20: the classic
+// decoder keeps its own NTSC level table OFF as it was by default before, ARDSP_CLUT=1 still turns it on)
 void aa_set_picture(const aa_picture_t *p) {
     const ardsp_picture_t q = {p->mode, p->setup, p->brightness, p->contrast, p->saturation, p->hue, p->gamma, p->highlights,
                                p->white, p->temp, p->tint, p->levelfix};
-    if (dsp) ardsp_set_picture(dsp, &q);
+    ardsp_picture_t qc = q; qc.levelfix = 0;
+    if (dsp) ardsp_set_picture(dsp, &qc);
     aa_fast_set_picture(&q);
 }
 void aa_colour_info(aa_colour_info_t *ci) {

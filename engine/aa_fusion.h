@@ -131,10 +131,12 @@ typedef struct {
     uint64_t h_exits, h_tries, h_mutes;   /* (to one antenna by the rule; back to both as a try; rests) */
     int hsel, dsel, hstage, sel_bad;      /* AA_FUSION_AUTO_HSEL; the decoder's per-block selection wanted now; the rule's step (0 none, 1 selection, 2 one antenna); the selection failed too (until a dual holds a try) */
     uint64_t h_sels;                      /* (to the decoder's selection by the rule) */
-    /* Through the dips (rule 1, fuseprod 2026-12-20; AA_FUSION_AUTO_RULE=1 - NOT the default: on the unit the same night
-       the dual itself broke 86 - 89 % of the frames while antenna A was down on a bright picture (a pastel ladder; on 75 %
-       bars it held), so staying on both through a dip lost to rule 0, which leaves for B within 20 ms. Rule 0 stays the
-       default of the reader instance until the dual holds with one antenna down; fuseprod/REPORT.md section 5.) The 20 ms rule
+    /* Through the dips (rule 1, fuseprod 2026-12-20; the reader instance's default since the owner's decision of
+       2026-12-20, after the weak-stage fixes: on the unit rule 1 then beat rule 0 in every fade script on both pictures
+       (break-ups pastel wrand 2.3 against 5.3 %, walt 0.0 against 1.6; bars 1.6 against 4.5, 0.0 against 0.9;
+       explore/weakstage/REPORT.md 6b) but still lost to SELECT on the pastel picture's random fades (2.3 against 1.3 %).
+       Before those fixes the dual broke 86 - 89 % of the frames while antenna A was down on a bright picture and rule 0
+       was the default; fuseprod/REPORT.md section 5.) The 20 ms rule
        (rule 0, fusion-auto) left both antennas 20 ms after one fell far down and broke the picture 1 - 2 frames each
        time the antenna then in use faded in turn (bench1219, emulated per-antenna fades at a weak signal: break-ups
        wrand 3.1 - 4.9 % against forced dual 1.3 - 2.0 %, walt 1.1 - 1.3 % against 0 %); both antennas read through a
@@ -145,7 +147,7 @@ typedef struct {
        not end it. After such a move the other antenna is probed every fast_ms for fast_for_ms (back quickly when
        it was a long dip after all), then as before. Health / echo exits, the fade probe, the hold: unchanged.
        AA_FUSION_AUTO_RULE=0 (or an AA_FUSION_AUTO_DWELL_MS given without a rule): the 20 ms rule as before. */
-    int rule;                             /* AA_FUSION_AUTO_RULE (0 by default, aa_fusion_auto_init and the reader instance) */
+    int rule;                             /* AA_FUSION_AUTO_RULE (aa_fusion_auto_init: 0 by default; the reader instance: 1) */
     uint32_t dip_ms, dip_min_ms, dip_ev, fast_ms, fast_for_ms;   /* AA_FUSION_AUTO_DIP_MS 2000, _DIP_MIN_MS 300, _DIP_EV 2, _FAST_MS 100, _FAST_FOR_MS 2000 */
     int64_t dn_t[2]; uint64_t ev_dn[2];   /* (each antenna under in_db since (0: not), by its smoothed figure; the decoder's count then) */
     int64_t t_left; int dead;             /* (the last move to one antenna by rule 1; antennas found persistently unusable, bit 0 A / 1 B, until one reads in_db or more) */

@@ -4,7 +4,7 @@
 // bench of explore/picolour) on its own (make levelfix2test):
 //  - its G(f) / G(-1.25 MHz) against values worked out independently (explore/picolour/tools/gmodel.py, the same
 //    formula in numpy, with the fitted parameters), NTSC and PAL;
-//  - model 1 (levelfix 1) is untouched by it: switching 2 -> 1 gives model 1's grid again, byte for byte;
+//  - model 1 (AAF_LFMODEL=1; levelfix 1 = ON = model 2 since 2026-12-20) is untouched by it: switching 2 -> 1 gives model 1's grid again, byte for byte;
 //  - the burst no nearer to the LO than -1.0 MHz: a line whose burst sits at -0.3 MHz gets the table of a burst at
 //    -1.0 MHz; with model 1 it does not.
 #include "../aaf.c"
@@ -58,7 +58,9 @@ int main(void) {
     d->pic = p; pic_apply(d);
     LCHECK(d->lf_on && d->lf_ver == 2, "levelfix 2: on with model 2 (on %d, model %d)", d->lf_on, d->lf_ver);
     p.levelfix = 1; d->pic = p; pic_apply(d);
-    LCHECK(d->lf_on && d->lf_ver == 1, "levelfix 1: on with model 1 (on %d, model %d)", d->lf_on, d->lf_ver);
+    LCHECK(d->lf_on && d->lf_ver == 2, "levelfix 1 (ON): on with model 2 (on %d, model %d)", d->lf_on, d->lf_ver);
+    d->lf_m1 = 1; pic_apply(d);
+    LCHECK(d->lf_on && d->lf_ver == 1, "levelfix 1 with AAF_LFMODEL=1: on with model 1 (on %d, model %d)", d->lf_on, d->lf_ver);
     printf("level colour fix model 2: %d checks, %d failed\n", checks, fails);
     free(d);
     return fails != 0;
