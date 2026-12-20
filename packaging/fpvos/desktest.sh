@@ -684,6 +684,20 @@ ok "interrupts restored" '[ "$(irq 45)$(irq 46)" = ff ]'
 rm -rf $H/sys/bus/usb/devices/2-1
 rm -f $H/fw/analogascention-dmadiv.img
 
+echo "== $SHELLNAME: 29 the fast decoder's switches (AAF_) from the env files reach the receiver"
+fresh_box
+mkdir -p $H/etc $H/dvr
+printf '%s\n' 'AAF_FLUID=3' 'AAF_BAD=1;rm' > $H/dvr/analogascention.env
+AA_TESTENV=$H/none.env AA_DVRENV=$H/dvr/analogascention.env $CTL start > $H/out 2>&1; rc=$?
+ok "start exit 0" '[ $rc = 0 ]'
+wait_for receiver_up
+p=$(pgrep -f "$H/bin/analogascention\$" | head -n 1)
+ok "AAF_FLUID=3 in the receiver's environment" '[ -n "$p" ] && tr "\000" "\n" < /proc/$p/environ | grep -qx AAF_FLUID=3'
+ok "a bad value left out" '! tr "\000" "\n" < /proc/$p/environ | grep -q "^AAF_BAD="'
+ok "what was taken is in the log" 'grep -q "test setting from $H/dvr/analogascention.env: AAF_FLUID=3" $H/aa.log'
+$CTL stop > /dev/null 2>&1; sleep 0.3
+hd_ok
+
 pkill -f "$H/bin/kestrel-gnd" 2> /dev/null
 echo "== $SHELLNAME: $pass passed, $fail failed"
 if [ $fail = 0 ]; then rm -rf "$H"; else echo "   (left for a look: $H)"; fi

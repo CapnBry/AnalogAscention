@@ -1391,3 +1391,62 @@ are, and the stuck state needs a lock taken during the step.
 
 Still open: the real pit-mode recordings at about 7 dB C/N (same_a: 72 locks lost in 4.3 s; np_5785, NTSC: no right
 lock in 4 s; pitc: 47.5 ns rms, p99.9 273 ns), which the white-noise ladder does not show.
+
+## Stutter on a weak signal: late fields and frozen rows (2026-12-18)
+
+Testers on beta8 and earlier: the picture stutters when the signal is low, which makes low-signal flying impossible.
+What a stutter is here, measured per field handed out (`explore/stutter`: the decoder over recordings and the
+simulator, each field's time on the stream's clock and each visible row compared with what the application's copy of
+it held at the field before): a field handed out later than the raster's pace (the screen shows the field before
+again for one refresh or more), and rows that are not made new (byte for byte the field before's: a frozen band, or a
+frozen picture).
+
+**Late fields** [measured]. The tester's beta8 reception logs (147 s and 108 s of flight): while the signal was weak
+(C/N under 14 dB or no lock) 3.4 - 4.7 % of the fields came late - up to 82 and 105 ms, 2 - 3 a second - and the
+display repeated the field before 5.6 - 6.0 times a second there, against 0.2 - 0.95 with a strong signal. Two causes
+in `line_begin`, both unchanged from beta8 to a87ac19:
+
+- A vertical move (a field start read elsewhere than the lock had it) ends the field in hand only past its 201st
+  line; before that the field went on from the new start, so the field handed out was late by the lines it had drawn
+  (up to 201 + a whole field). The worst case is a lock's first field start: field line 0, while the raster without a
+  lock had been drawing that field - its rows were never handed out.
+- A lock that never had a vertical lock, ending (on a weak signal noise makes and ends such locks every few fields),
+  started the raster without a lock again at row 0: the field it was drawing was never handed out.
+
+Now (`AAF_FLUID` bits 1 and 2, on): where going on would make the field longer than 1.25 fields since the last one,
+the field as it stands is handed out at the move (`field_early`, its rows not drawn since are the field before's) and
+the new one starts there; and the raster keeps its rows when such a lock ends (the lock's line, standard and time as
+before, from the row the raster is at). Pit-mode recordings: same_a 14.1 % of fields late (48 ms) -> 0 (24 ms
+longest), np_5785 21.7 % (53 ms) -> 0, pit1 2.6 % (47 ms) -> 0, topit 11.3 % (130 ms) -> 1.0 % (47 ms, stream
+restarts in the recording). The lock itself is the same line for line (lines, sync pulses found and lock losses equal
+on every recording); only fields that were dropped are handed out.
+
+**Frozen rows** [measured]. The fade hold (the menu's Fade hold, 1 s since 0.1.0-beta4) kept the field before's rows
+for as long as a fade lasted, up to the hold time, and the whole last picture after a lost lock. A signal gone for a
+moment froze the whole picture (generator: 227 of 240 rows the field before's in a field, signal gone 0.12 - 0.37 s;
+recording synclip: a picture frozen for up to 1 s); on fading signals the hold kept bands of rows (hybrid simulator,
+mean C/N 6 - 14 dB, fading 20 - 386 Hz: 0.8 - 9 % of the rows, bands in up to 15 refreshes a second, a row frozen for
+up to 100 ms; beta8 6 - 16 %, up to 180 ms; this build: 0 %, bands in at most 0.7 refreshes a second, no row frozen). Now (`AAF_FLUID` bit 4): a run of fade rows longer than `HF_MAX` (12) shows
+its lines as received - the fade's noise, no colour - and after a lost lock the raster shows the signal as it comes;
+short runs are made again from the rows around them as before. synclip: rows frozen 37.4 % -> 0.2 %, the longest
+frozen picture 998 -> 140 ms.
+
+On the bench unit [measured, capture card at 60/s, static camera, PAL, VTX 25 mW in pit mode; the installed beta8,
+a87ac19 and this build in turn, three rounds each, 24 s a run; `explore/stutter`]: with the signal stepped (pit mode
+off and on every 5 s) beta8 and a87ac19 froze the whole picture at the steps, about 1 s in all each time (the Fade hold's
+time, in one or two pictures of 0.4 - 0.6 s; 2 - 9 pictures held 100 ms or longer a run), this build never (longest picture 50 ms at 1080p50, 33 ms at 1080p60); the decoder's
+fields a second in its worst second fell to 24 - 44 (beta8), 29 - 45 (a87ac19), 48 - 50 (this build). With the VTX
+left in pit mode (C/N 7 dB, sync found on 40 % of the lines) no build froze, and the worst second had 40 - 44 / 42 - 46
+/ 48 - 50 fields. Decoder time a frame (median of a run): a87ac19 172 - 215 us, this build 199 - 215 us (the same
+within the runs' spread); read -> decoded 182 - 215 us mean (a87ac19), 197 - 214 us (this build). Nothing waits for more of the signal than before: no latency
+change.
+
+`AAF_FLUID=0` gives the decoder of a87ac19 field for field (69 recordings). Strong recordings decode byte for byte as
+before from 0.5 s on (57 of 69 recordings identical in every field; the 12 that differ are the pit-mode, channel-change,
+antenna-switch and stream-restart ones); in the first field after the lock a field can come early instead of late.
+`make fasttest` has seven new cases (the signal gone, jammed and found at another phase; long fades).
+
+On an installed receiver the switch is a line in `analogascention.env` on the recordings card (or
+`/etc/analogascention.env`): `AAF_FLUID=7` the default, `AAF_FLUID=3` the hold look of before with the fields on
+time, `AAF_FLUID=0` as before. `analogascention-ctl` takes `AAF_` names from these files since this fix (before, only
+`AA_` and `ARDSP_` names: an `AAF_` line was left out); `desktest.sh` case 29.

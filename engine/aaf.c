@@ -164,6 +164,11 @@ struct aaf {
     int pair, pair_acq, pr_on, pr_rest, early, prl_on, prl_found, tc_n[2]; int32_t tc_avg[2]; int bk_on, bk_C[2], bk_rest[2], bk_b[2], bk_agree[2], bk_try[2]; uint64_t bk_u[2]; struct unit prl_un; struct unit hu; const uint8_t *hraw;   // (one unit without a stamp: the pair's stretch from the stamps around it, AAF_PAIR=0 as before; hu: a unit held for the stamp two on)
     // (the fade hold, aaf_set_fade_hold: fd_ref the running level (power), fd_us the fade so far, fd_s / fd_q the held
     // stretches (slots): the one going and the one before; lost_at: where the hold after a lost lock counts from)
+    // (AAF_FLUID, bits, default 7: 1 a field is never held back past the raster's pace by a vertical move (field_late),
+    // 2 the raster without a lock keeps its place when a lock without a vertical lock ends, 4 the fade hold never
+    // freezes rows - a fade too long to make again and the time after a lost lock show the signal as it comes; 0 as
+    // before. emit_at: the slot at which the last field was handed out, emit_ok: one was.)
+    int fluid, emit_ok; double emit_at;
     int hold_ms, fd_on, lost_ok; float fd_ref; uint32_t fd_good, fd_cool; double fd_us, fd_ep, fd_t0, fd_s0, fd_s1, fd_q0, fd_q1, lost_at;
     // (rows the fade hold kept, held_fill: hr_n rows from hr_lo, hr_up = the row above them is this field's; em_row the
     // last row of this field drawn)
@@ -1772,8 +1777,36 @@ static void finish_field(aaf_t *d) {
         d->st.miss_run = d->fr_run; d->st.miss_run_line = d->fr_run ? d->fr_at : -1;     // (for the field callback: the reception log)
         if (d->cb) d->cb(d->user, &d->field[0][0], &d->fieldc[0][0], lines, d->pal, d->avg_line_us, d->toggle, d->fields);
         PM(8);
-        d->fr_run = 0;
+        d->fr_run = 0; d->emit_at = d->ls; d->emit_ok = 1;
     }
+    d->field_line = 0;
+}
+// A vertical move (a field start read somewhere other than where the lock had it) ends the field in hand only when it
+// is past its 201st line; before that the field went on from the new start, and the field handed out was late by the
+// lines it had drawn - up to 201 + a whole field (33 ms PAL), more where the raster without a lock had been drawing
+// that field (a lock's first field start: field_line 0, the raster's rows lost) - and the screen showed the field
+// before again for one refresh or more. A tester's beta8 flights (reception logs, 2026-12-14): fields of up to 82 and
+// 105 ms, 2 - 3 a second while the signal was weak, the display's repeats 5.6 - 6.0 a second there against 0.2 - 0.95
+// with a strong signal. So (AAF_FLUID, 1): where going on would make this field longer than 1.25 fields since the last
+// one handed out, the field as it stands is handed out now (its rows not drawn since are the field before's) and the
+// new one starts at the move - a field a little early instead of one late, the raster's pace kept. Not within a
+// quarter field of the last one (no field that short). At ls: the line at hand's start.
+static int field_late(const aaf_t *d, double ls, int base, int fl) {
+    if (!(d->fluid & 1) || !d->emit_ok) return 0;
+    const double el = (ls - d->emit_at) / d->L;
+    return el >= 0.25 * base && el + (double)(base - fl) > 1.25 * base;
+}
+static void field_early(aaf_t *d) {
+    const int nosig = !d->vlock;                                 // (the raster without a lock was drawing this field)
+    const int pal = nosig ? d->ns_pal : d->pal, base = pal ? 312 : 262, tog = nosig ? d->ns_tog : d->toggle;
+    if (d->hr_n) held_fill(d, -1);
+    d->em_row = -1;
+    d->fields++; d->st.fields = d->fields; d->st.early_fields++;
+    if (nosig) d->st.nosig_fields++;
+    d->st.miss_run = d->fr_run; d->st.miss_run_line = d->fr_run ? d->fr_at : -1;
+    if (d->cb) d->cb(d->user, &d->field[0][0], &d->fieldc[0][0], nosig ? base : base + tog, pal, nosig ? d->ns_L / US : d->avg_line_us, tog, d->fields);
+    d->fr_run = 0; d->emit_at = d->ls; d->emit_ok = 1;
+    if (nosig) { d->ns_row = 0; d->ns_tog ^= 1; }
     d->field_line = 0;
 }
 // A weak signal's row. Under the FM threshold the picture is covered in black and white dots, a slot or two wide each;
@@ -1953,7 +1986,15 @@ static void held_fill(aaf_t *d, int below) {
     for (int k = 0; k < n; k++) {
         const int r = lo + k, rx0 = d->hx0[r], rx1 = d->hx1[r], w = up < 0 ? 256 : below < 0 ? 0 : (256 * (k + 1) + (n + 1) / 2) / (n + 1);
         uint8_t *D = d->field[r]; const uint8_t *P = d->pvh[r];
-        if (!fill) memcpy(D + rx0, P + rx0, (size_t)(rx1 - rx0));   // (the hold as it was, in the fade's columns only)
+        if (!fill && (d->fluid & 4)) {
+            // (AAF_FLUID: a run too long to make again - the picture gone over more than HF_MAX rows - shows its line as
+            // received, the noise of the fade, and no colour; the field before's columns there were a band of old
+            // picture, held for as long as the fade lasted, up to the Fade hold's time: on fading signals the hybrid
+            // simulator held rows for up to 100 ms (develop) and 180 ms (beta8), a band of them in up to 15 refreshes a
+            // second at 6 - 10 dB C/N. Noise moves with the picture; an old band does not.)
+            if (!(r & 1)) { memset(d->fieldc[r], 128, AAF_COLS); d->fcs_ok[r >> 1] = 0; }
+            d->st.held_live++;
+        } else if (!fill) memcpy(D + rx0, P + rx0, (size_t)(rx1 - rx0));   // (the hold as it was, in the fade's columns only)
         else for (int x = rx0; x < rx1; x++) {
             const int a = A[x], b = B[x], p = P[x], lo_ = a < b ? a : b, hi = a < b ? b : a;
             const int m = (a * (256 - w) + b * w + 128) >> 8, e = p > hi ? p - hi : p < lo_ ? lo_ - p : 0;
@@ -2181,9 +2222,22 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         // drawn where the flywheel puts them; a fresh one, which noise can make, 24 as before, and it ends at its
         // 48th line if fewer than 20 of them had a pulse: on noise one line in five has, at 7 dB C/N three in four.) Lost: the raster
         // without a lock (nosig_run) goes on from this line, in step with the picture that was there.
-        d->ns_on = 1; d->ns_t = lsi; d->ns_L = d->L; d->ns_row = d->vlock ? d->field_line - d->toggle : 0; d->ns_tog = d->vlock ? d->toggle : 0;
-        if (d->ns_row < 0) d->ns_row = 0;
-        d->ns_pal = d->pal; d->ns_lev = d->age > 4000 && d->g > MHZ(0.3); d->ns_lev_end = n0 + (int64_t)(2.0e6 * US);
+        // (A lock that never had a vertical lock: the raster without a lock has been drawing all along - nosig_run runs
+        // while there is none - and keeps its place and rows (AAF_FLUID); a lock of the other standard gives it its
+        // standard and line, from the row it is at. Before, it started again at row 0 here: the field it was drawing
+        // was never handed out, one late field each time a young lock on a weak signal ended - on the pit-mode
+        // recording same_a 14 % of the fields late, up to 48 ms.)
+        if ((d->fluid & 2) && !d->vlock && d->ns_on) {
+            // (from this line on, as before - the lock's line, standard and time - but at the row the raster is at
+            // here, not row 0: the raster draws ahead of the lock, to the newest read, so a few rows back)
+            const int back = (int)floor((d->ns_t - lsi) / d->ns_L + 0.5);
+            d->ns_row = d->ns_row - (back > 0 ? back : 0); if (d->ns_row < 0) d->ns_row = 0;
+            d->ns_t = lsi; d->ns_L = d->L; d->ns_pal = d->pal;
+        } else {
+            d->ns_on = 1; d->ns_t = lsi; d->ns_L = d->L; d->ns_row = d->vlock ? d->field_line - d->toggle : 0; d->ns_tog = d->vlock ? d->toggle : 0;
+            if (d->ns_row < 0) d->ns_row = 0;
+            d->ns_pal = d->pal;
+        } d->ns_lev = d->age > 4000 && d->g > MHZ(0.3); d->ns_lev_end = n0 + (int64_t)(2.0e6 * US);
         // (a fade, for the receiver's gain control, as ardsp reports one: a lock that held and had its levels is gone;
         // for FADE_GAIN_S, or until a lock has its levels again, the level read is taken as the receiver's noise,
         // which says nothing about the transmitter: the gain goes no more than 6 counts up (0.8 s: the classic's
@@ -2312,6 +2366,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
                 }
                 if (move) {
                     if (d->field_line > 201 + fl) { d->field_line -= fl; finish_field(d); }
+                    else if (field_late(d, ls, base + want, fl)) field_early(d);
                     d->field_line = fl; d->toggle = want; d->mp_mis = 0; d->vlock = 1; d->vprov = 0; d->v_conf = 0; d->v_altn = 0; d->v_offn = 0; d->vsure = 0; d->wv_n = 0;
                 }
                 d->wv_last = d->s_lines; d->wv_seen = d->fb_n0 + d->fb_n;
@@ -2359,6 +2414,7 @@ HOT static void line_begin(aaf_t *d, double lsi) {
         }
         if (move) {
             if (d->field_line > 201) { d->field_line--; finish_field(d); }
+            else if (field_late(d, ls, base + want, 1)) field_early(d);
             d->field_line = 1; d->toggle = want; d->mp_mis = 0; d->vlock = 1; d->vprov = 0; d->v_conf = 0; d->v_altn = 0; d->v_offn = 0; d->vsure = trusted;
         }
     }
@@ -2465,7 +2521,10 @@ static void nosig_run(aaf_t *d, int64_t have) {
         const int row = d->ns_row++;
         if (d->rs_quiet && d->ns_t > d->rs_until) d->rs_quiet = 0;
         if (row >= 16 && row < AAF_MAX_FIELD_LINES && !d->rs_quiet) {
-            const int hold = d->hold_ms > 0 && d->lost_ok && d->ns_t - d->lost_at < 1000.0 * d->hold_ms * US;   // (the fade hold after a lost lock)
+            // (the fade hold after a lost lock: the last picture's rows not drawn over for up to the hold time - a frozen
+            // picture, the whole of it once a field had gone by. AAF_FLUID: never; the raster goes on from the lost
+            // lock's place and pace with the signal as it comes, the live picture in black and white or the snow.)
+            const int hold = !(d->fluid & 4) && d->hold_ms > 0 && d->lost_ok && d->ns_t - d->lost_at < 1000.0 * d->hold_ms * US;
             if (hold) d->st.held_rows++;
             if (d->nosig != 2 && !hold) nosig_row(d, row, d->ns_t);
             d->nr_str = 0;
@@ -2478,7 +2537,7 @@ static void nosig_run(aaf_t *d, int64_t have) {
                 d->fields++; d->st.fields = d->fields; d->st.nosig_fields++;
                 d->st.miss_run = d->fr_run; d->st.miss_run_line = d->fr_run ? d->fr_at : -1;
                 if (d->cb) d->cb(d->user, &d->field[0][0], &d->fieldc[0][0], base, d->ns_pal, d->ns_L / US, d->ns_tog, d->fields);
-                d->fr_run = 0;
+                d->fr_run = 0; d->emit_at = d->ns_t; d->emit_ok = 1;
             }
             d->ns_row = 0; d->ns_tog ^= 1;
         }
@@ -3401,7 +3460,7 @@ aaf_t *aaf_new(aaf_field_cb cb, void *user) {
     }
     d->fb = malloc((FB_N + 20480) * sizeof(int16_t));
     if (!d->fb) { aaf_free(d); return NULL; }
-    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
+    d->cb = cb; d->user = user; d->tl_v = -1; d->imode = getenv("AAF_INTERP") ? atoi(getenv("AAF_INTERP")) : 1; d->wk_mode = getenv("AAF_WEAK") ? atoi(getenv("AAF_WEAK")) : 1; d->cr_mode = getenv("AAF_CR") ? atoi(getenv("AAF_CR")) : 1; d->wsoft = getenv("AAF_WSOFT") ? atoi(getenv("AAF_WSOFT")) & 3 : 2; d->bk_on = getenv("AAF_BACKW") ? atoi(getenv("AAF_BACKW")) != 0 : 1; d->bk_C[0] = d->bk_C[1] = -1; d->wloop = getenv("AAF_WLOOP") ? atoi(getenv("AAF_WLOOP")) != 0 : 1; d->pair = getenv("AAF_PAIR") ? atoi(getenv("AAF_PAIR")) : 2;   /* 0 off, 1 where the unit can be held (mid-field), 2 everywhere */ d->pair_acq = getenv("AAF_PAIRACQ") ? atoi(getenv("AAF_PAIRACQ")) : 12; d->hold_ms = getenv("AAF_HOLD") ? atoi(getenv("AAF_HOLD")) : 0; d->cgate = getenv("AAF_CGATE") ? atoi(getenv("AAF_CGATE")) : 0; d->ns_tail = getenv("AAF_NSTAIL") ? atoi(getenv("AAF_NSTAIL")) : 1; cg_map(20, 35, &d->cg_l[0], &d->cg_h[0]); cg_map(5, 15, &d->cg_l[1], &d->cg_h[1]); d->cg_n0 = 0.1f; d->cg_n1 = 0.5f; d->cg_kt = 35.3f; if (getenv("AAF_CGTH")) { sscanf(getenv("AAF_CGTH"), "%f,%f,%f,%f", &d->cg_l[0], &d->cg_h[0], &d->cg_n0, &d->cg_n1); d->cg_l[1] = d->cg_l[0]; d->cg_h[1] = d->cg_h[0]; }   /* (AAF_CGTH: this gate's own measure, one gate at every level) */ d->nr_on = getenv("AAF_NR") ? atoi(getenv("AAF_NR")) != 0 : 0; d->fluid = getenv("AAF_FLUID") ? atoi(getenv("AAF_FLUID")) : 7; d->vdbg = getenv("AAF_VDBG") ? atoi(getenv("AAF_VDBG")) : 0; d->colour = 1; d->sharp = 2; d->csmooth = 1; d->cnz = 64; d->iq_mode = 2; iq_init(d);
     d->early = getenv("AAF_EARLY") ? atoi(getenv("AAF_EARLY")) : 1;   // (0: a count under zero waits for the next stretch, as before 2026-12-11)
     d->em_row = -1;
     d->drift = getenv("AAF_DRIFT") ? atoi(getenv("AAF_DRIFT")) : 2;   // (units between the tail's drift checks; 0: none, every CHECK units only, as before 2026-12-15)

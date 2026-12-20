@@ -248,6 +248,13 @@ int   ui_picture_visible(const ui_t *ui);       /* 0 on the start and search scr
 int   ui_overlay_empty(const ui_t *ui);         /* 1 when the last ui_draw drew nothing (all transparent): the live
                                                    view without banner, no-signal note or REC mark; the player with
                                                    its bar hidden */
+void  ui_safe_output(ui_t *ui, unsigned now_ms);  /* the HDMI output back to what every screen shows (the application calls
+                                                    it when ESC was held for 10 s, for a screen that went dark on a mode,
+                                                    a rate or Refresh Sync): Refresh Sync OFF, Display TEAR-FREE, and the
+                                                    first of 1280x720 at 60 / 59.94 / 50 Hz, 720x480 at 59.94 Hz, 640x480
+                                                    at 60 / 59.94 Hz that ops->out_apply takes, else automatic; an open
+                                                    edit, mode question or HDMI test ends, the menu closes, the settings
+                                                    are written at once and the banner shows */
 int   ui_save_now(ui_t *ui);                    /* write the settings file now if anything changed; 0 = ok */
 void  ui_invalidate(ui_t *ui);                  /* the next ui_tick returns 1 (e.g. after the application changed the
                                                    size of the surface it passes to ui_draw; the layout follows the
