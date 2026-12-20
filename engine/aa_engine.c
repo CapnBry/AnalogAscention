@@ -1533,7 +1533,7 @@ static void es_enter(const char *why) {
 static int rx_narrow, wide_code;
 // An LO move by a direct write (above), timed to field line es_line like a restart; the demodulator's levels move at
 // that line (ardsp_set_rxfilter_line). 0 = written; -1 = not possible here (the caller restarts).
-static int place_tell;   // (AA_PLACE: the fast decoder told of each direct LO move, aa_fast_lo_shift; AA_PLACE_TELL=0 not)
+static int place_tell;   // (the fast decoder told of each direct LO move - the AFC's and AA_PLACE's - aa_fast_lo_shift; AA_PLACE_TELL=0 not)
 static int es_lo_direct(int lo_khz, double shift_mhz) {
     if (!es_on || !es_lo_on || es_band_khz < 0 || lo_khz < 4900000 || lo_khz > 6100000) return -1;
     const uint64_t n = (uint64_t)lo_khz * 16777216ull / 20000ull, nb = (uint64_t)es_band_khz * 16777216ull / 20000ull;
@@ -3248,8 +3248,10 @@ int aa_start(const aa_config_t *c, const aa_sink_t *s) {
     if (getenv("AA_PLACE_STAB")) place_stab = atof(getenv("AA_PLACE_STAB"));
     if (getenv("AA_PLACE_STEP")) place_step = atof(getenv("AA_PLACE_STEP"));
     if (getenv("AA_PLACE_REF")) place_ref = atoi(getenv("AA_PLACE_REF")) != 0;
-    place_tell = getenv("AA_PLACE_TELL") ? atoi(getenv("AA_PLACE_TELL")) != 0 : place_on != 0;
-    if (place_tell) fprintf(stderr, "aa: carrier placement: the fast decoder told of each direct LO move (AA_PLACE_TELL)\n");
+    // (on by default since 2026-12-20, also for today's AFC: untold, the fast decoder's levels stayed where they were and a
+    // move of 0.4 sync depths or more cost the field's pulses and the lock; explore/placement section 6, integ1220)
+    place_tell = getenv("AA_PLACE_TELL") ? atoi(getenv("AA_PLACE_TELL")) != 0 : 1;
+    if (place_tell) fprintf(stderr, "aa: the fast decoder told of each direct LO move (AFC, placement; AA_PLACE_TELL=0: not)\n");
     if (place_on == 1) fprintf(stderr, "aa: carrier placement (AA_PLACE=1): the field's mean sync tip held at %+.2f MHz (k %.2f sync depths, %.2f .. %.2f, when k > 0), dead band %.2f MHz over %d ticks, at most %d kHz (fast decoder, wide filter)\n", place_tgt1, place_k, place_lo, place_hi, place_db1, place_nup, place_max);
     if (place_on == 2) fprintf(stderr, "aa: carrier placement (AA_PLACE=2): the field's %s sync tip held at %+.2f MHz from the LO (dead band %.2f toward the LO over %d ticks, %.2f away over %d), at most %d kHz (fast decoder, wide filter)\n",
                           place_ref ? "highest" : "tracked", place_tgt, place_dbup, place_nup, place_dbdn, place_ndn, place_max);
