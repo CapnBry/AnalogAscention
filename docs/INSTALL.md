@@ -76,7 +76,8 @@ For fpvOS 2026.10.beta4 and later on the VRX Pro. It adds four files to the card
    `install-addon.sh` copies `analogascention` to `/usr/bin`, `analogascention-ctl` to `/usr/sbin`,
    `S75analogascention` to `/etc/init.d` and the radio image `analogascention.img` to `/lib/firmware`. It then
    checks that the radio config for analog mode can be made from the box's own HD config, and says so. The DMA
-   radio images (`analogascention-dmadiv.img`, `analogascention-dmawide.img`) are installed too when they are in
+   radio images (`analogascention-dmadiv.img`, `analogascention-dmawide.img`, and from 0.1.0-beta10 the pair stream's
+   `analogascention-dmafuse.img` for SIGNAL > RECEPTION > Antennas) are installed too when they are in
    the directory; from 0.1.0-beta5 on the add-on carries them, and the receiver then runs the DMA
    path with antenna diversity by default. Without them it runs the standard path.
 3. Start analog mode:

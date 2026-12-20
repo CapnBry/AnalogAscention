@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+Settings version 10: a card keeps its settings, except Level colour fix, whose OFF of beta9 and older (the default
+then, in every file) becomes ON.
+
+- **Level colour fix ON by default** (PICTURE > Level colour fix, an advanced row): bright colours come out the
+  camera's (pale walls, pink skin, yellow no longer orange) in the fast decoder, NTSC and PAL. ON is now a model
+  refitted on a known test source (a Raspberry Pi's PAL and NTSC test patterns through the bench's VTX): on those
+  patterns PAL saturation within 10 % from black to the brightest parts but one narrow band, NTSC hue errors cut from
+  21 - 38 to 0 - 13 degrees; the first model's over-saturated bright parts (1.4 - 1.7 times) are gone. On a weak
+  signal it fades out by itself sooner than before: at pit-mode level the colour noise with it ON is within 7 % of
+  OFF. It costs the decoder 15-20 us a frame at a strong signal (about +12 % of a core; no display delay), none at
+  pit-mode level. The classic decoder no longer takes the row (its own NTSC table stays OFF as before). Built on
+  CapnBry's level colour fix for the fast decoder (PR #16).
+- **A shorter menu: SYSTEM > Advanced settings** (OFF by default, key `advanced_settings`). The menu shows the everyday
+  rows only: channel, search and standard; Brightness, Contrast, Saturation, Sharpness, Aspect, Mirror, Flip, Goggle
+  look, Reset picture; Banner, Signal readout, Without signal, Display, Resolution, Refresh rate, Signal details; the
+  DVR rows but Format and Reception log; Back to HD, Start-up, Menu side, About, Temperature. ON shows every row again,
+  where it was: the radio, decoder and picture fine-tuning (Sample path, Diversity, Antennas, Narrow filter, Fade hold,
+  Gamma, levels, white balance, Level colour fix ...) and the test tools (HDMI test, Diagnostic capture ...). A hidden
+  setting keeps its value and keeps acting; Reset picture still resets every picture row. A card from beta9 or older
+  starts with Advanced settings OFF. The list is in [docs/FEATURES.md](docs/FEATURES.md#basic-and-advanced-menu).
+- **No picture jump after a deep dip** (fast decoder): the weak-signal stage that comes in below about 10 dB moved the
+  whole picture two rows down while it was on; now it does not (on the unit: frames after a dip two rows off 7.2 % ->
+  0.0 %). The weak-signal level rule also follows a transmitter whose carrier moves with the picture's brightness
+  (bright pictures at a weak signal no longer banded).
+- **SIGNAL > RECEPTION > Antennas: FUSION (experimental, off by default; advanced)**: both antennas read and decoded
+  together (the two-antenna pair stream). Shown on Sample path DMA when the pair-stream radio image
+  `analogascention-dmafuse.img` is in `/lib/firmware` (built from `firmware/open8030-analog-dmafuse.patch`; from
+  this release on a release asset, in the add-on bundle and installed by the package). A change restarts the receiver (about 16 s to the picture); where the pair stream does
+  not start, the receiver goes on as SELECT. Its automatic choice stays on both antennas through a dip of one (rule 1;
+  `AA_FUSION_AUTO_RULE=0` gives the old rule that leaves for one antenna after 20 ms). Each antenna's figures are its
+  own, the gain control follows the stronger chain (no chain at a rail at 25 mW). On the unit with emulated fades:
+  about 0.65 times SELECT's frame-to-frame noise with both antennas up, as few break-ups as SELECT on alternating
+  fades and on bars, more on a pastel picture's random fades (2.3 against 1.3 % of the frames). About 3.5 times the
+  CPU, +0.02-0.04 ms decode delay. Not flown. docs/FAST.md has what it does and does not do.
+- Carrier placement that follows the picture's brightness (`AA_PLACE=1`, opt-in, off by default): the field's mean
+  sync tip held at +0.65 MHz from the LO with whole-way moves, the fast decoder told of each move. Not yet a default:
+  waiting for a check with a camera wired straight to a VTX.
+
 ## 0.1.0-beta9 (2026-12-18)
 
 **Re-issued on 2026-12-18 with the fix for the stutter at a weak signal** (below). The first beta9 of the same day

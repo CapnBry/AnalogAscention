@@ -2,6 +2,7 @@
 sha256  33b712bcfa24776fe8aa79ed62e0fceb2a9e0387e3cdf0613ecfd18b0f13fc64  analogascention.img
 sha256  3a295a1cd0c14167bad760f1279629dd481102812702d8392435ac5548f84e2b  analogascention-dmawide.img
 sha256  62af3c59ca690f50fa6e02c769949a304534c42177a8e2f2571014367c204e73  analogascention-dmadiv.img
+sha256  fb31be88a8bf07b5461d7e66e2e26166ddd97c01153822b549acf30f1efd9327  analogascention-dmafuse.img
 # The release's source tarball (an asset of the release, made by git archive of the tag)
 # The 0.1.0-beta9 tarball's line follows in the commit after the release (docs/RELEASING.md part 3)
 # Licence files
